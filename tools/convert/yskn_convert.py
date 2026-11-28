@@ -6,12 +6,12 @@
   python yskn_convert.py selftest
         no model needed: the search kernel against its PyTorch reference, one random matrix encoded, written and read back
 
-  python yskn_convert.py convert  --checkpoint DIR --work DIR [--bits both|6|8|10|FILE.json] [--parts body,embedding,head]
+  python yskn_convert.py convert  --checkpoint DIR --work DIR [--bits both|4|6|8|10|FILE.json] [--parts body,embedding,head]
                                   [--head-bits 6|8|10] [--embedding-bits 6|8]
         the GPU part: statistics of the original model on the calibration windows, then the codes of every matrix
         (DIR of --checkpoint holds config.json, model.safetensors.index.json and the *.safetensors files)
 
-  python yskn_convert.py assemble --checkpoint DIR --work DIR --bits FILE.json|6|8|10 --out MODEL.yskn
+  python yskn_convert.py assemble --checkpoint DIR --work DIR --bits FILE.json|4|6|8|10 --out MODEL.yskn
                                   [--head-from OTHER.yskn] [--embedding-from OTHER.yskn]
         the CPU part: one .yskn file from the codes, with the chosen number of bits for every body matrix
 
@@ -28,8 +28,10 @@ In short, for every matrix W of the model:
      block is pushed onto the columns that follow (input side, H_in), the error of a row block onto the rows above (output
      side, H_out).
 The output matrix is rounded with the input side only, the embedding table with neither (plain squared error).
-K = 10 (5 bits per weight) is accepted for body matrices and the output matrix: its symbols are kept as uint16 (K = 6 and 8:
-uint8, as before) and its value table is data/value_table_k10.bin.  The engine reads K = 10 for matrices, not for the embedding.
+K = 4 (2 bits per weight, table data/value_table_k4.bin) is accepted for body matrices; its 12-bit state spans 3 steps (4 bits each).
+The lightweight model (8.42 GB): --bits data/bits_light.json --head-bits 8 --embedding-bits 6 (223 body matrices at K = 4, 156 at 6, 21 at 8).
+K = 10 (5 bits per weight) is accepted for body matrices and the output matrix: its symbols are kept as uint16 (K = 4, 6 and 8:
+uint8) and its value table is data/value_table_k10.bin.  The engine reads K = 10 for matrices, not for the embedding.
 The max-quality model: --bits data/bits_max_quality.json --head-bits 10 --embedding-bits 8 (288 body matrices at K = 10, 112 at 8).
 
 Needs Python 3.10+, numpy, PyTorch with CUDA and transformers 5.5 (the model classes of Qwen3.8).  The released models were made
@@ -331,21 +333,22 @@ def layer_stats(st, i, layer, Hin, G):
         return f
 
     hs = [mods[n].register_forward_hook(fh(n)) for n in mods] + [mods[n].register_full_backward_hook(bh(n)) for n in mods]
-    Gin = []
-    for w in range(len(Hin)):                               # pass 2: with gradients, one window at a time
+    for w in range(len(Hin)):                               # pass 2: with gradients, one window at a time (in-place G to save RAM)
         x = Hin[w].cuda().requires_grad_(True)
+        gw = G[w].cuda()
+        G[w] = None
         with torch.enable_grad():
             y = st.forward(layer, x)
-        y.backward(G[w].cuda().to(y.dtype))
-        Gin.append(x.grad.to(torch.bfloat16).cpu())
-        del x, y
+        y.backward(gw.to(y.dtype))
+        G[w] = x.grad.to(torch.bfloat16).cpu()
+        del x, y, gw
     for x in hs:
         x.remove()
     n_all = len(Hin) * WINDOW
     for n in mods:
         HO1[n] /= n_all
         HI1[n] /= n_all
-    return dict(HI0=HI0, HI1=HI1, HO1=HO1, grp=grp), Gin
+    return dict(HI0=HI0, HI1=HI1, HO1=HO1, grp=grp), G
 
 
 # ------------------------------------------------------------------------------------------------------------------ rounding
@@ -390,6 +393,13 @@ def row_scale16_direct(W):
 
 def decode_block(sym, table, s, K):
     """sym int64 [R, 128], the symbols of one block of 256 columns -> fp32 [R, 256] = table[state] * s"""
+    if K == 4:
+        prev1 = torch.zeros_like(sym)
+        prev1[:, 1:] = sym[:, :-1]
+        prev2 = torch.zeros_like(sym)
+        prev2[:, 2:] = sym[:, :-2]
+        state = prev2 | (prev1 << 4) | (sym << 8)
+        return table[state].reshape(sym.shape[0], T) * s[:, None]
     assert 2 * K >= STATE_BITS
     prev = torch.zeros_like(sym)
     prev[:, 1:] = sym[:, :-1]
@@ -477,16 +487,26 @@ def encode_body_matrix(Wr, hi0, hi1, ho1, search, table, K, m):
     t1 = time.perf_counter()
     sym, s16, Q = encode_matrix(Wr, hi1, search, table, K=K, HO64=ho1, R=max(64, min(256, m // 8)), stats=stt)
     D = Wr - Q
-    den_in, den_two = quad(Wr, hi0), quad(Wr, hi1, ho1)
-    r = dict(K=K, p_in=quad(D, hi0) / den_in, p_two=quad(D, hi1, ho1) / den_two, sec=time.perf_counter() - t1, **stt)
-    if not (np.isfinite(r["p_in"]) and np.isfinite(r["p_two"]) and r["p_in"] <= 0.05):
+    num_in, den_in = quad(D, hi0), quad(Wr, hi0)
+    num_two, den_two = quad(D, hi1, ho1), quad(Wr, hi1, ho1)
+    kl_fisher, den_fisher = quad(D, hi0, ho1), quad(Wr, hi0, ho1)
+    r = dict(K=K, p_in=num_in / den_in, p_two=num_two / den_two,
+             num_in=num_in, den_in=den_in, num_two=num_two, den_two=den_two,
+             kl_fisher=kl_fisher, den_fisher=den_fisher, sec=time.perf_counter() - t1, **stt)
+    p_in_lim = 0.20 if K <= 4 else 0.05
+    if not (np.isfinite(r["p_in"]) and np.isfinite(r["p_two"]) and r["p_in"] <= p_in_lim):
         # never taken for the released models (0 of 800 matrices): one-sided rounding with H_in0 when the two-sided error is off
         bad = dict(r)
         del sym, s16, Q, D
         t1 = time.perf_counter()
         sym, s16, Q = encode_matrix(Wr, hi0, search, table, K=K)
         D = Wr - Q
-        r = dict(K=K, p_in=quad(D, hi0) / den_in, p_two=quad(D, hi1, ho1) / den_two, sec=time.perf_counter() - t1,
+        num_in = quad(D, hi0)
+        num_two = quad(D, hi1, ho1)
+        kl_fisher = quad(D, hi0, ho1)
+        r = dict(K=K, p_in=num_in / den_in, p_two=num_two / den_two,
+                 num_in=num_in, den_in=den_in, num_two=num_two, den_two=den_two,
+                 kl_fisher=kl_fisher, den_fisher=den_fisher, sec=time.perf_counter() - t1,
                  fallback="one-sided with H_in0", two_sided=bad)
         if not (np.isfinite(r["p_in"]) and r["p_in"] < 0.5):
             raise SystemExit("the rounding of a matrix diverged: %r" % (r,))
@@ -497,7 +517,7 @@ def encode_body_matrix(Wr, hi0, hi1, ho1, search, table, K, m):
 
 
 # ------------------------------------------------------------------------------------------------------------ data of the tool
-BODY_BITS = (6, 8, 10)   # 10: 5 bits per weight (the max-quality model); the quality and fastest models use 6 and 8
+BODY_BITS = (4, 6, 8, 10)   # 4: 2 bpw (12GB mixed); 6/8: fastest & quality; 10: 5 bpw (max-quality)
 HEAD_BITS = (6, 8, 10)   # the output matrix: 8 in the quality and fastest models (the default), 10 in the max-quality model
 EMBEDDING_BITS = (6, 8)  # the embedding table: 6 in the quality and fastest models (the default), 8 in the max-quality model
 
@@ -519,15 +539,16 @@ def load_tables():
 
 
 def load_bits(spec, names):
-    """--bits: 6, 8, 10, both (= 6 and 8), or a JSON file {tensor name: 6, 8 or 10}.  Returns {name: [K, ...]}."""
-    if spec in ("6", "8", "10"):
+    """--bits: 4, 6, 8, 10, both (= 6 and 8), or a JSON file {tensor name: 4, 6, 8 or 10}.  Returns {name: [K, ...]}."""
+    if spec in ("4", "6", "8", "10"):
         return {n: [int(spec)] for n in names}
     if spec == "both":
         return {n: [6, 8] for n in names}
     m = json.loads(Path(spec).read_text(encoding="utf-8"))
     m = m.get("bits", m)
+    m = {k: v for k, v in m.items() if k not in ("lm_head", "embed_tokens")}
     if set(m) != set(names) or not set(int(v) for v in m.values()) <= set(BODY_BITS):
-        raise SystemExit("%s must name every body matrix with 6, 8 or 10" % spec)
+        raise SystemExit("%s must name every body matrix with 4, 6, 8 or 10" % spec)
     return {n: [int(m[n])] for n in names}
 
 
@@ -661,27 +682,38 @@ def convert_body(a, ckpt, log, search, tables):
             return
         s0 = B - SEGMENT
         t1 = time.perf_counter()
-        x = torch.load(ck(s0))
-        Hb = {s0: [x[w:w + 1].clone() for w in range(NCAL)]}
-        del x
+        tmp_seg = CK / "seg_tmp"
+        tmp_seg.mkdir(parents=True, exist_ok=True)
+        cur = torch.load(ck(s0))
         with torch.no_grad():
             for i in range(s0, B - 1):
                 layer = st.layer(ckpt.layer_state(i), i)
-                outp = []
                 for w in range(0, NCAL, 2):
-                    y = st.forward(layer, torch.cat(Hb[i][w:w + 2]).cuda()).cpu()
-                    outp += [y[0:1].clone(), y[1:2].clone()]
-                Hb[i + 1] = outp
+                    cur[w:w + 2].copy_(st.forward(layer, cur[w:w + 2].cuda()).cpu())
                 del layer
                 torch.cuda.empty_cache()
+                if i + 1 < B - 1:
+                    save_atomic(cur, tmp_seg / ("seg_%02d.pt" % (i + 1)))
         log.say("[layers %d-%d] layer inputs (%.0fs)" % (s0, B - 1, time.perf_counter() - t1))
         for L in range(B - 1, s0 - 1, -1):
             t2 = time.perf_counter()
+            if L == B - 1:
+                h_t, cur = cur, None
+            elif L == s0:
+                h_t = torch.load(ck(s0))
+            else:
+                sp = tmp_seg / ("seg_%02d.pt" % L)
+                h_t = torch.load(sp)
+                try:
+                    sp.unlink()
+                except OSError:
+                    pass
+            hin_list = [h_t[w:w + 1] for w in range(NCAL)]
             state = ckpt.layer_state(L)
             layer = st.layer({k: v.clone() for k, v in state.items()}, L)
             layer.requires_grad_(False)
-            H, G = layer_stats(st, L, layer, Hb[L], G)
-            del layer, Hb[L]
+            H, G = layer_stats(st, L, layer, hin_list, G)
+            del layer, hin_list, h_t
             gc.collect()
             torch.cuda.empty_cache()
             ts = time.perf_counter() - t2
@@ -696,6 +728,10 @@ def convert_body(a, ckpt, log, search, tables):
             torch.cuda.empty_cache()
         B = s0
         save_atomic(dict(bottom=B, G=G, ids_sha256_int32=ids_sha), gpath)
+        try:
+            ck(s0).unlink()
+        except OSError:
+            pass
         segments += 1
         log.say("[layers %d-%d] done (%.0fs; total %.0fs)" % (s0, s0 + SEGMENT - 1, time.perf_counter() - t1, time.perf_counter() - t0))
     res["body_seconds"] = res.get("body_seconds", 0) + time.perf_counter() - t0
@@ -982,7 +1018,7 @@ def cmd_assemble(a):
     cfg = ckpt.config
     names = body_names(ckpt)
     if a.bits == "both":
-        raise SystemExit("assemble needs one number of bits per matrix: --bits 6, 8, 10 or a JSON file")
+        raise SystemExit("assemble needs one number of bits per matrix: --bits 4, 6, 8, 10 or a JSON file")
     want = {n: ks[0] for n, ks in load_bits(a.bits, names).items()}
     tables = load_tables()
     rec = json.loads((work / "convert.json").read_text(encoding="utf-8"))
@@ -1075,7 +1111,7 @@ def cmd_assemble(a):
     vectors.append(dict(name="norm", off=w.section(v.contiguous().view(torch.int16).numpy()), n=int(v.numel()), dtype="bf16"))
     data_sha = w.finish(dict(model=model_entry(ckpt), tensors=tensors, vectors=vectors))
     partial.replace(out_path)
-    kc = {K: sum(1 for n in names if want[n] == K) for K in BODY_BITS if K <= 8 or K in want.values()}   # 10 only when used
+    kc = {K: sum(1 for n in names if want[n] == K) for K in BODY_BITS if K in (6, 8) or K in want.values()}   # 4/10 when used
     receipt = dict(file=out_path.name, bytes=out_path.stat().st_size, sha256=sha256_file(out_path), data_sha256=data_sha,
                    body_bits=kc, head="copied from " + Path(a.head_from).name if a.head_from else "converted",
                    embedding="copied from " + Path(a.embedding_from).name if a.embedding_from else "converted",
@@ -1166,12 +1202,14 @@ def cmd_selftest(a):
     gen = torch.Generator(device="cpu")
     gen.manual_seed(20261114)
     kn = [6, 8]
-    if native:                                              # K = 10 only when the library has it compiled in
-        try:
-            native(torch.zeros((1, T), device=dev), None, table32[10], 10, 0)
-            kn.append(10)
-        except RuntimeError:
-            print("(the native search library has no K = 10: its kernel check is skipped)")
+    if native:                                              # K = 4 / 10 only when the library has them compiled in
+        for k_opt in (4, 10):
+            try:
+                native(torch.zeros((1, T), device=dev), None, table32[k_opt], k_opt, 0)
+                kn.append(k_opt)
+            except RuntimeError:
+                print("(the native search library has no K = %d: its kernel check is skipped)" % k_opt)
+        kn.sort()
     if native:                                              # 1. the kernel against the reference
         for K in kn:
             for taps in (0, TAPS):
@@ -1241,7 +1279,7 @@ def main():
     p = sub.add_parser("convert")
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--work", required=True)
-    p.add_argument("--bits", default="both", help="6, 8, 10, both (default: 6 and 8) or a JSON file {tensor name: 6, 8 or 10}")
+    p.add_argument("--bits", default="both", help="4, 6, 8, 10, both (default: 6 and 8) or a JSON file {tensor name: 4, 6, 8 or 10}")
     p.add_argument("--head-bits", type=int, default=8, choices=HEAD_BITS, help="K of the output matrix (default 8)")
     p.add_argument("--embedding-bits", type=int, default=6, choices=EMBEDDING_BITS, help="K of the embedding table (default 6)")
     p.add_argument("--parts", default="embedding,body,head")
@@ -1253,7 +1291,7 @@ def main():
     p = sub.add_parser("assemble")
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--work", required=True)
-    p.add_argument("--bits", required=True, help="6, 8, 10 or a JSON file {tensor name: 6, 8 or 10}")
+    p.add_argument("--bits", required=True, help="4, 6, 8, 10 or a JSON file {tensor name: 4, 6, 8 or 10}")
     p.add_argument("--out", required=True)
     p.add_argument("--head-from", help="take the output matrix from this .yskn file instead of the converted one")
     p.add_argument("--embedding-from", help="take the embedding table from this .yskn file instead of the converted one")

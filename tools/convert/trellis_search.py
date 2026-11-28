@@ -12,7 +12,7 @@ Two implementations of the same search, with the same result:
                     the kernel and the way to check it: `python yskn_convert.py selftest` compares the two.
 
 What is searched (docs/FORMAT.md, "From codes to values"): one sequence is 256 weights = 128 steps of 2 weights; a step stores
-a K-bit symbol v (K = 6, 8 or 10); the 12-bit state is s_j = ((s_(j-1) >> K) | (v_j << (12 - K))) & 4095 with s = 0 before the first
+a K-bit symbol v (K = 4, 6, 8 or 10); the 12-bit state is s_j = ((s_(j-1) >> K) | (v_j << (12 - K))) & 4095 with s = 0 before the first
 step, and the two weights of the step are table[s_j].  The search returns the symbols that minimise the sum over the steps of
 |t_j - table[s_j]|^2 (the Viterbi algorithm).  With feedback, the target t_j of a step is the input z_j minus the errors of the
 `taps` steps before it on the same path, each multiplied by a 2 x 2 matrix: the error feedback of a column-by-column rounding,
@@ -80,7 +80,7 @@ class NativeSearch:
 def reference_search(z, feedback, table, K, taps):
     """The kernel of native/trellis_search.cu, operation by operation.  Same arguments and result as NativeSearch.__call__
     (any device).  The order of the additions and the way ties are broken follow the kernel, so the symbols are the same."""
-    assert z.dtype == torch.float32 and z.shape[1] == T and K in (6, 8, 10)
+    assert z.dtype == torch.float32 and z.shape[1] == T and K in (4, 6, 8, 10)
     if feedback is None:
         taps = 0
     B, dev = z.shape[0], z.device

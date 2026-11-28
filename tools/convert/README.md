@@ -14,7 +14,7 @@ the original checkpoint of Qwen3.8-27B, the data it needs, and what we got when 
 | [`inkling2_quant.py`](inkling2_quant.py) | its quantisers (NVFP4, MXFP8; numpy, and the same steps in PyTorch for a GPU) |
 | [`native/`](native/) | the CUDA kernel of the search (one file) and its CMake file |
 | [`make_calibration.py`](make_calibration.py) | the 192 calibration windows as token ids: WikiText-2 made again from the public dataset, and the transcripts below |
-| [`data/`](data/) | the two value tables, the number of bits of every matrix of the quality model, the 96 transcripts of the calibration; `inkling2_selfcheck.json`, the expected self-check tokens of the Inkling-2 Mini conversion with `--scheme quality` (by source revision and the SHA-256 of the `.yskn` file) |
+| [`data/`](data/) | the four value tables (`k4`, `k6`, `k8`, `k10`), the per-matrix bit plans (`bits_light.json`, `bits_quality.json`, `bits_max_quality.json`), the 96 transcripts of the calibration; `inkling2_selfcheck.json`, the expected self-check tokens of the Inkling-2 Mini conversion with `--scheme quality` (by source revision and the SHA-256 of the `.yskn` file) |
 | [`records/`](records/) | what we got: the log of the run, and the comparison of the files with the released ones |
 
 ## What the conversion does
@@ -49,13 +49,12 @@ the original checkpoint of Qwen3.8-27B, the data it needs, and what we got when 
 The output matrix (`lm_head`) is rounded with the input side only; its statistic is `mean of x xᵀ` of the output of the final norm
 on the same windows. The embedding table is rounded for plain squared error: a lookup has no input to weigh.
 
-Bit widths: a step of two weights stores K = 6 bits (3 bits per weight) or K = 8 bits (4 bits per weight). The fastest model has
-K = 6 everywhere in the body. The quality model has K = 8 for 288 matrices and K = 6 for 112 ([`data/bits_quality.json`](data/bits_quality.json)).
-Both have K = 8 for the output matrix and K = 6 for the embedding table. All numbers are constants at the top of `yskn_convert.py`.
-K = 10 (5 bits per weight, table `data/value_table_k10.bin`) is accepted for body matrices and the output matrix. The max-quality model has
-K = 10 for 288 body matrices and K = 8 for 112 ([`data/bits_max_quality.json`](data/bits_max_quality.json): the quality plan with 8 → 10 and 6 → 8),
-K = 10 for the output matrix and K = 8 for the embedding table: `convert --bits data/bits_max_quality.json --head-bits 10 --embedding-bits 8`,
-then `assemble --bits data/bits_max_quality.json`. The engine reads K = 10 for matrices only, so `--embedding-bits` takes 6 or 8.
+Bit widths: a step of two weights stores K = 4 (2 bits per weight, table `data/value_table_k4.bin`), K = 6 (3 bits per weight), K = 8 (4 bits per weight), or K = 10 (5 bits per weight, table `data/value_table_k10.bin`).
+* **Lightweight model (`8.42 GB`, `2.38 bpw` body, since 0.4.1):** K = 4 for 223 body matrices, K = 6 for 156, and K = 8 for 21 ([`data/bits_light.json`](data/bits_light.json)), with K = 8 for `lm_head` and K = 6 for `embed_tokens`:
+  `convert --bits data/bits_light.json --head-bits 8 --embedding-bits 6`, then `assemble --bits data/bits_light.json --out qwen38_27b_light.yskn` (add `--head-from` / `--embedding-from` pointing to a released file to match the released `lm_head` / `embed_tokens`). For K = 4, `native/trellis_search.cu` keeps the 4,096-entry fp16 value table in `__half2` shared memory (`87.5 KB` total at `taps = 8`) so the 256-class error ring fits alongside it.
+* **Fastest model (`10.31 GB`):** K = 6 everywhere in the body, K = 8 for `lm_head`, K = 6 for `embed_tokens`.
+* **Quality model (`12.37 GB`):** K = 8 for 288 body matrices and K = 6 for 112 ([`data/bits_quality.json`](data/bits_quality.json)), K = 8 for `lm_head`, K = 6 for `embed_tokens`.
+* **Max-quality model (`15.72 GB`):** K = 10 for 288 body matrices and K = 8 for 112 ([`data/bits_max_quality.json`](data/bits_max_quality.json): the quality plan with 8 → 10 and 6 → 8), K = 10 for `lm_head`, and K = 8 for `embed_tokens`: `convert --bits data/bits_max_quality.json --head-bits 10 --embedding-bits 8`, then `assemble --bits data/bits_max_quality.json`. The engine reads K = 10 for matrices only, so `--embedding-bits` takes 6 or 8. All numbers are constants at the top of `yskn_convert.py`.
 
 ## Steps
 
@@ -89,6 +88,7 @@ use), about 60 GB of disk for the work folder and 10 to 12 GB for every file you
 
        python tools/convert/yskn_convert.py assemble --checkpoint <folder> --work <work folder> --bits tools/convert/data/bits_quality.json --out quality.yskn
        python tools/convert/yskn_convert.py assemble --checkpoint <folder> --work <work folder> --bits 6 --out fastest.yskn
+       python tools/convert/yskn_convert.py assemble --checkpoint <folder> --work <work folder> --bits tools/convert/data/bits_light.json --out light.yskn
 
    `--head-from <released .yskn>` takes the output matrix from a released file instead (see "How the released files were made").
 6. **Compare** with a released file, symbol by symbol:

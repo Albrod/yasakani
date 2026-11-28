@@ -3,7 +3,7 @@
 //
 // trellis_search.cu - the code search of the converter (tools/convert), one CUDA kernel.
 //
-// One sequence is 256 weights = 128 steps of 2 weights (docs/FORMAT.md).  The stored symbol of a step has K bits (6, 8 or 10) and the
+// One sequence is 256 weights = 128 steps of 2 weights (docs/FORMAT.md).  The stored symbol of a step has K bits (4, 6, 8 or 10) and the
 // 12-bit state is
 //     s_j = ((s_(j-1) >> K) | (v_j << (12 - K))) & 4095,      s before the first step = 0,
 // and the two weights of step j are table[s_j] (times the row scale, which the caller has divided out of the targets).
@@ -21,6 +21,7 @@
 // Arithmetic: fp32, compiled with --fmad=false (no fused multiply-add), every sum in the order written here.  The Python
 // reference in trellis_search.py repeats the same operations in the same order and gives the same symbols.
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
@@ -47,19 +48,26 @@ template <int K, int TAPS> struct Cfg {
   // (thread `slice` reads predecessors slice, slice + SLICES, ...) so that the 32 threads of a warp hit 32 different banks.
   // K = 6 and 8 keep 8-bit backpointers and the contiguous scan, as compiled for the released models.
   static constexpr bool INTERLEAVE = (K > 8);
+  static constexpr bool HALF_TAB = (K <= 4);  // K=4: NLOW=256 needs 32KB err ring, so store fp16 LUT as half2 (exact, saves 16KB -> 87.5KB SMEM)
   using BP = std::conditional_t<(K > 8), uint16_t, uint8_t>;
+  using TabT = std::conditional_t<HALF_TAB, __half2, float2>;
   // shared memory of one block: the table, two metric arrays, best metric and target per class, the error rings, best symbol
-  static constexpr size_t SMEM = (size_t)S * 8 + 2ull * S * 4 + (size_t)NLOW * 4 + 2ull * NLOW * 8
+  static constexpr size_t SMEM = (size_t)S * sizeof(TabT) + 2ull * S * 4 + (size_t)NLOW * 4 + 2ull * NLOW * 8
                                + (TAPS ? 2ull * NLOW * TAPS * 8 : 0) + (size_t)NLOW * 2 + 16;
   static_assert(S % THREADS == 0, "the number of states must be a multiple of 1024");
   static_assert(NLOW * SLICES <= THREADS, "one thread group per class must fit into the block");
   static_assert((SLICES & (SLICES - 1)) == 0, "SLICES must be a power of two");
 };
 
+template <class TabT> __device__ __forceinline__ float2 tab_load(const TabT* tab, int idx) {
+  if constexpr (std::is_same_v<TabT, __half2>) return __half22float2(tab[idx]);
+  else return tab[idx];
+}
+
 // The best predecessor of every class.  Ties: a thread keeps the first minimum of its own range; the threads of a class are
 // then merged in halves (thread i with thread i + o, o = SLICES/2 ... 1) and the lower thread wins a tie.
 template <int K, int TAPS>
-__device__ __forceinline__ void reduce_best(const float* M, const float2* table, const float2* t_prev, const float2* err_old,
+__device__ __forceinline__ void reduce_best(const float* M, const typename Cfg<K, TAPS>::TabT* table, const float2* t_prev, const float2* err_old,
                                             float* best, uint16_t* bestq, float2* err_new, int step) {
   using C = Cfg<K, TAPS>;
   const int tid = threadIdx.x, low = tid / C::SLICES, slice = tid % C::SLICES;
@@ -83,7 +91,7 @@ __device__ __forceinline__ void reduce_best(const float* M, const float2* table,
     if constexpr (TAPS > 0) {                                         // the class inherits the error ring of its best predecessor
       const uint32_t s_star = ((uint32_t)low << K) | (uint32_t)q, low_prev = s_star & C::LOWMASK;
       float2 e = make_float2(0.f, 0.f);
-      if (step > 0 && m < FLT_MAX) { const float2 tp = t_prev[low_prev], c = table[s_star]; e = make_float2(tp.x - c.x, tp.y - c.y); }
+      if (step > 0 && m < FLT_MAX) { const float2 tp = t_prev[low_prev], c = tab_load(table, s_star); e = make_float2(tp.x - c.x, tp.y - c.y); }
       #pragma unroll
       for (int i = TAPS - 1; i > 0; --i) err_new[low * TAPS + i] = err_old[low_prev * TAPS + i - 1];
       err_new[low * TAPS] = e;
@@ -96,9 +104,10 @@ __global__ void __launch_bounds__(1024)
 search_kernel(const float* __restrict__ zs, const float* __restrict__ feedback, const float2* __restrict__ g_table,
               uint16_t* __restrict__ out_sym, uint8_t* __restrict__ bp_g) {
   using C = Cfg<K, TAPS>;
+  using TabT = typename C::TabT;
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* p = smem;
-  float2* table = reinterpret_cast<float2*>(p); p += (size_t)C::S * 8;
+  TabT*   table = reinterpret_cast<TabT*>(p);   p += (size_t)C::S * sizeof(TabT);
   float*  M     = reinterpret_cast<float*>(p);  p += 2ull * C::S * 4;
   float*  best  = reinterpret_cast<float*>(p);  p += (size_t)C::NLOW * 4;
   float2* tcur  = reinterpret_cast<float2*>(p); p += 2ull * C::NLOW * 8;
@@ -107,7 +116,10 @@ search_kernel(const float* __restrict__ zs, const float* __restrict__ feedback, 
 
   const int b = blockIdx.x, tid = threadIdx.x;
   const float2* z = reinterpret_cast<const float2*>(zs + (size_t)b * 2 * STEPS);
-  for (int i = tid; i < C::S; i += C::THREADS) table[i] = g_table[i];
+  for (int i = tid; i < C::S; i += C::THREADS) {
+    if constexpr (C::HALF_TAB) table[i] = __float22half2_rn(g_table[i]);
+    else table[i] = g_table[i];
+  }
   for (int i = tid; i < C::S; i += C::THREADS) M[i] = (i == 0) ? 0.f : FLT_MAX;      // every sequence starts in state 0
   if constexpr (TAPS > 0) for (int i = tid; i < 2 * C::NLOW * TAPS; i += C::THREADS) err[i] = make_float2(0.f, 0.f);
   __syncthreads();
@@ -140,7 +152,7 @@ search_kernel(const float* __restrict__ zs, const float* __restrict__ feedback, 
       const int s = tid * C::SPT + i, low = s & C::LOWMASK;
       const float bst = best[low];
       if (bst == FLT_MAX) { Mn[s] = FLT_MAX; continue; }
-      const float2 t = tcur[(pp ^ 1) * C::NLOW + low], c = table[s];
+      const float2 t = tcur[(pp ^ 1) * C::NLOW + low], c = tab_load(table, s);
       const float e0 = t.x - c.x, e1 = t.y - c.y;
       Mn[s] = bst + e0 * e0 + e1 * e1;
     }
@@ -170,12 +182,14 @@ int launch(const float* z, const float* feedback, const float2* table, uint16_t*
 extern "C" {
 
 // z: [count][256] fp32 targets (already divided by the row scale).  feedback: [128][taps][4] fp32, or NULL (then taps must be 0).
-// table: [4096][2] fp32.  symbols: [count][128] uint16.  K: 6, 8 or 10; taps: 0 or 8.  scratch: yskn_trellis_scratch_bytes(K, count) bytes.  All device pointers.
+// table: [4096][2] fp32.  symbols: [count][128] uint16.  K: 4, 6, 8 or 10; taps: 0 or 8.  scratch: yskn_trellis_scratch_bytes(K, count) bytes.  All device pointers.
 // Returns 0, a CUDA error code, or -1 for a combination of K and taps that is not compiled in.
 YSKN_TRELLIS_API int yskn_trellis_search(int K, int taps, const float* z, const float* feedback, const float* table,
                                          uint16_t* symbols, uint8_t* scratch, int count, void* cuda_stream) {
   cudaStream_t st = (cudaStream_t)cuda_stream; const float2* t2 = reinterpret_cast<const float2*>(table);
   if (taps == 0) feedback = nullptr;
+  if (K == 4 && taps == 0) return launch<4, 0>(z, feedback, t2, symbols, scratch, count, st);
+  if (K == 4 && taps == 8) return launch<4, 8>(z, feedback, t2, symbols, scratch, count, st);
   if (K == 6 && taps == 0) return launch<6, 0>(z, feedback, t2, symbols, scratch, count, st);
   if (K == 8 && taps == 0) return launch<8, 0>(z, feedback, t2, symbols, scratch, count, st);
   if (K == 6 && taps == 8) return launch<6, 8>(z, feedback, t2, symbols, scratch, count, st);
