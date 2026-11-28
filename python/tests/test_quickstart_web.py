@@ -705,8 +705,8 @@ class ControlTests(Base):
         self.assertEqual(self.post("/webchat/shutdown", h)[0], 403)
 
     def test_every_model_name_of_the_launcher_and_no_other(self):
-        self.assertEqual(sorted(QS.MODELS), ["inkling2", "max", "quality", "speed"])
-        self.assertEqual(QS.MODEL_ORDER, ("quality", "speed", "max", "inkling2"))              # 0.3.2: Inkling-2 Mini is the 4th
+        self.assertEqual(sorted(QS.MODELS), ["inkling2", "light", "max", "quality", "speed"])
+        self.assertEqual(QS.MODEL_ORDER, ("quality", "speed", "max", "light", "inkling2"))       # 0.4.1: lightweight model is 4th, Inkling-2 Mini 5th
 
     def test_switch_to_and_from_inkling2_is_accepted(self):
         for current, other in (("quality", "inkling2"), ("inkling2", "quality")):
@@ -849,17 +849,20 @@ class OptionTests(unittest.TestCase):
         self.assertEqual(f(str(tmp), all4, False), ["speed"])
         self.assertEqual(f(str(tmp), {"speed": True}, True), ["speed"])
 
-    def test_model_question_has_inkling2_as_4(self):
-        self.assertEqual(QS.MODEL_KEYS, {"1": "quality", "2": "speed", "3": "max", "4": "inkling2"})
-        # 0.3.5: text and images, the folder with the image file (0.3.2 to 0.3.4: text only, 15.3 GB; test_quickstart_ink2_vision)
-        for lang, line in (("ja", "  4) Inkling-2 Mini〈試験的〉 文章と画像。依頼は 1 件ずつ。GPU 24 GB 以上。ダウンロード約 15.9 GB\n"),
-                           ("en", "  4) Inkling-2 Mini (experimental) text and images, one request at a time, a GPU with 24 GB or more;\n"
+    def test_model_question_has_light_as_4_and_inkling2_as_5(self):
+        self.assertEqual(QS.MODEL_KEYS, {"1": "quality", "2": "speed", "3": "max", "4": "light", "5": "inkling2"})
+        # 0.4.1: lightweight model as choice 4; Inkling-2 Mini as choice 5 (text and images since 0.3.5)
+        for lang, line in (("ja", "  5) Inkling-2 Mini〈試験的〉 文章と画像。依頼は 1 件ずつ。GPU 24 GB 以上。ダウンロード約 15.9 GB\n"),
+                           ("en", "  5) Inkling-2 Mini (experimental) text and images, one request at a time, a GPU with 24 GB or more;\n"
                                   "                                  about 15.9 GB download\n")):
-            text = QS.Ui(lang).t("pick", d="4")
+            text = QS.Ui(lang).t("pick", d="5")
             self.assertIn(line, text)
-            self.assertTrue(text.endswith("[4]: "))
+            self.assertTrue(text.endswith("[5]: "))
+        self.assertEqual(QS.Ui("en").t("m_light"), "lightweight model")
+        self.assertEqual(QS.Ui("ja").t("m_light"), "軽量モデル")
         self.assertEqual(QS.Ui("en").t("m_inkling2"), "Inkling-2 Mini model (experimental)")
         self.assertEqual(QS.Ui("ja").t("m_inkling2"), "Inkling-2 Mini（試験的）")
+        self.assertEqual(QS.parse_args(["--model", "light"]).model, "light")
         self.assertEqual(QS.parse_args(["--model", "inkling2"]).model, "inkling2")
 
     def test_download_command_pins_the_revision_of_inkling2_only(self):
@@ -1931,10 +1934,10 @@ class LauncherTests(RunWebBase):
         (src / "inkling_2_mini_quality.yskn").write_bytes(b"\0" * 64)
         return src
 
-    def test_answer_4_downloads_inkling2_checks_it_and_opens_the_page(self):
-        """The first run of the model: 4 at the model question, the files of the test folder instead of Hugging Face, the three
+    def test_answer_5_downloads_inkling2_checks_it_and_opens_the_page(self):
+        """The first run of the model: 5 at the model question, the files of the test folder instead of Hugging Face, the three
         checks, the menu, the page with Inkling-2 Mini, the quit button.  The next run opens the page with it; with --menu the
-        question offers 4."""
+        question offers 5."""
         h = self.home(checked=("quality",), downloaded=("quality",))
         src = self.ink_folder()
         port = free_port()
@@ -1942,7 +1945,7 @@ class LauncherTests(RunWebBase):
 
         def answer(prompt, default="", eof=None):
             self.asked.append(prompt)
-            return "4" if "Which model?" in prompt else default
+            return "5" if "Which model?" in prompt else default
 
         def run():
             try:
@@ -1986,9 +1989,9 @@ class LauncherTests(RunWebBase):
                                  self.own(port, **{QS.ControlRequest.HEADER: c["control_token"]}))[0], 202)
         self.finish(t, box, 0)
         self.assertIn("Opening the page in your browser with the Inkling-2 Mini model (experimental)", self.out.getvalue())
-        # with --menu the question offers 4, the model of the state
+        # with --menu the question offers 5, the model of the state
         t, box, port = self.launch(h, "--menu")
-        self.assertTrue(self.asked[0].rstrip().endswith("[4]:"), self.asked[0])
+        self.assertTrue(self.asked[0].rstrip().endswith("[5]:"), self.asked[0])
         tok = get_json(port, "/webchat/config")["control_token"]
         self.assertEqual(request(port, "POST", "/webchat/shutdown", self.own(port, **{QS.ControlRequest.HEADER: tok}))[0], 202)
         self.finish(t, box, 0)
@@ -2028,9 +2031,21 @@ class LauncherTests(RunWebBase):
             self.assertIn("The quality and max-quality models and Inkling-2 Mini need a GPU with 24 GB or more", self.out.getvalue())
             self.assertEqual(self.run_main(h, "--action", "none"), 0)                   # no question: the fastest model
         self.assertEqual(self.asked, [])
-        self.assertIn("only the fastest model can be used (the quality and max-quality models and Inkling-2 Mini do not fit)",
+        self.assertIn("using the fastest model (the quality and max-quality models and Inkling-2 Mini do not fit; --model light selects the smaller lightweight model)",
                       self.out.getvalue())
         self.assertEqual(QS.installed_models(str(h), self.state(h)["models_downloaded"], False), ["speed"])
+        # 12 GB cards (0.4.1): only the lightweight model fits
+        shutil.rmtree(str(h))
+        card12 = dict(index=0, uuid="GPU-c", name="NVIDIA GeForce RTX 4070", cc=(8, 9), total=12282, used=500, driver="616.92")
+        h12 = self.home(checked=("light",), downloaded=("light", "speed"), model="light")
+        self.out.truncate(0)
+        self.out.seek(0)
+        with mock.patch.object(QS, "query_gpus", lambda run=None: [dict(card12)]):
+            self.assertEqual(self.run_main(h12, "--model", "speed", "--action", "none"), 2)
+            self.assertIn("only has enough memory for the lightweight model", self.out.getvalue())
+            self.assertEqual(self.run_main(h12, "--action", "none"), 0)
+        self.assertIn("only the lightweight model can be used", self.out.getvalue())
+        self.assertEqual(QS.installed_models(str(h12), self.state(h12)["models_downloaded"], False, speed_fits=False), ["light"])
 
     def test_context_line_for_inkling2_on_a_fuller_24_gb_card(self):
         h = self.home(checked=("inkling2",), downloaded=("inkling2",), model="inkling2")

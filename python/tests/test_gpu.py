@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FASTEST = (10311344128, 1164969472, 1411010584)       # the published files: weights, draft model, its output head
 QUALITY = (12365242368, 1164969472, 1411010584)
 MAXQ = (15723962368, 1164969472, 1411010584)
+LIGHT = (8422596608, 1164969472, 1411010584)
 
 # index, name, compute capability, memory.total (MiB) -> what the quickstart does, whether the quality model fits
 CARDS = [
@@ -42,8 +43,8 @@ CARDS = [
     ("NVIDIA GeForce RTX 4070 Ti SUPER", "8.9", 16376, "other", False),
     ("NVIDIA GeForce RTX 4060 Ti", "8.9", 16380, "other", False),       # the 16 GB card
     ("NVIDIA GeForce RTX 4060 Ti", "8.9", 8188, "small", False),        # the 8 GB card of the same name
-    ("NVIDIA GeForce RTX 5070", "12.0", 12227, "small", False),
-    ("NVIDIA GeForce RTX 3060", "8.6", 12288, "small", False),
+    ("NVIDIA GeForce RTX 5070", "12.0", 12227, "other", False),         # 0.4.1: 12 GB cards run the lightweight model
+    ("NVIDIA GeForce RTX 3060", "8.6", 12288, "other", False),
     ("NVIDIA GeForce RTX 5090 Laptop GPU", "12.0", 24463, "other", True),
     ("NVIDIA GeForce RTX 5090 D", "12.0", 32607, "other", True),
     ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "12.0", 97887, "other", True),
@@ -142,7 +143,12 @@ class DecisionTableTests(unittest.TestCase):
                     self.assertIn("tested and tuned", line)
                 elif qs == "other":
                     self.assertIn("not optimized or tested", line)
-                    self.assertEqual("fastest model only" in line, not quality)
+                    if total < G.MIN_TOTAL_MIB:
+                        self.assertIn("lightweight model only", line)
+                    elif not quality:
+                        self.assertIn("fastest or lightweight model only", line)
+                    else:
+                        self.assertNotIn("model only", line)
                 elif qs == "small":
                     self.assertIn("too small", line)
                 else:
@@ -737,8 +743,8 @@ class QuickstartTests(unittest.TestCase):
             raise unittest.SkipTest("quickstart/quickstart.py not found (set YASAKANI_QUICKSTART)")
 
     def test_version(self):
-        self.assertEqual(self.qs.QS_VERSION, "0.4.0")
-        self.assertIn("/v0.4.0/", self.qs.ENGINE_URL)
+        self.assertEqual(self.qs.QS_VERSION, "0.4.1")
+        self.assertIn("/v0.4.1/", self.qs.ENGINE_URL)
 
     def test_decision_table(self):
         for name, cc, total, qs, quality in CARDS:
@@ -751,17 +757,21 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(self.qs.gpu_verdict(g), "other")
 
     def test_same_as_package(self):
-        for k in ("FULL_CONTEXT_MIN_TOTAL_MIB", "QUALITY_MIN_TOTAL_MIB", "MIN_TOTAL_MIB", "KV_BYTES_PER_TOKEN", "CONTEXT_STEP", "MIN_CONTEXT",
+        for k in ("FULL_CONTEXT_MIN_TOTAL_MIB", "QUALITY_MIN_TOTAL_MIB", "MIN_TOTAL_MIB", "COMPACT_MIN_TOTAL_MIB",
+                  "TIGHT_OVERHEAD_MIB", "KV_BYTES_PER_TOKEN", "CONTEXT_STEP", "MIN_CONTEXT",
                   "HEAD_OFF_BELOW", "MARGIN_MIB"):
             self.assertEqual(getattr(G, k), getattr(self.qs, k), k)
         for name, cc, total, qs, quality in CARDS:
             g = G.parse(smi_line(0, name, cc, total))[0]
             self.assertEqual(g.tested, self.qs.gpu_verdict(self.qs.parse_gpus(smi_line(0, name, cc, total))[0]) == "tested", name)
-        for model, sizes in (("speed", FASTEST), ("quality", QUALITY), ("max", MAXQ)):
+        for model, sizes in (("speed", FASTEST), ("quality", QUALITY), ("max", MAXQ), ("light", LIGHT)):
             self.assertEqual(self.qs.MODEL_BYTES[model], sizes)
             self.assertEqual(self.qs.OVERHEAD_MIB[model], G.overhead_mib(sizes[0]))
             for free in range(9000, 32001, 37):
                 self.assertEqual(self.qs.estimate_context(free, model), G.choose(free, *sizes, 262144), (model, free))
+        for free in range(9000, 15001, 37):
+            self.assertEqual(self.qs.estimate_context(free, "light", tight=True),
+                             G.choose(free, *LIGHT, 262144, tight=True), free)
 
     def test_max_model(self):
         """The max-quality model: the full context on the RTX 5090, a shorter one on a 24 GB card, none on a 16 GB card."""
@@ -793,7 +803,7 @@ class QuickstartTests(unittest.TestCase):
 
     def test_pick(self):
         qs = self.qs
-        two = qs.parse_gpus(smi_line(0, "NVIDIA GeForce RTX 3060", "8.6", 12288, 300, "GPU-aaaa") + "\n"
+        two = qs.parse_gpus(smi_line(0, "NVIDIA GeForce RTX 4060 Ti", "8.9", 8188, 300, "GPU-aaaa") + "\n"
                             + smi_line(1, "NVIDIA GeForce RTX 5090", "12.0", 32607, 2000, "GPU-bbbb"))
         g, v, pin = qs.pick_gpu(two, environ={})
         self.assertEqual((g["index"], v, pin), (1, "tested", "GPU-bbbb"))
@@ -807,6 +817,9 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual((g["index"], v, pin), (1, "tested", None))
         g, v, pin = qs.pick_gpu(two, environ={"CUDA_VISIBLE_DEVICES": "1", "CUDA_DEVICE_ORDER": "FASTEST_FIRST"})   # not known which:
         self.assertEqual((g["index"], v, pin), (0, "small", None))                                                # the less able one
+        # 12 GB RTX 3060 is now usable ("other") for the lightweight model
+        c12 = qs.parse_gpus(smi_line(0, "NVIDIA GeForce RTX 3060", "8.6", 12288, 300, "GPU-c12"))
+        self.assertEqual(qs.pick_gpu(c12, environ={})[:2], (c12[0], "other"))
         three = qs.parse_gpus("\n".join([smi_line(0, "NVIDIA GeForce RTX 4080", "8.9", 16376, 100, "GPU-c"),
                                          smi_line(1, "NVIDIA GeForce RTX 3090", "8.6", 24576, 900, "GPU-d"),
                                          smi_line(2, "NVIDIA GeForce RTX 2080 Ti", "7.5", 11264, 0, "GPU-e")]))
@@ -1448,6 +1461,66 @@ class OpenStackTests(unittest.TestCase):
                 self.assertEqual(os.environ["YSKN_BDR_SHEAD"], head)
             finally:
                 eng.close()
+
+
+COMPACT = (8169627648, 1164969472, 1411010584)        # 12 GB compact model (8.17 GB / 7,791 MiB), same drafter
+
+
+class Compact12GbTests(unittest.TestCase):
+    """12 GB-class cards (< MIN_TOTAL_MIB) running a compact model (<= COMPACT_WEIGHTS_MIB): TIGHT_CARD_ENV + TIGHT_OVERHEAD_MIB."""
+
+    def test_12gb_cards_fit_compact_and_keep_tight_env(self):
+        cards = [
+            ("NVIDIA RTX A2000 12GB", "8.6", 12282, 826, 16384),
+            ("NVIDIA GeForce RTX 5070", "12.0", 12227, 800, 16384),
+            ("NVIDIA GeForce RTX 3060", "8.6", 12288, 200, 32768),
+        ]
+        for name, cc, total, used, want_ctx in cards:
+            det = det_of(smi_line(0, name, cc, total, used))
+            plan = G.plan_context(FakePack(COMPACT), det)
+            self.assertTrue(plan.tight, name)
+            self.assertEqual(plan.max_ctx, want_ctx, name)
+            self.assertEqual(plan.env, dict(G.TIGHT_CARD_ENV, YSKN_BDR_SHEAD="0"), name)
+            # use_prefill must NOT overwrite TIGHT_CARD_ENV (PMAX=512, LAYER_ROWS=0, G6=0) back to 1024/4096
+            G.use_prefill(plan, "auto", det)
+            self.assertEqual(plan.prefill, "old", name)
+            self.assertEqual(plan.env, dict(G.TIGHT_CARD_ENV, YSKN_BDR_SHEAD="0"), name)
+            G.use_edit_copy(plan, "on")
+            self.assertEqual(plan.env["YSKN_Q35_PMAX"], "512", name)
+            self.assertEqual(plan.env["YSKN_Q35_LAYER_ROWS"], "0", name)
+            self.assertEqual(plan.env["YSKN_EDIT_COPY"], "1", name)
+
+    def test_12gb_safety_margin_and_busy_desktop_rejection(self):
+        # Measured on RTX 5090 with TIGHT_CARD_ENV: 1,633 MiB overhead above compact weights + draft + KV5
+        for total in (12227, 12282, 12288):
+            for used in range(0, 2001, 200):
+                n, head_off = G.choose(total - used, *COMPACT, 262144, tight=True)
+                if not n:
+                    continue
+                files = COMPACT[0] + COMPACT[1] + (0 if head_off else COMPACT[2])
+                need = files / G.MIB + 1633 + n * G.KV_BYTES_PER_TOKEN / G.MIB
+                self.assertLessEqual(need + 500, total - used, (total, used, n, head_off))
+        # Busy desktop (1,500 MiB used -> 10,782 MiB free): cleanly rejected before silent shared-memory spill
+        det_busy = det_of(smi_line(0, "NVIDIA GeForce RTX 4070", "8.9", 12282, 1500))
+        with self.assertRaises(YasakaniError) as cm:
+            G.plan_context(FakePack(COMPACT), det_busy)
+        self.assertIn("10782 of 12282 MiB free", str(cm.exception))
+        self.assertIn("11414 MiB", str(cm.exception))
+
+    def test_12gb_given_context_and_16gb_unchanged(self):
+        det12 = det_of(smi_line(0, "NVIDIA GeForce RTX 4070", "8.9", 12282, 800))
+        p = G.plan_given_context(FakePack(COMPACT), det12, 16384)
+        self.assertTrue(p.tight)
+        self.assertEqual(p.env, dict(G.TIGHT_CARD_ENV, YSKN_BDR_SHEAD="0"))
+        # On 16 GB cards, compact model keeps normal SMALL_CARD_ENV (not tight) and gets a huge context
+        det16 = det_of(smi_line(0, "NVIDIA GeForce RTX 4080", "8.9", 16376, 1000))
+        p16 = G.plan_context(FakePack(COMPACT), det16)
+        self.assertFalse(p16.tight)
+        self.assertEqual(p16.env, G.SMALL_CARD_ENV)
+        self.assertGreaterEqual(p16.max_ctx, 114688)
+        # Fastest model on 12 GB is still rejected (non-tight)
+        with self.assertRaises(YasakaniError):
+            G.plan_context(FakePack(FASTEST), det12)
 
 
 if __name__ == "__main__":

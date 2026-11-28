@@ -94,7 +94,7 @@ class SwitchTests(unittest.TestCase):
     def test_on_is_0_3_5(self):
         """As shipped since 0.3.5: the published commit with the image file and an engine zip with image input."""
         self.assertTrue(QS.ENGINE_IMAGE)                                           # the engine zip of 0.3.5 reads images
-        self.assertEqual((QS.QS_VERSION, QS.ENGINE_ZIP), ("0.4.0", "yasakani-0.4.0-win-x64.zip"))
+        self.assertEqual((QS.QS_VERSION, QS.ENGINE_ZIP), ("0.4.1", "yasakani-0.4.1-win-x64.zip"))
         self.assertRegex(QS.ENGINE_SHA256, r"^[0-9a-f]{64}$")                     # written by the release step with the zip
         self.assertEqual(QS.INK2_IMAGE, {
             "revision": "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8",
@@ -124,10 +124,10 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual((e["revision"], e["get_gb"]), ("8de37e9980397da63b050fe008493a35f1c483e9", "15.3"))
         self.assertEqual(off.ink2_download_bytes(), 15288396146)                   # the 14 files of the published folder
         self.assertEqual(off.INK2_FILES_BYTES, (15052423172, 209688040))
-        for lang, line in (("ja", "  4) Inkling-2 Mini〈試験的〉 文章だけ。依頼は 1 件ずつ。GPU 24 GB 以上。ダウンロード約 15.3 GB\n"),
-                           ("en", "  4) Inkling-2 Mini (experimental) text only, one request at a time, a GPU with 24 GB or more;\n"
+        for lang, line in (("ja", "  5) Inkling-2 Mini〈試験的〉 文章だけ。依頼は 1 件ずつ。GPU 24 GB 以上。ダウンロード約 15.3 GB\n"),
+                           ("en", "  5) Inkling-2 Mini (experimental) text only, one request at a time, a GPU with 24 GB or more;\n"
                                   "                                  about 15.3 GB download\n")):
-            text = off.Ui(lang).t("pick", d="4")
+            text = off.Ui(lang).t("pick", d="5")
             self.assertIn(line, text)
             self.assertNotIn("画像", text)
             self.assertNotIn("image", text)
@@ -147,10 +147,10 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual((e["revision"], e["get_gb"], e["need_gb"]), (REV, "15.9", 17))
         self.assertGreaterEqual(e["need_gb"], on.ink2_download_bytes(img_entry) / 1e9 + 1)
         self.assertEqual(on.download_command("py", "inkling2", "D:/m"), ["py", "-c", on.DOWNLOAD_CODE, e["repo"], "D:/m", REV])
-        self.assertIn("  4) Inkling-2 Mini〈試験的〉 文章と画像。依頼は 1 件ずつ。GPU 24 GB 以上。ダウンロード約 15.9 GB\n",
-                      on.Ui("ja").t("pick", d="4"))
-        self.assertIn("  4) Inkling-2 Mini (experimental) text and images, one request at a time, a GPU with 24 GB or more;\n"
-                      "                                  about 15.9 GB download\n", on.Ui("en").t("pick", d="4"))
+        self.assertIn("  5) Inkling-2 Mini〈試験的〉 文章と画像。依頼は 1 件ずつ。GPU 24 GB 以上。ダウンロード約 15.9 GB\n",
+                      on.Ui("ja").t("pick", d="5"))
+        self.assertIn("  5) Inkling-2 Mini (experimental) text and images, one request at a time, a GPU with 24 GB or more;\n"
+                      "                                  about 15.9 GB download\n", on.Ui("en").t("pick", d="5"))
         self.assertTrue(on.parse_args(["--image-file"]).image_file)
         tmp = Path(tempfile.mkdtemp(prefix="yskn_qs_fetch_"))                     # fetch_model creates the folder it is given
         self.addCleanup(shutil.rmtree, str(tmp), True)

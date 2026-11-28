@@ -1,4 +1,4 @@
-﻿YASAKANI quickstart 0.4.0
+﻿YASAKANI quickstart 0.4.1
 =========================
 
 日本語
@@ -8,7 +8,7 @@ Windows 11 と NVIDIA の RTX 1 枚のパソコンで、YASAKANI をすぐに試
 使い方
   1. この zip を、C:\yasakani のような英数字だけの場所に展開します。
   2. START.cmd をダブルクリックします。
-  3. 画面の質問に番号で答えます（モデルは「品質モデル」「最速モデル」「最高品質モデル」「Inkling-2 Mini（試験的）」のどれか）。
+  3. 画面の質問に番号で答えます（モデルは「品質モデル」「最速モデル」「最高品質モデル」「軽量モデル（12 GB〜）」「Inkling-2 Mini（試験的）」のどれか）。
   4. 最後にメニューが出ます。Enter を押すと、ブラウザーの画面が開きます。
   5. 点検まで済むと、次からは START.cmd をダブルクリックするだけで、ブラウザーの画面が直接開きます
      （モデルの質問とメニューは出ません）。メニューを出す時は、このフォルダーでコマンドプロンプトを開いて
@@ -18,7 +18,7 @@ START.cmd がすること
   - このパソコンの確認（Python 3.10 以上、GPU、NVIDIA のドライバー、空き容量）
   - エンジンの zip を公開ページからダウンロードして、SHA-256 を確かめる
   - このフォルダーの中に Python の環境を作って、パッケージを入れる
-  - モデル（約 13〜18 GB。Inkling-2 Mini は約 15.9 GB）を Hugging Face からダウンロードする
+  - モデル（約 11〜18 GB。軽量モデルは約 11.0 GB・Inkling-2 Mini は約 15.9 GB）を Hugging Face からダウンロードする
   - 点検（yasakani info・verify・selfcheck）
   - メニューを出す：1 番（Enter だけでも同じ）がブラウザーの画面です。ほかに、速さを測る／先読みあり・なしを比べる／
     黒い画面でチャットする／サーバーを起動する、を選べます
@@ -28,8 +28,8 @@ START.cmd がすること
   - 空き容量は 20 GB ほど要ります。
   - NVIDIA のドライバーは 580 以上が要ります（エンジンが CUDA 13 で作ってあるため）。古いときは、ダウンロードの前に
     止まって案内します（https://www.nvidia.com/ja-jp/drivers/）。
-  - GPU：確かめたのは RTX 5090 だけです。0.1.3 から、RTX 30・40・50 シリーズで GPU のメモリが 16 GB 以上のカードでも
-    動くように作ってあります。ただし最適化も動作の確認もしていません。24 GB 未満のカードでは最速モデルだけを使い（品質モデルと最高品質モデルは入りません）、文脈の長さは空きメモリから
+  - GPU：確かめたのは RTX 5090 だけです。0.4.1 から、RTX 30・40・50 シリーズで GPU のメモリが 12 GB 以上のカードでも
+    動くように作ってあります（ただし最適化も動作の確認もしていません）。12 GB 帯（16 GB 未満）では軽量モデル（8.42 GB）、16 GB 帯では最速モデルまたは軽量モデルを使い（品質モデルと最高品質モデルは 24 GB 以上が必要）、文脈の長さは空きメモリから
     決めます。AMD・Intel の GPU と Mac には対応していません。
   - 「先読みあり・なしを比べる」（lookahead_check.py）は、同じ 4 つの課題を、先読みなしと出荷時の設定で書かせます。
     1 回の計算の時間、1 回で確定したトークン数、速さ、書かれた文章が同じかどうかを表示します。
@@ -72,8 +72,8 @@ A starter for trying YASAKANI on a Windows 11 computer with one NVIDIA RTX card 
 How to use
   1. Unpack this zip to a plain path such as C:\yasakani
   2. Double-click START.cmd
-  3. Answer the questions with a number (the model is the "quality model", the "fastest model", the "max-quality model"
-     or Inkling-2 Mini, experimental).
+  3. Answer the questions with a number (the model is the "quality model", the "fastest model", the "max-quality model",
+     the "lightweight model" for 12 GB+, or Inkling-2 Mini, experimental).
   4. A menu comes last. Press Enter and the page opens in your browser.
   5. Once the checks have passed, a double-click on START.cmd opens the browser page directly (no model question, no menu).
      For the menu, open a command prompt in this folder and type START.cmd --menu
@@ -82,7 +82,7 @@ What START.cmd does
   - checks this computer (Python 3.10 or newer, the GPU, the NVIDIA driver, free disk space)
   - downloads the engine zip from the release page and checks its SHA-256
   - makes a Python environment inside this folder and installs the package
-  - downloads the model (about 13 to 18 GB; Inkling-2 Mini about 15.9 GB) from Hugging Face
+  - downloads the model (about 11 to 18 GB; lightweight about 11.0 GB, Inkling-2 Mini about 15.9 GB) from Hugging Face
   - runs the checks (yasakani info, verify, selfcheck)
   - shows a menu: 1 (or Enter alone) is the page in your browser; the other items measure the speed, compare look-ahead
     on and off, chat in the terminal, or start the server
@@ -92,9 +92,9 @@ Good to know
   - About 20 GB of free disk space is needed.
   - NVIDIA driver 580 or newer is needed (the engine is built with CUDA 13). With an older driver START.cmd stops before
     the downloads and says so (https://www.nvidia.com/en-us/drivers/).
-  - GPU: only the RTX 5090 has been tested. Since 0.1.3 YASAKANI is also built to run on RTX 30, 40 and 50 series cards with
-    16 GB or more, but it is not optimized or tested on them. On cards with less than 24 GB only the fastest model is used, and
-    the context length is chosen from the free GPU memory. AMD and Intel GPUs and Macs are not supported.
+  - GPU: only the RTX 5090 has been tested. Since 0.4.1 YASAKANI is also built to run on RTX 30, 40 and 50 series cards with
+    12 GB or more, though it is not optimized or tested on them. On 12 GB cards (< 16 GB) only the lightweight model (8.42 GB) is used,
+    on 16 GB cards the fastest or lightweight model is used, and the context length is chosen from the free GPU memory. AMD and Intel GPUs and Macs are not supported.
   - "Compare look-ahead on and off" (lookahead_check.py) writes the same four tasks without look-ahead and with the
     shipping settings. It prints the time of one pass, the tokens confirmed per pass, the speed, and whether the text is
     the same. Compare the result with table 1.3 of the technical notes (docs/TECHNOLOGY.md).

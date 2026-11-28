@@ -53,10 +53,10 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.4.0"
-ENGINE_ZIP = "yasakani-0.4.0-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.0/" + ENGINE_ZIP
-ENGINE_SHA256 = "5efd18afa888b43eddad9bfe7a76ad37180d8848002d8364d6b95b2c20edbf47"
+QS_VERSION = "0.4.1"
+ENGINE_ZIP = "yasakani-0.4.1-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.1/" + ENGINE_ZIP
+ENGINE_SHA256 = "86fbb2d481571f7eea4f0eeffb9b08a64100d0c390b8c62c667cd89068d86af8"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
 # library_has_vision() answers for the server it starts; the context note counts the image part only when it is True.  It changes
@@ -132,6 +132,7 @@ MODELS = {
     "quality": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-quality", "need_gb": 16},
     "speed": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-speed", "need_gb": 14},
     "max": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality", "need_gb": 20},
+    "light": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-light", "need_gb": 12},
     # 0.3.2: the converted Inkling-2 Mini (experimental, one request at a time; image input since 0.3.5), at a pinned revision of
     # its repository.  Its files are 15.93 GB with the image file (shown as 15.9; 15.29 without); need_gb is that rounded up plus
     # 1 GB, as for the others.
@@ -139,7 +140,7 @@ MODELS = {
                  "revision": (INK2_IMAGE or {}).get("revision") or "8de37e9980397da63b050fe008493a35f1c483e9",
                  "need_gb": 17, "get_gb": "%.1f" % (ink2_download_bytes(INK2_IMAGE) / 1e9), "model_id": "inkling-2-mini-quality"},
 }
-MODEL_ORDER = ("quality", "speed", "max", "inkling2")   # the order of the model question (1, 2, 3, 4)
+MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2")   # the order of the model question (1..5)
 MODEL_KEYS = {str(i + 1): name for i, name in enumerate(MODEL_ORDER)}     # the answers of the model question
 TEST_MODEL_SRC = "YASAKANI_QS_TEST_MODEL_SRC_"      # + the model's name in capitals: tests only, a folder instead of the download
 ACTIONS = ("auto", "menu", "bench", "compare", "web", "chat", "serve", "none", "update", "rollback")
@@ -150,16 +151,19 @@ MENU_DEFAULT = "1"                  # Enter alone opens the page in the browser
 # RTX 5090 only.  The context rule is the one of yasakani/gpu.py, which the package applies each time it opens the model; it is
 # repeated here only to tell the context before anything is downloaded (python/tests/test_gpu.py checks that the two agree).
 GPU_FIELDS = ("index", "uuid", "name", "compute_cap", "memory.total", "memory.used", "driver_version")
-MIN_TOTAL_MIB = 15000                 # "16 GB": the smallest cards the models fit on (fastest model only)
+COMPACT_MIN_TOTAL_MIB = 11500         # "12 GB": RTX 3060 / 4070 / 5070 12 GB (lightweight model only)
+MIN_TOTAL_MIB = 15000                 # "16 GB": fastest and lightweight models
 QUALITY_MIN_TOTAL_MIB = 23000         # "24 GB": the quality and the max-quality model need this much
 FULL_CONTEXT_MIN_TOTAL_MIB = 30000    # cards with this much memory keep the full context (the RTX 5090)
 KV_BYTES_PER_TOKEN, CONTEXT_STEP, MIN_CONTEXT, HEAD_OFF_BELOW, MARGIN_MIB, FULL_CONTEXT = 22400, 16384, 16384, 65536, 512, 262144
+TIGHT_OVERHEAD_MIB = 1650             # GPU memory above weights + draft on 12 GB cards with TIGHT_CARD_ENV (gpu.py)
 MODEL_BYTES = {   # weights, draft model, its output head (the published files)
     "quality": (12365242368, 1164969472, 1411010584),
     "speed": (10311344128, 1164969472, 1411010584),
     "max": (15723962368, 1164969472, 1411010584),
+    "light": (8422596608, 1164969472, 1411010584),
 }
-OVERHEAD_MIB = {"quality": 2300, "speed": 2100, "max": 2300}
+OVERHEAD_MIB = {"quality": 2300, "speed": 2100, "max": 2300, "light": 2100}
 # Inkling-2 Mini (0.3.2): the rule of yasakani/gpu.py ink2_context() with the files of the published folder (weights, drafter), the
 # drafter loaded (the default) and 512 rollback positions, repeated here only to tell the context before anything is downloaded
 # (python/tests/test_gpu.py checks that the two agree).
@@ -226,9 +230,9 @@ T = {
               "AMD and Intel GPUs and Macs are not supported.",
     },
     "no_gpu": {
-        "ja": "NVIDIA の GPU が見つかりません。YASAKANI は NVIDIA の RTX 30・40・50 シリーズ（GPU のメモリ 16 GB 以上）向けに作ってあります（確かめたのは RTX 5090 だけ）。\n"
+        "ja": "NVIDIA の GPU が見つかりません。YASAKANI は NVIDIA の RTX 30・40・50 シリーズ（GPU のメモリ 12 GB 以上）向けに作ってあります（確かめたのは RTX 5090 だけ）。\n"
               "AMD・Intel の GPU と Mac には対応していません。",
-        "en": "No NVIDIA GPU was found. YASAKANI is built for NVIDIA RTX 30, 40 and 50 series cards with 16 GB or more (tested on the RTX 5090 only).\n"
+        "en": "No NVIDIA GPU was found. YASAKANI is built for NVIDIA RTX 30, 40 and 50 series cards with 12 GB or more (tested on the RTX 5090 only).\n"
               "AMD and Intel GPUs and Macs are not supported.",
     },
     "gpu_is": {
@@ -244,13 +248,13 @@ T = {
               "It is expected to be slower than on the RTX 5090, and its operation is not guaranteed.",
     },
     "gpu_small": {
-        "ja": "この GPU のメモリ（{t} MiB）では足りません。YASAKANI には GPU のメモリが 16 GB 以上要ります。",
-        "en": "This GPU's memory ({t} MiB) is too small. YASAKANI needs a GPU with 16 GB or more.",
+        "ja": "この GPU のメモリ（{t} MiB）では足りません。YASAKANI には GPU のメモリが 12 GB 以上要ります。",
+        "en": "This GPU's memory ({t} MiB) is too small. YASAKANI needs a GPU with 12 GB or more.",
     },
     "gpu_old": {
-        "ja": "この GPU（計算能力 {c}）では動きません。動くように作ってあるのは RTX 30・40・50 シリーズ（計算能力 8.6 以上）で、メモリが 16 GB 以上のカードです。",
+        "ja": "この GPU（計算能力 {c}）では動きません。動くように作ってあるのは RTX 30・40・50 シリーズ（計算能力 8.6 以上）で、メモリが 12 GB 以上のカードです。",
         "en": "YASAKANI does not run on this GPU (compute capability {c}). It is built for RTX 30, 40 and 50 series cards "
-              "(compute capability 8.6 or higher) with 16 GB or more.",
+              "(compute capability 8.6 or higher) with 12 GB or more.",
     },
     "gpu_nocode": {
         "ja": "この GPU（計算能力 {c}）用のコードは、この版のエンジンに入っていません。動くのは RTX 30・40・50 シリーズ"
@@ -282,15 +286,21 @@ T = {
         "ja": "ドライバーが 580 より古いようですが（{d}）、--skip-driver-check の指定があるので続けます。エンジンは恐らく起動できません。",
         "en": "The driver looks older than 580 ({d}), but --skip-driver-check was given, so going on. The engine will most likely not start.",
     },
+    "light_only": {
+        "ja": "GPU のメモリが 16 GB 未満なので、使えるのは軽量モデルだけです（ほかのモデルは入りません。12 GB カードではほかのアプリを閉じて空きメモリを確保してください）。",
+        "en": "The GPU has less than 16 GB, so only the lightweight model can be used (other models do not fit; on 12 GB cards, close other GPU apps to leave enough free memory).",
+    },
+    "light_no": {
+        "ja": "この GPU のメモリでは軽量モデルだけ使えます。--model light で軽量モデルを選んでください。",
+        "en": "This GPU only has enough memory for the lightweight model. Choose it with --model light.",
+    },
     "speed_only": {
-        "ja": "GPU のメモリが 24 GB 未満なので、使えるのは最速モデルだけです（品質モデル・最高品質モデル・Inkling-2 Mini は入りません）。",
-        "en": "The GPU has less than 24 GB, so only the fastest model can be used (the quality and max-quality models and Inkling-2 Mini "
-              "do not fit).",
+        "ja": "GPU のメモリが 24 GB 未満なので、最速モデルを使います（品質モデル・最高品質モデル・Inkling-2 Mini は入りません。より小さい軽量モデルは --model light で選べます）。",
+        "en": "The GPU has less than 24 GB, so using the fastest model (the quality and max-quality models and Inkling-2 Mini do not fit; --model light selects the smaller lightweight model).",
     },
     "quality_no": {
-        "ja": "品質モデル・最高品質モデル・Inkling-2 Mini には GPU のメモリが 24 GB 以上要ります。--model speed で最速モデルを選んでください。",
-        "en": "The quality and max-quality models and Inkling-2 Mini need a GPU with 24 GB or more. Choose the fastest model with "
-              "--model speed.",
+        "ja": "品質モデル・最高品質モデル・Inkling-2 Mini には GPU のメモリが 24 GB 以上要ります。--model speed または --model light を選んでください。",
+        "en": "The quality and max-quality models and Inkling-2 Mini need a GPU with 24 GB or more. Choose --model speed or --model light.",
     },
     "ctx_ink": {
         "ja": "Inkling-2 Mini の文脈の長さは、起動のたびに GPU の空きメモリから決めます（いまの空きで {n} トークン。最大 32,768）。",
@@ -322,17 +332,19 @@ T = {
     "pick": {
         "ja": "どのモデルを使いますか？\n"
               "  1) 品質モデル〈おすすめ〉  元のモデルに近い。ファイル 12.4 GB\n"
-              "  2) 最速モデル            いちばん速い。ファイル 10.3 GB\n"
+              "  2) 最速モデル            速くて軽快（16 GB〜）。ファイル 10.3 GB\n"
               "  3) 最高品質モデル        元のモデルにいちばん近い。ファイル 15.7 GB。生成は品質モデルの約 0.8〜0.9 倍の速さ\n"
-              "  4) Inkling-2 Mini〈試験的〉 " + ("文章と画像" if INK2_IMAGE else "文章だけ") + "。依頼は 1 件ずつ。GPU 24 GB 以上。"
+              "  4) 軽量モデル〈12 GB〜〉 最小サイズ・省VRAM。ファイル 8.4 GB（12 GB 実機は未検証）\n"
+              "  5) Inkling-2 Mini〈試験的〉 " + ("文章と画像" if INK2_IMAGE else "文章だけ") + "。依頼は 1 件ずつ。GPU 24 GB 以上。"
               "ダウンロード約 " + MODELS["inkling2"]["get_gb"] + " GB\n"
               "番号を入れて Enter [{d}]: ",
         "en": "Which model?\n"
               "  1) quality model (recommended)  close to the original. 12.4 GB file\n"
-              "  2) fastest model                the fastest. 10.3 GB file\n"
+              "  2) fastest model                fast (16 GB+). 10.3 GB file\n"
               "  3) max-quality model            the closest to the original. 15.7 GB file; writes at about 0.8 to 0.9 times\n"
               "                                  the speed of the quality model\n"
-              "  4) Inkling-2 Mini (experimental) " + ("text and images" if INK2_IMAGE else "text only")
+              "  4) lightweight model (12 GB+)   smallest size for 12 GB cards. 8.4 GB file (untested on physical 12 GB cards)\n"
+              "  5) Inkling-2 Mini (experimental) " + ("text and images" if INK2_IMAGE else "text only")
               + ", one request at a time, a GPU with 24 GB or more;\n"
               "                                  about " + MODELS["inkling2"]["get_gb"] + " GB download\n"
               "Type the number and press Enter [{d}]: ",
@@ -373,6 +385,7 @@ T = {
     "m_quality": {"ja": "品質モデル", "en": "quality model"},
     "m_speed": {"ja": "最速モデル", "en": "fastest model"},
     "m_max": {"ja": "最高品質モデル", "en": "max-quality model"},
+    "m_light": {"ja": "軽量モデル", "en": "lightweight model"},
     "m_inkling2": {"ja": "Inkling-2 Mini（試験的）", "en": "Inkling-2 Mini model (experimental)"},
     "checks_done": {"ja": "点検は済んでいます（飛ばします）。", "en": "The checks were done before (skipped)."},
     "checks_skipped": {"ja": "--skip-checks なので点検はしません（出力が正しいかは確かめていません）。",
@@ -1194,11 +1207,12 @@ def offer_image_part(ui, st, save, vpy, env, home, mdir, ask_now, forced, image=
     return True
 
 
-def installed_models(home, downloaded, quality_fits, isfile=os.path.isfile):
+def installed_models(home, downloaded, quality_fits, isfile=os.path.isfile, speed_fits=True):
     """The models the page can switch between: those the quickstart downloaded into this home (models_downloaded of the state, and
     the folder is still there) that fit this GPU, in the order of the model question."""
     return [name for name in MODEL_ORDER
-            if (downloaded or {}).get(name) and (quality_fits or name == "speed")
+            if (downloaded or {}).get(name)
+            and (quality_fits or (speed_fits and name == "speed") or name == "light")
             and isfile(os.path.join(home, "models", name, "yasakani.json"))]
 
 
@@ -1248,7 +1262,7 @@ def query_gpus(run=subprocess.run):
 
 
 def gpu_verdict(g):
-    """"tested" (the RTX 5090), "other" (runs, not optimized or tested), "small" (under 16 GB), "old" (compute capability below 8.6)
+    """"tested" (the RTX 5090), "other" (runs, not optimized or tested), "small" (under 12 GB), "old" (compute capability below 8.6)
     or "nocode" (9.x to 11.x, 13 and newer: the engine has no code for it)."""
     cc = g.get("cc")
     if cc is not None and cc < (8, 6):
@@ -1257,7 +1271,7 @@ def gpu_verdict(g):
         return "nocode"
     if re.search(r"(^|\s)RTX 5090$", g["name"].strip()) and cc in (None, (12, 0)):
         return "tested"
-    if g.get("total") is not None and g["total"] < MIN_TOTAL_MIB:
+    if g.get("total") is not None and g["total"] < COMPACT_MIN_TOTAL_MIB:
         return "small"
     return "other"
 
@@ -1282,13 +1296,14 @@ def pick_gpu(gpus, environ=None):
     return best, gpu_verdict(best), pin
 
 
-def estimate_context(free_mib, model):
+def estimate_context(free_mib, model, tight=False):
     """The context the package will choose (yasakani/gpu.py, choose()): (tokens, head_off); tokens 0 = it does not fit."""
     w, d, h = MODEL_BYTES[model]
     mib = float(1 << 20)
+    over = TIGHT_OVERHEAD_MIB if tight else OVERHEAD_MIB[model]
 
     def ctx(files):
-        room = free_mib - files / mib - OVERHEAD_MIB[model] - MARGIN_MIB
+        room = free_mib - files / mib - over - MARGIN_MIB
         n = max(0, int(room * mib // KV_BYTES_PER_TOKEN))
         return FULL_CONTEXT if n >= FULL_CONTEXT else (n // CONTEXT_STEP) * CONTEXT_STEP
 
@@ -2865,6 +2880,7 @@ def main(argv=None):
         ui.say("driver_unknown")
     else:
         ui.say("driver_ok", d=dlabel)
+    speed_fits = gpu["total"] is None or gpu["total"] >= MIN_TOTAL_MIB
     quality_fits = gpu["total"] is None or gpu["total"] >= QUALITY_MIN_TOTAL_MIB
     gpu_watch = GpuWatch(gpu)                           # the page shows this GPU's memory while it is open
 
@@ -2872,12 +2888,19 @@ def main(argv=None):
     ui.step(2, n, "s_model")
     ok = st.setdefault("models_ok", {})
     model = a.model
-    if not quality_fits and not a.model_dir:
-        if model in MODELS and model != "speed":       # the quality, max-quality and Inkling-2 models need 24 GB
+    if not speed_fits and not a.model_dir:
+        if model in MODELS and model != "light":        # 12 GB cards (< 15,000 MiB) only fit the lightweight model
+            ui.say("light_no")
+            return 2
+        model = "light"
+        ui.say("light_only")
+    elif not quality_fits and not a.model_dir:
+        if model in MODELS and model not in ("speed", "light"):  # 16 GB cards fit speed or light
             ui.say("quality_no")
             return 2
-        model = "speed"
-        ui.say("speed_only")
+        if not model:
+            model = "speed"
+            ui.say("speed_only")
     # --action auto: straight to the page in the browser when this model passed the checks in an earlier run, else as the menu
     direct = direct_start(a.action, model or st.get("model"), ok, a.model_dir)
     if a.action == "auto":
@@ -2908,7 +2931,7 @@ def main(argv=None):
             return n_ctx
         if gpu["total"] >= FULL_CONTEXT_MIN_TOTAL_MIB:
             return
-        n_ctx, head_off = estimate_context(gpu["total"] - used, model)
+        n_ctx, head_off = estimate_context(gpu["total"] - used, model, tight=(gpu["total"] < MIN_TOTAL_MIB and model == "light"))
         if n_ctx < MIN_CONTEXT:
             ui.say("ctx_short", u=used)
         else:
@@ -3127,7 +3150,7 @@ def main(argv=None):
             reopen = None
             while True:                                 # once more for every model the page switches to
                 rc = run_web(ui, a, vpy, env, mdir, dll, model, pending, gpu_watch,
-                             [] if a.model_dir else installed_models(home, got, quality_fits), reopen, check_now)
+                             [] if a.model_dir else installed_models(home, got, quality_fits, speed_fits=speed_fits), reopen, check_now)
                 pending = getattr(a, "web_update", None) or pending     # also a release the page's "check for updates" found
                 if rc != SWITCH_RC:
                     break
@@ -3141,7 +3164,7 @@ def main(argv=None):
                 print()
                 ui.say("picked", m=ui.t("m_" + model))
                 context_note(gpu_watch.get(fresh=True)["used_mib"])
-                told = None if checks_done() else open_check_server(ui, reopen, model, installed_models(home, got, quality_fits),
+                told = None if checks_done() else open_check_server(ui, reopen, model, installed_models(home, got, quality_fits, speed_fits=speed_fits),
                                                                     gpu_watch)
                 try:
                     rc = run_checks()

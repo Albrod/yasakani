@@ -40,6 +40,22 @@ BIG_CARD_LOAD_EXTRA_MIB = 700         # extra load memory of runtime.py's 2048/8
 # Cards with less than FULL_CONTEXT_MIN_TOTAL_MIB keep the prompt-reading sizes of 0.1.7: OVERHEAD_MIB was measured with them.  The
 # larger defaults of runtime.py (2,048 rows per pass, 8,192 rows of layer work area) take about 0.6 to 0.7 GB more at load.
 SMALL_CARD_ENV = {"YSKN_Q35_PMAX": "1024", "YSKN_Q35_LAYER_ROWS": "4096"}
+COMPACT_WEIGHTS_MIB = 8400            # 12 GB-class compact weights (<= 8,400 MiB, e.g. qwen38_27b_12gb.yskn = 7,791 MiB)
+COMPACT_MIN_TOTAL_MIB = 11500         # "12 GB": RTX 3060 / 4070 / 4070 SUPER / 4070 Ti / 5070 / A2000 12 GB (compact model only)
+TIGHT_OVERHEAD_MIB = 1650             # GPU memory above weights + draft with TIGHT_CARD_ENV and head off (measured 1,623-1,633 MiB on RTX 5090)
+# On a 12 GB-class card (< MIN_TOTAL_MIB) running a compact model (<= COMPACT_WEIGHTS_MIB), the engine drops its larger prefill/head
+# scratch areas so 16K-32K KV5 fits alongside the drafter without spilling into Windows shared memory.
+TIGHT_CARD_ENV = {
+    "YSKN_Q35_PMAX": "512",
+    "YSKN_Q35_LAYER_ROWS": "0",
+    "YSKN_Q35_PF_V2": "0",
+    "YSKN_Q35_G6": "0",
+    "YSKN_Q35_HEAD_W": "2",
+    "YSKN_Q35_WANT": "256",
+    "YSKN_ATX_SPLITS": "16",
+    "YSKN_BDR_SHEAD_M": "0",
+    "YSKN_TB_CAP": "1",
+}
 # --prefill (or YASAKANI_PREFILL): auto (the default) = the new, faster prompt reading on a card whose memory is known and at least
 # FULL_CONTEXT_MIN_TOTAL_MIB (the card it is tested on); since 0.3.4 also on a card of AUTO_NEW_MIN_TOTAL_MIB or more when a context
 # is given (--max-ctx) and the free memory left beside it is at least NEW_PREFILL_RESERVE_MIB (with the sizes of SMALL_CARD_ENV, as
@@ -307,18 +323,21 @@ def detect(device: int = 0, environ: Optional[Mapping[str, str]] = None, gpus: O
 
 
 def describe(g: GpuInfo) -> str:
-    """One line on what 0.1.3 does on this GPU."""
+    """One line on what YASAKANI does on this GPU."""
     if g.tested:
         return "RTX 5090: the card YASAKANI is tested and tuned on"
     if g.arch == "old":
         return "compute capability %s: below 8.6, the released engine has no code for it" % g.cc_text
     if g.arch == "no-code":
         return "compute capability %s: the released engine has no code for it (it is built for 8.6, 8.9 and 12.x)" % g.cc_text
+    if g.total_mib is not None and g.total_mib < COMPACT_MIN_TOTAL_MIB:
+        return "%d MiB: too small, the released models need a 12 GB card" % g.total_mib
     if g.total_mib is not None and g.total_mib < MIN_TOTAL_MIB:
-        return "%d MiB: too small, the released models need a 16 GB card" % g.total_mib
+        return ("runs since 0.4.1, but not optimized or tested (only the RTX 5090 is); speed and operation are not guaranteed"
+                "; lightweight model only")
     small = g.total_mib is not None and g.total_mib < QUALITY_MIN_TOTAL_MIB
     return ("runs since 0.1.3, but not optimized or tested (only the RTX 5090 is); speed and operation are not guaranteed"
-            + ("; fastest model only" if small else ""))
+            + ("; fastest or lightweight model only" if small else ""))
 
 
 def untested_note(det: Detected) -> Optional[str]:
@@ -350,12 +369,22 @@ class ContextPlan:
     room_mib: Optional[int] = None        # plan_given_context / plan_given_parallel: free GPU memory left beside the given context(s),
                                           # the files, the overhead and MARGIN_MIB (None = not known; plan_given_context also leaves it
                                           # None on a card of FULL_CONTEXT_MIN_TOTAL_MIB or more)
+    tight: bool = False                   # True when TIGHT_CARD_ENV was chosen (12 GB-class card with compact weights)
 
 
-def _small_card_env(plan: "ContextPlan", g) -> None:
-    """On a card with less than FULL_CONTEXT_MIN_TOTAL_MIB: the prompt-reading sizes of 0.1.7 (SMALL_CARD_ENV), so that the overhead
-    the context is chosen with stays true."""
-    if g is not None and g.total_mib is not None and g.total_mib < FULL_CONTEXT_MIN_TOTAL_MIB:
+def _is_tight_12gb(g, weights_bytes: int) -> bool:
+    """True on a 12 GB-class card (< MIN_TOTAL_MIB) running a compact model (<= COMPACT_WEIGHTS_MIB)."""
+    return (g is not None and g.total_mib is not None and g.total_mib < MIN_TOTAL_MIB
+            and weights_bytes / MIB <= COMPACT_WEIGHTS_MIB)
+
+
+def _small_card_env(plan: "ContextPlan", g, weights_bytes: Optional[int] = None) -> None:
+    """On a card with less than FULL_CONTEXT_MIN_TOTAL_MIB: the prompt-reading sizes of 0.1.7 (SMALL_CARD_ENV), or TIGHT_CARD_ENV
+    on a 12 GB-class card with a compact model, so that the overhead the context is chosen with stays true."""
+    if weights_bytes is not None and _is_tight_12gb(g, weights_bytes):
+        plan.tight = True
+        plan.env.update(TIGHT_CARD_ENV)
+    elif g is not None and g.total_mib is not None and g.total_mib < FULL_CONTEXT_MIN_TOTAL_MIB:
         plan.env.update(SMALL_CARD_ENV)
 
 
@@ -452,9 +481,15 @@ def use_prefill(plan: "ContextPlan", mode: str, g=None) -> "ContextPlan":
     with a given context on a card of AUTO_NEW_MIN_TOTAL_MIB or more that leaves NEW_PREFILL_RESERVE_MIB free (plan.room_mib) adds
     SMALL_CARD_ENV, as new does."""
     reading, env, line = prefill_choice(mode, g, plan.room_mib, plan.max_ctx if plan.given else None)
-    plan.env.update(env)
+    if plan.tight:
+        if reading == "old":
+            plan.env["YSKN_Q35_PF_V2"] = "0"
+        else:
+            plan.env.pop("YSKN_Q35_PF_V2", None)
+    else:
+        plan.env.update(env)
     plan.prefill, plan.prefill_line = reading, line
-    if mode == "auto" and reading == "new" and env:      # 0.3.4: auto beside a given context on a 24 GB card keeps the reserve too
+    if mode == "auto" and reading == "new" and env and not plan.tight:      # 0.3.4: auto beside a given context on a 24 GB card keeps the reserve too
         plan.reserve_mib = NEW_PREFILL_RESERVE_MIB
     return plan
 
@@ -478,7 +513,9 @@ def use_edit_copy(plan: "ContextPlan", mode: str) -> "ContextPlan":
     return plan
 
 
-def overhead_mib(weights_bytes: int) -> int:
+def overhead_mib(weights_bytes: int, tight: bool = False) -> int:
+    if tight and weights_bytes / MIB <= COMPACT_WEIGHTS_MIB:
+        return TIGHT_OVERHEAD_MIB
     return OVERHEAD_MIB["quality"] if weights_bytes / MIB > QUALITY_WEIGHTS_MIB else OVERHEAD_MIB["fastest"]
 
 
@@ -488,10 +525,10 @@ def fit_tokens(free_mib: float, files_bytes: int, overhead: int) -> int:
     return max(0, int(room * MIB // KV_BYTES_PER_TOKEN))
 
 
-def choose(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int) -> Tuple[int, bool]:
+def choose(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int, tight: bool = False) -> Tuple[int, bool]:
     """The rule: (context, head_off).  context is ``model_max`` when it fits, else a multiple of CONTEXT_STEP, 0 when even
     MIN_CONTEXT does not fit.  Under HEAD_OFF_BELOW the draft model's output head is left out when that gives more room."""
-    over = overhead_mib(weights_bytes)
+    over = overhead_mib(weights_bytes, tight=tight)
 
     def ctx(files):
         n = fit_tokens(free_mib, files, over)
@@ -539,7 +576,8 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
     limit = pack.max_ctx if max_ctx_limit is None else int(max_ctx_limit)
     extended = limit > pack.max_ctx
     g = det.worst()
-    _small_card_env(plan, g)
+    sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
+    _small_card_env(plan, g, sizes[0])
     if g is None or g.total_mib is None or g.free_mib is None:
         if extended:
             plan.notes.append("note: GPU free memory could not be read, so --yarn2 keeps the model's native %d-token context; "
@@ -551,11 +589,10 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
     if not extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB:
         return plan
     plan.free_mib = g.free_mib
-    sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
     extra = BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0
-    n, head_off = choose(g.free_mib - reserve_mib - extra, sizes[0], sizes[1], sizes[2], limit)
+    n, head_off = choose(g.free_mib - reserve_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight)
     if reserve_mib:                              # not at the cost of more than half of the context: then the plan of the other
-        plain = choose(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit)          # readings, and the engine decides
+        plain = choose(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight)          # readings, and the engine decides
         if n < MIN_CONTEXT or 2 * n < plain[0]:
             n, head_off = plain
             if n >= MIN_CONTEXT:
@@ -568,7 +605,7 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
         raise YasakaniError(
             "the model does not fit in the free GPU memory (%d of %d MiB free; it needs about %d MiB with a context of %d tokens).  "
             "%sClose other programs that use the GPU%s, or give --max-ctx to try anyway."
-            % (g.free_mib, g.total_mib, int((sizes[0] + sizes[1]) / MIB + overhead_mib(sizes[0]) + MARGIN_MIB + MIN_CONTEXT * KV_BYTES_PER_TOKEN / MIB),
+            % (g.free_mib, g.total_mib, int((sizes[0] + sizes[1]) / MIB + overhead_mib(sizes[0], tight=plan.tight) + MARGIN_MIB + MIN_CONTEXT * KV_BYTES_PER_TOKEN / MIB),
                MIN_CONTEXT, _which_gpu(det, sizes, limit), "" if sizes[0] / MIB <= QUALITY_WEIGHTS_MIB else ", or use the fastest model"))
     if head_off:
         plan.env["YSKN_BDR_SHEAD"] = "0"
@@ -605,22 +642,23 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0) 
         return plan
     extended = plan.max_ctx > pack.max_ctx
     g = det.worst()
-    _small_card_env(plan, g)
+    sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
+    _small_card_env(plan, g, sizes[0])
     if g is None or g.total_mib is None or g.free_mib is None or (not extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB):
         return plan
     plan.free_mib = g.free_mib
-    sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
     extra = BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0
     _reserve_note(plan, reserve_mib, False)
-    head = fit_tokens(g.free_mib - reserve_mib - extra, sum(sizes), overhead_mib(sizes[0])) >= plan.max_ctx
+    over = overhead_mib(sizes[0], tight=plan.tight)
+    head = fit_tokens(g.free_mib - reserve_mib - extra, sum(sizes), over) >= plan.max_ctx
     files = sum(sizes) if head else sizes[0] + sizes[1]
-    plan.room_mib = int((g.free_mib - extra - files / MIB - overhead_mib(sizes[0]) - MARGIN_MIB) - plan.max_ctx * KV_BYTES_PER_TOKEN / MIB)
+    plan.room_mib = int((g.free_mib - extra - files / MIB - over - MARGIN_MIB) - plan.max_ctx * KV_BYTES_PER_TOKEN / MIB)
     if not head:
         plan.env["YSKN_BDR_SHEAD"] = "0"
         plan.notes.append("note: the output head of the draft model (%s, %.1f GiB) is not loaded: it does not fit beside %d tokens of "
                           "context in the free GPU memory (%d of %d MiB free); each pass takes %s longer (measured on the RTX 5090)"
                           % (pack.draft_head.name, sizes[2] / (1 << 30), plan.max_ctx, g.free_mib, g.total_mib, HEAD_SLOWER))
-        if extended and fit_tokens(g.free_mib - reserve_mib - extra, sizes[0] + sizes[1], overhead_mib(sizes[0])) < plan.max_ctx:
+        if extended and fit_tokens(g.free_mib - reserve_mib - extra, sizes[0] + sizes[1], over) < plan.max_ctx:
             plan.notes.append("warning: %d tokens of context may not fit in the free GPU memory (%d of %d MiB free); trying anyway.  "
                               "When the GPU memory overflows, Windows keeps part of it in ordinary memory and everything becomes several "
                               "times slower, without an error.  Lower --max-ctx if needed."
@@ -638,10 +676,10 @@ def parallel_fit(free_mib: float, files_bytes: int, overhead: int, n: int, kv_by
 
 
 def choose_parallel(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int, n: int,
-                    kv_bytes: int = KV_BYTES_PER_TOKEN, slot_bytes: int = SLOT_MIB * MIB) -> Tuple[int, bool]:
+                    kv_bytes: int = KV_BYTES_PER_TOKEN, slot_bytes: int = SLOT_MIB * MIB, tight: bool = False) -> Tuple[int, bool]:
     """:func:`choose` for ``n`` stream slots: (context, head_off).  The same steps and the same rule for the draft model's output head
     (left out under HEAD_OFF_BELOW when that gives more room)."""
-    over = overhead_mib(weights_bytes)
+    over = overhead_mib(weights_bytes, tight=tight)
 
     def ctx(files):
         k = parallel_fit(free_mib, files, over, n, kv_bytes, slot_bytes)
@@ -667,19 +705,19 @@ def plan_parallel(pack, det: Detected, n: int, reserve_mib: int = 0, max_ctx_lim
     extended = limit > pack.max_ctx
     plan = ContextPlan(parallel=n)
     g = det.worst()
-    _small_card_env(plan, g)
+    sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
+    _small_card_env(plan, g, sizes[0])
     if g is None or g.total_mib is None or g.free_mib is None:
         plan.parallel = 1
         plan.notes.append("note: --parallel %d chooses the context from the free GPU memory, and nvidia-smi could not tell it; serving "
                           "one request at a time (give --max-ctx to choose the context yourself)" % n)
         return plan
     plan.free_mib = g.free_mib
-    sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
     extra = BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0
     free = g.free_mib - reserve_mib - extra
-    ctx, head_off = choose_parallel(free, sizes[0], sizes[1], sizes[2], limit, n)
+    ctx, head_off = choose_parallel(free, sizes[0], sizes[1], sizes[2], limit, n, tight=plan.tight)
     if reserve_mib:                              # not at the cost of more than half of the context (as plan_context)
-        plain = choose_parallel(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit, n)
+        plain = choose_parallel(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit, n, tight=plan.tight)
         if ctx < MIN_CONTEXT or 2 * ctx < plain[0]:
             ctx, head_off = plain
             if ctx >= MIN_CONTEXT:
@@ -687,7 +725,7 @@ def plan_parallel(pack, det: Detected, n: int, reserve_mib: int = 0, max_ctx_lim
             free, reserve_mib = g.free_mib - extra, 0
     if ctx < MIN_CONTEXT:
         fits = [m for m in range(n - 1, 1, -1)
-                if choose_parallel(free, sizes[0], sizes[1], sizes[2], limit, m)[0] >= MIN_CONTEXT]
+                if choose_parallel(free, sizes[0], sizes[1], sizes[2], limit, m, tight=plan.tight)[0] >= MIN_CONTEXT]
         raise YasakaniError(
             "--parallel %d does not fit in the free GPU memory (%d of %d MiB free): every request needs a context of at least %d tokens "
             "of its own.  %s" % (n, g.free_mib, g.total_mib, MIN_CONTEXT, ("--parallel %d fits." % fits[0]) if fits
@@ -715,12 +753,12 @@ def plan_given_parallel(pack, det: Detected, max_ctx: int, n: int, reserve_mib: 
     the new reading on a 24 GB-class card here too."""
     plan = ContextPlan(max_ctx=int(max_ctx), parallel=int(n), given=True)
     g = det.worst()
-    _small_card_env(plan, g)
+    sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
+    _small_card_env(plan, g, sizes[0])
     if g is None or g.total_mib is None or g.free_mib is None:
         return plan
     plan.free_mib = g.free_mib
-    sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
-    over = overhead_mib(sizes[0])
+    over = overhead_mib(sizes[0], tight=plan.tight)
     _reserve_note(plan, reserve_mib, False)
     free = g.free_mib - reserve_mib
 
