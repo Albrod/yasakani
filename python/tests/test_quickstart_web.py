@@ -711,13 +711,24 @@ class ControlTests(Base):
     def test_switch_to_and_from_inkling2_is_accepted(self):
         for current, other in (("quality", "inkling2"), ("inkling2", "quality")):
             control = QS.ControlRequest()
-            port = self.serve(1, None, control, QS.WebSession(current, None, 1, installed=("quality", "inkling2")))
+            port = self.serve(1, None, control, QS.WebSession(current, None, 1, installed=("quality", "inkling2"),
+                                                              available=("quality", "speed", "max", "light", "inkling2")))
             h = self.own(port, **{self.H: control.token})
             self.assertEqual(request(port, "POST", "/webchat/switch_model", h, json.dumps({"model": current}).encode())[0], 409)
             self.assertEqual(request(port, "POST", "/webchat/switch_model", h, b'{"model": "max"}')[0], 409)   # not downloaded
             code, body, _ = request(port, "POST", "/webchat/switch_model", h, json.dumps({"model": other}).encode())
             self.assertEqual((code, json.loads(body)), (202, {"status": "switching", "model": other}))
-            self.assertEqual((control.action, control.model), ("switch", other))
+            self.assertEqual((control.action, control.model, control.download), ("switch", other, False))
+        # 0.4.2: download-and-switch for compatible uninstalled models
+        control = QS.ControlRequest()
+        port = self.serve(1, None, control, QS.WebSession("speed", None, 1, installed=("speed",), available=("speed", "light")))
+        cfg = get_json(port, "/webchat/config")
+        self.assertEqual([x["name"] for x in cfg["models_available"]], ["speed", "light"])
+        h = self.own(port, **{self.H: control.token})
+        self.assertEqual(request(port, "POST", "/webchat/switch_model", h, b'{"model": "max", "download": true}')[0], 409)
+        code, body, _ = request(port, "POST", "/webchat/switch_model", h, b'{"model": "light", "download": true}')
+        self.assertEqual((code, json.loads(body)), (202, {"status": "switching", "model": "light"}))
+        self.assertEqual((control.action, control.model, control.download), ("switch", "light", True))
 
     def test_no_switching_with_a_model_folder_of_ones_own(self):
         control = QS.ControlRequest()

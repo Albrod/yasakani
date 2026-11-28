@@ -104,8 +104,12 @@
   details.think { margin: 0 0 0.7em; color: var(--ink2); font-size: 14px; }
   details.think summary { cursor: pointer; color: var(--dim); width: fit-content; }
   details.think .t { white-space: pre-wrap; border-left: 2px solid var(--line); padding: 2px 0 2px 12px; margin-top: 6px; }
-  .stamp { grid-column: 2; font-family: var(--meter); font-variant-numeric: tabular-nums; color: var(--dim); font-size: 14px; display: flex; flex-wrap: wrap; gap: 4px 22px; }
+  .stamp { grid-column: 2; font-family: var(--meter); font-variant-numeric: tabular-nums; color: var(--dim); font-size: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; }
   .stamp b { color: var(--ink2); font-weight: 600; }
+  .tacts { grid-column: 2; display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 2px; font-size: 13px; }
+  .tacts button { background: none; border: 0; padding: 0; color: var(--dim); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+  .tacts button:hover { color: var(--accent); }
+  .tacts button[disabled] { opacity: 0.4; cursor: default; color: var(--dim); }
   .note { grid-column: 2; color: var(--err); font-size: 14px; }
 
   .empty { padding: 7vh 0 2vh; }
@@ -144,6 +148,13 @@
   .imgs { color: var(--dim); font-size: 13px; margin-bottom: 4px; }
   .composer.dropping { outline: 2px dashed var(--accent); outline-offset: -6px; }
   .local { margin-left: auto; color: var(--dim); }
+  .adv { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; font-size: 14px; color: var(--ink2); }
+  .adv[hidden] { display: none; }
+  .adv input.sys { flex: 1; min-width: 220px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; font-size: 14px; }
+  .adv select { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
+  .histbar { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin-bottom: 8px; font-size: 13px; color: var(--ink2); }
+  .histbar select { max-width: 280px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; }
+  .sz { color: var(--dim); font-size: 13px; }
 
   .upd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 8px 24px; background: var(--panel2); border-bottom: 1px solid var(--line); font-size: 15px; }
   .upd[hidden] { display: none; }
@@ -235,19 +246,31 @@
 <section class="pane chat" id="p_chat" role="tabpanel" aria-labelledby="t_chat">
   <main id="main"><div class="col" id="log"></div></main>
   <div class="composer" id="composer"><div class="col">
+    <div class="histbar" id="histbar">
+      <label><span id="l_hist"></span> <select id="sessions"></select></label>
+      <button class="link" id="export_md" type="button" hidden></button>
+      <button class="link" id="del_chat" type="button" hidden></button>
+    </div>
     <div class="imgnote" id="imgnote" role="status" hidden></div>
     <div class="chips" id="chips" hidden></div>
     <div class="row">
       <button class="attach" id="attach" type="button" hidden></button>
       <input type="file" id="pick" accept="image/*" multiple hidden>
+      <button class="attach" id="attach_file" type="button"></button>
+      <input type="file" id="pick_file" multiple hidden>
       <textarea id="box" rows="1" autofocus></textarea>
       <button class="send" id="send" type="button"></button>
     </div>
     <div class="opts">
       <label><input type="checkbox" id="think" checked><span id="l_think"></span></label>
       <label><span id="l_effort"></span><select id="effort"><option value="xhigh" selected></option><option value="medium"></option><option value="low"></option></select></label>
+      <button class="link" id="toggle_adv" type="button"></button>
       <button class="link" id="fresh" type="button"></button>
       <span class="local" id="l_local"></span>
+    </div>
+    <div class="adv" id="adv_box" hidden>
+      <label style="flex:1;display:flex;gap:8px;align-items:center"><span id="l_sys"></span><input class="sys" id="sys_prompt" type="text"></label>
+      <label style="display:inline-flex;gap:8px;align-items:center"><span id="l_temp"></span><select id="temp_sel"><option value="" selected></option><option value="0">0</option><option value="0.3">0.3</option><option value="0.7">0.7</option><option value="1.0">1.0</option></select></label>
     </div>
   </div></div>
 </section>
@@ -255,7 +278,7 @@
 <section class="pane page" id="p_speed" role="tabpanel" aria-labelledby="t_speed" hidden><div class="col">
   <h2 id="sp_title"></h2>
   <p class="lead" id="sp_lead"></p>
-  <div class="line"><button class="btn" id="sp_go" type="button"></button><span id="sp_state"></span></div>
+  <div class="line"><button class="btn" id="sp_go" type="button"></button><button class="btn2" id="sp_edit" type="button"></button><span id="sp_state"></span></div>
   <p class="hint" id="sp_why"></p>
   <div class="tiles">
     <div class="tile main"><div class="k" id="sp_l_avg"></div><span class="n" id="sp_avg">–</span><span class="u">tok/s</span></div>
@@ -318,6 +341,12 @@ const TEXT = {
     img_big: '{m} は大きすぎます。1 枚 {n} MB までです。', img_type: '{m} は画像ではありません。', img_many: '1 回に付けられる画像は {n} 枚までです。',
     img_read: '{m} を読めませんでした。', img_total: '画像を含めた会話が {n} MB を超えるので送れません。「新しい会話」で始めてください。',
     img_sent: '画像 {n} 枚',
+    attach_f: 'ファイル', attach_f_title: 'コードやテキストファイルを付ける（画面へのドロップでも付けられます）',
+    file_big: '{m} は大きすぎます。テキストファイルは 1 件 {n} KB までです。', file_bin: '{m} はテキストファイルとして読めませんでした（画像対応モデル以外ではテキストファイルのみ添付できます）。',
+    file_many: '1 回に付けられるファイルは {n} 件までです。', file_sent: 'ファイル {n} 件',
+    hist_label: '会話履歴', hist_cur: 'いまの会話（新規）', hist_export: 'Markdown 保存', hist_del: 'この履歴を消す',
+    adv_btn: '詳細設定', sys_label: 'システム指示', sys_ph: '任意（例：日本語で簡潔に答えてください）', temp_label: 'Temperature', temp_auto: '既定',
+    act_copy: '全文コピー', act_copied: 'コピーしました', act_regen: '再生成', act_edit: '編集して送り直す',
     upd: '新しい版 {v} があります', upd_go: '更新する', upd_later: 'あとで',
     upd_wait: '更新しています。終わると、このページは自動で戻ります（エンジンとモデルの読み込みで数分かかることがあります）。',
     upd_fail: '更新を始められませんでした（{m}）。',
@@ -325,14 +354,16 @@ const TEXT = {
     upd_same: '更新できませんでした。今の版のまま使えます。黒い画面に出ている内容を確認してください。',
     sup: [['strong', '開発を応援してください'], ['a', 'CAMPFIRE のクラウドファンディング（2026 年 12 月 16 日まで）', 'support'], ['a', 'GitHub', 'repo']],
     tab_chat: 'チャット', tab_speed: 'スピード測定', tab_api: 'API 接続', tab_model: 'モデル・状態',
-    st_ready: '準備完了', st_loading: '読み込み中… {n} 秒', st_switch: '切り替え中… {n} 秒', st_check: '初回の確認中… {n} 秒',
+    st_ready: '準備完了', st_loading: '読み込み中… {n} 秒', st_switch: '切り替え中… {n} 秒', st_check: '初回の確認中… {n} 秒', st_dl: '取得中… {n} 秒',
     st_failed: '起動できませんでした', st_died: 'モデルが止まりました', st_stopped: '終了しました', st_ended: '応答がありません',
     st_update: '更新中', unknown: '不明',
     ld_load: '{m}を読み込んでいます… {n} 秒', ld_switch: '{m}に切り替えています… {n} 秒', ld_switch0: 'モデルを切り替えています… {n} 秒',
     ld_check: '{m}の初回の確認をしています… {n} 秒', ld_check0: 'モデルの初回の確認をしています… {n} 秒',
+    ld_dl: '{m}を Hugging Face からダウンロードしています… {n} 秒', ld_dl0: 'モデルをダウンロードしています… {n} 秒',
     ld_hint: '読み込みには 1 分ほどかかることがあります（パソコンによって変わります）。終わると、このページのまま会話できます。',
     ld_sw_hint: 'モデルの読み込みに 1 分ほどかかることがあります。初めて使うモデルは、最初に確認をするので数分かかります（進み具合は黒い画面に出ます）。',
     ld_check_hint: 'このモデルを初めて使う時だけの確認です。数分かかります。進み具合は黒い画面に出ます。',
+    ld_dl_hint: '回線によっては数分〜十数分かかります。進み具合（%）は起動ファイルの黒い画面に出ています。終わると自動で点検して切り替わります。',
     ld_failed: 'モデルを起動できませんでした。黒い画面に出ている内容を確認してください。',
     ld_died: 'モデルが途中で止まりました。黒い画面に出ている内容を確認してください。',
     ld_gone: 'サーバーに届きません。起動ファイルの黒い画面が開いたままか確認してください。',
@@ -347,15 +378,17 @@ const TEXT = {
     q_fail: '終了できませんでした（{m}）。黒い画面で Enter を押しても終了できます。',
     c_retry: '受け付けられませんでした。もう一度押してください。', c_wait: '少しお待ちください…',
     c_later: 'いまは受け付けられません。少し待って、もう一度押してください。',
-    sp_title: 'スピード測定', sp_lead: '決まった 1 問をこのブラウザーから送り、答えが届く速さを測ります。',
-    sp_run: '測定する', sp_again: 'もう一度測る', sp_avg: '平均', sp_peak: '瞬間最大', sp_ttft: '初回応答（TTFT）', sp_tok: '生成トークン', sec: '秒',
+    sp_title: 'スピード測定', sp_lead: '決まった課題をこのブラウザーから送り、通常の文章生成と、YASAKANI 特有の高速な編集（写し）の両方を測れます。',
+    sp_run: '通常生成を測る', sp_again: '通常生成をもう一度測る', sp_edit_run: 'コード・データ編集（高速写し）を測る',
+    sp_avg: '平均', sp_peak: '瞬間最大', sp_ttft: '初回応答（TTFT）', sp_tok: '生成トークン', sec: '秒',
     sp_running: '測定中… {n} トークン', sp_done: '測定が終わりました（全体で {s} 秒）。', sp_short: '答えが短く、平均を計算できませんでした。',
     sp_busy: '回答を書いている間は測定できません。', sp_wait: 'モデルの読み込みが終わると測定できます。',
-    sp_note: 'この数字は、この 1 問をブラウザーの中で測った目安です。プロジェクトの標準の測定は "yasakani bench" です。',
-    sp_cond: '条件：英語の 1 問（Python のコードと説明を書く課題）・思考なし・最大 {n} トークン・temperature 0。平均は、最初の出力が届いてから最後の出力が届くまでの速さです。瞬間最大は、最も速かった 1 秒間の速さです。',
-    api_title: 'API 接続', api_lead: 'OpenAI 互換の API です。ほかのアプリやプログラムから、下のアドレスとモデル名で使えます。',
+    sp_note: 'この数字はブラウザーの中で測った目安です。公式の標準ベンチマークはコマンドプロンプトの "yasakani bench" および "yasakani bench --edit" です。',
+    sp_cond: '条件：思考なし・最大 {n} トークン・temperature 0。平均は最初の出力が届いてから最後の出力が届くまでの速さ、瞬間最大は最も速かった 1 秒間の速さです。',
+    api_title: 'API 接続', api_lead: 'OpenAI 互換の API です。Cursor・Cline・Roo Code・Continue や自作スクリプトから、下のアドレスとモデル名で使えます。',
     api_base: 'アドレス（base_url）', api_model: 'モデル名（model）', api_key: 'API キー',
-    api_key_v: '要りません。キーが必須のアプリには、好きな文字を入れてください。',
+    api_key_v: '要りません。キーが必須のアプリには、好きな文字（local など）を入れてください。',
+    api_editor: 'Cursor / Cline / Roo Code（OpenAI Compatible 設定）', api_continue: 'VS Code Continue（config.yaml の例）',
     api_py: 'Python（openai パッケージ）', api_curl: 'curl（コマンドプロンプト）',
     api_local: 'このアドレスは、このパソコンの中からだけ使えます。YASAKANI を終了すると止まります。',
     api_wait: 'モデルの読み込みが終わると使えます。', api_off: 'いまは止まっています。', api_none: 'この起動ファイルからは、アドレスを取得できませんでした。',
@@ -363,12 +396,12 @@ const TEXT = {
     api_odd_base: 'アドレスがいつもの形と違うので、サンプルは表示しません。',
     md_title: 'モデル・状態', md_state: '状態', md_models: 'モデル', md_gpu: 'GPU', md_driver: 'ドライバー {v}', md_mem: 'GPU メモリ',
     md_mem_v: '{u} / {t} MiB を使用中（ほかのアプリの分も含みます）', md_ctx: '文脈の上限', md_ctx_v: '{n} トークン',
-    md_ctx_wait: '読み込みが終わると分かります', md_ver: '起動ファイルの版', md_cur: '使用中', md_wait: '読み込み中', md_check: '確認中',
-    md_switch: '切り替える',
+    md_ctx_wait: '読み込みが終わると分かります', md_ver: '起動ファイルの版', md_cur: '使用中', md_wait: '読み込み中', md_check: '確認中', md_dl: '取得中',
+    md_switch: '切り替える', md_dl_switch: '取得して切り替える', md_size: '約 {g} GB',
     md_custom: 'モデルのフォルダーを指定して起動したので、切り替えはできません。',
     md_old: 'この起動ファイルは、ブラウザーからの切り替えと終了に対応していません。',
     md_busy: '回答を書いている間は切り替えられません。',
-    md_hint: 'ここに出るのはダウンロード済みのモデルです。ほかのモデルは "START.cmd --model light" や "--model max" のように起動するとダウンロードできます（quality・speed・max・light・inkling2。12 GB は light のみ、16 GB は speed・light、24 GB 以上は全モデル対応）。',
+    md_hint: 'この GPU で動かせるモデルの一覧です。まだ入っていないモデルも「取得して切り替える」を押すと自動でダウンロード・点検して切り替わります（12 GB は軽量のみ、16 GB は最速・軽量、24 GB 以上は全 5 モデル対応）。',
     md_sw_fail: '切り替えられませんでした（{m}）。',
     md_sw_back: '切り替えは終わりませんでした。前のモデルを使っています。黒い画面に出ている内容を確認してください。',
     md_quit: '終了', md_quit_go: 'YASAKANI を終了する', md_quit_hint: 'モデルを止めて、GPU のメモリを空けます。',
@@ -397,6 +430,12 @@ const TEXT = {
     img_big: '{m} is too large. Each image can be up to {n} MB.', img_type: '{m} is not an image.', img_many: 'Up to {n} images can be attached to one message.',
     img_read: '{m} could not be read.', img_total: 'With its images the conversation is over {n} MB, so it cannot be sent. Start a new conversation.',
     img_sent: '{n} image(s)',
+    attach_f: 'File', attach_f_title: 'Attach code or text files (dropping files onto the composer works too)',
+    file_big: '{m} is too large. Each text file can be up to {n} KB.', file_bin: '{m} could not be read as UTF-8 text (only text files can be attached unless the model supports images).',
+    file_many: 'Up to {n} text files can be attached to one message.', file_sent: '{n} file(s)',
+    hist_label: 'History', hist_cur: 'Current chat (new)', hist_export: 'Export .md', hist_del: 'Delete chat',
+    adv_btn: 'Options', sys_label: 'System prompt', sys_ph: 'Optional (e.g. Reply concisely)', temp_label: 'Temperature', temp_auto: 'Default',
+    act_copy: 'Copy reply', act_copied: 'Copied', act_regen: 'Regenerate', act_edit: 'Edit & resend',
     upd: 'New version {v} available', upd_go: 'Update', upd_later: 'Later',
     upd_wait: 'Updating. This page comes back by itself when it is done (loading the engine and the model can take a few minutes).',
     upd_fail: 'The update could not start ({m}).',
@@ -404,14 +443,16 @@ const TEXT = {
     upd_same: 'The update did not work. The current version stays in use. Look at the messages in the black window.',
     sup: [['strong', 'Like it?'], ['a', 'A star on GitHub helps', 'repo'], ['a', 'Crowdfunding on CAMPFIRE', 'support'], ['span', '(open to residents of Japan, until 16 Dec 2026)']],
     tab_chat: 'Chat', tab_speed: 'Speed', tab_api: 'API', tab_model: 'Model',
-    st_ready: 'ready', st_loading: 'loading… {n} s', st_switch: 'switching… {n} s', st_check: 'first-time check… {n} s',
+    st_ready: 'ready', st_loading: 'loading… {n} s', st_switch: 'switching… {n} s', st_check: 'first-time check… {n} s', st_dl: 'downloading… {n} s',
     st_failed: 'did not start', st_died: 'the model stopped', st_stopped: 'stopped', st_ended: 'no answer',
     st_update: 'updating', unknown: 'unknown',
     ld_load: 'Loading the {m}… {n} s', ld_switch: 'Switching to the {m}… {n} s', ld_switch0: 'Switching the model… {n} s',
     ld_check: 'Running the first-time checks of the {m}… {n} s', ld_check0: 'Running the first-time checks of the model… {n} s',
+    ld_dl: 'Downloading the {m} from Hugging Face… {n} s', ld_dl0: 'Downloading the model… {n} s',
     ld_hint: 'Loading can take about a minute (it depends on the computer). When it is done you can chat on this page as it is.',
     ld_sw_hint: 'Loading the model can take about a minute. A model that is used for the first time is checked first, which takes a few minutes (the black window shows the progress).',
     ld_check_hint: 'These checks run only the first time a model is used. They take a few minutes. The black window shows the progress.',
+    ld_dl_hint: 'Depending on your connection this can take several minutes. The black window shows the download percentage; checks and switching follow automatically.',
     ld_failed: 'The model did not start. Look at the messages in the black window.',
     ld_died: 'The model stopped while it was running. Look at the messages in the black window.',
     ld_gone: 'The server cannot be reached. Check that the black quickstart window is still open.',
@@ -426,15 +467,17 @@ const TEXT = {
     q_fail: 'Could not quit ({m}). Pressing Enter in the black window also quits.',
     c_retry: 'The request was not accepted. Press the button again.', c_wait: 'One moment…',
     c_later: 'This cannot be accepted right now. Wait a moment and press again.',
-    sp_title: 'Speed', sp_lead: 'Sends one fixed prompt from this browser and measures how fast the answer arrives.',
-    sp_run: 'Measure', sp_again: 'Measure again', sp_avg: 'average', sp_peak: 'highest moment', sp_ttft: 'first token (TTFT)', sp_tok: 'tokens generated', sec: 's',
+    sp_title: 'Speed', sp_lead: 'Sends a fixed task from this browser so you can measure both normal generation and YASAKANI\'s high-speed edit copy.',
+    sp_run: 'Measure generation', sp_again: 'Measure generation again', sp_edit_run: 'Measure edit copy (JSONL rewrite)',
+    sp_avg: 'average', sp_peak: 'highest moment', sp_ttft: 'first token (TTFT)', sp_tok: 'tokens generated', sec: 's',
     sp_running: 'Measuring… {n} tokens', sp_done: 'Done ({s} s in all).', sp_short: 'The answer was too short for an average.',
     sp_busy: 'Cannot measure while an answer is being written.', sp_wait: 'You can measure when the model has loaded.',
-    sp_note: 'This is a rough in-browser figure for this one prompt. The project\'s standard measurement is "yasakani bench".',
-    sp_cond: 'Conditions: one English prompt (write Python code and explain it), thinking off, at most {n} tokens, temperature 0. The average runs from the first piece that arrives to the last one. The highest moment is the fastest single second.',
-    api_title: 'API', api_lead: 'An OpenAI-compatible API. Other apps and programs can use it with the address and the model name below.',
+    sp_note: 'This is an in-browser figure. The project\'s standard benchmarks are "yasakani bench" and "yasakani bench --edit".',
+    sp_cond: 'Conditions: thinking off, at most {n} tokens, temperature 0. The average runs from the first piece that arrives to the last one. The highest moment is the fastest single second.',
+    api_title: 'API', api_lead: 'An OpenAI-compatible API. Connect Cursor, Cline, Roo Code, Continue, or your own scripts with the address and model name below.',
     api_base: 'Address (base_url)', api_model: 'Model name (model)', api_key: 'API key',
-    api_key_v: 'Not needed. If an app insists on a key, enter any text.',
+    api_key_v: 'Not needed. If an app insists on a key, enter any text (such as local).',
+    api_editor: 'Cursor / Cline / Roo Code (OpenAI Compatible)', api_continue: 'VS Code Continue (config.yaml)',
     api_py: 'Python (openai package)', api_curl: 'curl (Command Prompt)',
     api_local: 'This address works only from inside this computer. It stops when YASAKANI is quit.',
     api_wait: 'It answers when the model has loaded.', api_off: 'It is not running now.', api_none: 'This launcher did not give the address.',
@@ -442,12 +485,12 @@ const TEXT = {
     api_odd_base: 'The address does not have its usual form, so no sample is shown.',
     md_title: 'Model and status', md_state: 'Status', md_models: 'Models', md_gpu: 'GPU', md_driver: 'driver {v}', md_mem: 'GPU memory',
     md_mem_v: '{u} / {t} MiB in use (all apps together)', md_ctx: 'Context limit', md_ctx_v: '{n} tokens',
-    md_ctx_wait: 'known when the model has loaded', md_ver: 'Launcher version', md_cur: 'in use', md_wait: 'loading', md_check: 'checking',
-    md_switch: 'Switch',
+    md_ctx_wait: 'known when the model has loaded', md_ver: 'Launcher version', md_cur: 'in use', md_wait: 'loading', md_check: 'checking', md_dl: 'downloading',
+    md_switch: 'Switch', md_dl_switch: 'Download & switch', md_size: '~{g} GB',
     md_custom: 'Started with a model folder, so switching is off.',
     md_old: 'This launcher does not support switching and quitting from the browser.',
     md_busy: 'Cannot switch while an answer is being written.',
-    md_hint: 'The models listed are the ones already downloaded. Start with "START.cmd --model light" or "--model max" (quality, speed, max, light or inkling2) to download another one; 12 GB cards run light only, 16 GB cards run speed or light, and 24 GB+ cards run all models.',
+    md_hint: 'All models compatible with this GPU are listed above. Click "Download & switch" on any uninstalled model to fetch, verify and load it automatically (12 GB: light; 16 GB: speed & light; 24 GB+: all 5 models).',
     md_sw_fail: 'Could not switch ({m}).',
     md_sw_back: 'The switch did not finish. The model before is in use. Look at the messages in the black window.',
     md_quit: 'Quit', md_quit_go: 'Quit YASAKANI', md_quit_hint: 'Stops the model and frees the GPU memory.',
@@ -457,7 +500,9 @@ const TEXT = {
   },
 };
 // The fixed labels of the page: element id -> key of TEXT.
-const LABELS = { l_think: 'think', fresh: 'fresh', attach: 'attach', l_local: 'local', l_effort: 'effort', quit: 'quit', quit2: 'md_quit_go',
+const LABELS = { l_think: 'think', fresh: 'fresh', attach: 'attach', attach_file: 'attach_f', l_hist: 'hist_label', export_md: 'hist_export',
+  del_chat: 'hist_del', toggle_adv: 'adv_btn', l_sys: 'sys_label', l_temp: 'temp_label', sp_edit: 'sp_edit_run', l_local: 'local', l_effort: 'effort',
+  quit: 'quit', quit2: 'md_quit_go',
   t_chat: 'tab_chat', t_speed: 'tab_speed', t_api: 'tab_api', t_model: 'tab_model', ask_yes: 'q_yes', ask_no: 'q_no',
   sp_title: 'sp_title', sp_lead: 'sp_lead', sp_l_avg: 'sp_avg', sp_l_peak: 'sp_peak', sp_l_ttft: 'sp_ttft', sp_l_tok: 'sp_tok', sp_u_sec: 'sec',
   sp_note: 'sp_note', api_title: 'api_title', api_lead: 'api_lead', api_l_base: 'api_base', api_l_model: 'api_model', api_l_key: 'api_key',
@@ -472,12 +517,17 @@ const KNOWN = { speed: 1, quality: 1, max: 1, light: 1, inkling2: 1 };      // t
 const TABS = ['chat', 'speed', 'api', 'model'];
 
 let history = [];              // {role, content} sent to the server
+let turnMeta = [];             // parallel display metadata [{userText, files, reasoning}] for restoring / editing / regenerating
+let chatId = '';               // id of the active saved chat in localStorage ('' = unsaved empty chat)
+const STORE_KEY = 'yasakani_chats_v1', MAX_SAVED_CHATS = 20;
 // Images (models that read them: /v1/models says "vision": true).  The page sends the original file bytes as a data URI, never a
 // re-encoded copy (that would change the colours the model sees).  The launcher takes request bodies up to 16 MiB and base64 adds
 // a third, so one file may have 11 MiB; the images stay in the conversation, so later turns send them again.
 const IMG_MAX = 11 * 1024 * 1024, IMG_COUNT = 4, BODY_MAX = 16 * 1024 * 1024;
+const FILE_MAX = 512 * 1024, FILE_COUNT = 6;
 let vision = false;            // the running model reads images
 let attached = [];             // {name, uri} for the next message
+let attachedFiles = [];        // {name, text, ext} code/text files for the next message
 let busy = null;               // AbortController while an answer is being written
 let bench = null;              // AbortController while the speed tab measures
 let ready = false;
@@ -490,6 +540,7 @@ let health = null;             // the last ready answer of /health, for a config
 let loadBase = 0, loadAt = performance.now();     // the model had been loading for loadBase seconds at the time loadAt
 let switchAt = 0, switchTo = '';                  // a model switch that is under way: since when, and (if this page asked) to what
 let checking = false;          // the launcher says that it runs the first-time checks of a model ("phase": "checking" in the status)
+let downloading = false;       // the launcher says that it downloads a model ("phase": "downloading" in the status)
 let ran = false;               // the model was ready at least once since it was started
 let lostAt = 0, lostTries = 0; // the launcher does not answer: since when, and after how many tries
 let endText = '';              // the text that explains a final state (a key of TEXT)
@@ -497,7 +548,7 @@ let tab = 'chat', said = '', updOff = false, benchDone = false;
 let pollTimer = null, gpuTimer = null, clockTimer = null, ticking = false, gap = false, pending = false;
 // How long the page goes on asking a launcher that does not answer.  After that it says so and stops asking (see onStatus).
 const LOST_MS = 20000;                 // usually
-const SWITCH_MS = 20 * 60000;          // after a model switch: the first-time checks of a model take minutes, with or without answers
+const SWITCH_MS = 60 * 60000;          // after a model download/switch: downloading and first-time checks can take minutes
 const UPDATE_MS = 10 * 60000;          // after the update button
 const ASK_MS = 10000;                  // one question
 const CHECK_MS = 20000;                // "check for updates": the launcher waits about 12 s for github.com
@@ -522,6 +573,9 @@ function applyLanguage() {
   document.title = L.title;
   for (const id in LABELS) $(id).textContent = L[LABELS[id]];
   $('attach').title = L.attach_title;
+  $('attach_file').title = L.attach_f_title;
+  $('sys_prompt').placeholder = L.sys_ph;
+  $('temp_sel').options[0].textContent = L.temp_auto;
   for (const o of $('effort').options) o.textContent = L['ef_' + o.value];
   $('sp_cond').textContent = t('sp_cond', { n: fmt(BENCH_MAX) });
   const f = $('support'); f.textContent = '';
@@ -530,13 +584,14 @@ function applyLanguage() {
     if (tag === 'a') { e.href = cfg[key]; e.target = '_blank'; e.rel = 'noopener noreferrer'; }
     f.appendChild(e);
   }
+  paintHistoryBar();
   refresh();
   if (!history.length && !busy) showEmpty();
 }
 function setButton() {
   const b = $('send');
   b.textContent = busy ? L.stop : L.send; b.classList.toggle('stop', !!busy);
-  b.disabled = !busy && (!ready || !!bench || (!$('box').value.trim() && !attached.length));
+  b.disabled = !busy && (!ready || !!bench || (!$('box').value.trim() && !attached.length && !attachedFiles.length));
 }
 function showEmpty() {
   const log = $('log'); log.textContent = '';
@@ -566,11 +621,12 @@ function paintStatus() {
     more = modelName(cfg.model) + (id ? '　' + id : '') + (ctx ? '　' + t('ctx', { n: fmt(ctx) }) : '');
   } else if (phase === 'loading' && !checking) {
     cls = 'wait'; st = t('st_loading', { n }); more = modelName(cfg.model); text = t('ld_load', { m: more, n }); hint = L.ld_hint;
-  } else if (waiting()) {               // a model switch, or the checks that run before a model is used for the first time
+  } else if (waiting()) {               // a model switch, download, or the checks that run before a model is used for the first time
     const to = phase === 'switching' ? switchTo : cfg.model, m = typeof to === 'string' && to in KNOWN ? modelName(to) : '';
-    cls = 'wait'; st = t(checking ? 'st_check' : 'st_switch', { n });
-    text = t((checking ? 'ld_check' : 'ld_switch') + (m ? '' : '0'), { m, n });
-    hint = checking ? L.ld_check_hint : L.ld_sw_hint;
+    cls = 'wait';
+    st = t(downloading ? 'st_dl' : checking ? 'st_check' : 'st_switch', { n });
+    text = t((downloading ? 'ld_dl' : checking ? 'ld_check' : 'ld_switch') + (m ? '' : '0'), { m, n });
+    hint = downloading ? L.ld_dl_hint : checking ? L.ld_check_hint : L.ld_sw_hint;
   } else if (phase === 'failed') { cls = 'bad'; st = ran ? L.st_died : L.st_failed; text = ran ? L.ld_died : L.ld_failed; bad = true; }
   else if (phase === 'stopped') { st = L.st_stopped; text = L[endText] || L.ld_stopped; }
   else if (phase === 'ended') { bad = endText !== 'ld_ended'; cls = bad ? 'bad' : ''; st = L.st_ended; text = L[endText] || L.ld_ended; }
@@ -587,10 +643,12 @@ function paintStatus() {
   box.placeholder = waiting() ? L.ph_wait : L.ph;
   for (const b of document.querySelectorAll('.tries button')) b.disabled = !ready;
   $('attach').hidden = !vision; $('attach').disabled = !ready || !!busy || !!bench;
+  $('attach_file').disabled = !ready || !!busy || !!bench;
+  for (const b of document.querySelectorAll('.tacts button[data-act="regen"], .tacts button[data-act="edit"]')) b.disabled = !ready || !!busy || !!bench;
   $('quit').hidden = !controls; $('row_quit').hidden = !controls;
   $('quit').disabled = off; $('quit2').disabled = off;
-  const now = phase + (checking ? '+' : '');
-  if (said !== now) { said = now; $('live').textContent = phase === 'loading' && !checking ? L.loading : text || st; }
+  const now = phase + (downloading ? '*' : checking ? '+' : '');
+  if (said !== now) { said = now; $('live').textContent = phase === 'loading' && !checking && !downloading ? L.loading : text || st; }
 }
 function refresh() {
   paintStatus(); setButton(); paintSpeed(); paintApi(); paintModel(); showUpdate(); paintCheck();
@@ -746,19 +804,138 @@ async function readEvents(r, each) {
   }
 }
 
+// ---- saved conversations in localStorage (text only, capped safely; private browsing without storage still works)
+function loadSavedChats() {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter(x => x && typeof x.id === 'string' && Array.isArray(x.turns)) : [];
+  } catch (e) { return []; }
+}
+function writeSavedChats(list) {
+  let copy = list.slice(0, MAX_SAVED_CHATS);
+  while (copy.length) {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(copy)); return; }
+    catch (e) { copy.pop(); }
+  }
+  try { localStorage.removeItem(STORE_KEY); } catch (e) { /* storage disabled */ }
+}
+function saveCurrentChat() {
+  if (!turnMeta.length) return;
+  const list = loadSavedChats();
+  if (!chatId) chatId = 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  const firstUser = (turnMeta[0] && (turnMeta[0].userText || (turnMeta[0].files && turnMeta[0].files[0] && turnMeta[0].files[0].name))) || 'Chat';
+  const title = firstUser.replace(/\s+/g, ' ').trim().slice(0, 38) || 'Chat';
+  const entry = {
+    id: chatId, title, at: Date.now(), sys: $('sys_prompt').value || '',
+    turns: turnMeta.map(m => ({ u: m.userText || '', f: (m.files || []).map(f => ({ name: f.name, text: f.text, ext: f.ext })), r: m.reasoning || '', a: m.answer || '' }))
+  };
+  const rest = list.filter(x => x.id !== chatId);
+  rest.unshift(entry);
+  writeSavedChats(rest);
+  paintHistoryBar();
+}
+function paintHistoryBar() {
+  const sel = $('sessions'), list = loadSavedChats();
+  sel.textContent = '';
+  const curOpt = el('option', null, L.hist_cur); curOpt.value = '';
+  sel.appendChild(curOpt);
+  for (const item of list) {
+    const o = el('option', null, item.title); o.value = item.id;
+    if (item.id === chatId) o.selected = true;
+    sel.appendChild(o);
+  }
+  if (!chatId) curOpt.selected = true;
+  $('export_md').hidden = !turnMeta.length;
+  $('del_chat').hidden = !chatId;
+}
+function buildFullPrompt(text, files) {
+  if (!files || !files.length) return text;
+  const blocks = files.map(f => '```' + (f.ext || '') + '\n# ' + f.name + '\n' + f.text.replace(/\n$/, '') + '\n```');
+  return blocks.join('\n\n') + (text ? '\n\n' + text : '');
+}
+function addUserActions(turn, idx) {
+  const bar = el('div', 'tacts');
+  const b = el('button', null, L.act_edit); b.type = 'button'; b.dataset.act = 'edit'; b.disabled = !ready || !!busy || !!bench;
+  b.addEventListener('click', () => {
+    if (busy || bench || !ready || idx >= turnMeta.length) return;
+    const item = turnMeta[idx];
+    $('box').value = item.userText || '';
+    attachedFiles = (item.files || []).map(f => ({ name: f.name, text: f.text, ext: f.ext }));
+    turnMeta.splice(idx);
+    rebuildFromMeta();
+    paintImages(); grow(); $('box').focus();
+  });
+  bar.appendChild(b); turn.appendChild(bar);
+}
+function addAiActions(turn, idx, answerText) {
+  const bar = el('div', 'tacts');
+  const cp = el('button', null, L.act_copy); cp.type = 'button';
+  cp.addEventListener('click', async () => {
+    let ok = false;
+    try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(answerText); ok = true; } } catch (e) { ok = false; }
+    cp.textContent = ok ? L.act_copied : L.copy_fail;
+    setTimeout(() => { cp.textContent = L.act_copy; }, 1500);
+  });
+  bar.appendChild(cp);
+  const rg = el('button', null, L.act_regen); rg.type = 'button'; rg.dataset.act = 'regen'; rg.disabled = !ready || !!busy || !!bench;
+  rg.addEventListener('click', () => {
+    if (busy || bench || !ready || idx >= turnMeta.length) return;
+    const item = turnMeta[idx];
+    turnMeta.splice(idx);
+    rebuildFromMeta();
+    sendWith(item.userText || '', (item.files || []).slice(), []);
+  });
+  bar.appendChild(rg);
+  turn.appendChild(bar);
+}
+function rebuildFromMeta() {
+  history = [];
+  const log = $('log'); log.textContent = '';
+  if (!turnMeta.length) { showEmpty(); paintHistoryBar(); return; }
+  turnMeta.forEach((m, idx) => {
+    const promptText = buildFullPrompt(m.userText || '', m.files || []);
+    const mine = addTurn('me', m.userText || '');
+    if (m.files && m.files.length) mine.body.insertBefore(el('div', 'imgs', t('file_sent', { n: m.files.length }) + ': ' + m.files.map(f => f.name).join(', ')), mine.body.firstChild);
+    addUserActions(mine.turn, idx);
+    history.push({ role: 'user', content: promptText });
+    const ai = addTurn('ai');
+    if (m.reasoning) {
+      const th = el('details', 'think'), sm = el('summary', null, t('thought', { n: '–' })), tt = el('div', 't', m.reasoning);
+      th.appendChild(sm); th.appendChild(tt); ai.body.appendChild(th);
+    }
+    if (m.answer) { const ans = el('div'); renderInto(ans, m.answer); ai.body.appendChild(ans); }
+    addAiActions(ai.turn, idx, m.answer || '');
+    history.push({ role: 'assistant', content: m.answer || '' });
+  });
+  paintHistoryBar();
+  toBottom();
+}
+
 async function send() {
   const box = $('box');
   const text = box.value.trim();
   const images = vision ? attached.slice() : [];
-  if ((!text && !images.length) || busy || bench || !ready) return;
-  const msg = images.length ? images.map(a => ({ type: 'image_url', image_url: { url: a.uri } })).concat(text ? [{ type: 'text', text }] : []) : text;
-  if (images.length || history.some(m => Array.isArray(m.content))) {      // the launcher takes bodies up to 16 MiB
-    const size = new TextEncoder().encode(JSON.stringify({ messages: history.concat([{ role: 'user', content: msg }]) })).length + 4096;
+  const files = attachedFiles.slice();
+  if ((!text && !images.length && !files.length) || busy || bench || !ready) return;
+  box.value = ''; attached = []; attachedFiles = []; paintImages(); imgNote(''); grow();
+  await sendWith(text, files, images);
+}
+
+async function sendWith(text, files, images) {
+  const fullText = buildFullPrompt(text, files);
+  const msg = images.length ? images.map(a => ({ type: 'image_url', image_url: { url: a.uri } })).concat(fullText ? [{ type: 'text', text: fullText }] : []) : fullText;
+  const sysText = $('sys_prompt').value.trim();
+  const reqMessages = (sysText ? [{ role: 'system', content: sysText }] : []).concat(history, [{ role: 'user', content: msg }]);
+  if (images.length || files.length || history.some(m => Array.isArray(m.content))) {      // the launcher takes bodies up to 16 MiB
+    const size = new TextEncoder().encode(JSON.stringify({ messages: reqMessages })).length + 4096;
     if (size > BODY_MAX) { imgNote(t('img_total', { n: BODY_MAX / 1024 / 1024 })); return; }
   }
-  box.value = ''; attached = []; paintImages(); imgNote(''); grow();
-  const mine = addTurn('me', text);
+  const turnIdx = turnMeta.length;
+  const mine = addTurn('me', text || '');
+  if (files.length) mine.body.insertBefore(el('div', 'imgs', t('file_sent', { n: files.length }) + ': ' + files.map(a => a.name).join(', ')), mine.body.firstChild);
   if (images.length) mine.body.insertBefore(el('div', 'imgs', t('img_sent', { n: images.length }) + ': ' + images.map(a => a.name).join(', ')), mine.body.firstChild);
+  addUserActions(mine.turn, turnIdx);
   const conv = history;
   history.push({ role: 'user', content: msg });
   const { turn, body } = addTurn('ai');
@@ -776,7 +953,9 @@ async function send() {
   };
   const painter = setInterval(paint, 66);
   busy = new AbortController(); refresh(); meterStart();
-  const payload = { messages: history.slice(), stream: true, stream_options: { include_usage: true } };
+  const payload = { messages: reqMessages, stream: true, stream_options: { include_usage: true } };
+  const tempVal = $('temp_sel').value;
+  if (tempVal !== '') payload.temperature = Number(tempVal);
   // Thinking off is a switch of the chat template; with thinking on, reasoning_effort (low, medium, xhigh) says how long the
   // model thinks (xhigh is also what the model does when nothing is said).
   if (!$('think').checked) payload.chat_template_kwargs = { enable_thinking: false };
@@ -805,7 +984,7 @@ async function send() {
   clearInterval(painter);
   if (conv !== history) return;
   dirty = true; paint();
-  busy = null; refresh();
+  busy = null;
   const n = usage ? usage.completion_tokens : nThink + nAnswer;
   const secs = (tLast - tFirst) / 1000;
   const avg = n >= 16 && secs > 0.15 ? (n - 1) / secs : 0;
@@ -821,13 +1000,20 @@ async function send() {
   }
   if (failed) turn.appendChild(el('div', 'note', failed));
   else if (finish === 'length') turn.appendChild(el('div', 'note', L.cut));
-  if (content) history.push({ role: 'assistant', content });
-  else history.pop();                    // nothing was answered: the question is not kept, so it can be sent again
+  if (content) {
+    history.push({ role: 'assistant', content });
+    turnMeta.push({ userText: text, files, reasoning, answer: content });
+    addAiActions(turn, turnIdx, content);
+    saveCurrentChat();
+  } else {
+    history.pop();                    // nothing was answered: the question is not kept, so it can be sent again
+  }
+  refresh();
   if (nearBottom()) toBottom();
   if (tab === 'chat') $('box').focus();
 }
 
-// ---- images for the next message: the button, pasting and dropping (only while the model reads images)
+// ---- images and code/text files for the next message
 function imgNote(text) { const n = $('imgnote'); n.textContent = text || ''; n.hidden = !text; }
 function paintImages() {
   const c = $('chips'); c.textContent = '';
@@ -837,7 +1023,13 @@ function paintImages() {
     x.addEventListener('click', () => { attached.splice(k, 1); paintImages(); setButton(); });
     chip.appendChild(x); c.appendChild(chip);
   });
-  c.hidden = !attached.length;
+  attachedFiles.forEach((f, k) => {
+    const chip = el('span', 'chip'); chip.appendChild(el('span', null, f.name));
+    const x = el('button', null, '×'); x.type = 'button'; x.title = L.img_remove; x.setAttribute('aria-label', L.img_remove + ' ' + f.name);
+    x.addEventListener('click', () => { attachedFiles.splice(k, 1); paintImages(); setButton(); });
+    chip.appendChild(x); c.appendChild(chip);
+  });
+  c.hidden = !attached.length && !attachedFiles.length;
 }
 function clearImages() { attached = []; paintImages(); imgNote(''); }
 function readImage(file) {
@@ -846,6 +1038,20 @@ function readImage(file) {
     fr.onload = () => done(typeof fr.result === 'string' ? fr.result : null);
     fr.onerror = () => done(null);
     fr.readAsDataURL(file);
+  });
+}
+function readTextFile(file) {
+  return new Promise(done => {
+    const fr = new FileReader();
+    fr.onload = () => {
+      if (!(fr.result instanceof ArrayBuffer)) { done(null); return; }
+      const bytes = new Uint8Array(fr.result);
+      for (let i = 0; i < Math.min(bytes.length, 8192); i++) { if (bytes[i] === 0) { done(null); return; } }
+      try { done(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+      catch (e) { try { done(new TextDecoder('shift-jis', { fatal: true }).decode(bytes)); } catch (e2) { done(null); } }
+    };
+    fr.onerror = () => done(null);
+    fr.readAsArrayBuffer(file);
   });
 }
 async function addImages(files) {
@@ -863,18 +1069,45 @@ async function addImages(files) {
   }
   imgNote(note); paintImages(); setButton();
 }
+async function addTextFiles(files) {
+  if (!files) return;
+  let note = '';
+  for (const f of Array.from(files)) {
+    const name = f.name || 'file.txt';
+    if (/^image\//.test(f.type || '')) {
+      if (vision) await addImages([f]);
+      else note = t('file_bin', { m: name });
+      continue;
+    }
+    if (f.size > FILE_MAX) { note = t('file_big', { m: name, n: Math.round(FILE_MAX / 1024) }); continue; }
+    if (attachedFiles.length >= FILE_COUNT) { note = t('file_many', { n: FILE_COUNT }); break; }
+    const text = await readTextFile(f);
+    if (text === null) { note = t('file_bin', { m: name }); continue; }
+    const dot = name.lastIndexOf('.');
+    const ext = dot > 0 ? name.slice(dot + 1).toLowerCase().replace(/[^a-z0-9+#-]/g, '').slice(0, 16) : '';
+    attachedFiles.push({ name, text, ext });
+  }
+  if (note) imgNote(note); else imgNote('');
+  paintImages(); setButton();
+}
 $('attach').addEventListener('click', () => { if (vision && ready) $('pick').click(); });
 $('pick').addEventListener('change', async e => { await addImages(e.target.files); e.target.value = ''; $('box').focus(); });
+$('attach_file').addEventListener('click', () => { if (ready) $('pick_file').click(); });
+$('pick_file').addEventListener('change', async e => { await addTextFiles(e.target.files); e.target.value = ''; $('box').focus(); });
 $('box').addEventListener('paste', e => {
   const files = e.clipboardData && e.clipboardData.files;
   if (vision && files && files.length) { e.preventDefault(); addImages(files); }
 });
-$('composer').addEventListener('dragover', e => { if (vision && e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) { e.preventDefault(); $('composer').classList.add('dropping'); } });
+$('composer').addEventListener('dragover', e => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) { e.preventDefault(); $('composer').classList.add('dropping'); } });
 $('composer').addEventListener('dragleave', () => $('composer').classList.remove('dropping'));
 $('composer').addEventListener('drop', e => {
   $('composer').classList.remove('dropping');
-  if (!vision || !e.dataTransfer) return;
-  e.preventDefault(); addImages(e.dataTransfer.files);
+  if (!e.dataTransfer) return;
+  e.preventDefault();
+  const all = Array.from(e.dataTransfer.files || []);
+  const imgs = all.filter(f => /^image\//.test(f.type || '')), others = all.filter(f => !/^image\//.test(f.type || ''));
+  if (imgs.length) { if (vision) addImages(imgs); else addTextFiles(imgs); }
+  if (others.length) addTextFiles(others);
 });
 
 function grow() { const b = $('box'); b.style.height = 'auto'; b.style.height = Math.min(b.scrollHeight + 2, window.innerHeight * 0.4) + 'px'; setButton(); }
@@ -883,14 +1116,66 @@ $('box').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
 });
 $('send').addEventListener('click', () => { if (busy) busy.abort(); else send(); });
-$('fresh').addEventListener('click', () => { if (busy) busy.abort(); busy = null; history = []; clearImages(); meterEnd(0); showEmpty(); refresh(); $('box').focus(); });
+$('fresh').addEventListener('click', () => {
+  if (busy) busy.abort(); busy = null; history = []; turnMeta = []; chatId = ''; attachedFiles = [];
+  clearImages(); meterEnd(0); showEmpty(); paintHistoryBar(); refresh(); $('box').focus();
+});
+$('toggle_adv').addEventListener('click', () => { $('adv_box').hidden = !$('adv_box').hidden; });
+$('sessions').addEventListener('change', () => {
+  if (busy) busy.abort(); busy = null;
+  const id = $('sessions').value;
+  if (!id) { history = []; turnMeta = []; chatId = ''; attachedFiles = []; clearImages(); showEmpty(); paintHistoryBar(); refresh(); return; }
+  const found = loadSavedChats().find(x => x.id === id);
+  if (!found) return;
+  chatId = found.id;
+  $('sys_prompt').value = found.sys || '';
+  if (found.sys) $('adv_box').hidden = false;
+  turnMeta = found.turns.map(t => ({ userText: t.u || '', files: Array.isArray(t.f) ? t.f : [], reasoning: t.r || '', answer: t.a || '' }));
+  rebuildFromMeta();
+  refresh();
+});
+$('del_chat').addEventListener('click', () => {
+  if (!chatId) return;
+  const rest = loadSavedChats().filter(x => x.id !== chatId);
+  writeSavedChats(rest);
+  if (busy) busy.abort(); busy = null;
+  history = []; turnMeta = []; chatId = ''; attachedFiles = []; clearImages(); showEmpty(); paintHistoryBar(); refresh();
+});
+$('export_md').addEventListener('click', async () => {
+  if (!turnMeta.length) return;
+  const lines = ['# YASAKANI Chat', ''];
+  if ($('sys_prompt').value.trim()) { lines.push('> System: ' + $('sys_prompt').value.trim(), ''); }
+  for (const m of turnMeta) {
+    lines.push('## ' + L.me, '', buildFullPrompt(m.userText || '', m.files || ''), '');
+    lines.push('## ' + L.ai, '');
+    if (m.reasoning) lines.push('<details><summary>Thinking</summary>', '', m.reasoning, '', '</details>', '');
+    lines.push(m.answer || '', '');
+  }
+  const md = lines.join('\n');
+  try {
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = el('a'); a.href = url; a.download = 'yasakani_chat_' + new Date().toISOString().slice(0, 10) + '.md';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (e) {
+    if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(md);
+  }
+});
 $('think').addEventListener('change', () => { $('effort').disabled = !$('think').checked; });
 
 // ---- the speed tab.  One fixed prompt, thinking off, sent the way the chat sends its questions.  The figures are a rough
 //      in-browser measurement of this prompt (the page says so); `yasakani bench` gives the project's standard numbers.
-const BENCH_MAX = 768;
+const BENCH_MAX = 768, BENCH_EDIT_MAX = 1536;
 const BENCH_PROMPT = 'Write a Python class for a small LRU cache with get, put and delete, with type hints and docstrings. '
   + 'Then write five unit tests for it and explain the design in a few short paragraphs.';
+const BENCH_EDIT_PROMPT = (() => {
+  const rows = [];
+  for (let i = 1; i <= 40; i++) {
+    rows.push(JSON.stringify({ id: 1000 + i, sku: 'ITEM-' + String(i).padStart(3, '0'), warehouse: i % 2 ? 'Tokyo-East' : 'Osaka-Bay', stock: 20 + (i * 7) % 90, active: true }));
+  }
+  return 'Return all 40 JSONL lines below in full, changing only record id 1018 so that stock is 0 and active is false. Output only the 40 JSONL lines with no extra prose.\n\n' + rows.join('\n');
+})();
 // The highest rate over one full second of the run, in arriving pieces; a run shorter than a second has only its average.
 function peakRate(stamps) {
   let best = 0, lo = 0;
@@ -901,21 +1186,26 @@ function peakRate(stamps) {
   return best;
 }
 function paintSpeed() {
-  const b = $('sp_go');
+  const b = $('sp_go'), be = $('sp_edit');
   b.textContent = bench ? L.stop : benchDone ? L.sp_again : L.sp_run; b.classList.toggle('stop', !!bench);
   b.disabled = !bench && (!ready || !!busy);
+  be.textContent = L.sp_edit_run;
+  be.disabled = !!bench || !ready || !!busy;
   put('sp_why', bench ? '' : busy ? L.sp_busy : waiting() ? L.sp_wait : '');
 }
-async function measure() {
+async function measure(editMode) {
   if (bench || busy || !ready) return;
+  const maxTok = editMode ? BENCH_EDIT_MAX : BENCH_MAX;
+  const promptText = editMode ? BENCH_EDIT_PROMPT : BENCH_PROMPT;
+  $('sp_cond').textContent = t('sp_cond', { n: fmt(maxTok) });
   const run = bench = new AbortController(), stamps = [];
   let usage = null, failed = null;
   for (const id of ['sp_avg', 'sp_peak', 'sp_ttft', 'sp_tok']) $(id).textContent = '–';
   const state = $('sp_state'); state.className = ''; state.textContent = t('sp_running', { n: 0 });
   refresh(); meterStart();
   const live = setInterval(() => { state.textContent = t('sp_running', { n: fmt(stamps.length) }); }, 200);
-  const payload = { messages: [{ role: 'user', content: BENCH_PROMPT }], stream: true, stream_options: { include_usage: true },
-                    temperature: 0, max_tokens: BENCH_MAX, chat_template_kwargs: { enable_thinking: false } };
+  const payload = { messages: [{ role: 'user', content: promptText }], stream: true, stream_options: { include_usage: true },
+                    temperature: 0, max_tokens: maxTok, chat_template_kwargs: { enable_thinking: false } };
   const tSend = performance.now();
   try {
     const r = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: run.signal });
@@ -948,7 +1238,8 @@ async function measure() {
   state.textContent = failed || (avg ? t('sp_done', { s: ((stamps[pieces - 1] - tSend) / 1000).toFixed(1) }) : L.sp_short);
   refresh();
 }
-$('sp_go').addEventListener('click', () => { if (bench) bench.abort(); else measure(); });
+$('sp_go').addEventListener('click', () => { if (bench) bench.abort(); else measure(false); });
+$('sp_edit').addEventListener('click', () => { if (!bench) measure(true); });
 
 // ---- the API tab: the address of `yasakani serve` for other programs, and two samples made from it.
 //      A sample is program text and a command line that people paste and run.  The model id comes from the model's folder, so
@@ -969,6 +1260,17 @@ function paintApi() {
   if (!base || !id) return;
   if (!BASE_OK.test(base)) { box.appendChild(el('p', 'hint', L.api_odd_base)); return; }
   if (!ID_OK.test(id)) { box.appendChild(el('p', 'hint', L.api_odd)); return; }
+  const editorCfg = ['API Provider : OpenAI Compatible',
+                     'Base URL     : ' + base,
+                     'API Key      : local',
+                     'Model ID     : ' + id].join('\n');
+  const contCfg = ['models:',
+                   '  - name: YASAKANI (' + id + ')',
+                   '    provider: openai',
+                   '    model: ' + id,
+                   '    apiBase: ' + base,
+                   '    apiKey: local',
+                   '    roles: [chat, edit, apply]'].join('\n');
   const py = ['from openai import OpenAI', '',
               'client = OpenAI(base_url="' + base + '", api_key="unused")',
               'r = client.chat.completions.create(',
@@ -978,12 +1280,14 @@ function paintApi() {
               'print(r.choices[0].message.content)'].join('\n');
   const curl = 'curl ' + base + '/chat/completions -H "Content-Type: application/json" ^\n'
              + '  -d "{\\"model\\":\\"' + id + '\\",\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"Hello!\\"}]}"';
+  box.appendChild(el('h3', null, L.api_editor)); box.appendChild(codeBlock(editorCfg));
+  box.appendChild(el('h3', null, L.api_continue)); box.appendChild(codeBlock(contCfg));
   box.appendChild(el('h3', null, L.api_py)); box.appendChild(codeBlock(py));
   box.appendChild(el('h3', null, L.api_curl)); box.appendChild(codeBlock(curl));
 }
 
 // ---- the model tab: the GPU and its memory (read again every few seconds while the tab is on screen), the context limit,
-//      and the downloaded models with a switch button each
+//      and every compatible model (downloaded or downloadable with one click)
 let modelsShown = null;
 function paintModel() {
   const g = cfg.gpu && typeof cfg.gpu === 'object' ? cfg.gpu : {};
@@ -999,17 +1303,20 @@ function paintModel() {
   put('ctx_v', waiting() ? L.md_ctx_wait : phase !== 'ready' ? '–' : ctx ? t('md_ctx_v', { n: fmt(ctx) }) : L.unknown);
   put('ver_v', cfg.version ? String(cfg.version) : L.unknown);
   const custom = !(cfg.model in KNOWN);
-  const rows = (Array.isArray(cfg.models_installed) ? cfg.models_installed : []).filter(m => m && m.name in KNOWN)
-    .map(m => ({ name: m.name, current: !!m.current }));
-  if (!rows.some(m => m.current)) rows.unshift({ name: cfg.model, current: true });
-  // The mark beside a model: in use, loading (during a switch: the model that was asked for), or nothing when no model runs.
-  const coming = checking ? L.md_check : L.md_wait;
+  const srcList = Array.isArray(cfg.models_available) && cfg.models_available.length ? cfg.models_available
+                : (Array.isArray(cfg.models_installed) ? cfg.models_installed : []);
+  const rows = srcList.filter(m => m && m.name in KNOWN)
+    .map(m => ({ name: m.name, current: !!m.current, installed: m.installed !== false, gb: m.gb ? String(m.gb) : '' }));
+  if (!rows.some(m => m.current)) rows.unshift({ name: cfg.model, current: true, installed: true, gb: '' });
+  // The mark beside a model: in use, downloading, checking or loading.
+  const coming = downloading ? L.md_dl : checking ? L.md_check : L.md_wait;
   for (const m of rows) {
     m.mark = phase === 'ready' ? (m.current ? L.md_cur : '') : phase === 'loading' ? (m.current ? coming : '')
            : phase === 'switching' ? (m.name === switchTo ? coming : '') : '';
   }
   const can = controls && !custom && (phase === 'ready' || phase === 'loading') && !busy && !bench && !pending;
-  put('m_hint', custom ? L.md_custom : !controls ? L.md_old : busy || bench ? L.md_busy : rows.length < Object.keys(KNOWN).length && !dead ? L.md_hint : '');
+  const hasUninstalled = rows.some(r => !r.installed) || rows.length < Object.keys(KNOWN).length;
+  put('m_hint', custom ? L.md_custom : !controls ? L.md_old : busy || bench ? L.md_busy : hasUninstalled && !dead ? L.md_hint : '');
   const key = JSON.stringify([rows, can, L.title]);
   if (key === modelsShown) return;         // the buttons stay the same elements between two readings of the config
   modelsShown = key;
@@ -1017,8 +1324,14 @@ function paintModel() {
   for (const m of rows) {
     const row = el('div', 'line');
     row.appendChild(el('span', 'nm', modelName(m.name)));
+    if (m.gb) row.appendChild(el('span', 'sz', t('md_size', { g: m.gb })));
     if (m.mark) row.appendChild(el('span', 'cur', m.mark));
-    else if (!m.current) { const b = el('button', 'btn2', L.md_switch); b.type = 'button'; b.dataset.model = m.name; b.disabled = !can; row.appendChild(b); }
+    else if (!m.current) {
+      const b = el('button', 'btn2', m.installed ? L.md_switch : L.md_dl_switch);
+      b.type = 'button'; b.dataset.model = m.name;
+      if (!m.installed) b.dataset.download = '1';
+      b.disabled = !can; row.appendChild(b);
+    }
     list.appendChild(row);
   }
 }
@@ -1105,9 +1418,8 @@ async function onStatus(s) {
   if (!s || typeof s.state !== 'string') {                  // no answer
     if (!lostAt) lostAt = now;
     lostTries++; gap = true; health = null;
-    // Between two models the launcher's server is closed, and before a model is used for the first time the launcher checks
-    // it for minutes, with or without answers: the page keeps the state it shows and waits much longer than usual.
-    const slow = was === 'switching' || checking;
+    // Between two models the launcher's server is closed, and downloading or first-time checks take minutes: wait much longer.
+    const slow = was === 'switching' || checking || downloading;
     if (now - lostAt < LOST_MS || lostTries < 3 || (slow && now - (switchAt || lostAt) < SWITCH_MS)) {
       if (!slow) { phase = 'gone'; ready = false; }
       return;
@@ -1119,10 +1431,11 @@ async function onStatus(s) {
   if (s.state === 'stopping') { endNow('stopped', 'ld_stopped'); return; }      // "quit" in another tab, or Enter in the black window
   if (s.state === 'failed') { endNow('failed'); return; }   // `yasakani serve` ended by itself
   checking = s.phase === 'checking';                        // absent with a launcher that does not tell
+  downloading = s.phase === 'downloading';
   if (s.state === 'switching') {
-    // a switch this page did not ask for (another tab, or the page was loaded during it): the launcher tells how long the checks run
-    if (was !== 'switching') { switchAt = now - (checking && typeof s.elapsed === 'number' && s.elapsed > 0 ? s.elapsed * 1000 : 0); switchTo = ''; health = null; }
-    if (checking && !switchTo && typeof s.model === 'string' && s.model in KNOWN) switchTo = s.model;       // the model that is checked
+    // a switch this page did not ask for (another tab, or the page was loaded during it): the launcher tells how long the step runs
+    if (was !== 'switching') { switchAt = now - ((checking || downloading) && typeof s.elapsed === 'number' && s.elapsed > 0 ? s.elapsed * 1000 : 0); switchTo = ''; health = null; }
+    if ((checking || downloading) && !switchTo && typeof s.model === 'string' && s.model in KNOWN) switchTo = s.model;
     phase = 'switching'; ready = false; ran = false; return;
   }
   const up = s.state === 'ready', other = typeof s.model === 'string' && s.model !== cfg.model;
@@ -1141,7 +1454,7 @@ async function onStatus(s) {
   phase = up ? 'ready' : 'loading'; ready = up;
   if (switchTo && typeof s.model === 'string' && s.model !== switchTo) $('m_note').textContent = L.md_sw_back;      // the launcher went back to the model before
   switchAt = 0; switchTo = '';                              // the switch is over: the seconds shown are the launcher's own again
-  if (up) { ran = true; checking = false; }
+  if (up) { ran = true; checking = false; downloading = false; }
 }
 function pollIn(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(tick, ms); }
 async function tick() {
@@ -1191,7 +1504,7 @@ async function control(path, body, say, wanted) {
 // The final states: "stopped" (quit), "failed" (the model ended by itself) and "ended" (the launcher stayed silent, or a
 // switch or an update never came back).  `why` names the text that explains it.  From here on nothing asks the launcher.
 function endNow(state, why) {
-  phase = state; ready = false; checking = false; endText = why || '';
+  phase = state; ready = false; checking = false; downloading = false; endText = why || '';
   if (state === 'stopped') { if (busy) busy.abort(); if (bench) bench.abort(); }
   clearTimeout(pollTimer); clearTimeout(gpuTimer); clearInterval(clockTimer);
   $('ask').hidden = true; $('upd').hidden = true; updOff = true;
@@ -1219,13 +1532,14 @@ $('ask_yes').addEventListener('click', async () => {
 $('m_list').addEventListener('click', async e => {
   const b = e.target instanceof Element ? e.target.closest('button[data-model]') : null;
   if (!b || b.disabled || pending || busy || bench) return;
-  const name = b.dataset.model;
+  const name = b.dataset.model, wantDl = b.dataset.download === '1';
+  const reqBody = wantDl ? { model: name, download: true } : { model: name };
   pending = true; $('m_note').textContent = ''; paintModel();
-  const res = await control('/webchat/switch_model', { model: name }, text => { $('m_note').textContent = text; });
+  const res = await control('/webchat/switch_model', reqBody, text => { $('m_note').textContent = text; });
   pending = false;
   $('m_note').textContent = res.ok || res.dropped ? '' : res.later ? L.c_later : res.retry ? L.c_retry : t('md_sw_fail', { m: res.message });
   if (res.ok && !quiet()) {
-    phase = 'switching'; ready = false; ran = false; checking = false; health = null;
+    phase = 'switching'; ready = false; ran = false; checking = false; downloading = wantDl; health = null;
     switchAt = performance.now(); switchTo = name; lostAt = 0; lostTries = 0;
     pollIn(1000);
   }

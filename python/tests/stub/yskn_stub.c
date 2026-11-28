@@ -316,14 +316,14 @@ EXPORT int yskn_logits_rows(yskn_engine *e, int row0, int n, float *out) {
 
 static int lcp(const int32_t *a, int na, const int32_t *b, int nb) { int i = 0; while (i < na && i < nb && a[i] == b[i]) i++; return i; }
 
-/* cfg: 41, 44, 46 or 47 values; the 47th (cfg[46]) = 1 is the frontier form of yskn_ms.h: the last prompt token is the frontier of the
+/* cfg: 41, 44, 46, 47 or 49 values; the 47th (cfg[46]) = 1 is the frontier form of yskn_ms.h: the last prompt token is the frontier of the
    live sequence (the token the carrier's stream emitted last), it is not read, and the first id comes from the first pass */
 EXPORT int yskn_spec_generate(yskn_engine *e, const int32_t *prompt, int n_prompt, int n_gen, const int32_t *cfg, int n_cfg,
                               int32_t *out, double *stats, double *times_ms) {
     g_err[0] = 0;
     atomic_store(&e->cancel, 0);
     g_calls++; g_last_n_prompt = n_prompt;
-    if (n_cfg != 41 && n_cfg != 44 && n_cfg != 46 && n_cfg != 47) { set_err("spec_generate: bad config length"); return 1; }
+    if (n_cfg != 41 && n_cfg != 44 && n_cfg != 46 && n_cfg != 47 && n_cfg != 49) { set_err("spec_generate: bad config length"); return 1; }
     memset(g_last_cfg, 0, sizeof g_last_cfg); memcpy(g_last_cfg, cfg, sizeof(int32_t) * n_cfg); g_last_n_cfg = n_cfg;
     if (n_prompt < 1 || n_prompt + n_gen + 1 > e->max_ctx) { set_err("spec_generate: context overflow"); return 1; }
     if (prompt[0] == 7) { set_err("stub: injected failure"); return 1; }

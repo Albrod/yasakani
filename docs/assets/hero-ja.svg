@@ -1,28 +1,46 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="380" viewBox="0 0 1000 380" role="img" aria-labelledby="title desc" xml:lang="ja">
-<title id="title">YASAKANI の品質モデルと最速モデル</title>
-<desc id="desc">RTX 5090 1枚・1件ずつ・思考なし。自作の JSONL 編集（60行のうち1行だけ直して全行を返す）で、推奨の品質モデル（本体 12.37 GB）は 2,243 tok/s、最速モデル（本体 10.31 GB）は 2,298 tok/s。v0.1.4・2026年11月15日・2回の平均・入力処理を除く。文脈上限 262,144 トークン。</desc>
-<rect width="1000" height="380" rx="16" fill="#131714"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="480" viewBox="0 0 1000 480" role="img" aria-labelledby="title desc" xml:lang="ja">
+<title id="title">YASAKANI Qwen3.8-27B 4モデルの容量と速度</title>
+<desc id="desc">RTX 5090 1枚・1件ずつ・思考なし・--max-ctx 32768・3回中央値（v0.4.0/0.4.2 同一エンジン・入力読込を除く）。最高品質モデル（15.72 GB・24GB〜）は通常生成 399 tok/s・JSONL編集 2,036 tok/s、推奨の品質モデル（12.37 GB・24GB〜）は 432 tok/s・2,074 tok/s、最速モデル（10.31 GB・16GB〜）は 494 tok/s・2,096 tok/s、軽量モデル（8.42 GB・12GB〜）は 521 tok/s・2,116 tok/s。文脈上限 262,144 トークン。</desc>
+<rect width="1000" height="480" rx="16" fill="#131714"/>
 <path d="M18 3H982" stroke="#d9bb77" stroke-width="4"/>
 <g font-family="Segoe UI, Noto Sans JP, Yu Gothic, sans-serif">
-<text x="34" y="57" font-size="34" font-weight="700" letter-spacing="2" fill="#e2c888">YASAKANI</text>
-<text x="966" y="53" text-anchor="end" font-size="21" fill="#d3dad2">Qwen3.8-27B · 文脈上限 262,144 トークン</text>
-<path d="M34 77H966M34 217H966M34 294H966" stroke="#455047"/>
-<g font-size="25" fill="#c5cdc5">
-<text x="34" y="118">モデル</text>
-<text x="599" y="118" text-anchor="end">本体ファイル容量</text>
-<text x="966" y="118" text-anchor="end">JSONL 編集の生成速度</text>
+<text x="34" y="54" font-size="34" font-weight="700" letter-spacing="2" fill="#e2c888">YASAKANI</text>
+<text x="966" y="50" text-anchor="end" font-size="20" fill="#d3dad2">Qwen3.8-27B · 12 GB〜32 GB RTX 対応 · 最大 262,144 トークン</text>
+<path d="M34 74H966M34 124H966M34 194H966M34 268H966M34 338H966M34 408H966" stroke="#364038"/>
+<g font-size="21" fill="#b8c2b8">
+<text x="34" y="107">モデル（目安 VRAM）</text>
+<text x="480" y="107" text-anchor="end">本体容量</text>
+<text x="720" y="107" text-anchor="end">通常生成（4課題）</text>
+<text x="966" y="107" text-anchor="end">JSONL 編集</text>
 </g>
-<g id="quality-model" fill="#e2c888" font-weight="650">
-<text x="34" y="177" font-size="38">品質モデル</text>
-<text x="35" y="201" font-size="20" fill="#d3c7a9">推奨</text>
-<text x="599" y="185" text-anchor="end" font-size="52">12.37<tspan font-size="28"> GB</tspan></text>
-<text x="966" y="185" text-anchor="end" font-size="52">2,243<tspan font-size="28"> tok/s</tspan></text>
+<g id="max-model" fill="#e6e4dc" font-weight="600">
+<text x="34" y="166" font-size="28">最高品質モデル</text>
+<text x="242" y="165" font-size="18" fill="#a9b4aa">24 GB〜</text>
+<text x="480" y="168" text-anchor="end" font-size="34">15.72<tspan font-size="20"> GB</tspan></text>
+<text x="720" y="168" text-anchor="end" font-size="34">399<tspan font-size="20"> tok/s</tspan></text>
+<text x="966" y="168" text-anchor="end" font-size="34">2,036<tspan font-size="20"> tok/s</tspan></text>
+</g>
+<g id="quality-model" fill="#e2c888" font-weight="700">
+<text x="34" y="238" font-size="30">品質モデル</text>
+<text x="196" y="237" font-size="18" fill="#d9bb77">推奨 · 24 GB〜</text>
+<text x="480" y="241" text-anchor="end" font-size="36">12.37<tspan font-size="20"> GB</tspan></text>
+<text x="720" y="241" text-anchor="end" font-size="36">432<tspan font-size="20"> tok/s</tspan></text>
+<text x="966" y="241" text-anchor="end" font-size="36">2,074<tspan font-size="20"> tok/s</tspan></text>
 </g>
 <g id="fastest-model" fill="#f5f3ec" font-weight="600">
-<text x="34" y="268" font-size="38">最速モデル</text>
-<text x="599" y="271" text-anchor="end" font-size="50">10.31<tspan font-size="28"> GB</tspan></text>
-<text x="966" y="271" text-anchor="end" font-size="50">2,298<tspan font-size="28"> tok/s</tspan></text>
+<text x="34" y="311" font-size="28">最速モデル</text>
+<text x="186" y="310" font-size="18" fill="#a9b4aa">16 GB〜</text>
+<text x="480" y="313" text-anchor="end" font-size="34">10.31<tspan font-size="20"> GB</tspan></text>
+<text x="720" y="313" text-anchor="end" font-size="34">494<tspan font-size="20"> tok/s</tspan></text>
+<text x="966" y="313" text-anchor="end" font-size="34">2,096<tspan font-size="20"> tok/s</tspan></text>
 </g>
-<text x="34" y="330" font-size="21" fill="#c5cdc5">自作の JSONL 編集・RTX 5090 1枚・1件ずつ・思考なし</text>
-<text x="34" y="360" font-size="21" fill="#c5cdc5">v0.1.4（2026年11月15日）・2回の平均・入力処理を除く生成速度</text>
+<g id="light-model" fill="#9fe0b8" font-weight="650">
+<text x="34" y="381" font-size="28">軽量モデル</text>
+<text x="186" y="380" font-size="18" fill="#8bc9a3">12 GB〜</text>
+<text x="480" y="383" text-anchor="end" font-size="34">8.42<tspan font-size="20"> GB</tspan></text>
+<text x="720" y="383" text-anchor="end" font-size="34">521<tspan font-size="20"> tok/s</tspan></text>
+<text x="966" y="383" text-anchor="end" font-size="34">2,116<tspan font-size="20"> tok/s</tspan></text>
+</g>
+<text x="34" y="438" font-size="18" fill="#b8c2b8">条件：RTX 5090 1枚・1件ずつ・思考なし・--max-ctx 32768・3回中央値（入力読込を除く生成速度）</text>
+<text x="34" y="463" font-size="18" fill="#b8c2b8">v0.4.0〜0.4.2 同一エンジン（2026年11月28日測定）・他の GPU では遅くなります</text>
 </g></svg>

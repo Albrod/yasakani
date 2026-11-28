@@ -64,7 +64,7 @@ DEFAULT_ENV: Dict[str, str] = {
 PATH_ENV = ("YSKN_BDR_SHEAD", "YSKN_TB_PROFILE")
 TEST_ENV_PREFIX = "YSKN_TEST_"     # read only by engine libraries built with the test exports; kept from the shell (RuntimeProfile.apply)
 
-# ---- speculation settings: the 46 integers of the generation call, in the order the engine reads them ----------------------------
+# ---- speculation settings: the 49 integers of the generation call, in the order the engine reads them ----------------------------
 SPEC_FIELDS = ("gamma", "use_d0", "use_d1", "d0_nmin", "d0_nmax", "d0_priority_n", "extend", "d1_rejected", "auto_gamma", "use_graph",
                "use_d3", "d3_steps", "d1_bigram", "d1_static", "d3_extend", "d3_lazy", "d3_gate", "gamma_long", "long_n", "d1_trigram",
                "eos1", "eos2", "long_d0", "sel", "cost_tok_us", "cost_row_us", "cost_nd_us", "nd_auto", "prmode", "cost_row2_us",
@@ -88,7 +88,7 @@ DEFAULT_SPEC: Dict[str, int] = dict(
 assert tuple(DEFAULT_SPEC) == SPEC_FIELDS
 
 # settings that decide how the engine keeps its state between calls; not tunable per request
-STATE_FIELDS = ("prefill_head", "snap", "snap_tok")
+STATE_FIELDS = ("prefill_head", "snap", "snap_tok", "frontier")
 
 # statistics returned by the generation call (index in the 64 doubles; 43 and later need an engine library of 0.1.4 or newer)
 N_STATS = 64

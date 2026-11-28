@@ -72,8 +72,8 @@ class SchedTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.stub.delay_us(0)
         self.stub.clear_scripts()
-        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=self.MAX_CTX)
-        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=self.MAX_CTX, name="ref")
+        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=self.MAX_CTX, overrides={"YSKN_TB_CAP": "1"})
+        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=self.MAX_CTX, name="ref", overrides={"YSKN_TB_CAP": "1"})
         self.model(eos_every=25)
         self.scheds = []
 
@@ -828,8 +828,8 @@ class SchedTests(unittest.TestCase):
         counts its own wait only (its kept wait is never more than its wait).  Every request gets the ids of the single path."""
         self.e.close()                                                          # conversations of about 9,000 tokens
         self.ref.close()
-        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=16384)
-        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=16384, name="ref")
+        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=16384, overrides={"YSKN_TB_CAP": "1"})
+        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=16384, name="ref", overrides={"YSKN_TB_CAP": "1"})
         for at_once in (False, True):
             with self.subTest(at_once=at_once):
                 (r, t_sub, t_end), calls, done, s, more = self.agents_and_a_new_request(30, 0.3, max_new=300, at_once=at_once,
@@ -1312,8 +1312,8 @@ class ChatOverSchedulerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.stub.delay_us(0)
         self.stub.clear_scripts()
-        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000)
-        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000, name="ref")
+        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000, overrides={"YSKN_TB_CAP": "1"})
+        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000, name="ref", overrides={"YSKN_TB_CAP": "1"})
         for e in (self.e, self.ref):
             self.stub.model(e, True, eos_every=40, vocab=64)
         self.s = Scheduler(self.e, 3)

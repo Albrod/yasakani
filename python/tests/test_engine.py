@@ -104,8 +104,9 @@ class EngineTests(unittest.TestCase):
         self.stub.push([1, 2, 3])
         self.e.generate([9, 9], 5, stop_ids=(EOS, 248044))
         cfg = self.stub.last_cfg()
-        self.assertEqual(len(cfg), 46)
-        self.assertEqual((cfg[20], cfg[21], cfg[41], cfg[42], cfg[43], cfg[44], cfg[45]), (EOS, 248044, 1, 1, IM_START, 64, 1))
+        self.assertEqual(len(cfg), 49)
+        self.assertEqual((cfg[20], cfg[21], cfg[41], cfg[42], cfg[43], cfg[44], cfg[45], cfg[46], cfg[47], cfg[48]),
+                         (EOS, 248044, 1, 1, IM_START, 64, 1, 0, 1, 0))
 
     def test_state_settings_are_not_per_request(self):
         with self.assertRaises(ValueError):

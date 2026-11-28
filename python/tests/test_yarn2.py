@@ -123,8 +123,8 @@ class Yarn2CliTests(unittest.TestCase):
                  mock.patch.object(cli.widecheck, "setup", return_value=None), \
                  contextlib.redirect_stderr(err_q):
                 _, eng_q, _, _ = cli._open_stack(args_q, warm=False)
-            self.assertEqual(seen_ctx, [gpu.YARN2_MAX_CTX])
-            self.assertEqual(eng_q.max_ctx, gpu.YARN2_MAX_CTX)
+            self.assertEqual(seen_ctx, [393216])
+            self.assertEqual(eng_q.max_ctx, 393216)
             self.assertIn("2x YaRN", err_q.getvalue())
 
             # Explicit --max-ctx <= native 262144 notes that context is not extended
@@ -150,13 +150,13 @@ class Yarn2CliTests(unittest.TestCase):
         det4090 = gpu.Detected(gpus=[g4090], candidates=[g4090], device=0, numbered=True)
 
         with tempfile.TemporaryDirectory() as t:
-            # Quality model (~11,826 MiB) on RTX 5090: fits 524,288 with draft head
+            # Quality model (~11,826 MiB) on RTX 5090 with 8-bit KV (36 KB/tok): plans 393,216 (> native 262,144) with draft head
             pack_q, stat_q = _fake_pack_with_sizes(Path(t) / "q", weights_mib=11826)
             with mock.patch.object(Path, "stat", stat_q):
                 plain = gpu.plan_context(pack_q, det5090)
                 self.assertIsNone(plain.max_ctx)
                 plan_q = gpu.plan_context(pack_q, det5090, max_ctx_limit=gpu.YARN2_MAX_CTX)
-                self.assertEqual(plan_q.max_ctx, 524288)
+                self.assertEqual(plan_q.max_ctx, 393216)
                 self.assertNotIn("YSKN_BDR_SHEAD", plan_q.env)
 
                 # Quality model on 24 GB card: fits <= 262,144 and explains --yarn2 gives no longer context

@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""YASAKANI quickstart (Windows + one NVIDIA RTX GPU of the RTX 30, 40 or 50 series with 16 GB or more; tested on the RTX 5090).
+"""YASAKANI quickstart (Windows + one NVIDIA RTX GPU of the RTX 30, 40 or 50 series with 12 GB or more; tested on the RTX 5090).
 
 Double-click START.cmd.  This script then
   1. checks this computer (Windows, Python, GPU, NVIDIA driver, free disk space) before anything is downloaded,
-  2. lets you pick one of the four models: the three Qwen3.8-27B models and, since 0.3.2, Inkling-2 Mini (experimental; text, and
-     images since 0.3.5) (on a GPU with less than 24 GB only the fastest model fits),
+  2. lets you pick one of the five models: the four Qwen3.8-27B models and, since 0.3.2, Inkling-2 Mini (experimental; text, and
+     images since 0.3.5) (on a 16 GB card the fastest and lightweight models fit; on a 12 GB card the lightweight model fits),
   3. downloads the engine zip from the release page and checks its SHA-256,
   4. makes a private Python environment in this folder and installs the package,
   5. downloads the model folder from Hugging Face,
@@ -53,10 +53,10 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.4.1"
-ENGINE_ZIP = "yasakani-0.4.1-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.1/" + ENGINE_ZIP
-ENGINE_SHA256 = "86fbb2d481571f7eea4f0eeffb9b08a64100d0c390b8c62c667cd89068d86af8"
+QS_VERSION = "0.4.2"
+ENGINE_ZIP = "yasakani-0.4.2-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.2/" + ENGINE_ZIP
+ENGINE_SHA256 = "d63044836f708bdd09bc30c9101fcb742078263f666a178094ff6b338a10d871"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
 # library_has_vision() answers for the server it starts; the context note counts the image part only when it is True.  It changes
@@ -142,6 +142,7 @@ MODELS = {
 }
 MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2")   # the order of the model question (1..5)
 MODEL_KEYS = {str(i + 1): name for i, name in enumerate(MODEL_ORDER)}     # the answers of the model question
+MODEL_FILE_GB = {"quality": "12.4", "speed": "10.3", "max": "15.7", "light": "8.4", "inkling2": MODELS["inkling2"]["get_gb"]}
 TEST_MODEL_SRC = "YASAKANI_QS_TEST_MODEL_SRC_"      # + the model's name in capitals: tests only, a folder instead of the download
 ACTIONS = ("auto", "menu", "bench", "compare", "web", "chat", "serve", "none", "update", "rollback")
 MENU = {"1": "web", "2": "bench", "3": "compare", "4": "chat", "5": "serve", "7": "update"}   # "6" and anything else: quit
@@ -155,7 +156,8 @@ COMPACT_MIN_TOTAL_MIB = 11500         # "12 GB": RTX 3060 / 4070 / 5070 12 GB (l
 MIN_TOTAL_MIB = 15000                 # "16 GB": fastest and lightweight models
 QUALITY_MIN_TOTAL_MIB = 23000         # "24 GB": the quality and the max-quality model need this much
 FULL_CONTEXT_MIN_TOTAL_MIB = 30000    # cards with this much memory keep the full context (the RTX 5090)
-KV_BYTES_PER_TOKEN, CONTEXT_STEP, MIN_CONTEXT, HEAD_OFF_BELOW, MARGIN_MIB, FULL_CONTEXT = 22400, 16384, 16384, 65536, 512, 262144
+KV_BYTES_PER_TOKEN, KV5_BYTES_PER_TOKEN, CONTEXT_STEP, MIN_CONTEXT, HEAD_OFF_BELOW, MARGIN_MIB, FULL_CONTEXT = (
+    36000, 22400, 16384, 16384, 65536, 512, 262144)
 TIGHT_OVERHEAD_MIB = 1650             # GPU memory above weights + draft on 12 GB cards with TIGHT_CARD_ENV (gpu.py)
 MODEL_BYTES = {   # weights, draft model, its output head (the published files)
     "quality": (12365242368, 1164969472, 1411010584),
@@ -540,6 +542,14 @@ T = {
     "web_switch": {
         "ja": "ブラウザーの画面で{m}が選ばれました。サーバーを止めて、モデルを読み込み直します。",
         "en": "The page picked the {m}. Stopping the server and loading that model.",
+    },
+    "web_dl_switch": {
+        "ja": "ブラウザーの画面で{m}の取得と切り替えが選ばれました。サーバーを止めてダウンロードします。",
+        "en": "The page asked to download and switch to the {m}. Stopping the server and fetching that model.",
+    },
+    "dl_switch_back": {
+        "ja": "{m}を取得できなかったので、{o}に戻します。",
+        "en": "The {m} could not be fetched, so going back to the {o}.",
     },
     "switch_back": {
         "ja": "{m}は点検に合格しなかったので、{o}に戻します。",
@@ -1216,6 +1226,11 @@ def installed_models(home, downloaded, quality_fits, isfile=os.path.isfile, spee
             and isfile(os.path.join(home, "models", name, "yasakani.json"))]
 
 
+def compatible_models(quality_fits, speed_fits=True):
+    """The models of MODEL_ORDER that fit this GPU (whether downloaded already or not)."""
+    return [name for name in MODEL_ORDER if quality_fits or (speed_fits and name == "speed") or name == "light"]
+
+
 def parse_gpus(text, fields=GPU_FIELDS):
     """Lines of ``nvidia-smi --query-gpu=... --format=csv,noheader,nounits`` -> dicts (index, uuid, name, cc, total, used,
     driver).  Values nvidia-smi could not give are None; lines without one value per field are skipped."""
@@ -1301,10 +1316,11 @@ def estimate_context(free_mib, model, tight=False):
     w, d, h = MODEL_BYTES[model]
     mib = float(1 << 20)
     over = TIGHT_OVERHEAD_MIB if tight else OVERHEAD_MIB[model]
+    kv_b = KV5_BYTES_PER_TOKEN if tight else KV_BYTES_PER_TOKEN
 
     def ctx(files):
         room = free_mib - files / mib - over - MARGIN_MIB
-        n = max(0, int(room * mib // KV_BYTES_PER_TOKEN))
+        n = max(0, int(room * mib // kv_b))
         return FULL_CONTEXT if n >= FULL_CONTEXT else (n // CONTEXT_STEP) * CONTEXT_STEP
 
     with_head = ctx(w + d + h)
@@ -1885,14 +1901,14 @@ class ControlRequest:
     def __init__(self):
         self.token = hashlib.sha256(os.urandom(32)).hexdigest()
         self.event = threading.Event()                  # set when the answer to the accepted request has been written
-        self.action, self.model = None, None            # "shutdown", or "switch" and the model's name, once a request was accepted
+        self.action, self.model, self.download = None, None, False
         self._lock = threading.Lock()
 
-    def take(self, token, action, model=None):
+    def take(self, token, action, model=None, download=False):
         with self._lock:
             if not self.token or not token or not hmac.compare_digest(self.token.encode(), token.encode("utf-8", "replace")):
                 return False
-            self.token, self.action, self.model = None, action, model
+            self.token, self.action, self.model, self.download = None, action, model, bool(download)
             return True
 
     def valid(self, token):
@@ -1966,9 +1982,10 @@ class WebSession:
     the engine reports.  watch() asks the engine's /health in a thread of its own until the model is ready, so that neither a
     request of the page nor the Enter key in the console ever waits for the engine."""
 
-    def __init__(self, model, proc=None, engine_port=None, installed=(), on_ready=None, clock=time.monotonic):
+    def __init__(self, model, proc=None, engine_port=None, installed=(), on_ready=None, clock=time.monotonic, available=()):
         self.model, self.proc, self.engine_port = model, proc, engine_port
         self.installed = tuple(installed)               # the models the page can switch between (empty: no switching)
+        self.available = tuple(available)               # compatible models for this GPU, downloaded or downloadable from the page
         self.on_ready, self._clock = on_ready, clock
         self.t0 = clock()                               # `yasakani serve` was started just before
         self.ready = False                              # /health said "ok" once
@@ -2114,6 +2131,10 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
         if session is not None:
             c.update(model_id=session.model_id, max_context_tokens=session.max_context,
                      models_installed=[{"name": m, "current": m == session.model} for m in session.installed])
+            if session.available:
+                inst = set(session.installed)
+                c["models_available"] = [{"name": m, "installed": m in inst, "current": m == session.model,
+                                          "gb": MODEL_FILE_GB.get(m, "")} for m in session.available]
         return json.dumps(c).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
@@ -2286,21 +2307,22 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
             if n < 0 or n > CONTROL_MAX_BODY:
                 return self._error(413, "request body too large", "invalid_request_error", close=True)
             body = self.rfile.read(n) if n else b""
-            name = None
+            name, want_dl = None, False
             if switch:
                 try:
                     j = json.loads(body.decode("utf-8"))
                 except (ValueError, RecursionError):
                     j = None
                 name = j.get("model") if isinstance(j, dict) else None
+                want_dl = bool(isinstance(j, dict) and j.get("download") is True)
                 if not isinstance(name, str) or name not in MODELS:
                     return self._error(400, "the body must be JSON with \"model\": one of " + ", ".join(MODEL_ORDER),
                                        "invalid_request_error", close=True)
-                if name not in session.installed:
-                    return self._error(409, "that model is not downloaded on this computer", "conflict", close=True)
                 if name == session.model:
                     return self._error(409, "that model is in use already", "conflict", close=True)
-            if not control.take(self.headers.get(ControlRequest.HEADER), "switch" if switch else "shutdown", name):
+                if name not in session.installed and not (want_dl and name in session.available):
+                    return self._error(409, "that model is not downloaded on this computer", "conflict", close=True)
+            if not control.take(self.headers.get(ControlRequest.HEADER), "switch" if switch else "shutdown", name, want_dl):
                 return self._error(403, "forbidden: token", "forbidden", close=True)
             session.leave("switching" if switch else "stopping")       # /webchat/status says so from now on
             answer = {"status": "switching", "model": name} if switch else {"status": "stopping"}
@@ -2578,19 +2600,20 @@ def page_settings(ui, name):
     return {"lang": ui.lang, "model": name, "version": QS_VERSION, "repo": REPO_URL, "support": SUPPORT_URL}
 
 
-def open_check_server(ui, port, model, installed=(), gpu=None):
-    """A model switch to a model that never passed the checks runs them first.  No `yasakani serve` runs during that time, and a
-    page that waits at its address could not know why nothing answers.  This minimal server takes the page's port for that time:
-    GET /webchat/status answers state "switching" with "phase": "checking", the seconds since the checks began and the new model's
-    name.  It has no engine behind it (the paths that are passed on answer 503) and takes no button of the page (control_token is
-    null, the control paths do not exist).  -> the server, or None when the page file or the port cannot be had (the console shows
-    the checks either way).  The caller closes it with close_page_server() right before the browser chat starts on that port."""
+def open_check_server(ui, port, model, installed=(), gpu=None, phase="checking", available=()):
+    """A model switch to a model that is being downloaded or never passed the checks runs those steps first.  No `yasakani serve`
+    runs during that time, and a page that waits at its address could not know why nothing answers.  This minimal server takes the
+    page's port for that time: GET /webchat/status answers state "switching" with "phase" ("downloading" or "checking"), the seconds
+    since that step began and the new model's name.  It has no engine behind it (the paths that are passed on answer 503) and takes
+    no button of the page (control_token is null, the control paths do not exist).  -> the server, or None when the page file or the
+    port cannot be had (the console shows the progress either way).  The caller closes it with close_page_server() right before the
+    next step or browser chat starts on that port."""
     page = read_page()[0]
     if page is None or not port:
         return None
-    session = WebSession(model, installed=installed)
+    session = WebSession(model, installed=installed, available=available)
     session.leave("switching")
-    session.phase = "checking"
+    session.phase = phase
     httpd = open_page_server(lambda p: make_web_handler(page, page_settings(ui, model), None, p, None, None, session, gpu),
                              port, REOPEN_SECONDS)
     if httpd is not None:
@@ -2613,7 +2636,7 @@ def stay_for_the_page(session, since, clock=time.monotonic, sleep=time.sleep):
         pass
 
 
-def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, installed=(), reopen=None, check_now=None):
+def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, installed=(), reopen=None, check_now=None, available=()):
     """The page in the browser.  Starts `yasakani serve`, opens the page at once (it shows the loading and goes on when the model
     is ready), then waits for Enter, a button of the page or the end of the server.  -> 0, 7 (the server did not start, or it
     ended by itself with an error), 8 (--web-test failed), UPDATE_RC, QUIT_RC, or SWITCH_RC with the model's name in a.web_switch.
@@ -2638,7 +2661,8 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
     proc = subprocess.Popen([vpy, "-m", "yasakani", "serve", "--model-dir", mdir, "--dll", dll, "--port", str(eport)], env=env)
     name = "custom" if a.model_dir else model
     session = WebSession(name, proc, eport, () if a.model_dir else installed,
-                         on_ready=lambda seconds: ui.say("web_loaded", s="%.0f" % seconds))
+                         on_ready=lambda seconds: ui.say("web_loaded", s="%.0f" % seconds),
+                         available=() if a.model_dir else available)
     conf = page_settings(ui, name)
 
     def handler(port):
@@ -2692,7 +2716,8 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
             return QUIT_RC
         if why == "switch":
             a.web_switch = control.model
-            ui.say("web_switch", m=ui.t("m_" + control.model))
+            a.web_switch_dl = control.download
+            ui.say("web_dl_switch" if control.download else "web_switch", m=ui.t("m_" + control.model))
             return SWITCH_RC
         if why == "ended" and not session.ready:        # it never loaded the model: the failure of `yasakani serve` is above
             ui.say("web_fail")
@@ -2730,7 +2755,7 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="YASAKANI quickstart")
-    ap.add_argument("--model", choices=sorted(MODELS), help="skip the question: quality, speed, max or inkling2 (Inkling-2 Mini, "
+    ap.add_argument("--model", choices=sorted(MODELS), help="skip the question: quality, speed, max, light or inkling2 (Inkling-2 Mini, "
                                                            "experimental)")
     ap.add_argument("--model-dir", help="use this model folder instead of downloading one")
     ap.add_argument("--engine-zip", help="use this engine zip instead of downloading it (its SHA-256 is still checked)")
@@ -3149,23 +3174,51 @@ def main(argv=None):
         if cmd == "web":
             reopen = None
             while True:                                 # once more for every model the page switches to
-                rc = run_web(ui, a, vpy, env, mdir, dll, model, pending, gpu_watch,
-                             [] if a.model_dir else installed_models(home, got, quality_fits, speed_fits=speed_fits), reopen, check_now)
+                inst = [] if a.model_dir else installed_models(home, got, quality_fits, speed_fits=speed_fits)
+                avail = [] if a.model_dir else compatible_models(quality_fits, speed_fits=speed_fits)
+                rc = run_web(ui, a, vpy, env, mdir, dll, model, pending, gpu_watch, inst, reopen, check_now, available=avail)
                 pending = getattr(a, "web_update", None) or pending     # also a release the page's "check for updates" found
                 if rc != SWITCH_RC:
                     break
-                # The page waits at its address.  What the steps above did for the first model, for this one: run the checks if
-                # it never passed them, then remember it and write the settings file.  Then `yasakani serve` again, on the page's
-                # port.  While the checks run, a minimal server tells the page so at its address (open_check_server).
+                # The page waits at its address.  What the steps above did for the first model, for this one: download it if not
+                # downloaded yet, run the checks if it never passed them, then remember it and write the settings file.  Then
+                # `yasakani serve` again, on the page's port.  While downloading or checking, open_check_server tells the page so.
                 back, reopen = (model, mdir), a.web_port_used
                 model = a.web_switch
                 mdir = os.path.join(home, "models", model)
                 env["YASAKANI_MODEL_DIR"] = mdir
                 print()
                 ui.say("picked", m=ui.t("m_" + model))
+                if not (got.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json"))):
+                    need_gb = MODELS[model]["need_gb"]
+                    free_gb = shutil.disk_usage(home).free / 1e9
+                    ui.say("disk", f=free_gb, n=need_gb)
+                    if free_gb < need_gb:
+                        ui.say("disk_short", n=need_gb)
+                        ui.say("dl_switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]))
+                        model, mdir = back
+                        env["YASAKANI_MODEL_DIR"] = mdir
+                        continue
+                    told_dl = open_check_server(ui, reopen, model, inst, gpu_watch, phase="downloading", available=avail)
+                    try:
+                        dl_rc = fetch_model(ui, vpy, env, model, mdir)
+                        if dl_rc == 0 and model == "inkling2" and INK2_IMAGE and ink2_has_image(mdir) and not pillow_ok(vpy):
+                            ui.say("pillow_add")
+                            add_pillow(vpy)
+                    finally:
+                        if told_dl is not None:
+                            close_page_server(told_dl)
+                    if dl_rc != 0 or not os.path.isfile(os.path.join(mdir, "yasakani.json")):
+                        ui.say("dl_fail", e="exit code %d" % dl_rc)
+                        ui.say("dl_switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]))
+                        model, mdir = back
+                        env["YASAKANI_MODEL_DIR"] = mdir
+                        continue
+                    got[model] = True
+                    save_state(state_path, st)
                 context_note(gpu_watch.get(fresh=True)["used_mib"])
-                told = None if checks_done() else open_check_server(ui, reopen, model, installed_models(home, got, quality_fits, speed_fits=speed_fits),
-                                                                    gpu_watch)
+                inst2 = installed_models(home, got, quality_fits, speed_fits=speed_fits)
+                told = None if checks_done() else open_check_server(ui, reopen, model, inst2, gpu_watch, available=avail)
                 try:
                     rc = run_checks()
                 finally:

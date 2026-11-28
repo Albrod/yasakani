@@ -185,9 +185,12 @@ class SuppressStubEngineTests(unittest.TestCase):
         self.e.set_suppress(None)
 
     def test_parallel_scheduler_matches_single_stream_and_honors_suppression(self):
+        e = support.open_engine(Path(self.tmp.name), self.stub, name="par", overrides={"YSKN_TB_CAP": "1"})
+        self.addCleanup(e.close)
+        self.stub.model(e, True, eos_every=0, vocab=32)
         banned = set(range(1000, 1016))
-        self.e.set_suppress(sorted(banned))
-        sched = Scheduler(self.e, 3)
+        e.set_suppress(sorted(banned))
+        sched = Scheduler(e, 3)
         try:
             prompts = [[10, 11, 12], [20, 21, 22], [30, 31, 32]]
             samplings = [

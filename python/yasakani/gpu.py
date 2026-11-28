@@ -25,7 +25,8 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from ._native import YasakaniError
 
 MIB = 1 << 20
-KV_BYTES_PER_TOKEN = 22400            # KV5 cache 22,144 B + position table 256 B per token of context, reserved at open
+KV_BYTES_PER_TOKEN = 36000            # 8-bit KV cache (YSKN_TB_CAP=0, default since 0.4.0) 33,280 B + rope/position tables & rounding per token
+KV5_BYTES_PER_TOKEN = 22400           # KV5 cache (YSKN_TB_CAP=1: 12 GB tight profile and --parallel N) 22,144 B + position table 256 B per token
 CONTEXT_STEP = 16384                  # a chosen context is a multiple of this
 MIN_CONTEXT = 16384                   # below this the model is not opened
 HEAD_OFF_BELOW = 65536                # under this, the draft model's output head is left out to make room
@@ -513,16 +514,28 @@ def use_edit_copy(plan: "ContextPlan", mode: str) -> "ContextPlan":
     return plan
 
 
+def kv_bytes_per_token(tight: bool = False) -> int:
+    """Bytes reserved per token of context for one request at a time: KV5 on the 12 GB tight profile, else the default 8-bit KV."""
+    return KV5_BYTES_PER_TOKEN if tight else KV_BYTES_PER_TOKEN
+
+
+def _overflow_sentence(os_name: Optional[str] = None) -> str:
+    if (os.name if os_name is None else os_name) == "nt":
+        return ("When the GPU memory overflows, Windows keeps part of it in ordinary memory and everything becomes several "
+                "times slower, without an error.")
+    return "When the GPU memory overflows, allocations or CUDA graph setup may fail, or paging may slow generation down."
+
+
 def overhead_mib(weights_bytes: int, tight: bool = False) -> int:
     if tight and weights_bytes / MIB <= COMPACT_WEIGHTS_MIB:
         return TIGHT_OVERHEAD_MIB
     return OVERHEAD_MIB["quality"] if weights_bytes / MIB > QUALITY_WEIGHTS_MIB else OVERHEAD_MIB["fastest"]
 
 
-def fit_tokens(free_mib: float, files_bytes: int, overhead: int) -> int:
+def fit_tokens(free_mib: float, files_bytes: int, overhead: int, tight: bool = False) -> int:
     """How many tokens of context fit: (free - files - overhead - margin) / bytes per token (0 when nothing fits)."""
     room = free_mib - files_bytes / MIB - overhead - MARGIN_MIB
-    return max(0, int(room * MIB // KV_BYTES_PER_TOKEN))
+    return max(0, int(room * MIB // kv_bytes_per_token(tight)))
 
 
 def choose(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int, tight: bool = False) -> Tuple[int, bool]:
@@ -531,7 +544,7 @@ def choose(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: in
     over = overhead_mib(weights_bytes, tight=tight)
 
     def ctx(files):
-        n = fit_tokens(free_mib, files, over)
+        n = fit_tokens(free_mib, files, over, tight=tight)
         return model_max if n >= model_max else (n // CONTEXT_STEP) * CONTEXT_STEP
 
     with_head = ctx(weights_bytes + draft_bytes + head_bytes)
@@ -557,7 +570,7 @@ def _which_gpu(det: Detected, sizes: Sequence[int], model_max: int) -> str:
     s = "That is nvidia-smi's GPU %d (%s)" % (g.index, g.name)
     if det.numbered:
         room = [o for o in det.gpus if o.index != g.index and o.arch == "ok" and o.free_mib is not None
-                and choose(o.free_mib, sizes[0], sizes[1], sizes[2], model_max)[0] >= MIN_CONTEXT]
+                and choose(o.free_mib, sizes[0], sizes[1], sizes[2], model_max, tight=_is_tight_12gb(o, sizes[0]))[0] >= MIN_CONTEXT]
         if room:
             o = max(room, key=lambda o: (o.tested, o.free_mib, -o.index))
             s += "; GPU %d (%s, %d MiB free) has room for it: add --device %d" % (o.index, o.name, o.free_mib, o.index)
@@ -602,10 +615,11 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
         plan.notes.append("note: this PC has %d GPUs and CUDA's device %d cannot be matched with nvidia-smi's list, so the context is "
                           "chosen for the smallest of them (set CUDA_DEVICE_ORDER=PCI_BUS_ID to match them)" % (len(det.candidates), det.device))
     if n < MIN_CONTEXT:
+        kv_b = kv_bytes_per_token(plan.tight)
         raise YasakaniError(
             "the model does not fit in the free GPU memory (%d of %d MiB free; it needs about %d MiB with a context of %d tokens).  "
             "%sClose other programs that use the GPU%s, or give --max-ctx to try anyway."
-            % (g.free_mib, g.total_mib, int((sizes[0] + sizes[1]) / MIB + overhead_mib(sizes[0], tight=plan.tight) + MARGIN_MIB + MIN_CONTEXT * KV_BYTES_PER_TOKEN / MIB),
+            % (g.free_mib, g.total_mib, int((sizes[0] + sizes[1]) / MIB + overhead_mib(sizes[0], tight=plan.tight) + MARGIN_MIB + MIN_CONTEXT * kv_b / MIB),
                MIN_CONTEXT, _which_gpu(det, sizes, limit), "" if sizes[0] / MIB <= QUALITY_WEIGHTS_MIB else ", or use the fastest model"))
     if head_off:
         plan.env["YSKN_BDR_SHEAD"] = "0"
@@ -650,24 +664,24 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0) 
     extra = BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0
     _reserve_note(plan, reserve_mib, False)
     over = overhead_mib(sizes[0], tight=plan.tight)
-    head = fit_tokens(g.free_mib - reserve_mib - extra, sum(sizes), over) >= plan.max_ctx
+    kv_b = kv_bytes_per_token(plan.tight)
+    head = fit_tokens(g.free_mib - reserve_mib - extra, sum(sizes), over, tight=plan.tight) >= plan.max_ctx
     files = sum(sizes) if head else sizes[0] + sizes[1]
-    plan.room_mib = int((g.free_mib - extra - files / MIB - over - MARGIN_MIB) - plan.max_ctx * KV_BYTES_PER_TOKEN / MIB)
+    plan.room_mib = int((g.free_mib - extra - files / MIB - over - MARGIN_MIB) - plan.max_ctx * kv_b / MIB)
     if not head:
         plan.env["YSKN_BDR_SHEAD"] = "0"
         plan.notes.append("note: the output head of the draft model (%s, %.1f GiB) is not loaded: it does not fit beside %d tokens of "
                           "context in the free GPU memory (%d of %d MiB free); each pass takes %s longer (measured on the RTX 5090)"
                           % (pack.draft_head.name, sizes[2] / (1 << 30), plan.max_ctx, g.free_mib, g.total_mib, HEAD_SLOWER))
-        if extended and fit_tokens(g.free_mib - reserve_mib - extra, sizes[0] + sizes[1], over) < plan.max_ctx:
+        if extended and fit_tokens(g.free_mib - reserve_mib - extra, sizes[0] + sizes[1], over, tight=plan.tight) < plan.max_ctx:
             plan.notes.append("warning: %d tokens of context may not fit in the free GPU memory (%d of %d MiB free); trying anyway.  "
-                              "When the GPU memory overflows, Windows keeps part of it in ordinary memory and everything becomes several "
-                              "times slower, without an error.  Lower --max-ctx if needed."
-                              % (plan.max_ctx, g.free_mib, g.total_mib))
+                              "%s  Lower --max-ctx if needed."
+                              % (plan.max_ctx, g.free_mib, g.total_mib, _overflow_sentence()))
     return plan
 
 
 # ---- several requests at once (serve --parallel N; experimental) ------------------------------------------------------------------
-def parallel_fit(free_mib: float, files_bytes: int, overhead: int, n: int, kv_bytes: int = KV_BYTES_PER_TOKEN,
+def parallel_fit(free_mib: float, files_bytes: int, overhead: int, n: int, kv_bytes: int = KV5_BYTES_PER_TOKEN,
                  slot_bytes: int = SLOT_MIB * MIB) -> int:
     """How many tokens of context fit for the carrier and ``n`` stream slots, all with the same context:
     (n + 1) x context x kv_bytes + n x slot_bytes + files + overhead + margin <= free (0 when nothing fits)."""
@@ -676,7 +690,7 @@ def parallel_fit(free_mib: float, files_bytes: int, overhead: int, n: int, kv_by
 
 
 def choose_parallel(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int, n: int,
-                    kv_bytes: int = KV_BYTES_PER_TOKEN, slot_bytes: int = SLOT_MIB * MIB, tight: bool = False) -> Tuple[int, bool]:
+                    kv_bytes: int = KV5_BYTES_PER_TOKEN, slot_bytes: int = SLOT_MIB * MIB, tight: bool = False) -> Tuple[int, bool]:
     """:func:`choose` for ``n`` stream slots: (context, head_off).  The same steps and the same rule for the draft model's output head
     (left out under HEAD_OFF_BELOW when that gives more room)."""
     over = overhead_mib(weights_bytes, tight=tight)
@@ -763,7 +777,7 @@ def plan_given_parallel(pack, det: Detected, max_ctx: int, n: int, reserve_mib: 
     free = g.free_mib - reserve_mib
 
     def room(files_bytes: int) -> int:
-        return int(g.free_mib - files_bytes / MIB - over - MARGIN_MIB - n * SLOT_MIB - (n + 1) * plan.max_ctx * KV_BYTES_PER_TOKEN / MIB)
+        return int(g.free_mib - files_bytes / MIB - over - MARGIN_MIB - n * SLOT_MIB - (n + 1) * plan.max_ctx * KV5_BYTES_PER_TOKEN / MIB)
 
     plan.room_mib = room(sum(sizes))
     if parallel_fit(free, sum(sizes), over, n) >= plan.max_ctx:
@@ -777,9 +791,8 @@ def plan_given_parallel(pack, det: Detected, max_ctx: int, n: int, reserve_mib: 
                                                           g.total_mib, HEAD_SLOWER))
         return plan
     plan.notes.append("warning: %d requests with %d tokens of context each do not fit in the free GPU memory (%d of %d MiB free); "
-                      "trying anyway.  When the GPU memory overflows, Windows keeps part of it in ordinary memory and everything becomes "
-                      "several times slower, without an error.  Lower --max-ctx or --parallel."
-                      % (n, plan.max_ctx, g.free_mib, g.total_mib))
+                      "trying anyway.  %s  Lower --max-ctx or --parallel."
+                      % (n, plan.max_ctx, g.free_mib, g.total_mib, _overflow_sentence()))
     return plan
 
 

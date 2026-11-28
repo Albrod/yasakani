@@ -36,7 +36,7 @@ OPT_EXACT_WIDE = 31                        # passes of 17..64 rows with the exac
 # many drafts of each slot the pass confirmed (ms_accept counts them).  A stream gives the same ids as the same request alone.
 MS_ROWS = 16                               # rows of one pass at most
 MS_TOP = 8                                 # entries of a row's top list
-CFG_FRONTIER = 46                          # the 47th value of the generation call: 1 = the frontier form (only that form sends it)
+CFG_FRONTIER = 46                          # index of frontier in SPEC_FIELDS (1 = the frontier form)
 MS_UNSUPPORTED = {                         # yskn_ms_info out[1]: why the multi-stream pass does not take this engine's settings
     1: "the KV is kept in 16 bits (the multi-stream pass is built for KV5 only)",
     2: "the KV is kept in 8 bits (the multi-stream pass is built for KV5 only)",
@@ -485,13 +485,12 @@ class Engine:
         stops = stop_pair(stop_ids, cfg)
         cfg["eos1"], cfg["eos2"] = stops if stops else (_NO_STOP, _NO_STOP)
         cfa = spec_array(cfg)
-        if frontier:                                         # the 47th value; every other call sends the 46 values of 0.1.x
+        if frontier:
             if not self.supports_parallel:
                 raise YasakaniError("the engine library has no multi-stream entries (the frontier form needs them)")
             if int(cfg["snap"]) != 1:
                 raise ValueError("the frontier form needs prompt snapshots (snap = 1)")
-            cfa = np.ascontiguousarray(np.append(cfa, np.int32(1)).astype(np.int32))
-            assert len(cfa) == CFG_FRONTIER + 1
+            cfa[CFG_FRONTIER] = np.int32(1)
         out = np.full(n_gen + 1, -1, np.int32)
         st = np.zeros(N_STATS, np.float64)
         tm = np.zeros(2, np.float64)

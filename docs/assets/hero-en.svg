@@ -1,28 +1,46 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="380" viewBox="0 0 1000 380" role="img" aria-labelledby="title desc" xml:lang="en">
-<title id="title">YASAKANI quality and fastest models</title>
-<desc id="desc">One RTX 5090, one request at a time, thinking off. On our own JSONL edit task (return 60 JSONL lines with one record changed) the recommended quality model (12.37 GB) wrote 2,243 tok/s and the fastest model (10.31 GB) 2,298 tok/s. v0.1.4, November 15, 2026, mean of 2 runs, prompt reading excluded. Context up to 262,144 tokens.</desc>
-<rect width="1000" height="380" rx="16" fill="#131714"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="480" viewBox="0 0 1000 480" role="img" aria-labelledby="title desc" xml:lang="en">
+<title id="title">YASAKANI Qwen3.8-27B models: file size and speed</title>
+<desc id="desc">One RTX 5090, one request at a time, thinking off, --max-ctx 32768, median of 3 runs (v0.4.0/0.4.2 engine, prompt reading excluded). Max-quality (15.72 GB, 24 GB+): 399 tok/s standard, 2,036 tok/s JSONL edit. Quality [recommended] (12.37 GB, 24 GB+): 432 tok/s, 2,074 tok/s. Fastest (10.31 GB, 16 GB+): 494 tok/s, 2,096 tok/s. Lightweight (8.42 GB, 12 GB+): 521 tok/s, 2,116 tok/s. Context up to 262,144 tokens.</desc>
+<rect width="1000" height="480" rx="16" fill="#131714"/>
 <path d="M18 3H982" stroke="#d9bb77" stroke-width="4"/>
 <g font-family="Segoe UI, Noto Sans JP, Yu Gothic, sans-serif">
-<text x="34" y="57" font-size="34" font-weight="700" letter-spacing="2" fill="#e2c888">YASAKANI</text>
-<text x="966" y="53" text-anchor="end" font-size="21" fill="#d3dad2">Qwen3.8-27B · Up to 262,144 context tokens</text>
-<path d="M34 77H966M34 217H966M34 294H966" stroke="#455047"/>
-<g font-size="25" fill="#c5cdc5">
-<text x="34" y="118">Model</text>
-<text x="599" y="118" text-anchor="end">Main model file</text>
-<text x="966" y="118" text-anchor="end">JSONL edit speed</text>
+<text x="34" y="54" font-size="34" font-weight="700" letter-spacing="2" fill="#e2c888">YASAKANI</text>
+<text x="966" y="50" text-anchor="end" font-size="20" fill="#d3dad2">Qwen3.8-27B · 12 GB to 32 GB RTX · Up to 262,144 context tokens</text>
+<path d="M34 74H966M34 124H966M34 194H966M34 268H966M34 338H966M34 408H966" stroke="#364038"/>
+<g font-size="21" fill="#b8c2b8">
+<text x="34" y="107">Model (target VRAM)</text>
+<text x="480" y="107" text-anchor="end">Main file</text>
+<text x="725" y="107" text-anchor="end">Standard (4 tasks)</text>
+<text x="966" y="107" text-anchor="end">JSONL edit</text>
 </g>
-<g id="quality-model" fill="#e2c888" font-weight="650">
-<text x="34" y="177" font-size="38">Quality model</text>
-<text x="35" y="201" font-size="20" fill="#d3c7a9">Recommended</text>
-<text x="599" y="185" text-anchor="end" font-size="52">12.37<tspan font-size="28"> GB</tspan></text>
-<text x="966" y="185" text-anchor="end" font-size="52">2,243<tspan font-size="28"> tok/s</tspan></text>
+<g id="max-model" fill="#e6e4dc" font-weight="600">
+<text x="34" y="166" font-size="28">Max-quality</text>
+<text x="206" y="165" font-size="18" fill="#a9b4aa">24 GB+</text>
+<text x="480" y="168" text-anchor="end" font-size="34">15.72<tspan font-size="20"> GB</tspan></text>
+<text x="725" y="168" text-anchor="end" font-size="34">399<tspan font-size="20"> tok/s</tspan></text>
+<text x="966" y="168" text-anchor="end" font-size="34">2,036<tspan font-size="20"> tok/s</tspan></text>
+</g>
+<g id="quality-model" fill="#e2c888" font-weight="700">
+<text x="34" y="238" font-size="30">Quality</text>
+<text x="150" y="237" font-size="18" fill="#d9bb77">Recommended · 24 GB+</text>
+<text x="480" y="241" text-anchor="end" font-size="36">12.37<tspan font-size="20"> GB</tspan></text>
+<text x="725" y="241" text-anchor="end" font-size="36">432<tspan font-size="20"> tok/s</tspan></text>
+<text x="966" y="241" text-anchor="end" font-size="36">2,074<tspan font-size="20"> tok/s</tspan></text>
 </g>
 <g id="fastest-model" fill="#f5f3ec" font-weight="600">
-<text x="34" y="268" font-size="38">Fastest model</text>
-<text x="599" y="271" text-anchor="end" font-size="50">10.31<tspan font-size="28"> GB</tspan></text>
-<text x="966" y="271" text-anchor="end" font-size="50">2,298<tspan font-size="28"> tok/s</tspan></text>
+<text x="34" y="311" font-size="28">Fastest</text>
+<text x="142" y="310" font-size="18" fill="#a9b4aa">16 GB+</text>
+<text x="480" y="313" text-anchor="end" font-size="34">10.31<tspan font-size="20"> GB</tspan></text>
+<text x="725" y="313" text-anchor="end" font-size="34">494<tspan font-size="20"> tok/s</tspan></text>
+<text x="966" y="313" text-anchor="end" font-size="34">2,096<tspan font-size="20"> tok/s</tspan></text>
 </g>
-<text x="34" y="330" font-size="21" fill="#c5cdc5">Our own JSONL edit task · one RTX 5090 · one request at a time · thinking off</text>
-<text x="34" y="360" font-size="21" fill="#c5cdc5">v0.1.4 (Nov 15, 2026) · mean of 2 runs · generation only, prompt excluded</text>
+<g id="light-model" fill="#9fe0b8" font-weight="650">
+<text x="34" y="381" font-size="28">Lightweight</text>
+<text x="202" y="380" font-size="18" fill="#8bc9a3">12 GB+</text>
+<text x="480" y="383" text-anchor="end" font-size="34">8.42<tspan font-size="20"> GB</tspan></text>
+<text x="725" y="383" text-anchor="end" font-size="34">521<tspan font-size="20"> tok/s</tspan></text>
+<text x="966" y="383" text-anchor="end" font-size="34">2,116<tspan font-size="20"> tok/s</tspan></text>
+</g>
+<text x="34" y="438" font-size="18" fill="#b8c2b8">One RTX 5090 · one request at a time · thinking off · --max-ctx 32768 · median of 3 runs (prompt excluded)</text>
+<text x="34" y="463" font-size="18" fill="#b8c2b8">v0.4.0–0.4.2 engine (measured Nov 28, 2026) · other GPUs are slower</text>
 </g></svg>

@@ -28,9 +28,9 @@ def given(sizes, det, ctx, mode="auto"):
 class AutoOn24GbTests(unittest.TestCase):
 
     def test_reporters_card(self):
-        """The RTX 3090 Ti of #24 (24,563 MiB, desktop about 1.1 GB, quality model): new up to 196,608, the 0.1.7 reading at 262,144."""
+        """The RTX 3090 Ti of #24 (24,563 MiB, desktop about 1.1 GB, quality model): new up to 131,072, the 0.1.7 reading above that."""
         det = card(24563, 1100)
-        want = {40960: "new", 65536: "new", 131072: "new", 196608: "new", 262144: "old"}
+        want = {40960: "new", 65536: "new", 131072: "new", 163840: "old", 196608: "old", 262144: "old"}
         for ctx, reading in want.items():
             plan = given(QUALITY, det, ctx)
             self.assertEqual(plan.prefill, reading, ctx)
@@ -43,8 +43,8 @@ class AutoOn24GbTests(unittest.TestCase):
             else:
                 self.assertEqual(plan.env["YSKN_Q35_PF_V2"], "0")
                 self.assertEqual(plan.reserve_mib, 0)
-        self.assertEqual(given(QUALITY, det, 131072).room_mib, 3601)
-        self.assertEqual(given(QUALITY, det, 262144).room_mib, 801)
+        self.assertEqual(given(QUALITY, det, 131072).room_mib, 1901)
+        self.assertEqual(given(QUALITY, det, 196608).room_mib, 997)
 
     def test_room_is_the_reserve_of_new(self):
         """The room is what fit_tokens leaves: the same context fits with the reserve of --prefill new exactly when auto takes new."""
@@ -111,10 +111,10 @@ class AutoOn24GbTests(unittest.TestCase):
         """The start-up line says which reading, why, and how to take the other one."""
         det = card(24563, 1100)
         self.assertEqual(given(QUALITY, det, 131072).prefill_line,
-                         "prompt reading: new (setting auto: 24563 MiB card, 3601 MiB free beside --max-ctx 131072; "
+                         "prompt reading: new (setting auto: 24563 MiB card, 1901 MiB free beside --max-ctx 131072; "
                          "--prefill old for the 0.1.7 one)")
         self.assertEqual(given(QUALITY, det, 262144).prefill_line,
-                         "prompt reading: as in 0.1.7 (setting auto: 24563 MiB card, 801 MiB free beside --max-ctx 262144, "
+                         "prompt reading: as in 0.1.7 (setting auto: 24563 MiB card, 0 MiB free beside --max-ctx 262144, "
                          "new needs 1800; --prefill new to try it)")
         for ctx in (16384, 131072, 262144):
             line = given(QUALITY, det, ctx).prefill_line

@@ -139,8 +139,8 @@ class ParallelServerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.stub.delay_us(0)
         self.stub.clear_scripts()
-        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000)
-        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000, name="ref")
+        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000, overrides={"YSKN_TB_CAP": "1"})
+        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000, name="ref", overrides={"YSKN_TB_CAP": "1"})
         self.model(eos_every=40)
         self.servers = []
 
@@ -294,7 +294,7 @@ class ParallelServerTests(unittest.TestCase):
         base = dict(tools=tools, max_tokens=60, temperature=0, chat_template_kwargs={"enable_thinking": False})
         for stream in (False, True):
             with self.subTest(stream=stream):
-                e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000, name="par%d" % stream)
+                e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=20000, name="par%d" % stream, overrides={"YSKN_TB_CAP": "1"})
                 self.addCleanup(e.close)
                 self.stub.model(e, True, eos_every=40, vocab=64)
                 par = self.server(e, parallel=2)                 # a scheduler of its own: nothing kept from another subtest
@@ -519,7 +519,7 @@ class QueueLimitTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         stub.clear_scripts()
-        e = support.open_engine(Path(tmp.name), stub, max_ctx=8192)
+        e = support.open_engine(Path(tmp.name), stub, max_ctx=8192, overrides={"YSKN_TB_CAP": "1"})
         self.addCleanup(e.close)
         stub.model(e, True, eos_every=0, vocab=64)
         stub.delay_us(1000)
@@ -559,8 +559,8 @@ class SlotReserveTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.stub.delay_us(1000)
         self.stub.clear_scripts()
-        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=8192)
-        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=8192, name="ref")
+        self.e = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=8192, overrides={"YSKN_TB_CAP": "1"})
+        self.ref = support.open_engine(Path(self.tmp.name), self.stub, max_ctx=8192, name="ref", overrides={"YSKN_TB_CAP": "1"})
         for e in (self.e, self.ref):
             self.stub.model(e, True, eos_every=0, vocab=64)
 
@@ -1048,7 +1048,7 @@ class StartupCheckTests(unittest.TestCase):
         from yasakani.sched import Scheduler, check_prompts, consistency_check
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        e = support.open_engine(Path(tmp.name), self.stub, max_ctx=4096)
+        e = support.open_engine(Path(tmp.name), self.stub, max_ctx=4096, overrides={"YSKN_TB_CAP": "1"})
         self.addCleanup(e.close)
         self.stub.clear_scripts()
         self.stub.model(e, True, eos_every=0, vocab=64)
@@ -1109,7 +1109,7 @@ class ParallelPlanTests(unittest.TestCase):
                 files = sum(sizes) - (sizes[2] if head_off else 0)
                 fit = G.parallel_fit(31500, files, G.overhead_mib(sizes[0]), n)
                 self.assertTrue(ctx <= fit < ctx + G.CONTEXT_STEP, fit)                 # the longest multiple of 16,384 that fits
-                need = G.parallel_need_mib(files, sizes[0], ctx, n, G.KV_BYTES_PER_TOKEN - G.POSITION_TABLE_BYTES, ENGINE_SLOT_BYTES)
+                need = G.parallel_need_mib(files, sizes[0], ctx, n, G.KV5_BYTES_PER_TOKEN - G.POSITION_TABLE_BYTES, ENGINE_SLOT_BYTES)
                 self.assertLessEqual(need, 31500)                                      # also by the engine's own way of counting
                 self.assertLessEqual(ENGINE_SLOT_BYTES / MIB + G.SLOT_ALLOC_MIB, G.SLOT_MIB)  # the plan counts what the engine adds
 

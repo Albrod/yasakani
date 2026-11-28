@@ -65,7 +65,7 @@ class OlderLibraryTests(unittest.TestCase):
                     e.generate([5, 6], 4, frontier=True)
                 self.stub.push([31, 32, EOS])
                 self.assertEqual(e.generate([5, 6], 50).ids, [31, 32, EOS])
-                self.assertEqual(len(self.stub.last_cfg()), 46)
+                self.assertEqual(len(self.stub.last_cfg()), 49)
             finally:
                 e.close()
 
@@ -78,7 +78,7 @@ class MsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.stub.delay_us(0)
-        self.e = support.open_engine(Path(self.tmp.name), self.stub)
+        self.e = support.open_engine(Path(self.tmp.name), self.stub, overrides={"YSKN_TB_CAP": "1"})
         self.stub.model(self.e, True, eos_every=25)
 
     def tearDown(self):
@@ -471,14 +471,14 @@ class MsTests(unittest.TestCase):
         self.assertEqual(self.e.sampling, GREEDY.normalized())
 
     # ---- the live sequence and the frontier form ---------------------------------------------------------------------------------
-    def test_generate_sends_46_values_unless_frontier(self):
+    def test_generate_sends_49_values_and_sets_frontier(self):
         self.stub.model(self.e, True, eos_every=0)
         r = self.e.generate([5, 6, 7], 4)
         cfg = self.stub.last_cfg()
-        self.assertEqual(len(cfg), 46)
+        self.assertEqual((len(cfg), cfg[CFG_FRONTIER]), (49, 0))
         r2 = self.e.generate([5, 6, 7] + r.ids, 4, frontier=True)
         cfg = self.stub.last_cfg()
-        self.assertEqual((len(cfg), cfg[CFG_FRONTIER]), (47, 1))
+        self.assertEqual((len(cfg), cfg[CFG_FRONTIER]), (49, 1))
         self.assertEqual((r2.snap_mode, r2.cached_tokens), (1, 3 + len(r.ids) - 1))
         self.assertEqual(r.ids + r2.ids, self.solo([5, 6, 7], 8, GREEDY).ids)
 

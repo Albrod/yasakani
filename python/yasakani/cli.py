@@ -78,10 +78,10 @@ def _gpu_lines() -> List[str]:
     return lines or ["nvidia-smi reported no GPU"]
 
 
-def _gpu_memory_warning(device: Optional[int] = 0) -> Optional[str]:
+def _gpu_memory_warning(device: Optional[int] = 0, os_name: Optional[str] = None) -> Optional[str]:
     """After loading: is the GPU's memory (almost) full?  When the model does not fit, Windows keeps part of it in ordinary memory
-    and generation becomes several times slower, without any error.  None when all is well or when it cannot be told.  ``device`` is
-    nvidia-smi's row of the GPU (None: not known which)."""
+    and generation becomes several times slower, without any error; on Linux, allocations or CUDA graph setup may fail.  None when all
+    is well or when it cannot be told.  ``device`` is nvidia-smi's row of the GPU (None: not known which)."""
     exe = gpus.smi_path()                       # nvidia-smi, or the one YASAKANI_NVIDIA_SMI names
     if not exe or device is None:
         return None
@@ -93,9 +93,11 @@ def _gpu_memory_warning(device: Optional[int] = 0) -> Optional[str]:
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return None
     if total > 0 and used >= 0.95 * total:
-        return ("warning: the GPU memory is almost full (%d of %d MiB in use).  When the model does not fit, Windows keeps part of it "
-                "in ordinary memory and generation becomes several times slower, without an error.  Close other programs that use "
-                "the GPU, or lower --max-ctx." % (used, total))
+        detail = ("When the model does not fit, Windows keeps part of it in ordinary memory and generation becomes several times "
+                  "slower, without an error." if (os.name if os_name is None else os_name) == "nt"
+                  else "When the model does not fit, allocations or CUDA graph setup may fail, or paging may slow generation down.")
+        return ("warning: the GPU memory is almost full (%d of %d MiB in use).  %s  Close other programs that use "
+                "the GPU, or lower --max-ctx." % (used, total, detail))
     return None
 
 
@@ -442,6 +444,8 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         _say("edit copy: on")
     max_ctx = plan.max_ctx
     extra_env = dict(plan.env) if plan.env else {}
+    if n >= 2:                                   # multi-stream passes require KV5 (YSKN_TB_CAP=1; default is 0 since 0.4.0)
+        extra_env.setdefault("YSKN_TB_CAP", "1")
     if yarn2:
         if max_ctx is not None and max_ctx > gpus.YARN2_MAX_CTX:
             raise YasakaniError("--yarn2 supports at most %d context tokens (got %d)" % (gpus.YARN2_MAX_CTX, max_ctx))

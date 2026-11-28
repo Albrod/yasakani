@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE.parent))
 
 from yasakani._native import NativeLib          # noqa: E402
 from yasakani.engine import Engine               # noqa: E402
-from yasakani.runtime import ModelPack           # noqa: E402
+from yasakani.runtime import ModelPack, RuntimeProfile  # noqa: E402
 
 _BUILD = {}
 
@@ -147,8 +147,10 @@ class Stub:
         return self.d.stub_visual_on(engine._e), self.d.stub_visual_sets(engine._e)
 
 
-def open_engine(tmp: Path, stub: Stub, max_ctx: int = 4096, name: str = "ok") -> Engine:
-    return Engine(make_pack(tmp, name), max_ctx=max_ctx, lib=stub.lib)
+def open_engine(tmp: Path, stub: Stub, max_ctx: int = 4096, name: str = "ok", overrides=None) -> Engine:
+    pack = make_pack(tmp, name)
+    profile = RuntimeProfile.default(pack, overrides) if overrides else None
+    return Engine(pack, max_ctx=max_ctx, lib=stub.lib, profile=profile)
 
 
 def make_real_folder(name: str = "model") -> Path:

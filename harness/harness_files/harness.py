@@ -11,13 +11,13 @@ It starts two programs and stops them together:
 
 The folder of the quickstart (engine, Python environment, model) is used as it is; run START.cmd of the quickstart once before
 this.  That folder is looked for where START_HARNESS.cmd is, in the folder above it and in the folders next to it (or name it
-with --home).  Tool calling is not in the 0.1.0 package the quickstart installs: the server is started with the preview of the
-next package version that lies next to this file (python/yasakani, through PYTHONPATH).  Nothing of the quickstart is changed.
+with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.4.2 or newer
+recommended).  Nothing of the quickstart is changed.
 DeepSeek Harness is installed on first use from the npm registry (exactly the packages of dsh.package-lock.json, each checked
 against its checksum).  If the PC has no Node.js 24 or newer, Node.js is fetched from nodejs.org into the harness folder.
 Everything this starter adds lives in the folder "harness" next to START_HARNESS.cmd; removing that folder removes all of it.
 
-    python harness.py [--home DIR] [--model quality|speed] [--lang ja|en] [--no-browser]
+    python harness.py [--home DIR] [--model quality|speed|max|light|inkling2] [--lang ja|en] [--no-browser]
 
 Options for testing: --dsh-dir, --harness-dir, --pypath, --model-dir, --dll, --python, --node, --own-node, --node-url,
 --npm-cache, --engine-port, --web-port, --selftest, --minutes, --stop-file, --any-os.
@@ -38,7 +38,7 @@ import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HARNESS_VERSION = "0.1.0"
+HARNESS_VERSION = "0.4.2"
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_VERSION = "0.2.1-rc.2"                       # the version all tests were run with
 DSH_SOURCE = "https://github.com/deepseek-ai/deepseek-harness"
@@ -53,7 +53,14 @@ THINKING = "high"                                # how much a new session thinks
                                                  # setting; the screen can change it)
 MAX_OUTPUT = 98304                               # tokens one reply may take, thinking included (the harness asks the server for this many)
 THINKING_BUDGET = 49152                          # a thinking longer than this is closed by the server and the model goes on to the answer
-MODEL_IDS = {"quality": "qwen3.8-27b-quality", "speed": "qwen3.8-27b-speed"}       # the model names the screen uses when both are installed
+MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2")
+MODEL_IDS = {
+    "quality": "qwen3.8-27b-quality",
+    "speed": "qwen3.8-27b-speed",
+    "max": "qwen3.8-27b-max",
+    "light": "qwen3.8-27b-light",
+    "inkling2": "inkling-2-mini-quality",
+}
 COMPACT_HEADROOM = 65536                         # DeepSeek Harness shortens the conversation when input + MAX_OUTPUT + this would not fit
 
 PATCH = """# Written by the YASAKANI harness starter at every start - changes made here are lost.
@@ -103,8 +110,7 @@ MODEL_ENTRY = """          - id: {id}
             contextWindow: {context}
             maxTokens: {max_output}
             input:
-              - text
-            reasoningEfforts:
+{inputs}            reasoningEfforts:
               'off':
               low: low
               medium: medium
@@ -137,14 +143,17 @@ T = {
               "Looked in: {p}, the folder above it and the folders next to it\n"
               "If it is somewhere else: START_HARNESS.cmd --home THAT_FOLDER"},
     "home_is": {"ja": "クイックスタートの場所：{p}", "en": "Quickstart folder: {p}"},
-    "no_tools": {"ja": "ツール呼び出しに対応したパッケージ（harness_files の python フォルダー）が見つかりません。zip を展開し直してください。",
-                 "en": "The package with tool calling (the folder python in harness_files) was not found. Unpack the zip again."},
+    "no_tools": {"ja": "クイックスタートの Python パッケージが古いか見つかりません。先に START.cmd を実行して最新の版にしてください。",
+                 "en": "The quickstart Python package is missing or outdated. Run START.cmd first to update it."},
     "m_quality": {"ja": "品質モデル", "en": "quality model"},
     "m_speed": {"ja": "最速モデル", "en": "fastest model"},
+    "m_max": {"ja": "最高品質モデル", "en": "max-quality model"},
+    "m_light": {"ja": "軽量モデル", "en": "lightweight model"},
+    "m_inkling2": {"ja": "Inkling-2 Mini（試験的）", "en": "Inkling-2 Mini (experimental)"},
     "two_models": {
-        "ja": "モデルが 2 つ入っています。{m}で始めます。画面のモデル名のボタンで、もう 1 つに切り替えられます（切り替えには 10 秒ほどかかります）。",
-        "en": "Two models are installed. Starting with the {m}; the button with the model name on the screen switches to the other\n"
-              "one (a switch takes about 10 seconds)."},
+        "ja": "モデルが {n} 個入っています。{m}で始めます。画面のモデル名のボタンで、ほかのモデルに切り替えられます（切り替えには 10 秒ほどかかります）。",
+        "en": "{n} models are installed. Starting with the {m}; the button with the model name on the screen switches between\n"
+              "them (a switch takes about 10 seconds)."},
     "switching": {"ja": "[{t}] モデルを切り替えています：{a} → {b} …", "en": "[{t}] Switching the model: {a} -> {b} ..."},
     "switched": {"ja": "[{t}] 切り替わりました（{s:.0f} 秒）。", "en": "[{t}] Switched ({s:.0f} s)."},
     "switch_fail": {"ja": "[{t}] {b}を読み込めませんでした。{a}に戻します。記録：{p}",
@@ -727,8 +736,8 @@ def selftest(engine_port, web_url, model_id, budget=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="YASAKANI harness starter")
     ap.add_argument("--home", help="the quickstart folder (default: looked for near START_HARNESS.cmd)")
-    ap.add_argument("--model", choices=("quality", "speed"),
-                    help="which installed model to start with (default: the one used last; with both installed, the screen can switch)")
+    ap.add_argument("--model", choices=MODEL_ORDER,
+                    help="which installed model to start with (default: the one used last; when two or more are installed, the screen can switch)")
     ap.add_argument("--lang", choices=("ja", "en"))
     ap.add_argument("--thinking", choices=("off", "low", "medium", "high"), default=THINKING,
                     help="how much a new session thinks before it answers (default: %(default)s; the screen can change it)")
@@ -789,7 +798,7 @@ def main(argv=None):
             if k in MODEL_IDS and v:
                 dirs[k] = os.path.abspath(v)
     else:
-        dirs = {m: os.path.join(home, "models", m) for m in ("quality", "speed")}
+        dirs = {m: os.path.join(home, "models", m) for m in MODEL_ORDER}
     dirs = {m: d for m, d in dirs.items() if os.path.isfile(os.path.join(d, "yasakani.json"))}
     if not (os.path.isfile(vpy) and os.path.isfile(dll) and (a.model_dir or dirs)):
         ui.say("no_setup", p=home if a.home else base)
@@ -801,16 +810,16 @@ def main(argv=None):
     except UnicodeEncodeError:
         ui.say("bad_path", p=hdir)
         return 2
-    hstate_path = os.path.join(hdir, "harness_state.json")           # the model used last, when both are installed
+    hstate_path = os.path.join(hdir, "harness_state.json")           # the model used last, when two or more are installed
     try:
         with open(hstate_path, encoding="utf-8") as f:
             hstate = json.load(f)
     except (OSError, ValueError):
         hstate = {}
-    multi = len(dirs) == 2 and not a.model_dir          # both installed: the screen lists both and can switch
+    multi = len(dirs) >= 2 and not a.model_dir          # two or more installed: the screen lists them all and can switch
     model = a.model
     if not model and not a.model_dir:
-        model = next((m for m in (hstate.get("model"), st.get("model"), "quality", "speed") if m in dirs), None)
+        model = next((m for m in (hstate.get("model"), st.get("model")) + MODEL_ORDER if m in dirs), None)
     model = model or st.get("model") or "quality"
     mdir = os.path.abspath(a.model_dir) if a.model_dir else dirs.get(model, os.path.join(home, "models", model))
     if not os.path.isfile(os.path.join(mdir, "yasakani.json")):
@@ -825,10 +834,8 @@ def main(argv=None):
     env["YASAKANI_MODEL_DIR"] = mdir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["YASAKANI_THINKING_BUDGET"] = str(max(0, a.thinking_budget))
-    # tool calling: the preview of the next package version next to this file comes before the installed 0.1.0 package
-    pypath = a.pypath or (os.path.join(here, "python") if os.path.isfile(os.path.join(here, "python", "yasakani", "textio.py")) else None)
-    if pypath:
-        env["PYTHONPATH"] = pypath
+    if a.pypath:
+        env["PYTHONPATH"] = a.pypath
     else:
         env.pop("PYTHONPATH", None)
     try:
@@ -843,7 +850,7 @@ def main(argv=None):
         return 2
     ui.say("model_is", m=os.path.basename(mdir.rstrip("\\/")) + "  (" + mdir + ")")
     if multi:
-        ui.say("two_models", m=ui.t("m_" + model))
+        ui.say("two_models", n=len(dirs), m=ui.t("m_" + model))
     # Node.js: the one named for a test, else one of NODE_MIN or newer on this PC, else the one kept inside the harness folder
     node = os.path.abspath(a.node) if a.node else shutil.which("node")
     nv = node_version(node) if node else None
@@ -934,14 +941,28 @@ def main(argv=None):
 
         # 3. the screen
         ui.step(3, n, "s_dsh")
+
+        def model_label(m):
+            if m == "inkling2":
+                return "%s (YASAKANI)" % ui.t("m_inkling2")
+            return "Qwen3.8-27B %s (YASAKANI)" % ui.t("m_" + m) if m in MODEL_IDS else "YASAKANI (%s)" % m
+
+        def model_inputs(folder):
+            has_vis = os.path.isfile(os.path.join(folder, "inkling_2_mini_vision.yskn"))
+            return "              - text\n              - image\n" if has_vis else "              - text\n"
+
         patch = os.path.join(hdir, "yasakani.patch.yml")
         with open(patch, "w", encoding="utf-8", newline="\n") as f:
             if multi:
-                listed = [(MODEL_IDS[m], "Qwen3.8-27B %s (YASAKANI)" % ui.t("m_" + m)) for m in ("quality", "speed")]
+                listed = [(MODEL_IDS[m], model_label(m), dirs[m], 32768 if m == "inkling2" else context)
+                          for m in MODEL_ORDER if m in dirs]
             else:
-                listed = [(model_id, "Qwen3.8-27B (YASAKANI, %s)" % model)]
+                listed = [(model_id, model_label(model), mdir, context)]
             f.write(PATCH.format(engine_port=engine_port, model_id=model_id,
-                                 models="".join(MODEL_ENTRY.format(id=i, name=name, context=context, max_output=max_output) for i, name in listed),
+                                 models="".join(MODEL_ENTRY.format(id=i, name=name, context=ctx,
+                                                                   max_output=max(4096, min(a.max_output, (ctx - min(COMPACT_HEADROOM, ctx // 2)) // 2)),
+                                                                   inputs=model_inputs(fld))
+                                                for i, name, fld, ctx in listed),
                                  # without the two lines, thinking is off (the default of the harness): "reasoningEffort" is for the
                                  # first session, "reasoning" is the level a model has when it is picked on the screen
                                  reasoning="" if a.thinking == "off" else "        reasoning: %s\n" % a.thinking,

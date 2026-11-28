@@ -227,6 +227,9 @@ class CliTests(unittest.TestCase):
                 self.assertIsNone(cli._gpu_memory_warning())
             with smi("32607, 31880\n"):
                 self.assertIn("almost full (31880 of 32607 MiB", cli._gpu_memory_warning())
+                self.assertIn("Windows keeps part of it in ordinary memory", cli._gpu_memory_warning(os_name="nt"))
+                self.assertNotIn("Windows", cli._gpu_memory_warning(os_name="posix"))
+                self.assertIn("CUDA graph", cli._gpu_memory_warning(os_name="posix"))
             with smi("24564, 24000\n32607, 22003\n"):               # two GPUs: the one the engine was opened on
                 self.assertIsNone(cli._gpu_memory_warning(1))
                 self.assertIn("almost full", cli._gpu_memory_warning(0))
