@@ -376,6 +376,8 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
             raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Inkling-2)")
         if suppress_paths:
             raise YasakaniError("--suppress-tokens and YASAKANI_SUPPRESS_TOKENS are for Qwen3.8 model folders only (not for Inkling-2)")
+    if getattr(pack, "is_gemma4", False) and yarn2:
+        raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Gemma 4)")
     fmt = ChatFormatter(pack.root)
     if pack.is_hf_inkling2:
         _validate_ink2_vision_args(args)
@@ -402,8 +404,9 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
             raise hf_inkling2_error(pack.root)
         _say("note: Inkling-2 folder without yasakani.json: the engine contributed in #28 (built with YSKN_WITH_INK2) runs it")
     reserve = gpus.prefill_reserve_mib(prefill, det)     # --prefill new on a card under 30,000 MiB: room for its extra memory
-    if pack.is_hf_inkling2 and n >= 2:
-        _say("note: --parallel %d is not supported for Inkling-2 yet: serving one request at a time" % n)
+    if (pack.is_hf_inkling2 or getattr(pack, "is_gemma4", False)) and n >= 2:
+        _say("note: --parallel %d is not supported for %s yet: serving one request at a time"
+             % (n, "Gemma 4" if getattr(pack, "is_gemma4", False) else "Inkling-2"))
         n = 1
     if n >= 2:                                   # several requests at once, if the engine library has the entries
         lib = NativeLib(args.dll)

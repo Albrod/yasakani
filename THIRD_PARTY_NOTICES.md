@@ -9,8 +9,8 @@ only required, and which published work it builds on.
 
 * By the Qwen team, Alibaba Cloud. License: Apache License 2.0 - the `LICENSE` file of the model repository is the Apache License 2.0 text with "Copyright 2026 Alibaba Cloud" (it is shipped with the model files; on 2026-11-12 the model page listed this license and carried the same `LICENSE` file).
 * Original: <https://huggingface.co/Qwen/Qwen3.8-27B>
-* The files `qwen38_27b_quality.yskn` (quality model), `qwen38_27b_speed.yskn` (fastest model) and `qwen38_27b_max_quality.yskn`
-  (max-quality model) are **derived** from it: converted to the
+* The files `qwen38_27b_quality.yskn` (quality model), `qwen38_27b_speed.yskn` (fastest model), `qwen38_27b_max_quality.yskn`
+  (max-quality model) and `qwen38_27b_light.yskn` (lightweight model) are **derived** from it: converted to the
   YASAKANI file format and compressed (quantized). They are not the original weights. `tokenizer.json`, `tokenizer_config.json`,
   `chat_template.jinja`, `config.json` and `generation_config.json` are the original files, unchanged.
 
@@ -22,6 +22,21 @@ only required, and which published work it builds on.
   re-trained by the YASAKANI authors against a compressed Qwen3.8-27B model (an earlier YASAKANI conversion). They are not the original
   weights.
 
+### Gemma 4 31B (`google/gemma-4-31B-it`, model, tokenizer and chat template)
+
+* By Google DeepMind. License: Apache License 2.0 (<https://ai.google.dev/gemma/docs/gemma_4_license>).
+* Original: <https://huggingface.co/google/gemma-4-31B-it>
+* The file `gemma4_31b_k6.yskn` (3-bit model) is **derived** from it: converted to the YASAKANI file format and compressed (quantized).
+  It is not the original weights. `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `config.json` and
+  `generation_config.json` are the original files, unchanged.
+
+### DFlash 2 draft model for Gemma 4 31B (helper model)
+
+* By Red Hat AI (`RedHatAI/gemma-4-31B-it-speculator.dflash2`). License: Apache License 2.0.
+* Original: <https://huggingface.co/RedHatAI/gemma-4-31B-it-speculator.dflash2>
+* The file `gemma4_bdraft2_k8.yskn` is **derived** from it: converted to the YASAKANI file format and compressed (quantized). It is not the
+  original weights.
+
 ### nlohmann/json 3.11.3 (source, `third_party/nlohmann/json.hpp`)
 
 * Copyright (c) 2013-2023 Niels Lohmann <https://nlohmann.me> - MIT License - <https://github.com/nlohmann/json>
@@ -31,45 +46,6 @@ only required, and which published work it builds on.
 MIT License
 
 Copyright (c) 2013-2023 Niels Lohmann
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-### Strata 0.2.19 (source, parts of `src/ink2_kernels.cu` and `src/engine_ink2.cpp`)
-
-* Copyright (c) 2026 Niko1221 and the Strata contributors - MIT License (below, as in the `LICENSE` file of Strata 0.2.19) -
-  <https://github.com/Niko1221/Strata>, tag `v0.2.19`.
-* Parts of the Linux Inkling-2 engine (pull request #30) are **derived** from Strata's CUDA code in `engine/src/inkling2/cuda/` and
-  changed for YASAKANI (names, constants, arguments, layout). Among them:
-  * `src/ink2_kernels.cu`: the decode helpers `sf4_decode16_h2`, `mx8_decode16_h2` and `dot16_h2_2acc` and the inner loops of the
-    `__half2` expert kernels that use them, the screened BF16 unembed (`k_build_unembed_screen_bf16` and the `k_screen_*` kernels), and
-    the kernels of the drafter's beam tree (`k_dspark_*`).
-  * `src/engine_ink2.cpp`: the host part of the beam tree (how the candidates are sorted, how the tree size is chosen and which nodes
-    are kept).
-* These parts stay under the MIT License below; the rest of YASAKANI is under the Apache License 2.0.
-* The released Windows libraries `yskn.dll` and `yskn_inkling2.dll` do not contain this code: it is built only on Linux, with
-  `-DYSKN_WITH_INK2=ON`.
-
-```
-MIT License
-
-Copyright (c) 2026 Niko1221 and the Strata contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -203,10 +179,10 @@ is in the release; you download them yourself.
 * Qwen team. The Qwen3.8 model family (see above).
 * Thinking Machines Lab. Inkling-2 Mini (<https://huggingface.co/thinkingmachines/Inkling-2-Mini>, Apache License 2.0; its model card
   also names a Model Acceptable Use Policy, <https://thinkingmachines.ai/model-acceptable-use-policy/>). The engine in `src/inkling2/`,
-  the Linux engine (`src/engine_ink2.*`, `src/ink2_kernels.*` and its image encoder `src/ink2_vision.*`) and the reader
+  the Linux engine (`src/engine_ink2.*`, `src/engine_ink2_tree_draft.cpp`, `src/engine_ink2_tree_select.cpp`, `src/ink2_kernels.*`,
+  `src/ink2_tree_draft.cu`, `src/ink2_tree_commit.cu` and its image encoder `src/ink2_vision.*`) and the reader
   `python/yasakani/_ink2_ckpt.py` compute what the published model code computes (the Inkling-2 code proposed for Hugging Face
-  transformers, <https://github.com/huggingface/transformers/pull/51050>, Apache License 2.0); they were written for YASAKANI, except the
-  parts of the Linux engine that are derived from Strata (above). The model
+  transformers, <https://github.com/huggingface/transformers/pull/51050>, Apache License 2.0); they were written for YASAKANI. The model
   files are not part of the release: the converter `tools/convert/inkling2_convert.py` makes a model folder from the files you download
   and writes the model's notice into it.
 

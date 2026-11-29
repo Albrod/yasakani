@@ -542,17 +542,16 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
   if (const char* mq8 = std::getenv("YSKN_INK2_MTP_Q8")) mtp_q8_ = (std::strcmp(mq8, "0") != 0);
   if (mtp_cfg_.markov_rank != 256) mtp_q8_ = false;
 
-  bool screen_want = !use_q8_head_ && (cfg_.hidden == 2304);
-  if (const char* es = std::getenv("YSKN_INK2_SCREEN_HEAD")) {
-    if (std::strcmp(es, "0") == 0) screen_want = false;
-  }
-  use_screen_head_ = screen_want && !use_q8_head_ && (cfg_.hidden == 2304);
-
-  bool tree_want = mtp_enabled_ && use_screen_head_ && !use_q8_head_ && (mtp_cfg_.markov_rank == 256) && (cfg_.hidden == 2304);
+  // Tree drafting with tree verification (greedy decoding): on unless YSKN_INK2_TREE=0.  Every tree, a repeat tree
+  // too, is committed through the tree commit (ink2::launch_tree_commit_sconv and ink2::launch_tree_compact_taps), so
+  // until ink2::tree_commit_ready() is true the step builds no repeat tree (below) and discards every proposed tree (in
+  // generate): it then always takes the linear drafter step.
+  tree_commit_ready_ = ink2::tree_commit_ready();
+  bool tree_want = true;
   if (const char* et = std::getenv("YSKN_INK2_TREE")) {
     if (std::strcmp(et, "0") == 0) tree_want = false;
   }
-  use_tree_ = tree_want && use_screen_head_ && mtp_enabled_ && !use_q8_head_ && (mtp_cfg_.markov_rank == 256) && (cfg_.hidden == 2304);
+  use_tree_ = tree_want && mtp_enabled_ && !use_q8_head_ && (mtp_cfg_.markov_rank == 256) && (cfg_.hidden == 2304);
   // Across 48 visits, reading all 128 NVFP4/MXFP8 experts moves ~33 GB vs ~2.5 GB fixed dense+head overhead (~13x byte ratio);
   // bandwidth-bound low-SM GPUs (e.g. GB10 with 48 SMs) benefit from tighter trees (M<=6) and higher MoE cost weighting.
   moe_ratio_ = (sm_count_ <= 64) ? 15.0f : 12.0f;
@@ -569,8 +568,11 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
     if (std::strcmp(ekv, "fp32") == 0 || std::strcmp(ekv, "FP32") == 0 || std::strcmp(ekv, "0") == 0) kv_bf16_ = false;
     else if (std::strcmp(ekv, "bf16") == 0 || std::strcmp(ekv, "BF16") == 0 || std::strcmp(ekv, "1") == 0) kv_bf16_ = true;
   }
+  // Repeat trees: on by default once the tree commit is ready (YSKN_INK2_SUFFIX_DRAFT=0 turns them off), and off before
+  // that whatever the variable says.
+  use_suffix_draft_ = tree_commit_ready_;
   if (const char* esuf = std::getenv("YSKN_INK2_SUFFIX_DRAFT")) {
-    use_suffix_draft_ = (std::strcmp(esuf, "0") != 0);
+    if (std::strcmp(esuf, "0") == 0) use_suffix_draft_ = false;
   }
 
   DevGuard tmp_u_bf16;
@@ -596,22 +598,13 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
   if (!use_q8_head_) {
     unembed_ = upload_tensor("model.llm.unembed.weight", "BF16", {cfg_.vocab_padded, H});
     u_bf16_for_fold = static_cast<const __nv_bfloat16*>(unembed_.d_ptr);
-    if (use_screen_head_ || use_tree_) {
-      const int V_scr = cfg_.vocab;
-      const int H_scr = cfg_.hidden;
-      d_screen_q8_ = static_cast<int8_t*>(alloc_gpu(size_t(V_scr) * size_t(H_scr)));
-      d_screen_sc_ = static_cast<float*>(alloc_gpu(size_t(V_scr) * sizeof(float)));
-      d_screen_eps_ = static_cast<float*>(alloc_gpu(size_t(V_scr) * sizeof(float)));
-      ink2::launch_build_unembed_screen_bf16(u_bf16_for_fold, d_screen_q8_, d_screen_sc_, d_screen_eps_, V_scr, H_scr,
-                                             stream_);
-      if (use_screen_head_) {
-        d_screen_hnorm_ = static_cast<float*>(alloc_gpu(8 * sizeof(float)));
-        d_screen_max_lb_ = static_cast<int*>(alloc_gpu(8 * sizeof(int)));
-        d_screen_dot_hat_ = static_cast<float*>(alloc_gpu(8 * size_t(V_scr) * sizeof(float)));
-        d_screen_cand_ids_ = static_cast<int32_t*>(alloc_gpu(8 * size_t(kScreenMaxCand) * sizeof(int32_t)));
-        d_screen_cand_cnt_ = static_cast<int32_t*>(alloc_gpu(8 * sizeof(int32_t)));
-      }
-      cuda_ok(cudaStreamSynchronize(stream_), "sync build unembed screen");
+    if (use_tree_) {  // the drafter tree's 8-bit vocabulary table (codes and row scales)
+      const int V_t = cfg_.vocab;
+      const int H_t = cfg_.hidden;
+      tdb_.vocab_codes = static_cast<int8_t*>(alloc_gpu(size_t(V_t) * size_t(H_t)));
+      tdb_.vocab_scale = static_cast<float*>(alloc_gpu(size_t(V_t) * sizeof(float)));
+      ink2::launch_tree_build_vocab_table(u_bf16_for_fold, tdb_.vocab_codes, tdb_.vocab_scale, V_t, H_t, stream_);
+      cuda_ok(cudaStreamSynchronize(stream_), "sync tree vocab table");
     }
   }
 
@@ -903,7 +896,7 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
   d_moe_num_tiles_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
 
   d_logits_ = static_cast<float*>(alloc_gpu(V * sizeof(float)));
-  d_verify_logits_ = static_cast<float*>(alloc_gpu(size_t(kMtpBlock) * V * sizeof(float)));
+  d_verify_logits_ = static_cast<float*>(alloc_gpu(size_t(use_tree_ ? kMaxTree : kMtpBlock) * V * sizeof(float)));
   d_suppress_ = static_cast<uint8_t*>(alloc_gpu(V));
   d_verify_samples_ = static_cast<int32_t*>(alloc_gpu(size_t(kMaxTree) * sizeof(int32_t)));
 
@@ -912,6 +905,7 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
   cuda_ok(cudaMallocHost(&h_tok_, sizeof(int32_t)), "cudaMallocHost tok");
   cuda_ok(cudaMallocHost(&h_pair_toks_, 2 * size_t(kMtpBlock) * sizeof(int32_t)), "cudaMallocHost pair_toks");
   cuda_ok(cudaMallocHost(&h_tree_next_, size_t(kMaxTree) * sizeof(int32_t)), "cudaMallocHost tree_next");
+  cuda_ok(cudaMallocHost(&h_acc_path_, size_t(kMaxTree) * sizeof(int32_t)), "cudaMallocHost acc_path");
   cuda_ok(cudaMemsetAsync(d_suppress_, 0, V, stream_), "clear suppress");
 
   if (mtp_enabled_) {
@@ -1105,11 +1099,17 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
     cuda_ok(cudaStreamSynchronize(stream_), "sync mtp fold");
     mreader.close_all();
 
-    // Draft-only Q8 unembed (reuse d_screen_q8_ when built to avoid duplicate ~505 MB allocation)
+    // Draft-only Q8_0 unembed (2x faster draft logits while verify keeps exact HEAD parity).  With the tree on, greedy
+    // decoding drafts with the drafter tree, which reads the 8-bit vocabulary table above, and the linear drafter step runs
+    // only for sampling with YSKN_INK2_MTP=1 or when a greedy tree step has no tree to verify.  So the table is built only
+    // when the tree is off, the tree commit is missing (every tree is then discarded) or the drafter drafts for sampling.
+    // Otherwise that rare greedy linear step takes its draft logits from the BF16 head (mtp_draft_step), and the default
+    // holds one vocabulary table on the device instead of two (467 MiB less).
+    const bool linear_draft_table = !use_tree_ || !tree_commit_ready_ || mtp_sampled_;
     if (use_q8_head_) {
       d_draft_u_q8_ = d_unembed_q8_;
       d_draft_u_sc_ = d_unembed_q8_sc_;
-    } else if (!d_screen_q8_ && (MH & 31) == 0 && mtp_q8_) {
+    } else if ((MH & 31) == 0 && mtp_q8_ && linear_draft_table) {
       d_draft_u_q8_ = static_cast<int8_t*>(alloc_gpu(V * size_t(MH)));
       d_draft_u_sc_ = static_cast<__half*>(alloc_gpu(V * size_t(MH / 32) * sizeof(__half)));
       ink2::launch_quantize_q8_32(u_bf16_for_fold, d_draft_u_q8_, d_draft_u_sc_, int(V), int(MH), stream_);
@@ -1147,34 +1147,37 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
     cuda_ok(cudaMallocHost(&h_mtp_draft_logits_, (mb - 1) * V * sizeof(float)), "cudaMallocHost mtp draft_logits");
 
     if (use_tree_) {
-      d_beam_h_q8_ = static_cast<int8_t*>(alloc_gpu(7 * size_t(MH)));
-      d_beam_h_sc_ = static_cast<float*>(alloc_gpu(7 * sizeof(float)));
-      d_beam_top_tmp_ids_ = static_cast<int32_t*>(alloc_gpu(7 * 2048 * sizeof(int32_t)));
-      d_beam_top_tmp_vals_ = static_cast<float*>(alloc_gpu(7 * 2048 * sizeof(float)));
-      d_beam_cand_ids_ = static_cast<int32_t*>(alloc_gpu(7 * size_t(kDsparkKCand) * sizeof(int32_t)));
-      d_beam_cand_base_ = static_cast<float*>(alloc_gpu(7 * size_t(kDsparkKCand) * sizeof(float)));
-      d_beam_state_ = static_cast<float*>(alloc_gpu(size_t(kBeamW) * size_t(MR) * sizeof(float)));
-      d_beam_state_next_ = static_cast<float*>(alloc_gpu(size_t(kBeamW) * size_t(MR) * sizeof(float)));
-      d_beam_prev_tok_ = static_cast<int32_t*>(alloc_gpu(size_t(kBeamW) * sizeof(int32_t)));
-      d_beam_node_ = static_cast<int32_t*>(alloc_gpu(size_t(kBeamW) * sizeof(int32_t)));
-      d_beam_logp_ = static_cast<float*>(alloc_gpu(size_t(kBeamW) * sizeof(float)));
-      d_beam_joint_ = static_cast<float*>(alloc_gpu(size_t(kBeamW) * size_t(2 * MR + 2 * MH) * sizeof(float)));
-      d_beam_proj_ = static_cast<float*>(alloc_gpu(size_t(kBeamW) * 3 * size_t(MR) * sizeof(float)));
-      d_beam_lat_ = static_cast<float*>(alloc_gpu(size_t(kBeamW) * size_t(MR) * sizeof(float)));
-      d_beam_corr_ = static_cast<float*>(alloc_gpu(size_t(kBeamW) * size_t(MH) * sizeof(float)));
-      d_beam_cand_scores_ = static_cast<float*>(alloc_gpu(size_t(kBeamW) * size_t(kDsparkKCand) * sizeof(float)));
+      // Drafter-tree buffers: the work buffers of the beam search and its node table (TreeDraftBufs in engine_ink2.hpp)
+      const size_t ND = mb - 1;  // depths: the drafter block without its root position
+      tdb_.quant_vecs = static_cast<int8_t*>(alloc_gpu(ND * size_t(MH)));
+      tdb_.quant_scales = static_cast<float*>(alloc_gpu(ND * sizeof(float)));
+      tdb_.surv_ids = static_cast<int32_t*>(alloc_gpu(ND * size_t(kTreeSurvivors) * sizeof(int32_t)));
+      tdb_.surv_vals = static_cast<float*>(alloc_gpu(ND * size_t(kTreeSurvivors) * sizeof(float)));
+      tdb_.pick_ids = static_cast<int32_t*>(alloc_gpu(ND * size_t(kTreePick) * sizeof(int32_t)));
+      const size_t NH = size_t(kTreeHyps);
+      tdb_.hyp_state = static_cast<float*>(alloc_gpu(NH * size_t(MR) * sizeof(float)));
+      tdb_.upd_state = static_cast<float*>(alloc_gpu(NH * size_t(MR) * sizeof(float)));
+      tdb_.hyp_tok = static_cast<int32_t*>(alloc_gpu(NH * sizeof(int32_t)));
+      tdb_.hyp_logp = static_cast<float*>(alloc_gpu(NH * sizeof(float)));
+      tdb_.hyp_slot = static_cast<int32_t*>(alloc_gpu(NH * sizeof(int32_t)));
+      tdb_.cell_in = static_cast<float*>(alloc_gpu(NH * size_t(2 * MR + 2 * MH) * sizeof(float)));
+      tdb_.cell_proj = static_cast<float*>(alloc_gpu(NH * size_t(3 * MR) * sizeof(float)));
+      tdb_.readout = static_cast<float*>(alloc_gpu(NH * size_t(MR) * sizeof(float)));
+      tdb_.score_vec = static_cast<float*>(alloc_gpu(NH * size_t(MH) * sizeof(float)));
+      tdb_.hyp_scores = static_cast<float*>(alloc_gpu(NH * size_t(kTreePick) * sizeof(float)));
+      const size_t NP = size_t(kTreeNodeCap);
+      tdb_.node_tok = static_cast<int32_t*>(alloc_gpu(NP * sizeof(int32_t)));
+      tdb_.node_parent = static_cast<int8_t*>(alloc_gpu(NP * sizeof(int8_t)));
+      tdb_.node_depth = static_cast<uint8_t*>(alloc_gpu(NP * sizeof(uint8_t)));
+      tdb_.node_logp = static_cast<float*>(alloc_gpu(NP * sizeof(float)));
+      tdb_.node_count = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
+      cuda_ok(cudaMallocHost(&tdb_.host_node_tok, NP * sizeof(int32_t)), "cudaMallocHost tree node tokens");
+      cuda_ok(cudaMallocHost(&tdb_.host_node_parent, NP * sizeof(int8_t)), "cudaMallocHost tree node parents");
+      cuda_ok(cudaMallocHost(&tdb_.host_node_depth, NP * sizeof(uint8_t)), "cudaMallocHost tree node depths");
+      cuda_ok(cudaMallocHost(&tdb_.host_node_logp, NP * sizeof(float)), "cudaMallocHost tree node logp");
+      cuda_ok(cudaMallocHost(&tdb_.host_node_count, sizeof(int32_t)), "cudaMallocHost tree node count");
 
-      d_pool_tok_ = static_cast<int32_t*>(alloc_gpu(size_t(kBeamPoolCap) * sizeof(int32_t)));
-      d_pool_parent_ = static_cast<int8_t*>(alloc_gpu(size_t(kBeamPoolCap) * sizeof(int8_t)));
-      d_pool_depth_ = static_cast<uint8_t*>(alloc_gpu(size_t(kBeamPoolCap) * sizeof(uint8_t)));
-      d_pool_logp_ = static_cast<float*>(alloc_gpu(size_t(kBeamPoolCap) * sizeof(float)));
-      d_pool_cnt_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
-      cuda_ok(cudaMallocHost(&h_pool_tok_, size_t(kBeamPoolCap) * sizeof(int32_t)), "cudaMallocHost pool_tok");
-      cuda_ok(cudaMallocHost(&h_pool_parent_, size_t(kBeamPoolCap) * sizeof(int8_t)), "cudaMallocHost pool_parent");
-      cuda_ok(cudaMallocHost(&h_pool_depth_, size_t(kBeamPoolCap) * sizeof(uint8_t)), "cudaMallocHost pool_depth");
-      cuda_ok(cudaMallocHost(&h_pool_logp_, size_t(kBeamPoolCap) * sizeof(float)), "cudaMallocHost pool_logp");
-      cuda_ok(cudaMallocHost(&h_pool_cnt_, sizeof(int32_t)), "cudaMallocHost pool_cnt");
-
+      // Tree verification: staging, tree descriptor, accepted path, taps work area, per-visit cache tables
       const size_t nv_t = cfg_.schedule.size();
       const size_t stage_sc_stride = size_t(2 * KVD + 2 * H);
       d_stage_k_ = static_cast<float*>(alloc_gpu(nv_t * size_t(kMaxTree) * size_t(KVD) * sizeof(float)));
@@ -1247,16 +1250,14 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
 }
 
 void EngineInk2::destroy_graphs() {
-  for (int a = 0; a < 2; ++a) {
-    for (int i = 0; i < 2; ++i) {
-      if (decode_graph_exec_[a][i]) {
-        cudaGraphExecDestroy(decode_graph_exec_[a][i]);
-        decode_graph_exec_[a][i] = nullptr;
-      }
-      if (decode_graph_[a][i]) {
-        cudaGraphDestroy(decode_graph_[a][i]);
-        decode_graph_[a][i] = nullptr;
-      }
+  for (int i = 0; i < 2; ++i) {
+    if (decode_graph_exec_[i]) {
+      cudaGraphExecDestroy(decode_graph_exec_[i]);
+      decode_graph_exec_[i] = nullptr;
+    }
+    if (decode_graph_[i]) {
+      cudaGraphDestroy(decode_graph_[i]);
+      decode_graph_[i] = nullptr;
     }
   }
   for (int k = 0; k < 7; ++k) {
@@ -1284,13 +1285,13 @@ void EngineInk2::destroy_graphs() {
     }
   }
   for (int s = 0; s < 2; ++s) {
-    if (beam_draft_graph_exec_[s]) {
-      cudaGraphExecDestroy(beam_draft_graph_exec_[s]);
-      beam_draft_graph_exec_[s] = nullptr;
+    if (tree_draft_graph_exec_[s]) {
+      cudaGraphExecDestroy(tree_draft_graph_exec_[s]);
+      tree_draft_graph_exec_[s] = nullptr;
     }
-    if (beam_draft_graph_[s]) {
-      cudaGraphDestroy(beam_draft_graph_[s]);
-      beam_draft_graph_[s] = nullptr;
+    if (tree_draft_graph_[s]) {
+      cudaGraphDestroy(tree_draft_graph_[s]);
+      tree_draft_graph_[s] = nullptr;
     }
   }
   for (int b = 0; b < kNumTreeBuckets; ++b) {
@@ -1323,12 +1324,13 @@ void EngineInk2::free_all() noexcept {
   if (h_tok_) cudaFreeHost(h_tok_);
   if (h_pair_toks_) cudaFreeHost(h_pair_toks_);
   if (h_tree_next_) cudaFreeHost(h_tree_next_);
+  if (h_acc_path_) cudaFreeHost(h_acc_path_);
   if (h_mtp_draft_logits_) cudaFreeHost(h_mtp_draft_logits_);
-  if (h_pool_tok_) cudaFreeHost(h_pool_tok_);
-  if (h_pool_parent_) cudaFreeHost(h_pool_parent_);
-  if (h_pool_depth_) cudaFreeHost(h_pool_depth_);
-  if (h_pool_logp_) cudaFreeHost(h_pool_logp_);
-  if (h_pool_cnt_) cudaFreeHost(h_pool_cnt_);
+  if (tdb_.host_node_tok) cudaFreeHost(tdb_.host_node_tok);
+  if (tdb_.host_node_parent) cudaFreeHost(tdb_.host_node_parent);
+  if (tdb_.host_node_depth) cudaFreeHost(tdb_.host_node_depth);
+  if (tdb_.host_node_logp) cudaFreeHost(tdb_.host_node_logp);
+  if (tdb_.host_node_count) cudaFreeHost(tdb_.host_node_count);
   if (cublas_) cublasDestroy(cublas_);
   for (void* p : gpu_allocs_) cudaFree(p);
   if (stream_) cudaStreamDestroy(stream_);
@@ -1337,12 +1339,9 @@ void EngineInk2::free_all() noexcept {
   h_tok_ = nullptr;
   h_pair_toks_ = nullptr;
   h_tree_next_ = nullptr;
+  h_acc_path_ = nullptr;
   h_mtp_draft_logits_ = nullptr;
-  h_pool_tok_ = nullptr;
-  h_pool_parent_ = nullptr;
-  h_pool_depth_ = nullptr;
-  h_pool_logp_ = nullptr;
-  h_pool_cnt_ = nullptr;
+  tdb_ = TreeDraftBufs{};
   cublas_ = nullptr;
   gpu_allocs_.clear();
   stream_ = nullptr;
@@ -1528,7 +1527,7 @@ void EngineInk2::set_suppress(const int32_t* token_ids, int n_tokens) {
 
 void EngineInk2::forward_tokens(const int32_t* ids, int T, int pos0, bool need_logits,
                                 bool capture_taps, bool save_snaps, bool need_all_logits,
-                                const int32_t* d_pos_ptr_arg, bool greedy_argmax_only) {
+                                const int32_t* d_pos_ptr_arg) {
   if (T <= 0 || T > kPrefillChunk) throw std::runtime_error("invalid Inkling2 chunk size");
   if (pos0 + T > max_ctx_) throw std::runtime_error("context full (" + std::to_string(max_ctx_) + ")");
 
@@ -1539,7 +1538,6 @@ void EngineInk2::forward_tokens(const int32_t* ids, int T, int pos0, bool need_l
   const size_t row_bytes = size_t(T) * size_t(H) * sizeof(float);
   const float sconv_static_scale = 1.0f / std::sqrt(5.0f);
   const float ar_scale = 1.0f / std::sqrt(float(H));
-  const bool use_scr_argmax = greedy_argmax_only && use_screen_head_ && !need_all_logits;
 
   if (ids != nullptr) {
     cuda_ok(cudaMemcpyAsync(d_tokens_, ids, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
@@ -1894,13 +1892,6 @@ void EngineInk2::forward_tokens(const int32_t* ids, int T, int pos0, bool need_l
       }
       ink2::launch_softcap(d_verify_logits_, T * cfg_.vocab, cfg_.logit_softcap, stream_);
       if (suppress_active_) ink2::launch_suppress_mask_rows(d_verify_logits_, T, cfg_.vocab, d_suppress_, stream_);
-    } else if (use_scr_argmax) {
-      const float* h_last = d_h_norm_ + size_t(T - 1) * size_t(H);
-      ink2::launch_screen_argmax_bf16(
-          static_cast<const __nv_bfloat16*>(unembed_.d_ptr), d_screen_q8_, d_screen_sc_, d_screen_eps_, h_last, 1,
-          cfg_.vocab, H, suppress_active_ ? d_suppress_ : nullptr, d_screen_hnorm_, d_screen_max_lb_,
-          d_screen_dot_hat_, d_screen_cand_ids_, d_screen_cand_cnt_, kScreenMaxCand, cfg_.logit_softcap, d_tok_out_,
-          stream_);
     } else {
       const float* h_last = d_h_norm_ + size_t(T - 1) * size_t(H);
       if (use_q8_head_) {
@@ -1914,27 +1905,25 @@ void EngineInk2::forward_tokens(const int32_t* ids, int T, int pos0, bool need_l
     }
   };
 
-  const int argmax_idx = use_scr_argmax ? 1 : 0;
   if (d_pos_ptr_arg != nullptr) {
     run_forward_body(d_pos_ptr_arg);
   } else if (T == 1 && !has_vis_in_chunk && need_logits && !need_all_logits && !capture_taps && !save_snaps && use_graph_) {
     const int sup_idx = suppress_active_ ? 1 : 0;
     const int32_t sp = int32_t(pos0);
     cuda_ok(cudaMemcpyAsync(d_step_pos_, &sp, sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "upload step pos");
-    if (!decode_graph_exec_[argmax_idx][sup_idx]) {
+    if (!decode_graph_exec_[sup_idx]) {
       cuda_ok(cudaStreamSynchronize(stream_), "sync before graph capture");
       cuda_ok(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "begin graph capture");
       run_forward_body(d_step_pos_);
-      cuda_ok(cudaStreamEndCapture(stream_, &decode_graph_[argmax_idx][sup_idx]), "end graph capture");
-      cuda_ok(cudaGraphInstantiate(&decode_graph_exec_[argmax_idx][sup_idx], decode_graph_[argmax_idx][sup_idx],
-                                   nullptr, nullptr, 0),
+      cuda_ok(cudaStreamEndCapture(stream_, &decode_graph_[sup_idx]), "end graph capture");
+      cuda_ok(cudaGraphInstantiate(&decode_graph_exec_[sup_idx], decode_graph_[sup_idx], nullptr, nullptr, 0),
               "instantiate graph");
     }
-    cuda_ok(cudaGraphLaunch(decode_graph_exec_[argmax_idx][sup_idx], stream_), "launch decode graph");
+    cuda_ok(cudaGraphLaunch(decode_graph_exec_[sup_idx], stream_), "launch decode graph");
   } else {
     run_forward_body(nullptr);
   }
-  if (need_logits && !need_all_logits) logits_valid_ = !use_scr_argmax;
+  if (need_logits && !need_all_logits) logits_valid_ = true;
 }
 
 void EngineInk2::forward_tree_verify(int M, int pos0, const int32_t* d_pos_ptr) {
@@ -2235,202 +2224,20 @@ void EngineInk2::forward_tree_verify(int M, int pos0, const int32_t* d_pos_ptr) 
                           cfg_.rms_eps, ar_scale, stream_, final_norm_.d_ptr, final_norm_.f32);
   }
 
-  ink2::launch_screen_argmax_bf16(
-      static_cast<const __nv_bfloat16*>(unembed_.d_ptr), d_screen_q8_, d_screen_sc_, d_screen_eps_, d_h_norm_, M,
-      cfg_.vocab, H, suppress_active_ ? d_suppress_ : nullptr, d_screen_hnorm_, d_screen_max_lb_,
-      d_screen_dot_hat_, d_screen_cand_ids_, d_screen_cand_cnt_, kScreenMaxCand, cfg_.logit_softcap,
-      d_verify_samples_, stream_);
-}
-
-void EngineInk2::draft_beam_tree(int32_t anchor_tok, int pos0, int max_nodes, int room, TreeSpec& out_tree) {
-  const int B = mtp_cfg_.block;
-  const int H = mtp_cfg_.hidden;
-  const int R = mtp_cfg_.markov_rank;
-  const int V = cfg_.vocab;
-  const int QD = mtp_cfg_.hq * mtp_cfg_.head_dim;
-  const int KVD = mtp_cfg_.hkv * mtp_cfg_.head_dim;
-  const int sup_idx = suppress_active_ ? 1 : 0;
-
-  cuda_ok(cudaMemcpyAsync(d_tokens_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "upload beam anc");
-  const int32_t sp = int32_t(pos0);
-  cuda_ok(cudaMemcpyAsync(d_step_pos_, &sp, sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "upload beam pos");
-
-  auto emit_beam_draft = [&]() {
-    ink2::launch_mtp_prep_block(d_tokens_, static_cast<const __nv_bfloat16*>(embed_.d_ptr),
-                                static_cast<const __nv_bfloat16*>(embed_norm_.d_ptr),
-                                static_cast<const __nv_bfloat16*>(mtp_mask_embed_.d_ptr),
-                                d_mtp_blk_x_, B, H, mtp_cfg_.rms_eps, stream_);
-    for (int i = 0; i < mtp_cfg_.num_layers; ++i) {
-      const Ink2MtpLayer& L = mtp_layers_[size_t(i)];
-      ink2::launch_rmsnorm(d_mtp_blk_x_, L.in_norm.d_ptr, L.in_norm.f32, d_mtp_blk_norm_, B, H, mtp_cfg_.rms_eps, stream_);
-      const ink2::MultiLinearSeg qkv_segs[3] = {{d_mtp_blk_q_, QD}, {d_mtp_blk_k_, KVD}, {d_mtp_blk_v_, KVD}};
-      ink2::launch_linear_multi(cublas_, d_mtp_blk_norm_, L.w_qkv, d_x_bf16_, d_mtp_qkv_tmp_, qkv_segs, 3, B, H, stream_);
-      const int kv_cap = L.is_local ? ring_rows_ : max_ctx_;
-      ink2::launch_mtp_qk_rope_cache(d_mtp_blk_q_, d_mtp_blk_k_, d_mtp_blk_v_,
-                                     static_cast<const __nv_bfloat16*>(L.q_norm.d_ptr),
-                                     static_cast<const __nv_bfloat16*>(L.k_norm.d_ptr),
-                                     d_mtp_kc_[i], d_mtp_vc_[i], B, mtp_cfg_.hq, mtp_cfg_.hkv, mtp_cfg_.head_dim,
-                                     0, d_step_pos_, kv_cap, L.is_local, true, mtp_cfg_.rms_eps, mtp_cfg_.rope_theta,
-                                     kv_bf16_, stream_);
-      ink2::launch_mtp_attn(d_mtp_blk_q_, d_mtp_kc_[i], d_mtp_vc_[i], d_mtp_blk_k_, d_mtp_blk_v_, d_mtp_blk_att_,
-                            B, 0, d_step_pos_, kv_cap, mtp_cfg_.hq, mtp_cfg_.hkv, mtp_cfg_.head_dim,
-                            L.is_local, mtp_cfg_.swa, kv_bf16_, stream_);
-      ink2::launch_linear(cublas_, d_mtp_blk_att_, L.o_proj.d_ptr, L.o_proj.f32, d_x_bf16_, d_mtp_blk_out_,
-                          B, H, QD, false, stream_);
-      ink2::launch_mtp_res_add_bf16(d_mtp_blk_x_, d_mtp_blk_out_, d_mtp_blk_res_, B * H, stream_);
-      ink2::launch_rmsnorm(d_mtp_blk_res_, L.ff_norm.d_ptr, L.ff_norm.f32, d_mtp_blk_norm_, B, H, mtp_cfg_.rms_eps, stream_);
-      ink2::launch_mtp_gate_up_swiglu(d_mtp_blk_norm_, L.w_gu, d_mtp_blk_gate_, B, mtp_cfg_.ffn, H, stream_);
-      ink2::launch_linear(cublas_, d_mtp_blk_gate_, L.down_proj.d_ptr, L.down_proj.f32, d_x_bf16_, d_mtp_blk_out_,
-                          B, H, mtp_cfg_.ffn, false, stream_);
-      ink2::launch_mtp_res_add_bf16(d_mtp_blk_res_, d_mtp_blk_out_, d_mtp_blk_x_, B * H, stream_);
-    }
-    ink2::launch_rmsnorm(d_mtp_blk_x_, mtp_norm_.d_ptr, mtp_norm_.f32, d_mtp_blk_norm_, B, H, mtp_cfg_.rms_eps, stream_);
-    ink2::launch_dspark_screen_dp4a7(d_screen_q8_, d_screen_sc_, d_mtp_blk_norm_ + H, d_beam_h_q8_, d_beam_h_sc_,
-                                     suppress_active_ ? d_suppress_ : nullptr, d_mtp_logits_, V, H, stream_);
-    ink2::launch_dspark_top_cand(d_mtp_logits_, V, kDsparkKCand, d_beam_top_tmp_ids_, d_beam_top_tmp_vals_,
-                                 d_beam_cand_ids_, nullptr, stream_);
-    ink2::launch_dspark_beam_init(d_tokens_, d_beam_state_, d_beam_prev_tok_, d_beam_logp_, d_beam_node_,
-                                  d_pool_tok_, d_pool_parent_, d_pool_depth_, d_pool_logp_, d_pool_cnt_, stream_);
-    for (int s = 0; s < 7; ++s) {
-      const int nw = (s == 0) ? 1 : kBeamW;
-      const float* hs = d_mtp_blk_norm_ + size_t(1 + s) * size_t(H);
-      ink2::launch_dspark_markov_prep_batch(
-          d_beam_prev_tok_, d_beam_state_, hs, d_mtp_rec_feat_,
-          static_cast<const __nv_bfloat16*>(mtp_markov_w1_.d_ptr), d_beam_joint_, nw, R, H, stream_);
-      ink2::launch_linear(cublas_, d_beam_joint_, mtp_rnn_proj_w_.d_ptr, mtp_rnn_proj_w_.f32, d_x_bf16_, d_beam_proj_,
-                          nw, 3 * R, 2 * R + 2 * H, false, stream_);
-      ink2::launch_dspark_markov_update_batch(
-          d_beam_proj_, static_cast<const __nv_bfloat16*>(mtp_rnn_proj_b_.d_ptr),
-          d_beam_state_, d_beam_state_next_, d_beam_lat_, nw, R, stream_);
-      ink2::launch_linear(cublas_, d_beam_lat_, mtp_hidden_out_w_.d_ptr, mtp_hidden_out_w_.f32, d_x_bf16_, d_beam_corr_,
-                          nw, H, R, false, stream_);
-      ink2::launch_dspark_add_bias_h_batch(d_beam_corr_, d_mtp_ho_b_, hs, nw, H, stream_);
-      ink2::launch_dspark_score_cand_dp4a_batch(
-          d_screen_q8_, d_screen_sc_, d_beam_corr_, d_beam_cand_ids_ + size_t(s) * size_t(kDsparkKCand),
-          suppress_active_ ? d_suppress_ : nullptr, kDsparkKCand, nw, cfg_.logit_softcap, d_beam_cand_scores_, stream_);
-      ink2::launch_dspark_beam_expand(
-          d_beam_cand_scores_, d_beam_cand_ids_ + size_t(s) * size_t(kDsparkKCand), d_beam_state_next_, kDsparkKCand,
-          nw, kBeamW, s + 1, d_beam_state_, d_beam_prev_tok_, d_beam_logp_, d_beam_node_, d_pool_tok_,
-          d_pool_parent_, d_pool_depth_, d_pool_logp_, d_pool_cnt_, stream_);
-    }
-  };
-
-  if (use_graph_) {
-    if (!beam_draft_graph_exec_[sup_idx]) {
-      cuda_ok(cudaStreamSynchronize(stream_), "sync before beam draft graph");
-      cuda_ok(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "begin beam draft graph");
-      emit_beam_draft();
-      cuda_ok(cudaStreamEndCapture(stream_, &beam_draft_graph_[sup_idx]), "end beam draft graph");
-      cuda_ok(cudaGraphInstantiate(&beam_draft_graph_exec_[sup_idx], beam_draft_graph_[sup_idx],
-                                   nullptr, nullptr, 0),
-              "instantiate beam draft graph");
-    }
-    cuda_ok(cudaGraphLaunch(beam_draft_graph_exec_[sup_idx], stream_), "launch beam draft graph");
+  // The target's greedy choice for every tree row: the full head and the argmax of each row, as in mtp_verify_step
+  if (use_q8_head_) {
+    ink2::launch_linear_q8_32(d_h_norm_, d_unembed_q8_, d_unembed_q8_sc_, d_verify_logits_, M, cfg_.vocab, H, stream_);
   } else {
-    emit_beam_draft();
+    ink2::launch_linear(cublas_, d_h_norm_, unembed_.d_ptr, unembed_.f32, d_x_bf16_, d_verify_logits_, M,
+                        cfg_.vocab, H, false, stream_);
   }
-
-  cuda_ok(cudaMemcpyAsync(h_pool_cnt_, d_pool_cnt_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "copy pool cnt");
-  cuda_ok(cudaMemcpyAsync(h_pool_tok_, d_pool_tok_, size_t(kBeamPoolCap) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "copy pool tok");
-  cuda_ok(cudaMemcpyAsync(h_pool_parent_, d_pool_parent_, size_t(kBeamPoolCap) * sizeof(int8_t), cudaMemcpyDeviceToHost, stream_), "copy pool par");
-  cuda_ok(cudaMemcpyAsync(h_pool_depth_, d_pool_depth_, size_t(kBeamPoolCap) * sizeof(uint8_t), cudaMemcpyDeviceToHost, stream_), "copy pool dep");
-  cuda_ok(cudaMemcpyAsync(h_pool_logp_, d_pool_logp_, size_t(kBeamPoolCap) * sizeof(float), cudaMemcpyDeviceToHost, stream_), "copy pool lp");
-  cuda_ok(cudaStreamSynchronize(stream_), "sync beam pool");
-
-  const int cnt = std::min(kBeamPoolCap, std::max(1, *h_pool_cnt_));
-  int ord[kBeamPoolCap];
-  int n_cand = 0;
-  for (int i = 1; i < cnt; ++i) {
-    if (int(h_pool_depth_[i]) <= room && h_pool_logp_[i] > -1e20f) ord[n_cand++] = i;
-  }
-  std::sort(ord, ord + n_cand, [&](int a, int b) {
-    if (h_pool_logp_[a] != h_pool_logp_[b]) return h_pool_logp_[a] > h_pool_logp_[b];
-    if (h_pool_depth_[a] != h_pool_depth_[b]) return h_pool_depth_[a] < h_pool_depth_[b];
-    return a < b;
-  });
-
-  const int max_usable = std::min(max_nodes, 1 + n_cand);
-  static constexpr int kBuckets[kNumTreeBuckets] = {2, 3, 4, 5, 6, 8, 10, 12};
-  double pref_p[kBeamPoolCap + 1];
-  pref_p[0] = 1.0;
-  for (int i = 0; i < n_cand; ++i) {
-    const float lp = h_pool_logp_[ord[i]];
-    pref_p[i + 1] = pref_p[i] + ((lp > -20.0f) ? std::exp(double(lp)) : 0.0);
-  }
-  double best_rate = -1.0;
-  int best_m = 0;
-  for (int mb : kBuckets) {
-    if (mb > max_usable) continue;
-    const double e_tok = pref_p[mb - 1];
-    const double exp_frac = 1.0 - std::pow(15.0 / 16.0, double(mb));
-    const double rate = e_tok / (1.0 + double(moe_ratio_) * exp_frac);
-    if (rate > best_rate) {
-      best_rate = rate;
-      best_m = mb;
-    }
-  }
-  if (best_m < 2) {
-    out_tree = TreeSpec{};
-    return;
-  }
-
-  uint8_t keep[kBeamPoolCap] = {};
-  keep[0] = 1;
-  int n_kept = 1;
-  for (int i = 0; i < n_cand && n_kept < best_m; ++i) {
-    const int u = ord[i];
-    if (!keep[u]) {
-      const int par = int(h_pool_parent_[u]);
-      if (par >= 0 && keep[par]) {
-        keep[u] = 1;
-        ++n_kept;
-      }
-    }
-  }
-  // If pruning to connected nodes produced fewer than best_m, snap down to the largest valid bucket <= n_kept
-  if (n_kept < best_m) {
-    int snapped = 0;
-    for (int mb : kBuckets) {
-      if (mb <= n_kept) snapped = mb;
-    }
-    if (snapped < 2) {
-      out_tree = TreeSpec{};
-      return;
-    }
-    if (n_kept > snapped) {
-      int dropped = 0;
-      const int need_drop = n_kept - snapped;
-      for (int i = n_cand - 1; i >= 0 && dropped < need_drop; --i) {
-        const int u = ord[i];
-        if (!keep[u]) continue;
-        bool has_kept_child = false;
-        for (int p = 1; p < cnt; ++p) {
-          if (keep[p] && int(h_pool_parent_[p]) == u) { has_kept_child = true; break; }
-        }
-        if (!has_kept_child) { keep[u] = 0; ++dropped; --n_kept; }
-      }
-    }
-  }
-
-  out_tree = TreeSpec{};
-  int8_t remap[kBeamPoolCap];
-  std::memset(remap, -1, sizeof(remap));
-  for (int p = 0; p < cnt && out_tree.M < kMaxTree; ++p) {
-    if (!keep[p]) continue;
-    const int nid = out_tree.M++;
-    remap[p] = int8_t(nid);
-    out_tree.tok[nid] = h_pool_tok_[p];
-    const int8_t par = (p == 0) ? -1 : remap[int(h_pool_parent_[p])];
-    out_tree.p1[nid] = par;
-    out_tree.p2[nid] = (par >= 0) ? out_tree.p1[par] : -1;
-    out_tree.p3[nid] = (par >= 0 && out_tree.p1[par] >= 0) ? out_tree.p1[out_tree.p1[par]] : -1;
-    out_tree.depth[nid] = h_pool_depth_[p];
-    out_tree.max_depth = std::max(out_tree.max_depth, int(out_tree.depth[nid]));
-    uint32_t mask = (1u << nid);
-    if (par >= 0) mask |= out_tree.anc_mask[par];
-    out_tree.anc_mask[nid] = mask;
-  }
+  ink2::launch_softcap(d_verify_logits_, M * cfg_.vocab, cfg_.logit_softcap, stream_);
+  if (suppress_active_) ink2::launch_suppress_mask_rows(d_verify_logits_, M, cfg_.vocab, d_suppress_, stream_);
+  ink2::launch_argmax_rows(d_verify_logits_, M, cfg_.vocab, d_verify_samples_, d_blk_v_, d_blk_i_, stream_);
 }
+
+// EngineInk2::propose_draft_tree is in src/engine_ink2_tree_draft.cpp, EngineInk2::select_verify_tree in
+// src/engine_ink2_tree_select.cpp.
 
 void EngineInk2::commit_mtp_context(int pos0, int m, const int32_t* d_pos_ptr, bool restore_conv) {
   if (!mtp_enabled_ || m <= 0) return;
@@ -2508,8 +2315,6 @@ void EngineInk2::mtp_draft_step(int pos0, int Kd, const int32_t* d_pos_ptr, bool
   ink2::launch_rmsnorm(d_mtp_blk_x_, mtp_norm_.d_ptr, mtp_norm_.f32, d_mtp_blk_norm_, B, H, mtp_cfg_.rms_eps, stream_);
   if (d_draft_u_q8_) {
     ink2::launch_linear_q8_32(d_mtp_blk_norm_ + H, d_draft_u_q8_, d_draft_u_sc_, d_mtp_logits_, Kd, V, H, stream_);
-  } else if (d_screen_q8_) {
-    ink2::launch_screen_dot_multi(d_screen_q8_, d_screen_sc_, d_mtp_blk_norm_ + H, d_mtp_logits_, Kd, V, H, stream_);
   } else {
     ink2::launch_linear(cublas_, d_mtp_blk_norm_ + H, unembed_.d_ptr, unembed_.f32, d_x_bf16_, d_mtp_logits_,
                         Kd, V, H, false, stream_);
@@ -2549,15 +2354,6 @@ void EngineInk2::mtp_draft_step(int pos0, int Kd, const int32_t* d_pos_ptr, bool
 }
 
 void EngineInk2::mtp_verify_step(int pos0, int R, const int32_t* d_pos_ptr, bool greedy) {
-  if (greedy && use_screen_head_ && !use_q8_head_) {
-    forward_tokens(nullptr, R, pos0, false, true, true, false, d_pos_ptr);
-    ink2::launch_screen_argmax_bf16(
-        static_cast<const __nv_bfloat16*>(unembed_.d_ptr), d_screen_q8_, d_screen_sc_, d_screen_eps_, d_h_norm_, R,
-        cfg_.vocab, cfg_.hidden, suppress_active_ ? d_suppress_ : nullptr, d_screen_hnorm_, d_screen_max_lb_,
-        d_screen_dot_hat_, d_screen_cand_ids_, d_screen_cand_cnt_, kScreenMaxCand, cfg_.logit_softcap,
-        d_verify_samples_, stream_);
-    return;
-  }
   forward_tokens(nullptr, R, pos0, false, true, true, true, d_pos_ptr);
   if (greedy) {
     ink2::launch_argmax_rows(d_verify_logits_, R, cfg_.vocab, d_verify_samples_, d_blk_v_, d_blk_i_, stream_);
@@ -2792,42 +2588,17 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
         pend_m = 0;
       }
       prepare_swa_write(pos_ + 1);
-      const bool use_scr = greedy && use_screen_head_;
-      forward_tokens(&cur, 1, pos_, true, mtp_enabled_, false, false, nullptr, use_scr);
-      int32_t nxt = 0;
-      if (use_scr) {
-        cuda_ok(cudaMemcpyAsync(h_tok_, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "copy tok");
-        cuda_ok(cudaStreamSynchronize(stream_), "sync screen argmax");
-        nxt = *h_tok_;
-        if (mtp_enabled_) {
-          pend_p0 = pos_;
-          pend_m = 1;
-          pend_restore_conv = false;
-        }
-        ++pos_;
-        live_tokens_.push_back(cur);
-        live_vis_hash_.push_back(0ULL);
-        if (!captured_end_msg && cur == kInk2EndMessageId) {
-          if (pend_m > 0) {
-            run_commit(pend_p0, pend_m, pend_restore_conv);
-            pend_m = 0;
-          }
-          capture_snapshot(pos_, Ink2SnapKind::kEndMessage, st);
-          captured_end_msg = true;
-        }
-        ++passes;
-      } else {
-        if (mtp_enabled_) commit_mtp_context(pos_, 1, nullptr, false);
-        ++pos_;
-        live_tokens_.push_back(cur);
-        live_vis_hash_.push_back(0ULL);
-        if (!captured_end_msg && cur == kInk2EndMessageId) {
-          capture_snapshot(pos_, Ink2SnapKind::kEndMessage, st);
-          captured_end_msg = true;
-        }
-        ++passes;
-        nxt = sample_logits(pos_);
+      forward_tokens(&cur, 1, pos_, true, mtp_enabled_, false, false);
+      if (mtp_enabled_) commit_mtp_context(pos_, 1, nullptr, false);
+      ++pos_;
+      live_tokens_.push_back(cur);
+      live_vis_hash_.push_back(0ULL);
+      if (!captured_end_msg && cur == kInk2EndMessageId) {
+        capture_snapshot(pos_, Ink2SnapKind::kEndMessage, st);
+        captured_end_msg = true;
       }
+      ++passes;
+      const int32_t nxt = sample_logits(pos_);
       last_tok_ = nxt;
       __atomic_store_n(&out_ids[1 + st.produced], nxt, __ATOMIC_RELEASE);
       ++st.produced;
@@ -2903,7 +2674,8 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
       }
       if (tr.M < 2) {
         prepare_swa_write(pos_ + mtp_cfg_.block);
-        draft_beam_tree(cur, pos_, max_nodes, depth_cap, tr);
+        propose_draft_tree(cur, pos_, max_nodes, depth_cap, tr);
+        if (!tree_commit_ready_) tr = TreeSpec{};  // nothing is verified before the tree commit is ready
       }
       if (tr.M >= 2) {
         int bidx = -1;
@@ -2998,8 +2770,10 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
             }
           }
 
-          for (int j = 0; j < commit_len; ++j) h_pair_toks_[j] = acc_path[j];
-          cuda_ok(cudaMemcpyAsync(d_acc_path_, h_pair_toks_, size_t(commit_len) * sizeof(int32_t),
+          // The path goes up from its own pinned buffer: nothing waits for this copy, and the linear drafter step that
+          // may come next writes h_pair_toks_ before its first sync.
+          for (int j = 0; j < commit_len; ++j) h_acc_path_[j] = acc_path[j];
+          cuda_ok(cudaMemcpyAsync(d_acc_path_, h_acc_path_, size_t(commit_len) * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, stream_),
                   "upload acc path");
           const int KVD_m = cfg_.hkv * cfg_.head_dim;
@@ -3007,8 +2781,8 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
           ink2::launch_commit_kv_all48(d_kc_ptrs_, d_vc_ptrs_, d_kv_cap_, d_kv_is_swa_, d_stage_k_, d_stage_v_,
                                        d_acc_path_, step_p0, commit_len, int(cfg_.schedule.size()), kMaxTree,
                                        cfg_.hkv, cfg_.head_dim, kv_bf16_, stream_);
-          ink2::launch_compact_taps(d_tap_[0], d_tap_[1], d_tap_[2], d_h_norm_, d_tap_scratch_, d_acc_path_,
-                                    commit_len, cfg_.hidden, stream_);
+          ink2::launch_tree_compact_taps(d_tap_[0], d_tap_[1], d_tap_[2], d_h_norm_, d_tap_scratch_, d_acc_path_,
+                                         commit_len, cfg_.hidden, stream_);
 
           int end_msg_rel = -1;
           if (!captured_end_msg) {
@@ -3020,20 +2794,20 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
             }
           }
           if (end_msg_rel >= 0 && end_msg_rel < commit_len - 1) {
-            ink2::launch_commit_sconv_all48(d_conv_base_, d_stage_sconv_, d_acc_path_, end_msg_rel + 1,
-                                           int(cfg_.schedule.size()), kMaxTree, KVD_m, cfg_.hidden, stream_);
+            ink2::launch_tree_commit_sconv(d_conv_base_, d_stage_sconv_, d_acc_path_, end_msg_rel + 1,
+                                          int(cfg_.schedule.size()), kMaxTree, KVD_m, cfg_.hidden, stream_);
             run_commit(step_p0, end_msg_rel + 1, false);
             capture_snapshot(step_p0 + end_msg_rel + 1, Ink2SnapKind::kEndMessage, st);
             captured_end_msg = true;
-            ink2::launch_commit_sconv_all48(d_conv_base_, d_stage_sconv_, d_acc_path_ + (end_msg_rel + 1),
-                                           commit_len - (end_msg_rel + 1),
-                                           int(cfg_.schedule.size()), kMaxTree, KVD_m, cfg_.hidden, stream_);
+            ink2::launch_tree_commit_sconv(d_conv_base_, d_stage_sconv_, d_acc_path_ + (end_msg_rel + 1),
+                                          commit_len - (end_msg_rel + 1),
+                                          int(cfg_.schedule.size()), kMaxTree, KVD_m, cfg_.hidden, stream_);
             pend_p0 = step_p0;
             pend_m = commit_len;
             pend_restore_conv = false;
           } else {
-            ink2::launch_commit_sconv_all48(d_conv_base_, d_stage_sconv_, d_acc_path_, commit_len,
-                                           int(cfg_.schedule.size()), kMaxTree, KVD_m, cfg_.hidden, stream_);
+            ink2::launch_tree_commit_sconv(d_conv_base_, d_stage_sconv_, d_acc_path_, commit_len,
+                                          int(cfg_.schedule.size()), kMaxTree, KVD_m, cfg_.hidden, stream_);
             if (end_msg_rel == commit_len - 1) {
               run_commit(step_p0, commit_len, false);
               capture_snapshot(step_p0 + commit_len, Ink2SnapKind::kEndMessage, st);

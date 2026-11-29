@@ -53,9 +53,9 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.4.2"
-ENGINE_ZIP = "yasakani-0.4.2-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.2/" + ENGINE_ZIP
+QS_VERSION = "0.4.3"
+ENGINE_ZIP = "yasakani-0.4.3-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/" + ENGINE_ZIP
 ENGINE_SHA256 = "600ff6396cca2233114428b1a5146b60a5f65da7ad1f4fb194b0e6ed94ceb492"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
@@ -139,10 +139,12 @@ MODELS = {
     "inkling2": {"repo": "yasakani-dev/Inkling-2-Mini-YASAKANI-quality",
                  "revision": (INK2_IMAGE or {}).get("revision") or "8de37e9980397da63b050fe008493a35f1c483e9",
                  "need_gb": 17, "get_gb": "%.1f" % (ink2_download_bytes(INK2_IMAGE) / 1e9), "model_id": "inkling-2-mini-quality"},
+    "gemma4": {"repo": "yasakani-dev/Gemma-4-31B-YASAKANI-3bit", "need_gb": 16, "model_id": "gemma-4-31b-it-3bit"},
 }
-MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2")   # the order of the model question (1..5)
+MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2", "gemma4")   # the order of the model question (1..6)
 MODEL_KEYS = {str(i + 1): name for i, name in enumerate(MODEL_ORDER)}     # the answers of the model question
-MODEL_FILE_GB = {"quality": "12.4", "speed": "10.3", "max": "15.7", "light": "8.4", "inkling2": MODELS["inkling2"]["get_gb"]}
+MODEL_FILE_GB = {"quality": "12.4", "speed": "10.3", "max": "15.7", "light": "8.4",
+                 "inkling2": MODELS["inkling2"]["get_gb"], "gemma4": "12.6"}
 TEST_MODEL_SRC = "YASAKANI_QS_TEST_MODEL_SRC_"      # + the model's name in capitals: tests only, a folder instead of the download
 ACTIONS = ("auto", "menu", "bench", "compare", "web", "chat", "serve", "none", "update", "rollback")
 MENU = {"1": "web", "2": "bench", "3": "compare", "4": "chat", "5": "serve", "7": "update"}   # "6" and anything else: quit
@@ -185,6 +187,12 @@ INK2_DEFAULT_CONTEXT, INK2_CONTEXT_STEP, INK2_MIN_CONTEXT = 32768, 4096, 8192
 INK2_VISION_WEIGHTS_BYTES, INK2_VISION_SCRATCH_BYTES, INK2_VISION_SCRATCH_BYTES_PER_TOKEN = 636512256, 20480, 86720
 INK2_VISION_FEATURE_BYTES_PER_ROW, INK2_VISION_IMAGE_TOKENS, INK2_VISION_REQUEST_FACTOR = 2304 * 2, 1024, 8
 INK2_VISION_ENV = "YASAKANI_INK2_VISION"
+# Gemma 4 31B Dense (0.4.3): weights + drafter (target lm_head is reused, no separate draft_head), 10 global BF16 K=V layers +
+# 50 sliding-window layers; repeated here from yasakani/gpu.py gemma4_context() (tests/test_gpu.py checks that the two agree).
+GEMMA4_FILES_BYTES = (12640305152, 1653302784)
+GEMMA4_KV_BYTES_PER_TOKEN = 81920
+GEMMA4_OVERHEAD_MIB = 4200
+GEMMA4_DEFAULT_CONTEXT = 65536
 
 # ---- the NVIDIA driver (0.1.4).  yskn.dll carries the CUDA 13.2 runtime (linked in, there is no separate runtime DLL).  Under CUDA minor
 # version compatibility a program built with any CUDA 13.x toolkit runs on a driver of the R580 branch or newer, which reports CUDA 13.0
@@ -339,6 +347,7 @@ T = {
               "  4) 軽量モデル〈12 GB〜〉 最小サイズ・省VRAM。ファイル 8.4 GB（12 GB 実機は未検証）\n"
               "  5) Inkling-2 Mini〈試験的〉 " + ("文章と画像" if INK2_IMAGE else "文章だけ") + "。依頼は 1 件ずつ。GPU 24 GB 以上。"
               "ダウンロード約 " + MODELS["inkling2"]["get_gb"] + " GB\n"
+              "  6) Gemma 4 31B〈3-bit・試験的〉 31B Dense・依頼は 1 件ずつ。GPU 24 GB 以上。ファイル 12.6 GB（ダウンロード約 14.3 GB）\n"
               "番号を入れて Enter [{d}]: ",
         "en": "Which model?\n"
               "  1) quality model (recommended)  close to the original. 12.4 GB file\n"
@@ -349,6 +358,7 @@ T = {
               "  5) Inkling-2 Mini (experimental) " + ("text and images" if INK2_IMAGE else "text only")
               + ", one request at a time, a GPU with 24 GB or more;\n"
               "                                  about " + MODELS["inkling2"]["get_gb"] + " GB download\n"
+              "  6) Gemma 4 31B (3-bit, experimental) 31B Dense, one request at a time, 24 GB+ GPU; 12.6 GB file (about 14.3 GB download)\n"
               "Type the number and press Enter [{d}]: ",
     },
     "picked": {"ja": "モデル: {m}", "en": "Model: {m}"},
@@ -389,6 +399,7 @@ T = {
     "m_max": {"ja": "最高品質モデル", "en": "max-quality model"},
     "m_light": {"ja": "軽量モデル", "en": "lightweight model"},
     "m_inkling2": {"ja": "Inkling-2 Mini（試験的）", "en": "Inkling-2 Mini model (experimental)"},
+    "m_gemma4": {"ja": "Gemma 4 31B（3-bit・試験的）", "en": "Gemma 4 31B (3-bit, experimental)"},
     "checks_done": {"ja": "点検は済んでいます（飛ばします）。", "en": "The checks were done before (skipped)."},
     "checks_skipped": {"ja": "--skip-checks なので点検はしません（出力が正しいかは確かめていません）。",
                        "en": "The checks are not run (--skip-checks): the output has not been checked."},
@@ -1328,6 +1339,14 @@ def estimate_context(free_mib, model, tight=False):
         return with_head, False
     without = ctx(w + d)
     return (without, True) if without > with_head else (with_head, False)
+
+
+def estimate_gemma4_context(free_mib):
+    """The context the package will choose for Gemma 4 31B Dense (yasakani/gpu.py, gemma4_context()): tokens (0 = does not fit)."""
+    mib = float(1 << 20)
+    room = free_mib - sum(GEMMA4_FILES_BYTES) / mib - GEMMA4_OVERHEAD_MIB - MARGIN_MIB
+    n = max(0, int(room * mib // GEMMA4_KV_BYTES_PER_TOKEN))
+    return GEMMA4_DEFAULT_CONTEXT if n >= GEMMA4_DEFAULT_CONTEXT else (n // CONTEXT_STEP) * CONTEXT_STEP
 
 
 # A copy of FAST_AUTO_CAPS of the package (python/yasakani/inkling2.py): auto turns the fast path on for RTX 30 (8.6), RTX 40 (8.9)
@@ -2955,6 +2974,13 @@ def main(argv=None):
                 ui.say("ctx_ink", n="{:,}".format(n_ctx))
             return n_ctx
         if gpu["total"] >= FULL_CONTEXT_MIN_TOTAL_MIB:
+            return
+        if model == "gemma4":
+            n_ctx = estimate_gemma4_context(gpu["total"] - used)
+            if n_ctx < MIN_CONTEXT:
+                ui.say("ctx_short", u=used)
+            elif n_ctx < GEMMA4_DEFAULT_CONTEXT:
+                ui.say("ctx_auto", n="{:,}".format(n_ctx))
             return
         n_ctx, head_off = estimate_context(gpu["total"] - used, model, tight=(gpu["total"] < MIN_TOTAL_MIB and model == "light"))
         if n_ctx < MIN_CONTEXT:

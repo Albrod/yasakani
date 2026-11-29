@@ -712,8 +712,8 @@ from source only), and any GPU other than the RTX 5090 (not tested). This model 
 
 ## Can I use other models, for example Qwen4?
 
-Not in this release: it runs Qwen3.8-27B and, since 0.3.1, Inkling-2 Mini ([above](#inkling-2-mini)). Each has its own converter in
-[tools/convert/](../tools/convert/) and its own engine library, so another model needs changes in both.
+Not in this release: it runs Qwen3.8-27B, Inkling-2 Mini since 0.3.1 ([above](#inkling-2-mini)), and Gemma 4 31B since 0.4.3 (experimental, 24 GB+; [README](../README.md#gemma-4-31b)). Each has its own converter in
+[tools/convert/](../tools/convert/) and engine support, so another model needs changes in both.
 Whether other models can be supported is decided one by one, and nothing is promised.
 
 ## Does it send my prompts anywhere?

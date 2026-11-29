@@ -705,8 +705,8 @@ class ControlTests(Base):
         self.assertEqual(self.post("/webchat/shutdown", h)[0], 403)
 
     def test_every_model_name_of_the_launcher_and_no_other(self):
-        self.assertEqual(sorted(QS.MODELS), ["inkling2", "light", "max", "quality", "speed"])
-        self.assertEqual(QS.MODEL_ORDER, ("quality", "speed", "max", "light", "inkling2"))       # 0.4.1: lightweight model is 4th, Inkling-2 Mini 5th
+        self.assertEqual(sorted(QS.MODELS), ["gemma4", "inkling2", "light", "max", "quality", "speed"])
+        self.assertEqual(QS.MODEL_ORDER, ("quality", "speed", "max", "light", "inkling2", "gemma4"))
 
     def test_switch_to_and_from_inkling2_is_accepted(self):
         for current, other in (("quality", "inkling2"), ("inkling2", "quality")):
@@ -861,8 +861,8 @@ class OptionTests(unittest.TestCase):
         self.assertEqual(f(str(tmp), {"speed": True}, True), ["speed"])
 
     def test_model_question_has_light_as_4_and_inkling2_as_5(self):
-        self.assertEqual(QS.MODEL_KEYS, {"1": "quality", "2": "speed", "3": "max", "4": "light", "5": "inkling2"})
-        # 0.4.1: lightweight model as choice 4; Inkling-2 Mini as choice 5 (text and images since 0.3.5)
+        self.assertEqual(QS.MODEL_KEYS, {"1": "quality", "2": "speed", "3": "max", "4": "light", "5": "inkling2", "6": "gemma4"})
+        # 0.4.1: lightweight model as choice 4; Inkling-2 Mini as choice 5; 0.4.3: Gemma 4 31B as choice 6
         for lang, line in (("ja", "  5) Inkling-2 Mini〈試験的〉 文章と画像。依頼は 1 件ずつ。GPU 24 GB 以上。ダウンロード約 15.9 GB\n"),
                            ("en", "  5) Inkling-2 Mini (experimental) text and images, one request at a time, a GPU with 24 GB or more;\n"
                                   "                                  about 15.9 GB download\n")):
@@ -873,6 +873,8 @@ class OptionTests(unittest.TestCase):
         self.assertEqual(QS.Ui("ja").t("m_light"), "軽量モデル")
         self.assertEqual(QS.Ui("en").t("m_inkling2"), "Inkling-2 Mini model (experimental)")
         self.assertEqual(QS.Ui("ja").t("m_inkling2"), "Inkling-2 Mini（試験的）")
+        self.assertEqual(QS.Ui("en").t("m_gemma4"), "Gemma 4 31B (3-bit, experimental)")
+        self.assertEqual(QS.Ui("ja").t("m_gemma4"), "Gemma 4 31B（3-bit・試験的）")
         self.assertEqual(QS.parse_args(["--model", "light"]).model, "light")
         self.assertEqual(QS.parse_args(["--model", "inkling2"]).model, "inkling2")
 

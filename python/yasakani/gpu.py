@@ -83,6 +83,8 @@ EDIT_COPY_ENV = "YASAKANI_EDIT_COPY"
 EDIT_COPY_DEFAULT = "on"
 MIN_TOTAL_MIB = 15000                 # "16 GB": the smallest cards the released models fit on (fastest model only)
 QUALITY_MIN_TOTAL_MIB = 23000         # "24 GB": the quality and the max-quality model need this much
+GEMMA4_KV_BYTES_PER_TOKEN = 81920     # Gemma 4 31B global BF16 KV: 10 full-attention layers x 2 (K,V) x 4 heads x 512 dim x 2 B
+GEMMA4_OVERHEAD_MIB = 4200            # 50 sliding-window layers (1,600 MiB fixed) + scratch/graphs/drafter KV (~2,600 MiB)
 HEAD_SLOWER = "about 3%"              # each pass without the output head, measured on the RTX 5090
 # serve --parallel N (experimental): the carrier and every one of the N stream slots hold the KV of a whole context
 POSITION_TABLE_BYTES = 256            # the carrier's position table per token of context (the rest of KV_BYTES_PER_TOKEN is its KV)
@@ -577,6 +579,13 @@ def _which_gpu(det: Detected, sizes: Sequence[int], model_max: int) -> str:
     return s + ".  "
 
 
+def gemma4_context(free_mib: float, files_bytes: int, model_max: int = 65536) -> int:
+    """Context tokens that fit for Gemma 4 31B Dense (weights + draft; target lm_head is reused, so no extra draft_head)."""
+    room = free_mib - files_bytes / MIB - GEMMA4_OVERHEAD_MIB - MARGIN_MIB
+    n = max(0, int(room * MIB // GEMMA4_KV_BYTES_PER_TOKEN))
+    return model_max if n >= model_max else (n // CONTEXT_STEP) * CONTEXT_STEP
+
+
 def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optional[int] = None) -> ContextPlan:
     """The context for ``pack`` on the detected GPU.  Unchanged (None) on cards with FULL_CONTEXT_MIN_TOTAL_MIB or more, and when
     nvidia-smi gave no answer (even with ``--yarn2``, so a card with 24 GB or less cannot silently spill into shared memory).  When free
@@ -585,6 +594,27 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
     memory before the context is chosen."""
     if getattr(pack, "is_hf_inkling2", False):
         return ContextPlan(max_ctx=min(int(pack.max_ctx), 32768))
+    if getattr(pack, "is_gemma4", False):
+        plan = ContextPlan()
+        g = det.worst()
+        if g is None or g.total_mib is None or g.free_mib is None:
+            return plan
+        if g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB:
+            return plan
+        plan.free_mib = g.free_mib
+        files_b = pack.weights.stat().st_size + (pack.draft.stat().st_size if pack.draft else 0)
+        n = gemma4_context(g.free_mib, files_b, pack.max_ctx)
+        if n < MIN_CONTEXT:
+            need = int(files_b / MIB + GEMMA4_OVERHEAD_MIB + MARGIN_MIB + MIN_CONTEXT * GEMMA4_KV_BYTES_PER_TOKEN / MIB)
+            raise YasakaniError(
+                "the model does not fit in the free GPU memory (%d of %d MiB free; it needs about %d MiB with a context of %d tokens).  "
+                "Close other programs that use the GPU, or give --max-ctx to try anyway."
+                % (g.free_mib, g.total_mib, need, MIN_CONTEXT))
+        if n < pack.max_ctx:
+            plan.max_ctx = n
+            plan.notes.append("context: %d tokens, chosen from the free GPU memory (%d of %d MiB free); --max-ctx sets it yourself"
+                              % (n, g.free_mib, g.total_mib))
+        return plan
     plan = ContextPlan()
     limit = pack.max_ctx if max_ctx_limit is None else int(max_ctx_limit)
     extended = limit > pack.max_ctx
@@ -652,7 +682,7 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0) 
     it in YSKN_BDR_SHEAD, and the engine loads a named head without the free-memory check it makes for one it finds by itself.
     Unchanged on larger cards for native contexts and when nvidia-smi gave no answer."""
     plan = ContextPlan(max_ctx=int(max_ctx), given=True)
-    if getattr(pack, "is_hf_inkling2", False):
+    if getattr(pack, "is_hf_inkling2", False) or getattr(pack, "is_gemma4", False):
         return plan
     extended = plan.max_ctx > pack.max_ctx
     g = det.worst()

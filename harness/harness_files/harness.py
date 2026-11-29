@@ -38,7 +38,7 @@ import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HARNESS_VERSION = "0.4.2"
+HARNESS_VERSION = "0.4.3"
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_VERSION = "0.2.1-rc.2"                       # the version all tests were run with
 DSH_SOURCE = "https://github.com/deepseek-ai/deepseek-harness"
@@ -53,13 +53,14 @@ THINKING = "high"                                # how much a new session thinks
                                                  # setting; the screen can change it)
 MAX_OUTPUT = 98304                               # tokens one reply may take, thinking included (the harness asks the server for this many)
 THINKING_BUDGET = 49152                          # a thinking longer than this is closed by the server and the model goes on to the answer
-MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2")
+MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2", "gemma4")
 MODEL_IDS = {
     "quality": "qwen3.8-27b-quality",
     "speed": "qwen3.8-27b-speed",
     "max": "qwen3.8-27b-max",
     "light": "qwen3.8-27b-light",
     "inkling2": "inkling-2-mini-quality",
+    "gemma4": "gemma-4-31b-it-3bit",
 }
 COMPACT_HEADROOM = 65536                         # DeepSeek Harness shortens the conversation when input + MAX_OUTPUT + this would not fit
 
@@ -150,6 +151,7 @@ T = {
     "m_max": {"ja": "最高品質モデル", "en": "max-quality model"},
     "m_light": {"ja": "軽量モデル", "en": "lightweight model"},
     "m_inkling2": {"ja": "Inkling-2 Mini（試験的）", "en": "Inkling-2 Mini (experimental)"},
+    "m_gemma4": {"ja": "Gemma 4 31B（3-bit・試験的）", "en": "Gemma 4 31B (3-bit, experimental)"},
     "two_models": {
         "ja": "モデルが {n} 個入っています。{m}で始めます。画面のモデル名のボタンで、ほかのモデルに切り替えられます（切り替えには 10 秒ほどかかります）。",
         "en": "{n} models are installed. Starting with the {m}; the button with the model name on the screen switches between\n"
@@ -943,8 +945,8 @@ def main(argv=None):
         ui.step(3, n, "s_dsh")
 
         def model_label(m):
-            if m == "inkling2":
-                return "%s (YASAKANI)" % ui.t("m_inkling2")
+            if m in ("inkling2", "gemma4"):
+                return "%s (YASAKANI)" % ui.t("m_" + m)
             return "Qwen3.8-27B %s (YASAKANI)" % ui.t("m_" + m) if m in MODEL_IDS else "YASAKANI (%s)" % m
 
         def model_inputs(folder):
@@ -954,7 +956,8 @@ def main(argv=None):
         patch = os.path.join(hdir, "yasakani.patch.yml")
         with open(patch, "w", encoding="utf-8", newline="\n") as f:
             if multi:
-                listed = [(MODEL_IDS[m], model_label(m), dirs[m], 32768 if m == "inkling2" else context)
+                listed = [(MODEL_IDS[m], model_label(m), dirs[m],
+                           32768 if m == "inkling2" else (min(65536, context) if m == "gemma4" else context))
                           for m in MODEL_ORDER if m in dirs]
             else:
                 listed = [(model_id, model_label(model), mdir, context)]

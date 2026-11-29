@@ -262,13 +262,20 @@ class Engine:
             if "memory" in msg.lower():
                 hint = "  (not enough free GPU memory: close other programs that use the GPU, or lower --max-ctx)"
             raise YasakaniError("could not open the model: %s%s" % (msg or "unknown error", hint))
-        if not pack.is_hf_inkling2:
+        if not pack.is_hf_inkling2 and pack.draft is not None:
             try:
                 self._check(self._f["yskn_load_bdraft"](self._e, str(pack.draft).encode("utf-8")))
             except Exception:
                 self.close()
                 raise
         self.spec: Dict[str, int] = dict(DEFAULT_SPEC)
+        if pack.eos_ids != EOS_IDS and pack.eos_ids:
+            self.spec["eos1"] = int(pack.eos_ids[0])
+            self.spec["eos2"] = int(pack.eos_ids[1] if len(pack.eos_ids) > 1 else pack.eos_ids[0])
+        if hasattr(pack, "snap_tok"):
+            self.spec["snap_tok"] = int(pack.snap_tok)
+        if pack.draft is None:
+            self.spec["bdraft"] = 0
         self.sampling: Optional[Sampling] = None
         self.ms_slots = 0                                   # slots of the current multi-stream binding (ms_open)
         self.ms_drafter = False                             # the drafter makes the drafts of the slots
@@ -482,6 +489,8 @@ class Engine:
             if k not in cfg:
                 raise ValueError("unknown speculation setting: " + k)
             cfg[k] = int(v)
+        if stop_ids is EOS_IDS and self.pack.eos_ids != EOS_IDS:
+            stop_ids = self.pack.eos_ids
         stops = stop_pair(stop_ids, cfg)
         cfg["eos1"], cfg["eos2"] = stops if stops else (_NO_STOP, _NO_STOP)
         cfa = spec_array(cfg)
@@ -599,7 +608,7 @@ class Engine:
                     v = np.empty(m, np.float32)
                     self._check(f["yskn_verify_nll"](e, x.ctypes.data, t.ctypes.data, m, 1, a.ctypes.data, v.ctypes.data))
                     if margins:
-                        lg = np.empty((m, VOCAB_SIZE), np.float32)
+                        lg = np.empty((m, int(getattr(self.pack, "padded_vocab_size", VOCAB_SIZE))), np.float32)
                         self._check(f["yskn_logits_rows"](e, 0, m, lg.ctypes.data))
                         if not np.array_equal(lg.argmax(1), a):        # the logits may not be kept by this pass: make it again
                             b = np.empty(m, np.int32)

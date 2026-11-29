@@ -743,8 +743,8 @@ class QuickstartTests(unittest.TestCase):
             raise unittest.SkipTest("quickstart/quickstart.py not found (set YASAKANI_QUICKSTART)")
 
     def test_version(self):
-        self.assertEqual(self.qs.QS_VERSION, "0.4.2")
-        self.assertIn("/v0.4.2/", self.qs.ENGINE_URL)
+        self.assertEqual(self.qs.QS_VERSION, "0.4.3")
+        self.assertIn("/v0.4.3/", self.qs.ENGINE_URL)
 
     def test_decision_table(self):
         for name, cc, total, qs, quality in CARDS:
@@ -781,10 +781,22 @@ class QuickstartTests(unittest.TestCase):
             self.assertEqual(self.qs.estimate_context(free, "max"), want, free)
         self.assertEqual(G.overhead_mib(MAXQ[0]), 2300)
         self.assertEqual(self.qs.MODELS["max"]["repo"], "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality")
-        self.assertEqual(set(self.qs.MODELS) - {"inkling2"}, set(self.qs.MODEL_BYTES))       # the Qwen3.8 rule's models
-        self.assertEqual(set(self.qs.MODELS) - {"inkling2"}, set(self.qs.OVERHEAD_MIB))
+        self.assertEqual(set(self.qs.MODELS) - {"inkling2", "gemma4"}, set(self.qs.MODEL_BYTES))       # the Qwen3.8 rule's models
+        self.assertEqual(set(self.qs.MODELS) - {"inkling2", "gemma4"}, set(self.qs.OVERHEAD_MIB))
         for m in self.qs.MODELS:
             self.assertIn("m_" + m, self.qs.T)
+
+    def test_gemma4_rule_same_as_package(self):
+        qs = self.qs
+        self.assertEqual((qs.GEMMA4_KV_BYTES_PER_TOKEN, qs.GEMMA4_OVERHEAD_MIB, qs.GEMMA4_DEFAULT_CONTEXT),
+                         (G.GEMMA4_KV_BYTES_PER_TOKEN, G.GEMMA4_OVERHEAD_MIB, 65536))
+        for free in range(15000, 32001, 79):
+            want = G.gemma4_context(free, sum(qs.GEMMA4_FILES_BYTES), 65536)
+            self.assertEqual(qs.estimate_gemma4_context(free), want, free)
+        self.assertEqual(qs.estimate_gemma4_context(30000), 65536)
+        self.assertEqual(qs.estimate_gemma4_context(23000), 49152)
+        self.assertEqual(qs.estimate_gemma4_context(21000), 32768)
+        self.assertEqual(qs.estimate_gemma4_context(16000), 0)
 
     def test_inkling2_rule_same_as_package(self):
         """0.3.2: the launcher's copy of the Inkling-2 rule (the published folder, drafter on, 512 rollback positions) gives the

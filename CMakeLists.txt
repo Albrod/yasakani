@@ -25,6 +25,9 @@ add_library(yskn SHARED
   src/draft_kernels.cu
   src/engine.cpp
   src/engine35.cpp
+  src/engine_gemma4.cpp
+  src/gemma4_bdraft.cu
+  src/gemma4_kernels.cu
   src/gemm_compressed.cu
   src/gemv_sigma_int.cu
   src/gpu_caps.cu
@@ -73,7 +76,9 @@ if(YSKN_WITH_INK2)
     message(FATAL_ERROR "YSKN_WITH_INK2 builds on Linux only (src/safetensors.hpp uses POSIX file calls). On Windows the Inkling-2 "
                         "engine is yskn_inkling2.dll (BUILDING.md).")
   endif()
-  target_sources(yskn PRIVATE src/engine_ink2.cpp src/ink2_kernels.cu src/ink2_vision.cu)
+  target_sources(yskn PRIVATE src/engine_ink2.cpp src/ink2_kernels.cu src/ink2_vision.cu
+                              src/ink2_tree_draft.cu src/engine_ink2_tree_draft.cpp
+                              src/ink2_tree_commit.cu src/engine_ink2_tree_select.cpp)
   target_compile_definitions(yskn PRIVATE YSKN_WITH_INK2=1)
   target_link_libraries(yskn PRIVATE CUDA::cublas)
 endif()

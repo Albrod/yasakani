@@ -288,6 +288,8 @@ class ChatRunner:
         self._seed_lock = threading.Lock()
         if getattr(fmt, "hf_inkling2", False):
             self.bridge = np.zeros(0, np.int32)
+        elif getattr(fmt, "is_gemma4", False):
+            self.bridge = fmt.encode("\n<channel|>")
         else:
             self.bridge = fmt.encode(loopguard.BRIDGE)
             if fmt.think_end not in self.bridge.tolist():
@@ -418,7 +420,7 @@ class ChatRunner:
             budget = 0
             watch = None
         else:
-            stream = OutputStream(self.fmt, in_reasoning)
+            stream = OutputStream(self.fmt, in_reasoning, hidden_ids=eos_ids)
             budget = max(0, int(p.thinking_budget)) if (in_reasoning and not p.ignore_eos) else 0
             watch = (loopguard.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, in_reasoning, budget=budget, loops=guard_on)
                      if (guard_on or budget) else None)

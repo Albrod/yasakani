@@ -1,4 +1,4 @@
-YASAKANI quickstart 0.4.2
+YASAKANI quickstart 0.4.3
 =========================
 
 日本語
@@ -8,7 +8,7 @@ Windows 11 と NVIDIA の RTX 1 枚のパソコンで、YASAKANI をすぐに試
 使い方
   1. この zip を、C:\yasakani のような英数字だけの場所に展開します。
   2. START.cmd をダブルクリックします。
-  3. 画面の質問に番号で答えます（1: 品質モデル / 2: 最速モデル / 3: 最高品質モデル / 4: 軽量モデル〔12 GB〜〕 / 5: Inkling-2 Mini〔試験的〕）。
+  3. 画面の質問に番号で答えます（1: 品質モデル / 2: 最速モデル / 3: 最高品質モデル / 4: 軽量モデル〔12 GB〜〕 / 5: Inkling-2 Mini〔試験的〕 / 6: Gemma 4 31B〔3-bit・試験的〕）。
   4. 最後にメニューが出ます。Enter を押すと、ブラウザーの画面が開きます。
   5. 点検まで済むと、次からは START.cmd をダブルクリックするだけで、ブラウザーの画面が直接開きます
      （モデルの質問とメニューは出ません）。メニューを出す時は、このフォルダーでコマンドプロンプトを開いて
@@ -78,7 +78,7 @@ How to use
   1. Unpack this zip to a plain path such as C:\yasakani
   2. Double-click START.cmd
   3. Answer the questions with a number (1: quality model, 2: fastest model, 3: max-quality model,
-     4: lightweight model for 12 GB+, or 5: Inkling-2 Mini, experimental).
+     4: lightweight model for 12 GB+, 5: Inkling-2 Mini, experimental, or 6: Gemma 4 31B, 3-bit experimental).
   4. A menu comes last. Press Enter and the page opens in your browser.
   5. Once the checks have passed, a double-click on START.cmd opens the browser page directly (no model question, no menu).
      For the menu, open a command prompt in this folder and type START.cmd --menu

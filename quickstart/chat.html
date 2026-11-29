@@ -322,12 +322,13 @@ const CSV = 'name,age,city\nSato,34,Tokyo\nSuzuki,28,Osaka\nTakahashi,41,Nagoya\
 const TEXT = {
   ja: {
     title: 'YASAKANI チャット', me: 'あなた', ai: 'YASAKANI',
-    m_speed: '最速モデル', m_quality: '品質モデル', m_max: '最高品質モデル', m_light: '軽量モデル', m_inkling2: 'Inkling-2 Mini（試験的）', m_custom: 'モデル', ctx: '文脈 {n} トークンまで',
+    m_speed: '最速モデル', m_quality: '品質モデル', m_max: '最高品質モデル', m_light: '軽量モデル', m_inkling2: 'Inkling-2 Mini（試験的）', m_gemma4: 'Gemma 4 31B（3-bit・試験的）', m_custom: 'モデル', ctx: '文脈 {n} トークンまで',
     loading: 'モデルを読み込んでいます…', gone: 'サーバーに届きません',
     ph: 'メッセージを書く（Enter で送る、Shift+Enter で改行）', send: '送る', stop: '止める',
     think: '考えてから答える', fresh: '新しい会話', local: 'このパソコンの中だけで動いています。会話はどこにも送られません。',
     e_title: 'このパソコンの GPU で、Qwen3.8-27B が答えます', e_sub: '右上の数字が、いまの速さです。まずは下の例を押してみてください。',
     e_title_ink: 'このパソコンの GPU で、Inkling-2 Mini（試験的）が答えます',
+    e_title_g4: 'このパソコンの GPU で、Gemma 4 31B（3-bit・試験的）が答えます',
     tries: ['Python でクイックソートを書いて、短く説明して',
             ['CSV を JSON に直して', '次の CSV を JSON の配列に直してください。\n\n' + CSV],
             '量子コンピュータを、中学生にもわかるように説明して'],
@@ -411,12 +412,13 @@ const TEXT = {
   },
   en: {
     title: 'YASAKANI chat', me: 'You', ai: 'YASAKANI',
-    m_speed: 'fastest model', m_quality: 'quality model', m_max: 'max-quality model', m_light: 'lightweight model', m_inkling2: 'Inkling-2 Mini model (experimental)', m_custom: 'model', ctx: 'context up to {n} tokens',
+    m_speed: 'fastest model', m_quality: 'quality model', m_max: 'max-quality model', m_light: 'lightweight model', m_inkling2: 'Inkling-2 Mini model (experimental)', m_gemma4: 'Gemma 4 31B (3-bit, experimental)', m_custom: 'model', ctx: 'context up to {n} tokens',
     loading: 'Loading the model…', gone: 'The server cannot be reached',
     ph: 'Write a message (Enter sends, Shift+Enter starts a new line)', send: 'Send', stop: 'Stop',
     think: 'Think before answering', fresh: 'New conversation', local: 'Runs on this computer only. The conversation is not sent anywhere.',
     e_title: 'Qwen3.8-27B answers on the GPU of this computer', e_sub: 'The number at the top right is the current speed. Try one of these first.',
     e_title_ink: 'Inkling-2 Mini (experimental) answers on the GPU of this computer',
+    e_title_g4: 'Gemma 4 31B (3-bit, experimental) answers on the GPU of this computer',
     tries: ['Write quicksort in Python and explain it briefly',
             ['Turn a CSV into JSON', 'Convert this CSV to a JSON array.\n\n' + CSV],
             'Explain quantum computers to a 14-year-old'],
@@ -513,7 +515,7 @@ let L = TEXT[(navigator.language || 'en').toLowerCase().startsWith('ja') ? 'ja' 
 const t = (k, v) => String(L[k]).replace(/\{(\w)\}/g, (m, a) => (v && a in v ? v[a] : m));
 const fmt = n => Number(n).toLocaleString('en-US');
 const cfg = { lang: null, model: 'custom', repo: 'https://github.com/yasakani-dev/yasakani', support: 'https://camp-fire.jp/projects/992233/view' };
-const KNOWN = { speed: 1, quality: 1, max: 1, light: 1, inkling2: 1 };      // the models of the launcher (MODELS in quickstart.py)
+const KNOWN = { speed: 1, quality: 1, max: 1, light: 1, inkling2: 1, gemma4: 1 };      // the models of the launcher (MODELS in quickstart.py)
 const TABS = ['chat', 'speed', 'api', 'model'];
 
 let history = [];              // {role, content} sent to the server
@@ -561,7 +563,8 @@ const modelName = k => t('m_' + (k in KNOWN ? k : 'custom'));
 const modelId = () => (typeof cfg.model_id === 'string' && cfg.model_id) || (health && health.model) || '';
 // The model that answers, for the empty chat: Inkling-2 Mini (the launcher's model, or a model folder whose engine says so), else Qwen3.8-27B
 const inkling = () => cfg.model === 'inkling2' || /^inkling/i.test(modelId());
-const emptyTitle = () => (inkling() ? L.e_title_ink : L.e_title);
+const gemma4 = () => cfg.model === 'gemma4' || /^gemma-?4/i.test(modelId());
+const emptyTitle = () => (inkling() ? L.e_title_ink : (gemma4() ? L.e_title_g4 : L.e_title));
 const ctxLimit = () => Number(cfg.max_context_tokens) || (health && Number(health.max_context_tokens)) || 0;
 const waiting = () => phase === 'loading' || phase === 'switching';
 const over = () => phase === 'failed' || phase === 'stopped' || phase === 'ended';      // final: the page asks the launcher nothing more

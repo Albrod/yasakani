@@ -144,10 +144,12 @@ class EngineInk2 {
   static constexpr int kMtpBlock = 8;
   static constexpr int kMaxTree = 12;
   static constexpr int kNumTreeBuckets = 8;  // {2, 3, 4, 5, 6, 8, 10, 12}
-  static constexpr int kDsparkKCand = 512;
-  static constexpr int kBeamW = 4;
-  static constexpr int kBeamPoolCap = 64;
-  static constexpr int kScreenMaxCand = 8192;
+  // Drafter tree: candidates picked per depth, survivors per depth of the first selection stage, hypotheses kept per
+  // depth (the beam width), node-table capacity
+  static constexpr int kTreePick = 512;
+  static constexpr int kTreeSurvivors = 2048;
+  static constexpr int kTreeHyps = 4;
+  static constexpr int kTreeNodeCap = 64;
 
   EngineInk2(const std::string& path, int max_ctx, int flags);
   ~EngineInk2();
@@ -196,9 +198,15 @@ class EngineInk2 {
   bool visual_prefix_matches(int prefix_len) const;
   void forward_tokens(const int32_t* ids, int T, int pos0, bool need_logits,
                       bool capture_taps = false, bool save_snaps = false, bool need_all_logits = false,
-                      const int32_t* d_pos_ptr = nullptr, bool greedy_argmax_only = false);
+                      const int32_t* d_pos_ptr = nullptr);
   void forward_tree_verify(int M, int pos0, const int32_t* d_pos_ptr);
-  void draft_beam_tree(int32_t anchor_tok, int pos0, int max_nodes, int room, TreeSpec& out_tree);
+  // The drafter tree: the proposal (src/engine_ink2_tree_draft.cpp) runs the drafter block and the beam search of the
+  // drafter tree on the GPU, and the host selection (src/engine_ink2_tree_select.cpp) chooses the tree to verify from
+  // the search's node table.  tree_desc.M = 0 means "no tree".
+  void propose_draft_tree(int32_t root_tok, int pos0, int node_budget, int depth_limit, TreeSpec& tree_desc);
+  static void select_verify_tree(const int32_t* tbl_tok, const int8_t* tbl_parent, const uint8_t* tbl_depth,
+                                 const float* tbl_logp, int32_t tbl_count, int node_budget, int depth_limit,
+                                 float expert_weight, TreeSpec& tree_desc);
   void commit_mtp_context(int pos0, int m, const int32_t* d_pos_ptr, bool restore_conv);
   void mtp_draft_step(int pos0, int Kd, const int32_t* d_pos_ptr, bool greedy, int64_t step_pos);
   void mtp_verify_step(int pos0, int R, const int32_t* d_pos_ptr, bool greedy);
@@ -240,17 +248,10 @@ class EngineInk2 {
   std::string head_mode_ = "auto";
   int8_t* d_unembed_q8_ = nullptr;
   __half* d_unembed_q8_sc_ = nullptr;
+  // The linear drafter's Q8_0 vocabulary table.  Null with the tree on (unless YSKN_INK2_MTP=1): the linear drafter step,
+  // which then runs only when a tree step has no tree, takes its draft logits from the BF16 head (see the constructor)
   int8_t* d_draft_u_q8_ = nullptr;
   __half* d_draft_u_sc_ = nullptr;
-  bool use_screen_head_ = false;
-  int8_t* d_screen_q8_ = nullptr;
-  float* d_screen_sc_ = nullptr;
-  float* d_screen_eps_ = nullptr;
-  float* d_screen_hnorm_ = nullptr;
-  int* d_screen_max_lb_ = nullptr;
-  float* d_screen_dot_hat_ = nullptr;
-  int32_t* d_screen_cand_ids_ = nullptr;
-  int32_t* d_screen_cand_cnt_ = nullptr;
   std::vector<Ink2Tensor> attn_queries_, mlp_queries_;
   Ink2Tensor output_query_;
   float* d_msg_queries_ = nullptr;
@@ -258,7 +259,8 @@ class EngineInk2 {
 
   // KV caches (BF16 default, the 16-bit KV memory of earlier releases; FP32 opt-in via YSKN_INK2_KV=fp32) & short-conv history across 48 visits
   bool kv_bf16_ = true;
-  bool use_suffix_draft_ = true;
+  bool tree_commit_ready_ = false;  // ink2::tree_commit_ready(): no tree is verified while the tree commit is missing
+  bool use_suffix_draft_ = false;   // repeat trees: on by default once the tree commit is ready
   std::vector<void*> d_kc_, d_vc_;
   float* d_conv_base_ = nullptr;
   std::vector<float*> d_conv_;
@@ -303,8 +305,12 @@ class EngineInk2 {
   int32_t* d_verify_samples_ = nullptr;
   int32_t* h_pair_toks_ = nullptr;
   int32_t* h_tree_next_ = nullptr;
+  // The tree step's accepted path on its way to d_acc_path_.  Nothing waits for that upload, so its source must not be
+  // written again before the stream has run it: only the tree step writes this buffer, after its stream sync.
+  int32_t* h_acc_path_ = nullptr;
 
-  // DSpark MTP drafter & W=4 Bayes-Optimal Beam Tree
+  // MTP drafter & its tree (the tree step is on unless YSKN_INK2_TREE=0, and it verifies no tree before the tree commit
+  // is ready)
   bool mtp_enabled_ = false;
   bool mtp_sampled_ = false;  // draft also when sampling (YSKN_INK2_MTP=1); by default only greedy decoding drafts
   bool mtp_q8_ = true;
@@ -330,28 +336,8 @@ class EngineInk2 {
   float *d_mtp_logits_ = nullptr;
   float* h_mtp_draft_logits_ = nullptr;
 
-  // Beam-tree draft + staging + all-48-visit commit buffers
-  int8_t* d_beam_h_q8_ = nullptr;
-  float* d_beam_h_sc_ = nullptr;
-  int32_t* d_beam_top_tmp_ids_ = nullptr;
-  float* d_beam_top_tmp_vals_ = nullptr;
-  int32_t* d_beam_cand_ids_ = nullptr;
-  float* d_beam_cand_base_ = nullptr;
-  float *d_beam_state_ = nullptr, *d_beam_state_next_ = nullptr;
-  int32_t *d_beam_prev_tok_ = nullptr, *d_beam_node_ = nullptr;
-  float* d_beam_logp_ = nullptr;
-  float *d_beam_joint_ = nullptr, *d_beam_proj_ = nullptr, *d_beam_lat_ = nullptr;
-  float *d_beam_corr_ = nullptr, *d_beam_cand_scores_ = nullptr;
-  int32_t *d_pool_tok_ = nullptr, *d_pool_cnt_ = nullptr;
-  int8_t* d_pool_parent_ = nullptr;
-  uint8_t* d_pool_depth_ = nullptr;
-  float* d_pool_logp_ = nullptr;
-  int32_t* h_pool_tok_ = nullptr;
-  int8_t* h_pool_parent_ = nullptr;
-  uint8_t* h_pool_depth_ = nullptr;
-  float* h_pool_logp_ = nullptr;
-  int32_t* h_pool_cnt_ = nullptr;
-
+  // Tree verification: staging of every tree row's short-convolution inputs and keys/values per visit, the tree
+  // descriptor on the device, the accepted path, the taps work area and the per-visit cache tables of the commit
   float *d_stage_k_ = nullptr, *d_stage_v_ = nullptr, *d_stage_sconv_ = nullptr;
   float* d_tap_scratch_ = nullptr;
   int8_t *d_tree_p1_ = nullptr, *d_tree_p2_ = nullptr, *d_tree_p3_ = nullptr;
@@ -362,20 +348,54 @@ class EngineInk2 {
   int32_t* d_kv_cap_ = nullptr;
   uint8_t* d_kv_is_swa_ = nullptr;
 
+  // Drafter-tree buffers: the 8-bit vocabulary table, the work buffers of the beam search (7 = the drafted depths, the
+  // drafter block without its root position) and its node table.  Allocated at load time when the tree is on; the tree
+  // code only uses them.
+  struct TreeDraftBufs {
+    int8_t* vocab_codes = nullptr;   // 8-bit vocabulary table: vocab x hidden codes
+    float* vocab_scale = nullptr;    // its row scales: vocab
+    int8_t* quant_vecs = nullptr;    // first-pass scores: the depth vectors in 8 bits, 7 x hidden bytes
+    float* quant_scales = nullptr;   // first-pass scores: their scales, 7 floats
+    int32_t* surv_ids = nullptr;     // candidate selection, first-stage survivors: 7 x kTreeSurvivors
+    float* surv_vals = nullptr;      // candidate selection, their scores: 7 x kTreeSurvivors
+    int32_t* pick_ids = nullptr;     // candidate selection output: 7 x kTreePick candidate token ids
+    float* hyp_state = nullptr;      // each hypothesis' recurrent state: kTreeHyps x rank
+    float* upd_state = nullptr;      // updated states (output of the cell update): kTreeHyps x rank
+    int32_t* hyp_tok = nullptr;      // each hypothesis' previous token: kTreeHyps
+    float* hyp_logp = nullptr;       // each hypothesis' path log-probability: kTreeHyps
+    int32_t* hyp_slot = nullptr;     // each hypothesis' node-table slot: kTreeHyps
+    float* cell_in = nullptr;        // recurrent cell inputs: kTreeHyps x (2 rank + 2 hidden)
+    float* cell_proj = nullptr;      // projected cell inputs: kTreeHyps x 3 rank
+    float* readout = nullptr;        // readouts: kTreeHyps x rank
+    float* score_vec = nullptr;      // scoring vectors: kTreeHyps x hidden
+    float* hyp_scores = nullptr;     // candidate scores per hypothesis: kTreeHyps x kTreePick
+    int32_t* node_tok = nullptr;     // node table on the device: kTreeNodeCap entries each, and the count
+    int8_t* node_parent = nullptr;
+    uint8_t* node_depth = nullptr;
+    float* node_logp = nullptr;
+    int32_t* node_count = nullptr;
+    int32_t* host_node_tok = nullptr;   // pinned host copies of the node table
+    int8_t* host_node_parent = nullptr;
+    uint8_t* host_node_depth = nullptr;
+    float* host_node_logp = nullptr;
+    int32_t* host_node_count = nullptr;
+  };
+  TreeDraftBufs tdb_;
+
   // CUDA Graphs:
-  // - T=1 plain decode ([argmax_only][sup])
+  // - T=1 plain decode ([sup])
   // - linear MTP draft+verify ([K-1][sup])
   // - pipelined MTP context commit ([restore_conv][m-1])
-  // - W=4 beam tree draft ([sup]) & tree verify ([bucket][sup])
+  // - drafter tree proposal ([sup], src/engine_ink2_tree_draft.cpp) & tree verify ([bucket][sup])
   bool use_graph_ = true;
-  cudaGraph_t decode_graph_[2][2] = {};
-  cudaGraphExec_t decode_graph_exec_[2][2] = {};
+  cudaGraph_t decode_graph_[2] = {};
+  cudaGraphExec_t decode_graph_exec_[2] = {};
   cudaGraph_t dv_graph_[7][2] = {};
   cudaGraphExec_t dv_graph_exec_[7][2] = {};
   cudaGraph_t commit_graph_[2][8] = {};
   cudaGraphExec_t commit_graph_exec_[2][8] = {};
-  cudaGraph_t beam_draft_graph_[2] = {};
-  cudaGraphExec_t beam_draft_graph_exec_[2] = {};
+  cudaGraph_t tree_draft_graph_[2] = {};
+  cudaGraphExec_t tree_draft_graph_exec_[2] = {};
   cudaGraph_t tree_verify_graph_[kNumTreeBuckets][2] = {};
   cudaGraphExec_t tree_verify_graph_exec_[kNumTreeBuckets][2] = {};
 

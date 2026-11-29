@@ -2,6 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 #include "engine.hpp"
 #include "engine35.hpp"
+#include "engine_gemma4.hpp"
 // The Inkling-2 engine of #28 (src/engine_ink2.cpp, Linux) is in the library only with the CMake option YSKN_WITH_INK2 (default off).
 // Its code here is inside YSKN_WITH_INK2 blocks: without the option this file is the same as before #28.
 #if YSKN_WITH_INK2
@@ -22,10 +23,10 @@ namespace yskn { extern std::atomic<int> g_specx_cancel; }
 static thread_local std::string g_err;
 struct yskn_engine {
 #if YSKN_WITH_INK2
-  yskn::Engine* e = nullptr; yskn::Engine35* q = nullptr; yskn::EngineInk2* ink = nullptr;
+  yskn::Engine* e = nullptr; yskn::Engine35* q = nullptr; yskn::EngineInk2* ink = nullptr; yskn::EngineGemma4* g4 = nullptr;
   std::atomic<int> cancel{0}; int dev = -1;
 #else
-  yskn::Engine* e; yskn::Engine35* q; std::atomic<int> cancel{0}; int dev = -1;
+  yskn::Engine* e = nullptr; yskn::Engine35* q = nullptr; yskn::EngineGemma4* g4 = nullptr; std::atomic<int> cancel{0}; int dev = -1;
 #endif
   std::atomic<int64_t> edit_stats[3]{};
 };
@@ -59,14 +60,15 @@ static void ms_gate(yskn_engine* e) { if (e->q) e->q->ms_gate(); }
 extern "C" yskn_engine* yskn_open(const char* path, int max_ctx, int device, int flags) {
   try {
     yskn::select_gpu(device);
-    yskn_engine* r = nullptr;
+    yskn_engine* r = new yskn_engine{};
     if (yskn::EngineInk2::is_inkling2_dir(path)) {
-      r = new yskn_engine{nullptr, nullptr, new yskn::EngineInk2(path, max_ctx, flags)};
+      r->ink = new yskn::EngineInk2(path, max_ctx, flags);
     } else {
       std::string arch;
       { yskn::Container c; c.open(path); arch = c.model.arch; }
-      r = arch == "qwen3_5" ? new yskn_engine{nullptr, new yskn::Engine35(path, max_ctx, flags)}
-                            : new yskn_engine{new yskn::Engine(path, max_ctx, flags), nullptr};
+      if (arch == "qwen3_5") r->q = new yskn::Engine35(path, max_ctx, flags);
+      else if (arch == "gemma4") r->g4 = new yskn::EngineGemma4(path, max_ctx, flags);
+      else r->e = new yskn::Engine(path, max_ctx, flags);
     }
     r->dev = device;
     return r;
@@ -75,18 +77,20 @@ extern "C" yskn_engine* yskn_open(const char* path, int max_ctx, int device, int
 #else
 extern "C" yskn_engine* yskn_open(const char* path, int max_ctx, int device, int flags) {
   try { yskn::select_gpu(device); std::string arch; { yskn::Container c; c.open(path); arch = c.model.arch; }
-    yskn_engine* r = arch == "qwen3_5" ? new yskn_engine{nullptr, new yskn::Engine35(path, max_ctx, flags)}
-                                       : new yskn_engine{new yskn::Engine(path, max_ctx, flags), nullptr};
+    yskn_engine* r = new yskn_engine{};
+    if (arch == "qwen3_5") r->q = new yskn::Engine35(path, max_ctx, flags);
+    else if (arch == "gemma4") r->g4 = new yskn::EngineGemma4(path, max_ctx, flags);
+    else r->e = new yskn::Engine(path, max_ctx, flags);
     r->dev = device; return r; } catch (const std::exception& ex) { g_err = ex.what(); return nullptr; }
 }
 #endif
-extern "C" void yskn_close(yskn_engine* e) { if (e) { try { on_gpu(e); } catch (const std::exception&) {} delete e->e; delete e->q; YSKN_INK2_ONLY(delete e->ink;) delete e; } }
-extern "C" int yskn_reset(yskn_engine* e) { YSKN_TRY(ms_gate(e); YSKN_INK2(e->ink->reset()) if (e->q) e->q->reset(); else e->e->reset()) }
-extern "C" int yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first) { YSKN_TRY(ms_gate(e); YSKN_INK2(*first = e->ink->prefill(ids, n)) *first = e->q ? e->q->prefill(ids, n) : e->e->prefill(ids, n)) }
-extern "C" int yskn_decode(yskn_engine* e, int32_t* out, int steps) { YSKN_TRY(ms_gate(e); YSKN_INK2(e->ink->decode(out, steps)) if (e->q) e->q->decode(out, steps); else e->e->decode(out, steps)) }
-extern "C" int yskn_nll(yskn_engine* e, const int32_t* ids, int n, float* out) { YSKN_TRY(ms_gate(e); YSKN_INK2(throw std::runtime_error("nll: not supported for inkling2")) if (e->q) e->q->nll(ids, n, out); else e->e->nll(ids, n, out)) }
-extern "C" int yskn_logits(yskn_engine* e, float* out) { YSKN_TRY(YSKN_INK2(e->ink->logits(out)) if (e->q) e->q->logits(out); else e->e->logits(out)) }
-extern "C" int yskn_position(yskn_engine* e) { YSKN_INK2(return e->ink->position()) return e->q ? e->q->position() : e->e->position(); }
+extern "C" void yskn_close(yskn_engine* e) { if (e) { try { on_gpu(e); } catch (const std::exception&) {} delete e->e; delete e->q; delete e->g4; YSKN_INK2_ONLY(delete e->ink;) delete e; } }
+extern "C" int yskn_reset(yskn_engine* e) { YSKN_TRY(ms_gate(e); YSKN_INK2(e->ink->reset()) if (e->q) e->q->reset(); else if (e->g4) e->g4->reset(); else e->e->reset()) }
+extern "C" int yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first) { YSKN_TRY(ms_gate(e); YSKN_INK2(*first = e->ink->prefill(ids, n)) *first = e->q ? e->q->prefill(ids, n) : (e->g4 ? e->g4->prefill(ids, n) : e->e->prefill(ids, n))) }
+extern "C" int yskn_decode(yskn_engine* e, int32_t* out, int steps) { YSKN_TRY(ms_gate(e); YSKN_INK2(e->ink->decode(out, steps)) if (e->q) e->q->decode(out, steps); else if (e->g4) e->g4->decode(out, steps); else e->e->decode(out, steps)) }
+extern "C" int yskn_nll(yskn_engine* e, const int32_t* ids, int n, float* out) { YSKN_TRY(ms_gate(e); YSKN_INK2(throw std::runtime_error("nll: not supported for inkling2")) if (e->q) e->q->nll(ids, n, out); else if (e->g4) e->g4->nll(ids, n, out); else e->e->nll(ids, n, out)) }
+extern "C" int yskn_logits(yskn_engine* e, float* out) { YSKN_TRY(YSKN_INK2(e->ink->logits(out)) if (e->q) e->q->logits(out); else if (e->g4) e->g4->logits(out); else e->e->logits(out)) }
+extern "C" int yskn_position(yskn_engine* e) { YSKN_INK2(return e->ink->position()) return e->q ? e->q->position() : (e->g4 ? e->g4->position() : e->e->position()); }
 extern "C" const char* yskn_last_error(void) { return g_err.c_str(); }
 // Which library this is: "cuda=13020;wide=1". cuda is the CUDA runtime version the library was built with (13020 = 13.2); wide=1: the
 // wide copy passes can be switched per GPU (YSKN_WIDE, set_opt 38..42, yskn_time_cycle, yskn_wide_state; 0.1.7). Libraries before it
@@ -100,13 +104,13 @@ extern "C" YSKN_API const char* yskn_build_info(void) { return "cuda=" YSKN_STR(
 extern "C" YSKN_API const char* yskn_build_info(void) { return "cuda=" YSKN_STR(CUDART_VERSION) ";wide=1"; }
 #endif
 extern "C"  int yskn_debug_buffer(yskn_engine* e, int which, int M, uint16_t* out) { YSKN_TRY(E(e).debug_buffer(which, M, out)) }
-extern "C"  int yskn_debug_hidden(yskn_engine* e, const int32_t* ids, int n, int upto, int mode, float* out) { YSKN_TRY(YSKN_NO_INK2("debug_hidden") ms_gate(e); if (e->q) e->q->debug_hidden(ids, n, upto, mode, out); else e->e->debug_hidden(ids, n, upto, mode, out)) }
-extern "C" int yskn_verify(yskn_engine* e, const int32_t* ids, int M, int use_graph, int32_t* out_argmax, int32_t* top_ids, float* top_vals) { YSKN_TRY(YSKN_NO_INK2("verify") ms_gate(e); if (e->q) e->q->verify(ids, M, use_graph, out_argmax, top_ids, top_vals); else e->e->verify(ids, M, use_graph, out_argmax, top_ids, top_vals)) }
-extern "C" int yskn_verify_nll(yskn_engine* e, const int32_t* ids, const int32_t* targets, int M, int use_graph, int32_t* out_argmax, float* out_nll) { YSKN_TRY(YSKN_NO_INK2("verify_nll") ms_gate(e); if (e->q) e->q->verify(ids, M, use_graph, out_argmax, nullptr, nullptr, targets, out_nll); else e->e->verify(ids, M, use_graph, out_argmax, nullptr, nullptr, targets, out_nll)) }
-extern "C" int yskn_commit(yskn_engine* e, int n_accept) { YSKN_TRY(YSKN_NO_INK2("commit") if (e->q) e->q->commit(n_accept); else e->e->commit(n_accept)) }
-extern "C" int yskn_prefill_rows(yskn_engine* e, const int32_t* ids, int n, int32_t* first, int32_t* out_argmax, int32_t* top_ids, float* top_vals) { YSKN_TRY(YSKN_NO_INK2("prefill_rows") ms_gate(e); *first = e->q ? e->q->prefill_rows(ids, n, out_argmax, top_ids, top_vals) : e->e->prefill_rows(ids, n, out_argmax, top_ids, top_vals)) }
-extern "C" int yskn_hidden_rows(yskn_engine* e, int n, float* out) { YSKN_TRY(YSKN_NO_INK2("hidden_rows") if (e->q) e->q->hidden_rows(n, out); else e->e->hidden_rows(n, out)) }
-extern "C" int yskn_logits_rows(yskn_engine* e, int row0, int n, float* out) { YSKN_TRY(YSKN_NO_INK2("logits_rows") if (e->q) e->q->logits_rows(row0, n, out); else e->e->logits_rows(row0, n, out)) }
+extern "C"  int yskn_debug_hidden(yskn_engine* e, const int32_t* ids, int n, int upto, int mode, float* out) { YSKN_TRY(YSKN_NO_INK2("debug_hidden") ms_gate(e); if (e->q) e->q->debug_hidden(ids, n, upto, mode, out); else if (e->g4) e->g4->debug_hidden(ids, n, upto, mode, out); else e->e->debug_hidden(ids, n, upto, mode, out)) }
+extern "C" int yskn_verify(yskn_engine* e, const int32_t* ids, int M, int use_graph, int32_t* out_argmax, int32_t* top_ids, float* top_vals) { YSKN_TRY(YSKN_NO_INK2("verify") ms_gate(e); if (e->q) e->q->verify(ids, M, use_graph, out_argmax, top_ids, top_vals); else if (e->g4) e->g4->verify(ids, M, use_graph, out_argmax, top_ids, top_vals); else e->e->verify(ids, M, use_graph, out_argmax, top_ids, top_vals)) }
+extern "C" int yskn_verify_nll(yskn_engine* e, const int32_t* ids, const int32_t* targets, int M, int use_graph, int32_t* out_argmax, float* out_nll) { YSKN_TRY(YSKN_NO_INK2("verify_nll") ms_gate(e); if (e->q) e->q->verify(ids, M, use_graph, out_argmax, nullptr, nullptr, targets, out_nll); else if (e->g4) e->g4->verify(ids, M, use_graph, out_argmax, nullptr, nullptr, targets, out_nll); else e->e->verify(ids, M, use_graph, out_argmax, nullptr, nullptr, targets, out_nll)) }
+extern "C" int yskn_commit(yskn_engine* e, int n_accept) { YSKN_TRY(YSKN_NO_INK2("commit") if (e->q) e->q->commit(n_accept); else if (e->g4) e->g4->commit(n_accept); else e->e->commit(n_accept)) }
+extern "C" int yskn_prefill_rows(yskn_engine* e, const int32_t* ids, int n, int32_t* first, int32_t* out_argmax, int32_t* top_ids, float* top_vals) { YSKN_TRY(YSKN_NO_INK2("prefill_rows") ms_gate(e); *first = e->q ? e->q->prefill_rows(ids, n, out_argmax, top_ids, top_vals) : (e->g4 ? e->g4->prefill_rows(ids, n, out_argmax, top_ids, top_vals) : e->e->prefill_rows(ids, n, out_argmax, top_ids, top_vals))) }
+extern "C" int yskn_hidden_rows(yskn_engine* e, int n, float* out) { YSKN_TRY(YSKN_NO_INK2("hidden_rows") if (e->q) e->q->hidden_rows(n, out); else if (e->g4) e->g4->hidden_rows(n, out); else e->e->hidden_rows(n, out)) }
+extern "C" int yskn_logits_rows(yskn_engine* e, int row0, int n, float* out) { YSKN_TRY(YSKN_NO_INK2("logits_rows") if (e->q) e->q->logits_rows(row0, n, out); else if (e->g4) e->g4->logits_rows(row0, n, out); else e->e->logits_rows(row0, n, out)) }
 // Test-only exports (a build with -DYSKN_TEST_EXPORTS): pass timing and the exact-sum wide GEMV check.
 #if defined(YSKN_TEST_EXPORTS) && defined(_WIN32)
 #  define YSKN_TEST_API __declspec(dllexport)
@@ -126,7 +130,7 @@ extern "C" YSKN_TEST_API int yskn_test_sparse_prompt_rows(yskn_engine* e, const 
 #endif
 extern "C" YSKN_TEST_API int yskn_test_xsum(yskn_engine* e, const char* name, int M, unsigned seed, int variant, long long* out4) {
   YSKN_TRY(if (!e->q) throw std::runtime_error("test_xsum: qwen3_5 engine only"); e->q->test_xsum(name, M, seed, variant, out4)) }
-extern "C" YSKN_TEST_API int yskn_time_verify(yskn_engine* e, int M, int mask, int iters, float* ms) { YSKN_TRY(YSKN_NO_INK2("time_verify") ms_gate(e); *ms = e->q ? e->q->time_verify(M, mask, iters) : e->e->time_verify(M, mask, iters)) }
+extern "C" YSKN_TEST_API int yskn_time_verify(yskn_engine* e, int M, int mask, int iters, float* ms) { YSKN_TRY(YSKN_NO_INK2("time_verify") ms_gate(e); *ms = e->q ? e->q->time_verify(M, mask, iters) : (e->g4 ? e->g4->time_verify(M, mask, iters) : e->e->time_verify(M, mask, iters))) }
 extern "C" YSKN_TEST_API int yskn_edit_stats(yskn_engine* e, int64_t* out) {
   if (!e || !out) return -1;
   for (int i = 0; i < 3; ++i) out[i] = e->edit_stats[i].load(std::memory_order_relaxed);
@@ -210,6 +214,8 @@ extern "C" int yskn_spec_generate(yskn_engine* e, const int32_t* prompt, int n_p
 #endif
     if (e->q) { yskn::Specx35 y(*e->q, c, e->q->vocab()); run(y);
                 if (c.snap) { const auto& s = y.seq(); e->q->snap_note(s.data(), (int)s.size() - 1, s.back()); } }   // live = all but the frontier
+    else if (e->g4) { yskn::SpecxGemma4 y(*e->g4, c, e->g4->vocab()); run(y);
+                      if (c.snap) { const auto& s = y.seq(); e->g4->snap_note(s.data(), (int)s.size() - 1, s.back()); } }
     else { yskn::Specx y(*e->e, c, e->e->vocab()); run(y); }
     return 0;
   } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
@@ -240,22 +246,23 @@ extern "C" YSKN_API int yskn_ink2_encode_rgb(yskn_engine* e, const uint8_t* cons
 }
 #endif
 extern "C" YSKN_API int yskn_set_suppress(yskn_engine* e, const int32_t* token_ids, int n_tokens) {
-  YSKN_TRY(if (!e->q) throw std::runtime_error("suppress: qwen3_5 engine only"); ms_gate(e);
-            e->q->set_suppress(token_ids, n_tokens))
+  YSKN_TRY(if (e->q) { ms_gate(e); e->q->set_suppress(token_ids, n_tokens); }
+           else if (e->g4) e->g4->set_suppress(token_ids, n_tokens);
+           else throw std::runtime_error("suppress: qwen3_5 or gemma4 engine only");)
 }
 
 
-extern "C" YSKN_API int yskn_prepare_wide(yskn_engine* e, int max_rows) { YSKN_TRY(ms_gate(e); YSKN_INK2_ONLY(if (e->ink) return 0;) if (!e->q) throw std::runtime_error("prepare_wide: qwen3_5 engine only"); e->q->prepare_wide(max_rows)) }
+extern "C" YSKN_API int yskn_prepare_wide(yskn_engine* e, int max_rows) { YSKN_TRY(ms_gate(e); YSKN_INK2_ONLY(if (e->ink) return 0;) if (e->q) e->q->prepare_wide(max_rows); else if (e->g4) e->g4->prepare_wide(max_rows); else throw std::runtime_error("prepare_wide: qwen3_5 or gemma4 engine only")) }
 extern "C" YSKN_API int yskn_time_cycle(yskn_engine* e, const int32_t* ids, int M, int iters, float* ms) {
-  YSKN_TRY(ms_gate(e); if (!e->q) throw std::runtime_error("time_cycle: qwen3_5 engine only"); e->q->time_cycle(ids, M, iters, ms)) }
+  YSKN_TRY(ms_gate(e); if (e->q) e->q->time_cycle(ids, M, iters, ms); else if (e->g4) e->g4->time_cycle(ids, M, iters, ms); else throw std::runtime_error("time_cycle: qwen3_5 or gemma4 engine only")) }
 extern "C" YSKN_API int yskn_wide_state(yskn_engine* e, int32_t* out, int n, int* n_out) {
-  YSKN_TRY(if (!e->q) throw std::runtime_error("wide_state: qwen3_5 engine only"); *n_out = e->q->wide_state(out, n)) }
+  YSKN_TRY(if (e->q) *n_out = e->q->wide_state(out, n); else if (e->g4) *n_out = e->g4->wide_state(out, n); else throw std::runtime_error("wide_state: qwen3_5 or gemma4 engine only")) }
 // The engines yskn_snap_info serves, for its error text. A preprocessor directive cannot sit inside the YSKN_TRY argument
 // (MSVC rejects it), so the choice is made here.
 #if YSKN_WITH_INK2
-#define YSKN_SNAP_ENGINES "qwen3_5 or inkling2"
+#define YSKN_SNAP_ENGINES "qwen3_5, gemma4 or inkling2"
 #else
-#define YSKN_SNAP_ENGINES "qwen3_5"
+#define YSKN_SNAP_ENGINES "qwen3_5 or gemma4"
 #endif
 extern "C" YSKN_API int yskn_snap_info(yskn_engine* e, int32_t* out4, int32_t* ids, int max_ids) { YSKN_TRY(
   YSKN_INK2_ONLY(if (e->ink) {
@@ -267,30 +274,35 @@ extern "C" YSKN_API int yskn_snap_info(yskn_engine* e, int32_t* out4, int32_t* i
     if (ids) for (int i = 0; i < (int)lv.size() && i < max_ids; ++i) ids[i] = lv[i];
     return 0;
   })
+  if (e->g4) {
+    const auto& lv = e->g4->snap_live(); out4[0] = e->g4->position(); out4[1] = e->g4->snap_pos(); out4[2] = e->g4->snap_live_ok() ? 1 : 0;
+    out4[3] = (int32_t)lv.size(); if (ids) for (int i = 0; i < (int)lv.size() && i < max_ids; ++i) ids[i] = lv[i];
+    return 0;
+  }
   if (!e->q) throw std::runtime_error("snap: " YSKN_SNAP_ENGINES " engine only");
   const auto& lv = e->q->snap_live(); out4[0] = e->q->position(); out4[1] = e->q->snap_pos(); out4[2] = e->q->snap_live_ok() ? 1 : 0;
   out4[3] = (int32_t)lv.size(); if (ids) for (int i = 0; i < (int)lv.size() && i < max_ids; ++i) ids[i] = lv[i]) }
-extern "C" int yskn_lfrow_table(yskn_engine* e, const uint8_t* tab48) { YSKN_TRY(ms_gate(e); if (e->q) e->q->lfrow_table(tab48); else throw std::runtime_error("lfrow: 27B engine only")) }
-extern "C" int yskn_lfrow_promote(yskn_engine* e, int src, int dst) { YSKN_TRY(ms_gate(e); if (e->q) e->q->lfrow_promote(src, dst); else throw std::runtime_error("lfrow: 27B engine only")) }
-extern "C" int yskn_set_opt(yskn_engine* e, int key, int value) { YSKN_TRY(YSKN_INK2(e->ink->set_opt(key, value)) if (e->q) e->q->set_opt(key, value); else throw std::runtime_error("set_opt: 27B engine only")) }
-extern "C" int yskn_set_capture(yskn_engine* e, const int32_t* layers, int n) { YSKN_TRY(ms_gate(e); if (e->q) e->q->set_capture(layers, n); else E(e).set_capture(layers, n)) }
+extern "C" int yskn_lfrow_table(yskn_engine* e, const uint8_t* tab48) { YSKN_TRY(ms_gate(e); if (e->q) e->q->lfrow_table(tab48); else if (e->g4) e->g4->lfrow_table(tab48); else throw std::runtime_error("lfrow: 27B/31B engine only")) }
+extern "C" int yskn_lfrow_promote(yskn_engine* e, int src, int dst) { YSKN_TRY(ms_gate(e); if (e->q) e->q->lfrow_promote(src, dst); else if (e->g4) e->g4->lfrow_promote(src, dst); else throw std::runtime_error("lfrow: 27B/31B engine only")) }
+extern "C" int yskn_set_opt(yskn_engine* e, int key, int value) { YSKN_TRY(YSKN_INK2(e->ink->set_opt(key, value)) if (e->q) e->q->set_opt(key, value); else if (e->g4) e->g4->set_opt(key, value); else throw std::runtime_error("set_opt: 27B/31B engine only")) }
+extern "C" int yskn_set_capture(yskn_engine* e, const int32_t* layers, int n) { YSKN_TRY(ms_gate(e); if (e->q) e->q->set_capture(layers, n); else if (e->g4) e->g4->set_capture(layers, n); else E(e).set_capture(layers, n)) }
 extern "C"  int yskn_kz_debug(yskn_engine* e, int layer) { YSKN_TRY(if (!e->q) throw std::runtime_error("kz_debug: qwen3_5 engine only"); e->q->set_kz_debug(layer)) }
 extern "C"  int yskn_kz_debug_read(yskn_engine* e, int n, float* o, uint16_t* q) { YSKN_TRY(if (!e->q) throw std::runtime_error("kz_debug: qwen3_5 engine only"); e->q->kz_debug_read(n, o, q)) }
-extern "C"  int yskn_kv_format(yskn_engine* e) { return e->q ? e->q->kv_format() : 0; }
+extern "C"  int yskn_kv_format(yskn_engine* e) { return e->q ? e->q->kv_format() : (e->g4 ? 16 : 0); }
 extern "C"  int yskn_kv16_read(yskn_engine* e, int layer, int pos0, int n, uint16_t* k, uint16_t* v) {
   YSKN_TRY(if (!e->q) throw std::runtime_error("kv16_read: qwen3_5 only"); e->q->kv16_read(layer, pos0, n, k, v)) }
 extern "C"  int yskn_kv8_read(yskn_engine* e, int layer, int pos0, int n, int8_t* k8, float* ks, int8_t* v8, float* vs) {
   YSKN_TRY(if (!e->q) throw std::runtime_error("kv8_read: qwen3_5 engine only"); e->q->kv8_read(layer, pos0, n, k8, ks, v8, vs)) }
-extern "C" int yskn_capture_rows(yskn_engine* e, int k, int n, float* out) { YSKN_TRY(if (e->q) e->q->capture_rows(k, n, out); else E(e).capture_rows(k, n, out)) }
-extern "C" int yskn_load_draft(yskn_engine* e, const char* path, const char* head_ids) { YSKN_TRY(YSKN_NO_INK2("load_draft") ms_gate(e); if (e->q) e->q->load_draft(path, head_ids ? head_ids : ""); else e->e->load_draft(path, head_ids)) }
-extern "C" int yskn_draft_round(yskn_engine* e, int mode, int a, int steps, int use_graph) { YSKN_TRY(YSKN_NO_INK2("draft_round") ms_gate(e); if (e->q) e->q->draft_round(mode, a, steps, use_graph); else e->e->draft_round(mode, a, steps, use_graph)) }
-extern "C" int yskn_verify_device(yskn_engine* e, int M, int use_graph, int32_t* out_argmax, int32_t* out_toks, int32_t* top_ids) { YSKN_TRY(YSKN_NO_INK2("verify_device") ms_gate(e); if (e->q) e->q->verify_device(M, use_graph, out_argmax, out_toks, top_ids); else e->e->verify_device(M, use_graph, out_argmax, out_toks, top_ids)) }
-extern "C" int yskn_set_verify_tokens(yskn_engine* e, const int32_t* ids, int first_row, int n) { YSKN_TRY(YSKN_NO_INK2("set_verify_tokens") ms_gate(e); if (e->q) e->q->set_verify_tokens(ids, first_row, n); else e->e->set_verify_tokens(ids, first_row, n)) }
+extern "C" int yskn_capture_rows(yskn_engine* e, int k, int n, float* out) { YSKN_TRY(if (e->q) e->q->capture_rows(k, n, out); else if (e->g4) e->g4->capture_rows(k, n, out); else E(e).capture_rows(k, n, out)) }
+extern "C" int yskn_load_draft(yskn_engine* e, const char* path, const char* head_ids) { YSKN_TRY(YSKN_NO_INK2("load_draft") ms_gate(e); if (e->q) e->q->load_draft(path, head_ids ? head_ids : ""); else if (e->g4) e->g4->load_draft(path, head_ids ? head_ids : ""); else e->e->load_draft(path, head_ids)) }
+extern "C" int yskn_draft_round(yskn_engine* e, int mode, int a, int steps, int use_graph) { YSKN_TRY(YSKN_NO_INK2("draft_round") ms_gate(e); if (e->q) e->q->draft_round(mode, a, steps, use_graph); else if (e->g4) e->g4->draft_round(mode, a, steps, use_graph); else e->e->draft_round(mode, a, steps, use_graph)) }
+extern "C" int yskn_verify_device(yskn_engine* e, int M, int use_graph, int32_t* out_argmax, int32_t* out_toks, int32_t* top_ids) { YSKN_TRY(YSKN_NO_INK2("verify_device") ms_gate(e); if (e->q) e->q->verify_device(M, use_graph, out_argmax, out_toks, top_ids); else if (e->g4) e->g4->verify_device(M, use_graph, out_argmax, out_toks, top_ids); else e->e->verify_device(M, use_graph, out_argmax, out_toks, top_ids)) }
+extern "C" int yskn_set_verify_tokens(yskn_engine* e, const int32_t* ids, int first_row, int n) { YSKN_TRY(YSKN_NO_INK2("set_verify_tokens") ms_gate(e); if (e->q) e->q->set_verify_tokens(ids, first_row, n); else if (e->g4) e->g4->set_verify_tokens(ids, first_row, n); else e->e->set_verify_tokens(ids, first_row, n)) }
 extern "C" int yskn_draft_debug(yskn_engine* e, int which, int n, float* out) { YSKN_TRY(E(e).draft_debug(which, n, out)) }
 extern "C" int yskn_time_draft(yskn_engine* e, int mode, int a, int steps, int iters, float* ms) { YSKN_TRY(ms_gate(e); *ms = E(e).time_draft(mode, a, steps, iters)) }
 extern "C" int yskn_specx_load_static(const char* path) { try { yskn::specx_load_static(path); return 0; } catch (const std::exception& ex) { g_err = ex.what(); return -1; } }
 extern "C" unsigned yskn_xsum_nonfinite(yskn_engine* e) { try { on_gpu(e); } catch (const std::exception&) { return 0u; } return e->e ? e->e->xsum_nonfinite() : 0u; }
-extern "C" int yskn_draft_catchup(yskn_engine* e, int p0, int n, const int32_t* toks, int use_graph) { YSKN_TRY(YSKN_NO_INK2("draft_catchup") ms_gate(e); if (e->q) e->q->draft_catchup(p0, n, toks, use_graph); else e->e->draft_catchup(p0, n, toks, use_graph)) }
+extern "C" int yskn_draft_catchup(yskn_engine* e, int p0, int n, const int32_t* toks, int use_graph) { YSKN_TRY(YSKN_NO_INK2("draft_catchup") ms_gate(e); if (e->q) e->q->draft_catchup(p0, n, toks, use_graph); else if (e->g4) e->g4->draft_catchup(p0, n, toks, use_graph); else e->e->draft_catchup(p0, n, toks, use_graph)) }
 extern "C"  int yskn_debug_kv_hash(yskn_engine* e, uint64_t* out) { YSKN_TRY(*out = E(e).debug_kv_hash()) }
 extern "C" YSKN_API int yskn_state_hash(yskn_engine* e, uint64_t* out, int max_out, int* n_out) { YSKN_TRY(if (!e->q) throw std::runtime_error("state_hash: qwen3_5 engine only"); *n_out = e->q->state_hash(out, max_out)) }
 extern "C" YSKN_API int yskn_layer_hash(yskn_engine* e, int layer, int which, uint64_t* out) { YSKN_TRY(if (!e->q) throw std::runtime_error("layer_hash: qwen3_5 engine only"); return e->q->layer_hash(layer, which, out)) }
@@ -299,13 +311,13 @@ extern "C"  int yskn_chk_set(yskn_engine* e, const char* name, const long long* 
 extern "C"  int yskn_chk_stats(yskn_engine* e, unsigned long long* out, int reset) { YSKN_TRY(if (!e->q) throw std::runtime_error("chk: qwen3_5 engine only"); e->q->chk_stats(out, reset)) }
 extern "C"  int yskn_chk_fault(yskn_engine* e, int kind, const char* name, int a, int b) { YSKN_TRY(if (!e->q) throw std::runtime_error("chk: qwen3_5 engine only"); e->q->chk_fault(kind, name, a, b)) }
 extern "C"  int yskn_chk_enable(yskn_engine* e, int on) { YSKN_TRY(if (!e->q) throw std::runtime_error("chk: qwen3_5 engine only"); e->q->chk_enable(on)) }
-extern "C" YSKN_API int yskn_load_bdraft(yskn_engine* e, const char* path) { YSKN_TRY(ms_gate(e); YSKN_INK2_ONLY(if (e->ink) return 0;) if (!e->q) throw std::runtime_error("bdraft: qwen3_5 engine only"); e->q->load_bdraft(path)) }
-extern "C" YSKN_API int yskn_bdraft_ctx(yskn_engine* e, int row0, int n, int pos0) { YSKN_TRY(ms_gate(e); if (!e->q) throw std::runtime_error("bdraft: qwen3_5 engine only"); e->q->bdraft_ctx(row0, n, pos0)) }
+extern "C" YSKN_API int yskn_load_bdraft(yskn_engine* e, const char* path) { YSKN_TRY(ms_gate(e); YSKN_INK2_ONLY(if (e->ink) return 0;) if (e->q) e->q->load_bdraft(path); else if (e->g4) e->g4->load_bdraft(path); else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")) }
+extern "C" YSKN_API int yskn_bdraft_ctx(yskn_engine* e, int row0, int n, int pos0) { YSKN_TRY(ms_gate(e); if (e->q) e->q->bdraft_ctx(row0, n, pos0); else if (e->g4) e->g4->bdraft_ctx(row0, n, pos0); else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")) }
 extern "C" YSKN_API int yskn_prefill_rows_k20(yskn_engine* e, const int32_t* ids, int n, int32_t* out_first, int32_t* out_argmax, int32_t* k20_ids, float* k20_vals) {
   YSKN_TRY(if (!e->q) throw std::runtime_error("prefill_rows_k20: qwen3_5 engine only"); ms_gate(e); *out_first = e->q->prefill_rows_k20(ids, n, out_argmax, k20_ids, k20_vals)) }
-extern "C" YSKN_API int yskn_bdraft_step(yskn_engine* e, int n_ctx, int pos_ctx, int draft, int use_graph) { YSKN_TRY(ms_gate(e); if (!e->q) throw std::runtime_error("bdraft: qwen3_5 engine only"); e->q->bdraft_step(n_ctx, pos_ctx, draft, use_graph)) }
-extern "C" YSKN_API int yskn_bdraft_draft(yskn_engine* e, int use_graph, int32_t* drafts) { YSKN_TRY(ms_gate(e); if (!e->q) throw std::runtime_error("bdraft: qwen3_5 engine only"); e->q->bdraft_draft(use_graph); if (drafts) e->q->bdraft_out(drafts)) }
-extern "C" YSKN_API int yskn_bdraft_cands(yskn_engine* e, int32_t* ids, float* vals) { int n = 0; YSKN_TRY(ms_gate(e); if (!e->q) throw std::runtime_error("bdraft: qwen3_5 engine only"); n = e->q->bdraft_cands(ids, vals)); return n; }
+extern "C" YSKN_API int yskn_bdraft_step(yskn_engine* e, int n_ctx, int pos_ctx, int draft, int use_graph) { YSKN_TRY(ms_gate(e); if (e->q) e->q->bdraft_step(n_ctx, pos_ctx, draft, use_graph); else if (e->g4) e->g4->bdraft_step(n_ctx, pos_ctx, draft, use_graph); else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")) }
+extern "C" YSKN_API int yskn_bdraft_draft(yskn_engine* e, int use_graph, int32_t* drafts) { YSKN_TRY(ms_gate(e); if (e->q) { e->q->bdraft_draft(use_graph); if (drafts) e->q->bdraft_out(drafts); } else if (e->g4) { e->g4->bdraft_draft(use_graph); if (drafts) e->g4->bdraft_out(drafts); } else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")) }
+extern "C" YSKN_API int yskn_bdraft_cands(yskn_engine* e, int32_t* ids, float* vals) { int n = 0; YSKN_TRY(ms_gate(e); if (e->q) n = e->q->bdraft_cands(ids, vals); else if (e->g4) n = e->g4->bdraft_cands(ids, vals); else throw std::runtime_error("bdraft: qwen3_5 or gemma4 engine only")); return n; }
 extern "C"  int yskn_bdraft_debug(yskn_engine* e, const float* feats, int n, int pos0, int32_t anchor, float* hidden, int32_t* top_ids, float* top_vals, int32_t* path) {
   YSKN_TRY(if (!e->q) throw std::runtime_error("bdraft: qwen3_5 engine only"); ms_gate(e); e->q->bdraft_debug(feats, n, pos0, anchor, hidden, top_ids, top_vals, path)) }
 extern "C" YSKN_API int yskn_bdraft_ring(yskn_engine* e, int layer, int slot0, int n, uint16_t* k_out, uint16_t* v_out) { YSKN_TRY(if (!e->q) throw std::runtime_error("bdraft: qwen3_5 engine only"); e->q->bdraft_ring(layer, slot0, n, k_out, v_out)) }
@@ -387,11 +399,20 @@ extern "C" YSKN_API int yskn_ms_unload(yskn_engine* e, int slot, const int32_t* 
   } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
 }
 extern "C" YSKN_API int yskn_live_drop(yskn_engine* e) {
-  try { on_gpu(e); if (!e->q) throw std::runtime_error("live_drop: qwen3_5 engine only"); e->q->live_drop(); return 0;
+  try { on_gpu(e); if (e->q) e->q->live_drop(); else if (e->g4) e->g4->live_drop(); else throw std::runtime_error("live_drop: qwen3_5 or gemma4 engine only"); return 0;
   } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
 }
 extern "C" YSKN_API int yskn_ms_info(yskn_engine* e, int64_t* out, int max_out, int* n_out) {
-  try { on_gpu(e); if (!e->q) throw std::runtime_error("ms_info: qwen3_5 engine only");
+  try { on_gpu(e);
+    if (e->g4) {
+      if (!n_out || (max_out > 0 && !out)) throw std::runtime_error("ms_info: no output array");
+      int64_t v[15] = {1, 12, 16, 0, 0, 0, e->g4->max_ctx(), 16, 0, e->g4->has_bdraft() ? 1 : 0, e->g4->has_bdraft() ? 1 : 0, 0, 0, 0, 0};
+      const int k = std::max(0, std::min(max_out, 15));
+      for (int i = 0; i < k; ++i) out[i] = v[i];
+      *n_out = k;
+      return 0;
+    }
+    if (!e->q) throw std::runtime_error("ms_info: qwen3_5 engine only");
     if (!n_out || (max_out > 0 && !out)) throw std::runtime_error("ms_info: no output array");
     *n_out = e->q->ms_info(out, max_out); return 0;
   } catch (const std::exception& ex) { g_err = ex.what(); return -1; }

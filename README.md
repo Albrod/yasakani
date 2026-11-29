@@ -4,12 +4,12 @@ English · [日本語](README.ja.md)
 
 <a name="what-it-is"></a>
 
-YASAKANI is a fast local inference engine that runs **Qwen3.8-27B** (and experimentally **Inkling-2 Mini**) on a Windows PC with a single NVIDIA RTX GPU (tested by the developer on the RTX 5090 only). After setup, you can chat, attach source files, and edit code completely offline in your browser, or connect tools like Cursor, Cline, Roo Code, and Continue through its OpenAI-compatible API (`http://127.0.0.1:8765/v1`).
+YASAKANI is a fast local inference engine that runs **Qwen3.8-27B** (and experimentally **Inkling-2 Mini** and **Gemma 4 31B**) on a Windows PC with a single NVIDIA RTX GPU (tested by the developer on the RTX 5090 only). After setup, you can chat, attach source files, and edit code completely offline in your browser, or connect tools like Cursor, Cline, Roo Code, and Continue through its OpenAI-compatible API (`http://127.0.0.1:8765/v1`).
 
-* **New in v0.4.2**: Fixes automatic context sizing on 16 GB and 24 GB cards ([#37](https://github.com/yasakani-dev/yasakani/issues/37)), upgrades the browser chat UI (code/text file attachment & drag-and-drop, local chat history & Markdown export, one-click model download & switch, edit-copy speed benchmark, editor config snippets), and updates the optional browser agent (`yasakani-harness-0.4.2.zip`) to support all 5 models ([details](#what-042-changed)).
-* **New in v0.4.1 & v0.4.0**: Adds the **8.42 GB lightweight model** and automatic 12 GB VRAM profile ([0.4.1](#what-041-changed)), on top of the **multi-branch speculative look-ahead tree (ω mode)**, **2-to-64-row bit-exact width invariance**, and **pattern edit copy** ([0.4.0](#what-040-changed)).
+* **New in v0.4.3**: Integrates **Gemma 4 31B Dense (3-bit + helper draft model)** into `yskn.dll`, adds choice 6 in `START.cmd` and the browser UI, and updates the optional browser agent (`yasakani-harness-0.4.3.zip`) to support all 6 models. Also replaces the Linux `-DYSKN_WITH_INK2=ON` Inkling-2 drafter tree with a cleanroom implementation and removes the obsolete third-party MIT notice ([details](#what-043-changed)).
+* **New in v0.4.2, v0.4.1 & v0.4.0**: 16 GB / 24 GB auto-context fix and browser UI upgrade ([0.4.2](#what-042-changed)), 8.42 GB lightweight model & automatic 12 GB VRAM profile ([0.4.1](#what-041-changed)), and multi-branch look-ahead tree, 2-to-64-row bit-exact width invariance, and pattern edit copy ([0.4.0](#what-040-changed)).
 
-**[Download for Windows (v0.4.2)](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.2/yasakani-quickstart-0.4.2.zip)** · [Release files & SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.2) · [Compare eight engines](docs/MEASUREMENTS.md#thinking-off-the-table-of-the-readme-average-without-repetition-loops-etc-toks) · [Watch an uncut code edit](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.2/fast_live_uncut.mp4)
+**[Download for Windows (v0.4.3)](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/yasakani-quickstart-0.4.3.zip)** · [Release files & SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.3) · [Compare eight engines](docs/MEASUREMENTS.md#thinking-off-the-table-of-the-readme-average-without-repetition-loops-etc-toks) · [Watch an uncut code edit](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/fast_live_uncut.mp4)
 
 <a name="two-models"></a>
 <a name="what-you-need"></a>
@@ -21,7 +21,7 @@ YASAKANI is a fast local inference engine that runs **Qwen3.8-27B** (and experim
 
 All speed figures above were measured on one RTX 5090, one request at a time, thinking off, `--max-ctx 32768`, median of 3 runs (generation tok/s, prompt reading excluded). JSONL edit changes one record out of 60 JSONL lines and returns the full file, where wide copy passes verify up to 64 copied tokens in a single model pass. Other GPUs are slower, and their speed or compatibility is not guaranteed.
 
-### Five models to choose from
+### Six models to choose from
 
 | # | Model | Main file | Target VRAM | Summary & Hugging Face |
 |---:|---|---:|---|---|
@@ -30,13 +30,14 @@ All speed figures above were measured on one RTX 5090, one request at a time, th
 | **3** | **Max-quality** | 15.72 GB | 24 GB+ | 1 bit/weight higher than Quality throughout; closest to BF16 ([details](#max-quality-model) · [Hugging Face](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality)) |
 | **4** | **Lightweight** | 8.42 GB | 12 GB+ | Mixed 2/3/4-bit quantization built for 12 GB+ RTX cards ([details](#what-041-changed) · [Hugging Face](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-light)) |
 | **5** | **Inkling-2 Mini (exp.)** | 15.05 GB | 24 GB+ | Thinking Machines Lab MoE model; text + still images, one request at a time ([details](#inkling-2-mini) · [Hugging Face](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)) |
+| **6** | **Gemma 4 31B (exp.)** | 12.64 GB | 24 GB+ | Google 31B Dense model (3-bit + 1.65 GB draft model, Apache-2.0); text only, one request at a time ([details](#gemma-4-31b) · [Hugging Face](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit)) |
 
 ### GPU guide
 
 | Your GPU | Supported models | Windows testing |
 |---|---|---|
-| RTX 5090 (32 GB) | All 5 models (quality, fastest, max-quality, lightweight, Inkling-2 Mini) | Tested by the developer |
-| RTX 3090, 3090 Ti, or 4090 (24 GB) | All 5 models (shorter context on max-quality; user reports in [#24](https://github.com/yasakani-dev/yasakani/issues/24), [#29](https://github.com/yasakani-dev/yasakani/issues/29)) | Built for these cards; not tested or tuned by the developer |
+| RTX 5090 (32 GB) | All 6 models (quality, fastest, max-quality, lightweight, Inkling-2 Mini, Gemma 4 31B) | Tested by the developer |
+| RTX 3090, 3090 Ti, or 4090 (24 GB) | All 6 models (shorter context on max-quality and Gemma 4; user reports in [#24](https://github.com/yasakani-dev/yasakani/issues/24), [#29](https://github.com/yasakani-dev/yasakani/issues/29)) | Built for these cards; not tested or tuned by the developer |
 | Listed RTX 40 and 50 series (16 GB) | Fastest or lightweight (context sized automatically to free VRAM; ~65K on RTX 5080) | Built for these cards; not tested or tuned by the developer |
 | Listed RTX 30, 40 and 50 series (12 GB) | Lightweight (8.42 GB; automatic tight VRAM profile, ~11.7 GiB free recommended) | Built for these cards; simulated on RTX 5090 only |
 
@@ -50,7 +51,7 @@ All speed figures above were measured on one RTX 5090, one request at a time, th
 
 You need 64-bit Windows 11, Python 3.10+, NVIDIA driver 580+, the Visual C++ 2015–2022 x64 runtime, and about 20 GB of free disk space.
 
-1. Extract `yasakani-quickstart-0.4.2.zip` to a plain ASCII path such as `C:\yasakani`.
+1. Extract `yasakani-quickstart-0.4.3.zip` to a plain ASCII path such as `C:\yasakani`.
 2. Double-click **`START.cmd`** and pick a model (12 GB cards select the lightweight model automatically). On the first run it downloads the engine and model, verifies SHA-256 checksums, and runs `selfcheck`.
 3. Press Enter at the menu to open the local browser page (`127.0.0.1` only). From the second run on, double-clicking `START.cmd` opens the browser page directly (run `START.cmd --menu` for the terminal menu).
 
@@ -68,6 +69,14 @@ In terminal chat, type `/effort medium` for shorter thinking or `/think off` to 
 <a name="speed"></a>
 
 ## Speed and quality
+
+<a name="what-043-changed"></a>
+
+**What 0.4.3 changed** (Gemma 4 31B Dense experimental support & cleanroom Linux Inkling-2 drafter tree)
+
+* **Gemma 4 31B Dense (3-bit + helper draft model)**: Integrates [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it) (Apache-2.0) in 3-bit format (`12.64 GB`) paired with a `1.65 GB` quantized helper draft model (reusing the target output head directly, saving `1.62 GB` download/VRAM) inside `yskn.dll`. On one RTX 5090 (`--max-ctx 32768`, greedy), `yasakani bench` averaged **286.2 tok/s** across the 4 built-in tasks (`explain 287.5`, `code 321.8`, `story 197.0`, `proof 338.4 tok/s`), used ~`20.9 GB` VRAM, and passed `yasakani selfcheck` (3 reference cases plus bit-exact 64-vs-16 consistency across 2,207 positions). Available as choice **6** in `START.cmd` (`--model gemma4`), via one-click **Download & switch** in the browser UI, and in `yasakani-harness-0.4.3.zip` (24 GB+ RTX cards; tested on RTX 5090 only).
+* **Qwen3.8-27B compatibility preserved**: The rebuilt multi-arch `yskn.dll` (`sm_86 / sm_89 / sm_120`) passes Qwen3.8-27B `selfcheck` (quality & lightweight models, 2,206 positions bit-exact) and matches 0.4.2 greedy token output and throughput.
+* **Linux `-DYSKN_WITH_INK2=ON` cleanroom drafter tree**: Replaces the drafter tree of the Linux source-built Inkling-2 engine with a cleanroom implementation, removes the old `__half2` expert kernels and screened output head, and removes the obsolete third-party MIT notice from `THIRD_PARTY_NOTICES.md` ([BUILDING.md](BUILDING.md#linux-inkling-2)).
 
 <a name="what-042-changed"></a>
 
@@ -217,6 +226,29 @@ For Linux source builds (both `-DYSKN_WITH_INK2=ON` in [#28](https://github.com/
 
 </details>
 
+<a name="gemma-4-31b"></a>
+
+## Gemma 4 31B (experimental, 24 GB+)
+
+YASAKANI runs [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it) (31B Dense, Apache-2.0) paired with a quantized helper draft model directly inside `yskn.dll` (and `libyskn.so` on Linux).
+
+* **Quickest setup**: Pick **6** in `START.cmd` (`START.cmd --model gemma4`), or click **Download & switch** on the Model tab of the browser UI. It downloads and verifies our converted folder ([Gemma-4-31B-YASAKANI-3bit](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit), ~14.3 GB total).
+* **Capabilities & limits**: Supports thinking generation (`reasoning_content` separation), wide copy passes up to 64 rows (`widecheck`), `yasakani selfcheck`, and `yasakani serve` streaming. Text only, **one request at a time** (no `--parallel` or `--yarn2`), targeting **24 GB+ RTX cards** (auto-context up to 49,152 on 24 GB and 65,536 on 32 GB; tested on RTX 5090 only).
+
+<details>
+<summary>Manual download & conversion commands for Gemma 4 31B</summary>
+
+```bat
+hf download yasakani-dev/Gemma-4-31B-YASAKANI-3bit --local-dir D:\models\gemma4-31b-3bit
+yasakani verify --model-dir D:\models\gemma4-31b-3bit
+yasakani selfcheck --model-dir D:\models\gemma4-31b-3bit
+START.cmd --model-dir D:\models\gemma4-31b-3bit
+```
+
+To convert the upstream weights yourself, use `tools/convert/gemma4_convert.py`.
+
+</details>
+
 ## Community conversions
 
 Third-party conversions built with [`tools/convert/`](tools/convert/) (**not verified or maintained by this project**; maintained by their respective authors):
@@ -236,14 +268,14 @@ YASAKANI co-designs its weight format and CUDA kernels so that, on edits, the ma
 | [`quickstart/`](quickstart/) | One-click Windows launcher (`START.cmd`, `quickstart.py`) and offline browser UI (`chat.html`) |
 | [`python/`](python/) | CLI (`chat`, `serve`, `bench`, `selfcheck`, `verify`, `info`) and OpenAI-compatible server ([python/README.md](python/README.md)) |
 | [`src/`](src/), [`include/`](include/) | C++ / CUDA inference engines (`yskn.dll` and `src/inkling2/` for `yskn_inkling2.dll`; [BUILDING.md](BUILDING.md)) |
-| [`harness/`](harness/) | Optional browser coding agent launcher integrating DeepSeek Harness across all 5 models |
+| [`harness/`](harness/) | Optional browser coding agent launcher integrating DeepSeek Harness across all 6 models |
 | [`tools/`](tools/) | Standalone `.yskn` decoder, converters (`convert/`), and quality/speed reproduction tools ([tools/README.md](tools/README.md)) |
 | [`docs/`](docs/) | [Technical notes](docs/TECHNOLOGY.md) · [File format](docs/FORMAT.md) · [Measurements](docs/MEASUREMENTS.md) · [FAQ](docs/FAQ.md) · [Release history](docs/RELEASE_NOTES.md) |
 | [`bench/`](bench/) | Raw benchmark logs, verification artifacts, and scripts behind the published tables ([bench/README.md](bench/README.md)) |
 
 <a name="use-it-as-an-agent"></a>
 
-* **Use it as an agent**: Connect Cursor, Cline, Roo Code, or Continue directly using the snippets on the browser UI's **API** tab, or unpack `yasakani-harness-0.4.2.zip` from the release page to launch an offline browser coding agent (updated in 0.4.2 to use the quickstart `venv` directly and support all 5 models from 12 GB+ VRAM; [Agent setup](harness/HARNESS_README.txt) · [Contribute](CONTRIBUTING.md)).
+* **Use it as an agent**: Connect Cursor, Cline, Roo Code, or Continue directly using the snippets on the browser UI's **API** tab, or unpack `yasakani-harness-0.4.3.zip` from the release page to launch an offline browser coding agent (supports all 6 models including 12 GB+ lightweight, Inkling-2 Mini, and Gemma 4 31B; [Agent setup](harness/HARNESS_README.txt) · [Contribute](CONTRIBUTING.md)).
 
 <a name="support"></a>
 

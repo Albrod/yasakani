@@ -16,7 +16,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ._native import YasakaniError
-from .runtime import EOS_IDS, HF_INKLING2_ARCH, IM_START, is_hf_inkling2_folder
+from .runtime import EOS_IDS, GEMMA4_ARCH, HF_INKLING2_ARCH, IM_START, is_gemma4_folder, is_hf_inkling2_folder
 
 
 def _raise_exception(message):
@@ -46,7 +46,8 @@ class ChatFormatter:
             raise YasakaniError("no chat template found in " + str(d))
         # a folder of the published Inkling-2 weights without yasakani.json (the engine of #28; runtime.is_hf_inkling2_folder)
         self.hf_inkling2 = is_hf_inkling2_folder(d)
-        self.arch = HF_INKLING2_ARCH if self.hf_inkling2 else "qwen35"
+        self.is_gemma4 = (not self.hf_inkling2) and is_gemma4_folder(d)
+        self.arch = HF_INKLING2_ARCH if self.hf_inkling2 else (GEMMA4_ARCH if self.is_gemma4 else "qwen35")
         if self.hf_inkling2:
             template = template.replace("{%- generation -%}", "").replace("{%- endgeneration -%}", "")
             template = template.replace("{% generation %}", "").replace("{% endgeneration %}", "")
@@ -66,6 +67,15 @@ class ChatFormatter:
             self.content_text = self.token_id("<|content_text|>")
             self.tool_call_open = self.token_id("<|content_invoke_tool_json|>")
             self.model_end_sampling = self.token_id("<|content_model_end_sampling|>")
+        elif self.is_gemma4:
+            self.im_start = self.token_id("<|turn>")
+            self.im_end = self.token_id("<turn|>")
+            self.think_start = self.token_id("<|channel>")
+            self.think_end = self.token_id("<channel|>")
+            self.msg_model = -1
+            self.content_text = -1
+            self.tool_call_open = self.token_id("<|tool_call>")
+            self.model_end_sampling = -1
         else:
             self.im_start = self.token_id("<|im_start|>")
             self.im_end = self.token_id("<|im_end|>")
@@ -105,6 +115,8 @@ class ChatFormatter:
             text = self.render(messages, add_generation_prompt=False, **kw)
             return self.encode(text), False
         text = self.render(messages, add_generation_prompt=True, **template_kwargs)
+        if self.is_gemma4:
+            return self.encode(text), text.endswith("<|channel>thought\n")
         return self.encode(text), text.rstrip().endswith("<think>")
 
 
@@ -153,7 +165,21 @@ class OutputStream:
         self.answer = StreamDecoder(fmt.tok)
         self.seen = 0
         self._lead = True                # drop the newlines the model writes after </think>
+        self._g4_hdr = "" if not getattr(fmt, "is_gemma4", False) else ("done" if in_reasoning else "wait")
         self.think_end_at: Optional[int] = None
+
+    def _reason_text(self, text: str) -> str:
+        if self._g4_hdr == "strip":
+            self._g4_hdr_buf = getattr(self, "_g4_hdr_buf", "") + text
+            if len(self._g4_hdr_buf) < len("thought\n") and "thought\n".startswith(self._g4_hdr_buf):
+                return ""
+            self._g4_hdr = "done"
+            out = self._g4_hdr_buf
+            if out.startswith("thought\n"):
+                out = out[len("thought\n"):]
+            self._g4_hdr_buf = ""
+            return out
+        return text
 
     def _answer_text(self, text: str) -> str:
         if self._lead:
@@ -175,7 +201,7 @@ class OutputStream:
             nonlocal run
             for t in run:
                 if self.in_reasoning:
-                    piece = self.reason.push((t,))
+                    piece = self._reason_text(self.reason.push((t,)))
                     if piece:
                         events.append(("reasoning", piece))
                 else:
@@ -184,8 +210,15 @@ class OutputStream:
                         events.append(("content", piece))
             run = []
 
+        is_g4 = bool(getattr(self.fmt, "is_gemma4", False))
         for k, t in enumerate(new):
             if t in self.hidden:
+                continue
+            if is_g4 and not self.in_reasoning and t == self.fmt.think_start:
+                emit_run()
+                self.in_reasoning = True
+                self._g4_hdr = "strip"
+                self._g4_hdr_buf = ""
                 continue
             if self.in_reasoning and t == self.fmt.think_end:
                 emit_run()

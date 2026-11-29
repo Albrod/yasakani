@@ -1,4 +1,4 @@
-YASAKANI harness 0.4.2
+YASAKANI harness 0.4.3
 ======================
 
 日本語
@@ -11,7 +11,7 @@ YASAKANI harness 0.4.2
 YASAKANI は DeepSeek 社とは関係のない個人の開発で、この組み合わせは公式の物ではありません。
 
 使い方
-  1. 先に、クイックスタート（yasakani-quickstart-0.4.2.zip の START.cmd）を最後まで済ませます。
+  1. 先に、クイックスタート（yasakani-quickstart-0.4.3.zip の START.cmd）を最後まで済ませます。
   2. この zip を、クイックスタートのフォルダーの中か、その隣に展開します（英数字だけの場所）。
   3. START_HARNESS.cmd をダブルクリックします。ブラウザーに画面が開きます。
   4. 終わる時は、黒い窓で Ctrl+C を押します。
@@ -34,7 +34,7 @@ START_HARNESS.cmd がすること
   - モデルがファイルを書きかえてよいかどうかは、入力欄の下で選べます（読み取り専用／作業フォルダーへの書き込み）。
     モデルはコマンドも実行できます。大事なファイルのある場所を作業フォルダーにする時は、気をつけてください。
   - 最初は、一番長く考える設定（思考量 high）です。入力欄の下のモデル名のボタンから変えられます。
-  - クイックスタートで取得した全5モデル（品質・最速・最高品質・軽量〔12 GB〜〕・Inkling-2 Mini〔画像対応〕）に対応しています。
+  - クイックスタートで取得した全6モデル（品質・最速・最高品質・軽量〔12 GB〜〕・Inkling-2 Mini〔画像対応〕・Gemma 4 31B〔3-bit〕）に対応しています。
     モデルを 2 つ以上入れてある時は、入力欄の下のモデル名のボタンで切り替えられます（GPU に載せかえるので、10 秒ほどかかります）。
   - 1 回の返事は最大 98,304 トークンまで（短い文脈で開いた時はその半分まで、考える分も含みます）。考える量が上限の半分を超えると、
     そこで切り上げて答えに進みます。会話が長くなって入りきらなくなる前に、DeepSeek Harness が古い部分を要約して続けます。
@@ -65,7 +65,7 @@ used unchanged. YASAKANI adds a settings file and a Japanese language pack, noth
 YASAKANI is an independent project, not affiliated with DeepSeek; this combination is not an official product.
 
 How to use
-  1. Run the quickstart first (START.cmd of yasakani-quickstart-0.4.2.zip), to the end.
+  1. Run the quickstart first (START.cmd of yasakani-quickstart-0.4.3.zip), to the end.
   2. Unpack this zip into the quickstart folder or next to it (a plain ASCII path).
   3. Double-click START_HARNESS.cmd. The screen opens in your browser.
   4. To stop, press Ctrl+C in the black window.
@@ -88,8 +88,8 @@ Good to know
     commands. Take care when the work folder holds files that matter.
   - A new session starts with the model's longest thinking setting (high). The button with the model name, under the message
     box, changes it.
-  - All five models of the quickstart are supported (quality, fastest, max-quality, lightweight for 12 GB+, and Inkling-2 Mini
-    with image input when its vision file is present). With two or more models installed, the model button switches between
+  - All six models of the quickstart are supported (quality, fastest, max-quality, lightweight for 12 GB+, Inkling-2 Mini
+    with image input when its vision file is present, and Gemma 4 31B 3-bit). With two or more models installed, the model button switches between
     them (reloading the GPU takes about 10 seconds).
   - One reply may take up to 98,304 tokens (or half of a smaller context), thinking included. A thinking longer than half the
     reply limit is closed there and the model goes on to the answer. Before a long conversation stops fitting, DeepSeek Harness

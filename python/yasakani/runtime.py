@@ -21,6 +21,13 @@ EOS_IDS = (248046, 248044)         # <|im_end|>, <|endoftext|>
 IM_START = 248045                  # <|im_start|>: the prompt snapshot is taken right after its last occurrence
 VOCAB_SIZE = 248320
 HIDDEN = 5120
+
+# ---- Gemma 4 31B ids used by EngineGemma4 -----------------------------------------------------------------------------------------
+GEMMA4_ARCH = "gemma4"
+GEMMA4_EOS_IDS = (106, 1)          # <turn|>, <eos>
+GEMMA4_TURN_START = 105            # <|turn>
+GEMMA4_VOCAB_SIZE = 262144
+GEMMA4_HIDDEN = 5632               # physical H512-padded width (logical hidden_size = 5376)
 MIN_UNSUPPRESSED_TOKENS = 20       # sampler top-k cap (Q35_SMP_K): fewer leaves placeholder entries in candidate lists
 PROTECTED_CONTROL_TOKENS = (       # special: false in Qwen3.8 tokenizer.json, but suppressing them breaks thinking or tool calls
     "<think>",
@@ -124,9 +131,11 @@ class RuntimeProfile:
                 env[k] = str(v)
             return cls(env)
         env = dict(DEFAULT_ENV)
-        env["YSKN_BDR_SHEAD"] = str(pack.draft_head)
-        env["YSKN_TB_PROFILE"] = str(pack.kv_profile)
-        for k in ("YSKN_OMEGA", "YSKN_OMEGA_T12", "YSKN_OMEGA_T16", "YSKN_HCAP", "YSKN_BLK16_LOG"):
+        if pack.draft_head is not None and pack.arch != GEMMA4_ARCH:
+            env["YSKN_BDR_SHEAD"] = str(pack.draft_head)
+        if pack.kv_profile is not None:
+            env["YSKN_TB_PROFILE"] = str(pack.kv_profile)
+        for k in ("YSKN_OMEGA", "YSKN_OMEGA_T12", "YSKN_OMEGA_T16", "YSKN_HCAP", "YSKN_BLK16_LOG", "YSKN_G4_KV8", "YSKN_G4_WANT"):
             if k in os.environ:      # experimental getenv() knobs of the engine library: the shell value passes through
                 env[k] = os.environ[k]
         for k, v in (overrides or {}).items():
@@ -162,11 +171,13 @@ class ModelPack:
     vocab_size: int = VOCAB_SIZE
     padded_vocab_size: int = VOCAB_SIZE
     eos_ids: Tuple[int, ...] = EOS_IDS
+    snap_tok: int = IM_START
     hidden_size: int = HIDDEN
     has_vision: bool = False
     sampling_defaults: Dict[str, float] = field(default_factory=dict)    # the model's (generation_config.json); empty: Qwen3.8's
 
     DEFAULT_FILES = dict(weights="qwen38_27b_e3x.yskn", draft="bdraft2_k8.yskn", draft_head="bdraft2_k8.shead", kv_profile="kvq_u5.bin")
+    GEMMA4_DEFAULT_FILES = dict(weights="gemma4_31b_k6.yskn", draft="gemma4_bdraft2_k8.yskn", draft_head="gemma4_bdraft2_k8.shead")
 
     def load_suppress_tokens(self, paths: Sequence[Path], *, allow_special: bool = False) -> Tuple[int, ...]:
         """Load and validate one or more output-token suppression JSON files against this model pack."""
@@ -178,6 +189,11 @@ class ModelPack:
         libyskn.so (a library built with YSKN_WITH_INK2).  Not the 0.3.0 Inkling-2 folders ("architecture": "inkling2" in
         yasakani.json, yasakani/inkling2.py), which never reach this class."""
         return self.arch == HF_INKLING2_ARCH
+
+    @property
+    def is_gemma4(self) -> bool:
+        """A converted Gemma 4 31B Dense folder ("architecture": "gemma4" in yasakani.json)."""
+        return self.arch == GEMMA4_ARCH
 
     @classmethod
     def load(cls, root, *, hf_inkling2: bool = False) -> "ModelPack":
@@ -235,11 +251,40 @@ class ModelPack:
                 has_vision=isinstance(cfg.get("vision_config"), dict),
                 sampling_defaults=_model_sampling(gc),          # as the 0.3.0 Inkling-2 path: the model's own values
             )
-        files = dict(cls.DEFAULT_FILES)
         meta = {}
         mf = root / "yasakani.json"
         if mf.is_file():
             meta = json.loads(mf.read_text(encoding="utf-8"))
+        if is_gemma4_folder(root, meta):
+            gfiles = dict(cls.GEMMA4_DEFAULT_FILES)
+            gfiles.update(meta.get("files") or {})
+            gpaths = {k: root / v for k, v in gfiles.items() if v}
+            missing = [str(p.name) for k, p in gpaths.items() if k in ("weights", "draft") and not p.is_file()]
+            if missing:
+                raise YasakaniError("model folder %s is missing: %s" % (root, ", ".join(missing)))
+            for need in ("tokenizer.json", "tokenizer_config.json"):
+                if not (root / need).is_file():
+                    raise YasakaniError("model folder %s is missing %s" % (root, need))
+            raw_eos = meta.get("eos_ids", list(GEMMA4_EOS_IDS))
+            eos_tup = tuple(int(x) for x in raw_eos) if isinstance(raw_eos, (list, tuple)) and raw_eos else GEMMA4_EOS_IDS
+            return cls(
+                root=root,
+                weights=gpaths["weights"],
+                draft=gpaths.get("draft"),
+                draft_head=gpaths["draft_head"] if "draft_head" in gpaths and gpaths["draft_head"].is_file() else None,
+                kv_profile=gpaths.get("kv_profile") if "kv_profile" in gpaths and gpaths["kv_profile"].is_file() else None,
+                max_ctx=int(meta.get("max_ctx", 65536)),
+                model_id=str(meta.get("model_id", "gemma-4-31b-it-3bit")),
+                sha256=dict(meta.get("sha256") or {}),
+                arch=GEMMA4_ARCH,
+                vocab_size=int(meta.get("vocab_size", GEMMA4_VOCAB_SIZE)),
+                padded_vocab_size=int(meta.get("padded_vocab_size", GEMMA4_VOCAB_SIZE)),
+                eos_ids=eos_tup,
+                snap_tok=int(meta.get("snap_tok", GEMMA4_TURN_START)),
+                hidden_size=int(meta.get("hidden_size", GEMMA4_HIDDEN)),
+            )
+        files = dict(cls.DEFAULT_FILES)
+        if meta:
             files.update(meta.get("files") or {})
         paths = {k: root / v for k, v in files.items() if k in cls.DEFAULT_FILES}
         missing = [str(p.name) for p in paths.values() if not p.is_file()]
@@ -296,6 +341,21 @@ def _hf_inkling2_config(root) -> Optional[dict]:
 def is_hf_inkling2_folder(root) -> bool:
     """See :func:`_hf_inkling2_config` (not ``yasakani.inkling2.is_inkling2``, which reads yasakani.json)."""
     return _hf_inkling2_config(root) is not None
+
+
+def is_gemma4_folder(root, meta: Optional[dict] = None) -> bool:
+    """True when ``root`` is a Gemma 4 YASAKANI model pack."""
+    root = Path(root)
+    if meta is None:
+        mf = root / "yasakani.json"
+        if mf.is_file():
+            try:
+                meta = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                meta = None
+    if isinstance(meta, dict) and str(meta.get("architecture") or meta.get("arch") or "").lower() == GEMMA4_ARCH:
+        return True
+    return False
 
 
 def lib_has_hf_inkling2(lib) -> bool:
@@ -377,15 +437,15 @@ def _tokenizer_metadata(root: Path) -> Tuple[str, Dict[str, int], Set[int]]:
     return sha, vocab, special
 
 
-def _validate_int_ids(raw: object, path: Path) -> List[int]:
+def _validate_int_ids(raw: object, path: Path, vocab_size: int = VOCAB_SIZE) -> List[int]:
     if not isinstance(raw, list):
         raise YasakaniError("%s: token ID list must be a JSON array" % path)
     out: List[int] = []
     for item in raw:
         if isinstance(item, bool) or not isinstance(item, int):
             raise YasakaniError("%s: token ID must be an integer, got %r" % (path, item))
-        if item < 0 or item >= VOCAB_SIZE:
-            raise YasakaniError("%s: token ID %d out of range [0, %d)" % (path, item, VOCAB_SIZE))
+        if item < 0 or item >= vocab_size:
+            raise YasakaniError("%s: token ID %d out of range [0, %d)" % (path, item, vocab_size))
         out.append(item)
     return out
 
@@ -394,7 +454,10 @@ def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_specia
     """Read one or more suppression JSON files (ID array, target_token_ids/suppress_tokens/token_ids, or exact tokens)."""
     if not paths:
         return ()
+    vsize = int(getattr(pack, "vocab_size", VOCAB_SIZE))
     tok_sha, vocab, special_ids = _tokenizer_metadata(pack.root)
+    if vsize != VOCAB_SIZE:
+        special_ids = (special_ids - set(EOS_IDS) - {IM_START}) | set(pack.eos_ids) | {getattr(pack, "snap_tok", GEMMA4_TURN_START)}
     merged: Set[int] = set()
     for p in paths:
         path = Path(p)
@@ -403,14 +466,14 @@ def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_specia
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise YasakaniError("cannot read suppression mask %s: %s" % (path, exc)) from exc
         if isinstance(data, list):
-            merged.update(_validate_int_ids(data, path))
+            merged.update(_validate_int_ids(data, path, vsize))
             continue
         if not isinstance(data, dict):
             raise YasakaniError("%s: expected a JSON array or object" % path)
         if "vocab_size" in data:
             vs = data["vocab_size"]
-            if isinstance(vs, bool) or vs != VOCAB_SIZE:
-                raise YasakaniError("%s: vocab_size %r does not match %d" % (path, vs, VOCAB_SIZE))
+            if isinstance(vs, bool) or vs != vsize:
+                raise YasakaniError("%s: vocab_size %r does not match %d" % (path, vs, vsize))
         if "tokenizer_sha256" in data:
             want = data["tokenizer_sha256"]
             allowed = [want] if isinstance(want, str) else (want if isinstance(want, list) and all(isinstance(s, str) for s in want) else None)
@@ -419,7 +482,7 @@ def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_specia
         found = False
         for key in ("target_token_ids", "suppress_tokens", "token_ids"):
             if key in data:
-                ids = _validate_int_ids(data[key], path)
+                ids = _validate_int_ids(data[key], path, vsize)
                 if key == "target_token_ids" and "n_target" in data:
                     nt = data["n_target"]
                     if isinstance(nt, bool) or not isinstance(nt, int) or len(ids) != nt:
@@ -436,7 +499,7 @@ def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_specia
                 if tok not in vocab:
                     raise YasakaniError("%s: token %r not found as a single token in tokenizer.json" % (path, tok))
                 tid = vocab[tok]
-                if tid < 0 or tid >= VOCAB_SIZE:
+                if tid < 0 or tid >= vsize:
                     raise YasakaniError("%s: token %r maps to out-of-range ID %d" % (path, tok, tid))
                 merged.add(tid)
             found = True
@@ -444,7 +507,7 @@ def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_specia
             raise YasakaniError(
                 "%s: expected a JSON array of IDs or an object with 'target_token_ids', 'suppress_tokens', 'token_ids', or 'tokens'" % path
             )
-    remaining = VOCAB_SIZE - len(merged)
+    remaining = vsize - len(merged)
     if remaining < MIN_UNSUPPRESSED_TOKENS:
         raise YasakaniError(
             "suppression mask must leave at least %d unmasked token IDs (got %d)" % (MIN_UNSUPPRESSED_TOKENS, remaining)

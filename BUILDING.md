@@ -15,9 +15,14 @@ Linux では CUDA Toolkit 13、GCC、CMake を入れ、下の「Linux (building 
 | Build tools | CMake (3.24 or newer is required) and Ninja |
 | Target | one DLL with machine code for compute capability 8.6 (`sm_86`, RTX 30 series), 8.9 (`sm_89`, RTX 40 series) and 12.0 (`sm_120`, RTX 50 series), plus PTX for `compute_120`. Tested on the RTX 5090 only |
 
-The `yskn.dll` on the release page is the build of 0.4.0 (SHA-256 `9b4d867c75f8fd99c73adb4310e00770aeffe6f3fdd3c29858131f78ea6fadcc`,
+The `yskn.dll` on the release page is the build of 0.4.3 (SHA-256 `f440a917ac21d988e6dbddd7867964ccf748b0abcf978f53ca76fe447b30ae8d`,
+72,242,688 bytes), compiled cleanly from the 0.4.3 source for all three GPU generations (`86-real;89-real;120`) with the tool versions of
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It adds experimental **Gemma 4 31B Dense** inference and block-drafter
+support (`src/engine_gemma4.cpp`, `src/engine_gemma4.hpp`, `src/gemma4_kernels.cu`, `src/gemma4_kernels.hpp`, `src/gemma4_bdraft.cu`,
+`src/specx.cpp`, `src/c_api.cpp`) alongside the Qwen3.8-27B engine.
+Earlier, the `yskn.dll` of 0.4.0 to 0.4.2 (SHA-256 `9b4d867c75f8fd99c73adb4310e00770aeffe6f3fdd3c29858131f78ea6fadcc`,
 70,103,040 bytes), compiled cleanly from the 0.4.0 source for all three GPU generations (`86-real;89-real;120`) with the tool versions of
-the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It adds the multi-branch speculative look-ahead tree (ω mode) with exact
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja), added the multi-branch speculative look-ahead tree (ω mode) with exact
 Tensor Core ancestor attention (`src/q35_atx.cu`, `src/q35_bdraft.cu`, `src/lfrow_kernels.cuh`, `src/engine35.cpp`, `src/engine35.hpp`,
 `src/specx.cpp`, `src/specx.hpp`, `src/q35.hpp`), pattern edit copy (`src/edit_copy.hpp`), and deterministic copy-loop / width-invariance
 controls (`src/c_api.cpp`, `src/lnord.cu`).
@@ -318,7 +323,7 @@ square of the image tokens, so with the variable set `--vision-max-image-tokens`
 
 ### Inkling-2 Mini on Linux: the engine inside `libyskn.so` (`-DYSKN_WITH_INK2=ON`; #28, #30, #32)
 
-日本語：Linux では、Inkling-2 Mini のエンジンを `libyskn.so` に入れて組み立てられます。@audreyt さんの寄稿です（[#28](https://github.com/yasakani-dev/yasakani/pull/28)・[#30](https://github.com/yasakani-dev/yasakani/pull/30)・[#32](https://github.com/yasakani-dev/yasakani/pull/32)）。CMake の `-DYSKN_WITH_INK2=ON` を付けます（標準は付けません）。この時は実行に cuBLAS（CUDA Toolkit の `libcublas.so`）が要ります。ダウンロードしたままのモデルのフォルダー（`yasakani.json` が無い物）を変換せずに読みます。0.3.5 で速くなり、先読み用のモデル（`mtp.safetensors`）も使います。キーと値は標準で bf16 で持ちます。`YSKN_INK2_KV=fp32` で 32 ビットになります。先読みは、標準では貪欲法の時だけです。環境変数で、サンプリングにも使うか読み込まないかを選べます（下）。画像も読めます。オプションと決まりは Windows と同じです（チャットの `/image` はありません）。画像には Pillow が要るので、パッケージは `pip install "./python[vision]"` で入れます。会話の次の番では、プレフィックスキャッシュで前の部分を読み直しません。ソースからの組み立てで、公式の配布物ではありません。配布する Windows の `yskn.dll` には入っていません。
+日本語：Linux では、Inkling-2 Mini のエンジンを `libyskn.so` に入れて組み立てられます。@audreyt さんの寄稿です（[#28](https://github.com/yasakani-dev/yasakani/pull/28)・[#30](https://github.com/yasakani-dev/yasakani/pull/30)・[#32](https://github.com/yasakani-dev/yasakani/pull/32)）。CMake の `-DYSKN_WITH_INK2=ON` を付けます（標準は付けません）。この時は実行に cuBLAS（CUDA Toolkit の `libcublas.so`）が要ります。ダウンロードしたままのモデルのフォルダー（`yasakani.json` が無い物）を変換せずに読みます。0.3.5 で速くなり、先読み用のモデル（`mtp.safetensors`）も使います。0.4.3 では、貪欲法で使う先読みの木を新しくしました。先読み用のモデルが下書きのトークンを木の形に伸ばし、モデルが木の全体を 1 回で確認します。木は 0.3.5 と同じく標準で使い、`YSKN_INK2_TREE=0` で切れます。0.3.5 の `__half2` のエキスパートのカーネルと、出力層の絞り込み（screened output head）は外しました。エキスパートはエンジンのほかのカーネルで動き、出力層は BF16 で全て計算します。キーと値は標準で bf16 で持ちます。`YSKN_INK2_KV=fp32` で 32 ビットになります。先読みは、標準では貪欲法の時だけです。環境変数で、サンプリングにも使うか読み込まないかを選べます（下）。画像も読めます。オプションと決まりは Windows と同じです（チャットの `/image` はありません）。画像には Pillow が要るので、パッケージは `pip install "./python[vision]"` で入れます。会話の次の番では、プレフィックスキャッシュで前の部分を読み直しません。ソースからの組み立てで、公式の配布物ではありません。配布する Windows の `yskn.dll` には入っていません。
 
 [#28](https://github.com/yasakani-dev/yasakani/pull/28) (@audreyt) contributed a second engine for Inkling-2 Mini, inside `libyskn.so`;
 [#30](https://github.com/yasakani-dev/yasakani/pull/30) and [#32](https://github.com/yasakani-dev/yasakani/pull/32), by the same author,
@@ -340,16 +345,22 @@ release, and the released Windows `yskn.dll` does not contain it:
   `selfcheck` are not available for this engine. Sampling uses the model's defaults (temperature 1.0, top-p 1.0, no top-k). It opens a
   context of 32,768 tokens unless `--max-ctx` is given, without looking at the free GPU memory.
 * **Faster since 0.3.5 ([#30](https://github.com/yasakani-dev/yasakani/pull/30)):** vectorized kernels, prompt reading on the Tensor
-  Cores in BF16, CUDA graphs, a screened output head, and the model's drafter (`mtp.safetensors`, loaded when the folder has it) with
-  tree verification. We added three changes on top:
+  Cores in BF16, CUDA graphs, and the model's drafter (`mtp.safetensors`, loaded when the folder has it). We added three changes on
+  top:
   * **Keys and values are stored in bf16 by default**, 16 bits per value like the engine of 0.3.4 (which used FP16).
-    `YSKN_INK2_KV=fp32` in the environment stores them in 32 bits, as the pull request did by default; that takes more GPU memory
-    (below).
+    `YSKN_INK2_KV=fp32` in the environment stores them in 32 bits, as the pull request did by default; that takes more GPU memory.
   * **The drafter drafts for greedy decoding only by default** (temperature 0 or top-k 1). With sampling few drafted tokens are kept,
     so drafting costs more than it gives (numbers below). The drafter is still loaded and follows the text, so that a later greedy
     request can draft. `YSKN_INK2_MTP=1` makes it draft for sampling too, and `YSKN_INK2_MTP=0` does not load it.
   * A step of sampled generation with the drafter took seconds for each rejected draft token. We changed how it looks up the draft
     probabilities; it draws the same tokens without that delay.
+* **The drafter tree, new in 0.4.3.** In greedy decoding the drafter grows a tree of draft tokens, and the model checks the whole tree
+  in one pass: it keeps the longest branch that matches its own greedy choices, and one token of its own after it. A run of tokens that
+  repeats earlier text is checked the same way. The tree is on by default, as it was in 0.3.5; `YSKN_INK2_TREE=0` turns it off, and the
+  drafter then drafts one line of tokens. With the tree on, the vocabulary table of that one-line drafter (467 MiB of GPU memory) is
+  built only with `YSKN_INK2_MTP=1`. 0.4.3 also leaves out two parts of 0.3.5: the `__half2` kernels of the experts (the experts run
+  on the other kernels of the engine) and the screened output head (a greedy step computes the full BF16 output head; `YSKN_INK2_SCREEN_HEAD`
+  is removed). Greedy output can still part between the tree and the one-line drafter at a near tie.
 * **Image input since 0.3.5 ([#32](https://github.com/yasakani-dev/yasakani/pull/32)).** The image tower of the published model runs on
   the GPU inside `libyskn.so` (`src/ink2_vision.*`) and reads its tensors from the downloaded weights file. The options and rules are
   those of the converted folder ([python/README.md](python/README.md#inkling-2-mini-image-input)): `--vision auto|on|off` (or
@@ -374,7 +385,15 @@ release, and the released Windows `yskn.dll` does not contain it:
   of earlier prompts, matched on the tokens and on the images at their places, so that the next turn of a conversation reads only the
   new part. The snapshots are kept in pinned host memory: by our reading of the code up to about 1 GiB with the bf16 store, and about
   2 GiB with `YSKN_INK2_KV=fp32`. When that memory cannot be allocated, the engine skips the snapshot and goes on.
-* **What we ran** (November 24, 2026, one RTX 5090 under WSL2, Ubuntu 24.04, CUDA 13.1, GCC 13.3, `-DCMAKE_CUDA_ARCHITECTURES=120`, the
+* **What we ran for 0.4.3** (November 29, 2026, one RTX 5090 under WSL2, Ubuntu 24.04, CUDA 13.1, GCC 13.3, `-DCMAKE_CUDA_ARCHITECTURES=120`,
+  the published Inkling-2 Mini folder with `mtp.safetensors`, the 0.4.3 source):
+  * The 30 tokens that the official test of the model expects: 30 of 30, both with the tree on (default) and with `YSKN_INK2_TREE=0`.
+  * Greedy, three prompts of 256 tokens (`sky`, `code`, `hash`): identical tokens with tree on and off for `sky` and `code` (`hash` parted at token 96); tree-on throughput `256.5 / 177.8 / 173.0 tok/s` vs tree-off `188.0 / 170.4 / 144.5 tok/s`.
+  * `yasakani bench --max-ctx 8192 --n 128 --runs 2`, greedy: `161.0 tokens/s` on average with the tree on, and `159.5 tokens/s` with `YSKN_INK2_TREE=0`.
+  * Sampled with the model's defaults, a code prompt, 128 tokens, seeds 1, 2 and 3, context 4,096: `32.2`, `39.2` and `38.3 tokens/s`.
+  * GPU memory at the default context of 32,768 tokens (peak of `bench --n 32 --runs 1` minus baseline): `22,056 MiB` (0.3.5: `22,105 MiB`).
+  * The same `libyskn.so` also passed `yasakani selfcheck` on our converted Gemma 4 31B folder against the Windows RTX 5090 reference (3 of 3 reference cases plus bit-exact 64-vs-16 self-consistency across 2,207 positions).
+* **Earlier 0.3.5 run** (November 24, 2026, one RTX 5090 under WSL2, Ubuntu 24.04, CUDA 13.1, GCC 13.3, `-DCMAKE_CUDA_ARCHITECTURES=120`, the
   published folder with `mtp.safetensors`, one run of each):
   * The 30 tokens that the official test of the model expects: 30 of 30.
   * `yasakani bench --max-ctx 8192 --n 128 --runs 2`, greedy: 203.0 tokens/s on average (21.9 with the engine of 0.3.4 in our earlier

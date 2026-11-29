@@ -19,6 +19,7 @@
 #include <vector>
 #include "engine.hpp"
 #include "engine35.hpp"
+#include "engine_gemma4.hpp"
 #include "copy_index.hpp"
 namespace yskn {
 struct SpecxConfig {
@@ -159,4 +160,5 @@ private:
 };
 using Specx = SpecxT<Engine>;
 using Specx35 = SpecxT<Engine35>;
+using SpecxGemma4 = SpecxT<EngineGemma4>;
 }

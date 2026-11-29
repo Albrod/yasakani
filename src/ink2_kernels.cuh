@@ -138,7 +138,7 @@ void launch_suppress_mask_rows(float* logits, int R, int V, const uint8_t* mask_
 void launch_argmax_one(const float* logits, int V, int32_t* d_tok, float* blk_v, int32_t* blk_i, cudaStream_t s);
 void launch_argmax_rows(const float* logits, int R, int V, int32_t* d_toks, float* blk_v, int32_t* blk_i, cudaStream_t s);
 
-// DSpark MTP speculative drafter kernels
+// MTP drafter kernels
 void launch_mtp_fuse_norm(const float* t0, const float* t1, const float* t2, const float* t3, int row_off,
                           float w0, float w1, float w2, float w3,
                           const void* norm_w, bool norm_f32, float* out, int T, int H, float eps, cudaStream_t s);
@@ -179,49 +179,9 @@ void launch_mtp_fold_add_q8(const float* x, const int8_t* fold_q, const __half* 
 
 void launch_f32_to_bf16_buf(const float* src, __nv_bfloat16* dst, int n, cudaStream_t s);
 
-// Screened exact BF16 unembed & L2-resident DSpark W=4 Markov beam tree (MIT-inspired by Niko1221/Strata)
-void launch_build_unembed_screen_bf16(const __nv_bfloat16* W, int8_t* q8, float* sc, float* eps, int V, int H,
-                                      cudaStream_t s);
-
-void launch_screen_argmax_bf16(const __nv_bfloat16* W_bf16, const int8_t* q8, const float* sc, const float* eps,
-                               const float* h, int M, int V, int H, const uint8_t* suppress, float* d_hnorm,
-                               int* d_max_lb, float* d_dot_hat, int32_t* d_cand_ids, int32_t* d_cand_cnt,
-                               int max_cand, float softcap, int32_t* d_out_argmax, cudaStream_t s);
-
-void launch_screen_dot_multi(const int8_t* q8, const float* sc, const float* h, float* out_logits, int M, int V,
-                             int H, cudaStream_t s);
-
-void launch_dspark_screen_dp4a7(const int8_t* q8, const float* sc, const float* h7, int8_t* h_q8, float* h_sc,
-                                const uint8_t* suppress, float* base_logits, int V, int H, cudaStream_t s);
-
-void launch_dspark_top_cand(const float* base_logits, int V, int K_cand, int32_t* tmp_ids, float* tmp_vals,
-                            int32_t* cand_ids, float* cand_base, cudaStream_t s);
-
-void launch_dspark_beam_init(const int32_t* d_anchor_id, float* beam_state, int32_t* beam_prev_tok, float* beam_logp,
-                             int32_t* beam_node, int32_t* pool_tok, int8_t* pool_parent, uint8_t* pool_depth,
-                             float* pool_logp, int32_t* pool_cnt, cudaStream_t s);
-
-void launch_dspark_markov_prep_batch(const int32_t* prev_toks, const float* states, const float* hidden,
-                                     const float* rec_feat, const __nv_bfloat16* markov_w1, float* joint_out,
-                                     int nw, int R, int H, cudaStream_t s);
-
-void launch_dspark_markov_update_batch(const float* proj, const __nv_bfloat16* rp_b, const float* state_in,
-                                       float* state_next, float* lat_out, int nw, int R, cudaStream_t s);
-
-void launch_dspark_add_bias_h_batch(float* corr, const float* ho_bias, const float* hidden, int nw, int H,
-                                    cudaStream_t s);
-
-void launch_dspark_score_cand_dp4a_batch(const int8_t* q8, const float* sc, const float* corr,
-                                         const int32_t* cand_ids, const uint8_t* suppress, int K_cand, int nw,
-                                         float softcap, float* cand_scores, cudaStream_t s);
-
-void launch_dspark_beam_expand(const float* cand_scores, const int32_t* cand_ids, const float* state_next,
-                               int K_cand, int nw, int beam_w, int depth, float* state_out,
-                               int32_t* beam_prev_tok, float* beam_logp, int32_t* beam_node, int32_t* pool_tok,
-                               int8_t* pool_parent, uint8_t* pool_depth, float* pool_logp, int32_t* pool_cnt,
-                               cudaStream_t s);
-
-// Tree verify & 2-launch all-48-visit commit kernels
+// Tree verification over M tree rows (see TreeSpec in engine_ink2.hpp): short convolutions that take their lag
+// inputs from the ancestors and stage every row's input, QKVR prep and attention with depths and ancestor masks,
+// and the key/value commit of the accepted path for all visits
 void launch_sconv_static_tree(const float* x, const void* w, bool w_f32, const float* hist, float* out,
                               float* stage_raw, int stage_stride, int stage_ch_off, const int8_t* p1,
                               const int8_t* p2, const int8_t* p3, int M, int C, float scale, const float* res_add,
@@ -255,15 +215,55 @@ void launch_attn_tree(const float* q, const void* kc, const void* vc, const floa
                       const uint32_t* d_anc_mask, int kv_cap, int Hq, int Hkv, int D, int rel_extent, bool is_swa,
                       int swa, bool kv_bf16, cudaStream_t s);
 
-void launch_commit_sconv_all48(float* d_conv_base, const float* d_stage_sconv, const int32_t* d_path, int n_acc,
-                               int nv, int tree_cap, int KVD, int H, cudaStream_t s);
-
 void launch_commit_kv_all48(void* const* d_kc_ptrs, void* const* d_vc_ptrs, const int32_t* d_kv_cap,
                             const uint8_t* d_kv_is_swa, const float* d_stage_k, const float* d_stage_v,
                             const int32_t* d_path, int p0, int n_acc, int nv, int tree_cap, int Hkv, int D,
                             bool kv_bf16, cudaStream_t s);
 
-void launch_compact_taps(float* t0, float* t1, float* t2, float* t3, float* scratch, const int32_t* d_path,
-                         int n_acc, int H, cudaStream_t s);
+// The drafter tree and the tree commit, declared here because the engine calls them (the comments of their source files
+// state the contracts).  src/ink2_tree_draft.cu: the drafter tree's 8-bit vocabulary table and the drafter tree search.
+// src/ink2_tree_commit.cu: the tree commit and the switch tree_commit_ready.
+void launch_tree_build_vocab_table(const __nv_bfloat16* W, int8_t* codes, float* row_scale, int V, int H,
+                                   cudaStream_t s);
+
+void launch_tree_draft_vocab_scores(const int8_t* codes, const float* row_scale, const float* depth_vecs,
+                                    int8_t* quant_vecs, float* quant_scales, const uint8_t* suppress,
+                                    float* vocab_scores, int V, int H, cudaStream_t s);
+
+void launch_tree_draft_candidates(const float* vocab_scores, int V, int n_pick, int32_t* surv_ids, float* surv_vals,
+                                  int32_t* pick_ids, float* pick_vals, cudaStream_t s);
+
+void launch_tree_draft_reset(const int32_t* d_root_tok, float* hyp_state, int32_t* hyp_tok, float* hyp_logp,
+                             int32_t* hyp_slot, int32_t* node_tok, int8_t* node_parent, uint8_t* node_depth,
+                             float* node_logp, int32_t* node_count, cudaStream_t s);
+
+void launch_tree_draft_cell_input(const int32_t* hyp_tok, const float* hyp_state, const float* depth_vec,
+                                  const float* ctx_feat, const __nv_bfloat16* tok_table, float* cell_in, int n_rows,
+                                  int R, int H, cudaStream_t s);
+
+void launch_tree_draft_cell_update(const float* cell_proj, const __nv_bfloat16* proj_bias, const float* hyp_state,
+                                   float* upd_state, float* readout, int n_rows, int R, cudaStream_t s);
+
+void launch_tree_draft_score_vectors(float* score_vec, const float* out_bias, const float* depth_vec, int n_rows,
+                                     int H, cudaStream_t s);
+
+void launch_tree_draft_rescore(const int8_t* codes, const float* row_scale, const float* score_vec,
+                               const int32_t* pick_ids, const uint8_t* suppress, int n_pick, int n_rows,
+                               float softcap, float* hyp_scores, cudaStream_t s);
+
+void launch_tree_draft_expand(const float* hyp_scores, const int32_t* pick_ids, const float* upd_state, int n_pick,
+                              int n_rows, int n_hyp, int depth, float* hyp_state, int32_t* hyp_tok, float* hyp_logp,
+                              int32_t* hyp_slot, int32_t* node_tok, int8_t* node_parent, uint8_t* node_depth,
+                              float* node_logp, int32_t* node_count, cudaStream_t s);
+
+void launch_tree_commit_sconv(float* conv_hist, const float* stage, const int32_t* path, int n, int visit_count,
+                              int rows_per_visit, int kv_width, int hidden, cudaStream_t s);
+
+void launch_tree_compact_taps(float* tap_buf0, float* tap_buf1, float* tap_buf2, float* tap_buf3, float* work,
+                              const int32_t* path, int n, int hidden, cudaStream_t s);
+
+// True when this build has the tree commit (launch_tree_commit_sconv and launch_tree_compact_taps).  While it is false
+// the engine builds no repeat tree and verifies no tree, so that nothing is committed through a missing commit.
+bool tree_commit_ready();
 
 }  // namespace yskn::ink2

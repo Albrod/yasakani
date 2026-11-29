@@ -12,7 +12,7 @@ Everything here is for checking what this project publishes without having to tr
 | [`inkling2/`](inkling2/) | inspection and verification scripts for converted Inkling-2 Mini `.yskn` files |
 | [`speed/`](speed/) | the thinking-off speed table recomputed with a strict repetition rule across all engines, the 12 published prompts one by one, and `tables_0114.py` (0.1.2, 0.1.3 and 0.1.4 side by side) |
 | [`quality/`](quality/) | the quality measurement: the 20 evaluation windows, a program that rebuilds the BF16 reference from the original model, and a program that scores a released model with the engine |
-| [`convert/`](convert/) | the converters that made the released Qwen3.8-27B and Inkling-2 Mini model files from the original weights, including CUDA search kernels and reproduction records |
+| [`convert/`](convert/) | the converters that made the released Qwen3.8-27B, Inkling-2 Mini, and Gemma 4 31B model files from the original weights, including CUDA search kernels and reproduction records |
 
 The file format is defined in [docs/FORMAT.md](../docs/FORMAT.md).
 

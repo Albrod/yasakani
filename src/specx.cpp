@@ -14,6 +14,9 @@
 #include <unordered_set>
 namespace yskn {
 
+template <class E>
+inline constexpr bool is_bdr_eng_v = std::is_same_v<E, Engine35> || std::is_same_v<E, EngineGemma4>;
+
 
 std::atomic<int> g_specx_cancel{0};
 static SpecxStatic g_static;
@@ -147,7 +150,8 @@ template <class Eng> int SpecxT<Eng>::prefill(const int32_t* ids, int n) {
       return -1;
     } else throw std::runtime_error("specx: the frontier form is for the qwen3_5 engine");
   }
-  if constexpr (std::is_same_v<Eng, Engine35>) {
+  constexpr bool is_bdr_eng = is_bdr_eng_v<Eng>;
+  if constexpr (is_bdr_eng) {
     if (c_.snap) {
       chunk = e_.prefill_chunk();
       const std::vector<int32_t>& live = e_.snap_live(); const bool live_ok = e_.snap_live_ok();
@@ -184,6 +188,8 @@ template <class Eng> int SpecxT<Eng>::prefill(const int32_t* ids, int n) {
       std::sort(pick.begin(), pick.end()); pick.erase(std::unique(pick.begin(), pick.end()), pick.end());
       cuts = pick;
       if (mode == 0) e_.snap_add_gap_cuts(n, cuts, extra_cuts);
+    } else if constexpr (std::is_same_v<Eng, EngineGemma4>) {
+      if (e_.position() > 0) e_.reset();
     }
   }
   std::vector<uint8_t> keep;
@@ -226,12 +232,12 @@ template <class Eng> int SpecxT<Eng>::prefill(const int32_t* ids, int n) {
   int a = start;
   for (int c : cuts) {
     run(a, c); a = c;
-    if constexpr (std::is_same_v<Eng, Engine35>) {
+    if constexpr (is_bdr_eng) {
       const bool extra = std::find(extra_cuts.begin(), extra_cuts.end(), c) != extra_cuts.end();
       const auto t0 = clk::now(); saved += e_.snap_save_at(c, extra) ? 1 : 0; ms_snap += std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
   }
   const int first = run(a, n);
-  if constexpr (std::is_same_v<Eng, Engine35>) nslots = e_.snap_count();
+  if constexpr (is_bdr_eng) nslots = e_.snap_count();
   S_.assign(ids, ids + n); S_.push_back(first);
   T2_.clear(); T2m_.clear(); T3_.clear(); draft_done_ = n;
   if (c_.prefill_head)
@@ -279,17 +285,18 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
   };
   if constexpr (Eng::kVerifyRows) fused = vr_on && d3l && c_.use_graph;
   const bool want_vals = c_.d3_gate > 0;
+  constexpr bool is_bdr_eng = is_bdr_eng_v<Eng>;
   using clk = std::chrono::steady_clock; auto ms_since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
-  if constexpr (std::is_same_v<Eng, Engine35>) e_.set_specx_scope(true);     
+  if constexpr (is_bdr_eng) e_.set_specx_scope(true);     
   struct ScopeOff { Eng& e; ~ScopeOff() { e.set_specx_scope(false); } } scope_off{e_};
   auto is_eos = [&](int32_t t) { return t >= 0 && (t == c_.eos1 || t == c_.eos2); };
   bool stop = false;
   if (!S_.empty() && is_eos(S_.back())) stop = true;             
   const bool sel = c_.sel && c_.cost_tok_us > 0, mauto = c_.mtp_auto && c_.cost_tok_us > 0;
   bool bdr = false;                                                
-  if constexpr (std::is_same_v<Eng, Engine35>) {
+  if constexpr (is_bdr_eng) {
     if (c_.bdraft) {
-      if (!e_.has_bdraft()) throw std::runtime_error("specx: bdraft needs Engine35::load_bdraft");
+      if (!e_.has_bdraft()) throw std::runtime_error("specx: bdraft needs load_bdraft");
       if (c_.use_d3) throw std::runtime_error("specx: bdraft replaces the MTP (use_d3 = 0)");
       bdr = true;
     }
@@ -297,7 +304,7 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
   dema_[0] = dema_[1] = 3.0; dpend_.clear(); dprobe_ = 0;
   bool wide_on = false;                                            // copy passes wider than 16 rows
   int wmask = 0;                                                   // 0.1.7: the widths that may be used (bit 0 = 32, 1 = 48, 2 = 64)
-  if constexpr (std::is_same_v<Eng, Engine35>) {
+  if constexpr (is_bdr_eng) {
     wmask = e_.wide_mask();
     wide_on = bdr && c_.copy_rows > 16 && e_.wide_ok() && !e_.has_draft() && wmask != 0;   // not with the built-in draft head loaded (16 rows)
     double* t[4] = {&t16_, &t32_, &t48_, &t64_};                    // this GPU's times of copy cycles when the caller measured them
@@ -307,10 +314,10 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
   if (c_.copy_index && bdr) ci_.reset((int)S_.size() + std::max(0, n_tokens) + 64);
   cur_ = -1; last_src_ = -1; last_src_at_ = -1; wide_need_ = std::max(0, c_.wide_need0); wide_run_ = 0; wst_tok_ = 0; wst_ms_ = 0; wide_k_ = 0; wpv_tok_ = 0; wpv_ms_ = 0; wpv_k_ = 0;
   bool xw32 = false;                                               // 32-row copy passes: only with the exact-sum wide GEMV (cheap)
-  if constexpr (std::is_same_v<Eng, Engine35>) xw32 = e_.xw_rows() >= 32;
+  if constexpr (is_bdr_eng) xw32 = e_.xw_rows() >= 32;
   // drafter context of the rows committed by the last pass (more than 16 after a wide pass)
   auto feed_ctx = [&](int& n_ctx, int pos_ctx) {
-    if constexpr (std::is_same_v<Eng, Engine35>) { if (n_ctx > 16) { e_.bdraft_ctx(0, n_ctx, pos_ctx); n_ctx = 0; } }
+    if constexpr (is_bdr_eng_v<Eng>) { if (n_ctx > 16) { e_.bdraft_ctx(0, n_ctx, pos_ctx); n_ctx = 0; } }
     else { (void)n_ctx; (void)pos_ctx; } };
   b16_ema = 0.0; b8_ema = 4.0; b16_since = 0; b16_probe_cur = b16_probe; full8_ema = 0.0; b16_n = 0;   
   int dctx_n = 0, dctx_pos = 0;                                    
@@ -328,15 +335,15 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
   
   bool wk_on = false;
   bool hb = false;                                                  
-  if constexpr (std::is_same_v<Eng, Engine35>) { hb = bdr && e_.hcap_on(); if (hb) e_.set_opt(6, 1); }
-  struct HbOff { Eng& e; bool on; ~HbOff() { if constexpr (std::is_same_v<Eng, Engine35>) { if (on) { e.set_opt(6, 0); e.hcap_pass(0); } } } } hb_off{e_, hb};
+  if constexpr (is_bdr_eng) { hb = bdr && e_.hcap_on(); if (hb) e_.set_opt(6, 1); }
+  struct HbOff { Eng& e; bool on; ~HbOff() { if constexpr (is_bdr_eng_v<Eng>) { if (on) { e.set_opt(6, 0); e.hcap_pass(0); } } } } hb_off{e_, hb};
   if constexpr (std::is_same_v<Eng, Engine35>) { if (c_.lfrow > 0 && d3l) { wk_on = true; e_.set_opt(6, 1); e_.set_opt(4, 1); } }
   struct WkOff { Eng& e; bool on; FILE*& f; ~WkOff() { if constexpr (std::is_same_v<Eng, Engine35>) { if (on) { e.set_opt(6, 0); if (!f) e.set_opt(4, 0); } } } } wk_off{e_, wk_on, dump};
   for (double& x : wq_n_) x = 0; for (double& x : wq_h_) x = 0;
   const double wq0 = c_.wk_q_pm / 1000.0;
   int nleaf = 0, kch = 0, leaf_row[16] = {}, leaf_depth[16] = {}, leaf_parent[16] = {};
   bool edit_enabled = false;
-  if constexpr (std::is_same_v<Eng, Engine35>)
+  if constexpr (is_bdr_eng)
     edit_enabled = bdr && c_.use_d0 && c_.copy_index && e_.edit_copy_enabled();
   EditCopy edits(static_cast<int>(S_.size()) - 1);
   std::vector<int32_t> edited;
@@ -411,7 +418,7 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
     const int room16 = std::min(BDR_J, room);                      
     if (bdr && blk_mode == 1 && room16 > 7) { kdfl = room16; b16_pass = true; }
     else if (bdr && blk_mode == 2 && room16 > 7 && (b16_ema >= std::max(b16_floor, b16_ratio * b8_ema) || b16_since >= b16_probe_cur || (full8_ema >= b16_full && b16_since >= b16_full_since))) { kdfl = room16; b16_pass = true; }
-    if constexpr (std::is_same_v<Eng, Engine35>) {
+    if constexpr (is_bdr_eng) {
       if (bdr && g_eff > 0) {
         bdr_longm = n0 >= c_.bdr_long_n && !c0.empty();
         bdr_d0 = edit_rows > 0 || (bdr_longm && (c_.bdr_adapt == 2 || (c_.bdr_adapt == 1 && dema_[1] > dema_[0])));
@@ -424,6 +431,9 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
         static const double omega_t16 = [] { const char* e = std::getenv("YSKN_OMEGA_T16"); return (e && e[0]) ? std::atof(e) : 2.55; }();
         const bool grd = e_.greedy_on();
         hb_pass = hb && (omega_mode > 0 || !grd) && !bdr_d0 && !b16_pass && kdfl == 7 && e_.position() + 8 <= e_.max_ctx();
+        if constexpr (std::is_same_v<Eng, EngineGemma4>) {
+          if (grd && b8_ema >= 3.2) hb_pass = false;
+        }
         if (hb_pass) {
           hb_M = 8;
           if (false && grd) {
@@ -459,7 +469,7 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
         }
       }
     }
-    if constexpr (std::is_same_v<Eng, Engine35>) {                
+    if constexpr (is_bdr_eng) {                
       if (bdr && dctx_n) { const auto t_x = clk::now(); feed_ctx(dctx_n, dctx_pos); e_.bdraft_step(dctx_n, dctx_pos, 0, c_.use_graph); dctx_n = 0; stats.ms_ctx += ms_since(t_x); } }
     const bool mtp_spot = !bdr && d3l && g_eff > 0 && n0 < c_.d0_priority_n;   
     if (mtp_spot) {
@@ -547,9 +557,9 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
     }
     if (hist_done) {
     } else if (d3 || lazy_dev || bdr_dev) {
-      if constexpr (std::is_same_v<Eng, Engine35>) { if (hb_pass) e_.lfrow_device_table(); }
+      if constexpr (is_bdr_eng) { if (hb_pass) e_.lfrow_device_table(); }
       e_.verify_device(M, c_.use_graph, am.data(), dev_ids.data(), ti.data(), want_vals ? tv.data() : nullptr);
-      if constexpr (std::is_same_v<Eng, Engine35>) {
+      if constexpr (is_bdr_eng) {
         if (hb_pass) {                                             
           int cf[16]; e_.hcap_cfg(cf); const int L = cf[0];
           if (L < 3 || L > 7 || cf[1] != (M - 1) - L) throw std::runtime_error("specx: bad HCAP cfg");
@@ -638,7 +648,7 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
       }
     }
     stats.leaves += nleaf;
-    if constexpr (std::is_same_v<Eng, Engine35>) {
+    if constexpr (is_bdr_eng) {
       for (int m = 0; m < n_off_acc; ++m) e_.lfrow_promote(acc_rows[m], a + 1 + m);
     }
     const int n_commit = a + n_off_acc;
@@ -659,7 +669,7 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
     full_prev = !chain.empty() && a == (int)chain.size();
 
     const auto t_c = clk::now(); e_.commit(n_commit); stats.ms_commit += ms_since(t_c); prev_a = n_commit;
-    if constexpr (std::is_same_v<Eng, Engine35>) {
+    if constexpr (is_bdr_eng) {
       if (bdr) { dctx_n = n_commit + 1; dctx_pos = F; } }
     for (int j = 0; j < a; ++j) { S_.push_back(chain[j]); if (produced < n_tokens) out[produced] = chain[j]; ++produced; }
     if (n_off_acc == 0) {
@@ -734,7 +744,7 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
       if (ema_n_ >= 8) tok_us_ = ema_us_ / ema_tok_;
     }
   }
-  if constexpr (std::is_same_v<Eng, Engine35>) { if (bdr && dctx_n) { feed_ctx(dctx_n, dctx_pos); if (dctx_n) e_.bdraft_step(dctx_n, dctx_pos, 0, c_.use_graph); } }   
+  if constexpr (is_bdr_eng) { if (bdr && dctx_n) { feed_ctx(dctx_n, dctx_pos); if (dctx_n) e_.bdraft_step(dctx_n, dctx_pos, 0, c_.use_graph); } }   
   stats.ms_total = ms_since(t_loop); stats.produced = std::min(produced, n_tokens); stats.eos = stop ? 1 : 0;
   stats.t_copy[0] = t16_; stats.t_copy[1] = t32_; stats.t_copy[2] = t48_; stats.t_copy[3] = t64_;
   if (blk_mode) { static const bool lg = std::getenv("YSKN_BLK16_LOG") != nullptr;
@@ -742,4 +752,5 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
 }
 template class SpecxT<Engine>;
 template class SpecxT<Engine35>;
+template class SpecxT<EngineGemma4>;
 }

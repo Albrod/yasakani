@@ -6,7 +6,7 @@ This package is the part you talk to: a local **OpenAI-compatible server**, a **
 whether your files and your installation are the reference ones. The engine itself is the DLL; the package loads it, applies the
 default settings the published numbers were measured with, handles the chat template and the tokenizer, and streams the answer.
 
-Status: version `0.3.5`. Text, and optionally still images (new in 0.1.2; on Linux only with llama.cpp built from source, see [Image input](#image-input-optional)). One request is generated at a time, unless the server is started with `--parallel N` (experimental, see [Several requests at once](#several-requests-at-once-experimental)). Tool calling is new in 0.1.1. Since 0.1.3 the engine also runs on other RTX 30, 40 and 50 series cards, without tuning or tests (see [GPUs other than the RTX 5090](#gpus-other-than-the-rtx-5090)). 0.2.0 reads prompts faster on cards with 30,000 MiB or more and adds the edit copy, which is on by default (see [Prompt reading and edit copy](#prompt-reading-and-edit-copy)). 0.3.1 adds Inkling-2 Mini as an experimental, text-only model on a second engine library (see [Inkling-2 Mini](#inkling-2-mini-experimental)); 0.3.2 makes it the fourth model of the quickstart and chooses its context from the free GPU memory; 0.3.5 lets it read still images (see [Image input](#inkling-2-mini-image-input); on Linux too, built from source).
+Status: version `0.4.3`. Text, and optionally still images (new in 0.1.2; on Linux only with llama.cpp built from source, see [Image input](#image-input-optional)). One request is generated at a time, unless the server is started with `--parallel N` (experimental, see [Several requests at once](#several-requests-at-once-experimental)). Tool calling is new in 0.1.1. Since 0.1.3 the engine also runs on other RTX 30, 40 and 50 series cards, without tuning or tests (see [GPUs other than the RTX 5090](#gpus-other-than-the-rtx-5090)). 0.2.0 reads prompts faster on cards with 30,000 MiB or more and adds the edit copy, which is on by default (see [Prompt reading and edit copy](#prompt-reading-and-edit-copy)). 0.3.1 adds Inkling-2 Mini as an experimental, text-only model on a second engine library (see [Inkling-2 Mini](#inkling-2-mini-experimental)); 0.3.2 makes it the fourth model of the quickstart and chooses its context from the free GPU memory; 0.3.5 lets it read still images (see [Image input](#inkling-2-mini-image-input); on Linux too, built from source). 0.4.0–0.4.2 add the multi-branch look-ahead tree, bit-exact width invariance, the 8.42 GB lightweight model for 12 GB cards, and updated auto-context sizing. 0.4.3 adds **Gemma 4 31B Dense** (3-bit + helper draft model, experimental, 24 GB+ VRAM; see [Gemma 4 31B](#gemma-4-31b-experimental)) inside `yskn.dll` and replaces the Linux `-DYSKN_WITH_INK2=ON` Inkling-2 drafter tree with a cleanroom implementation.
 
 ## What you need
 
@@ -790,6 +790,17 @@ default 0.9). The model card says that even the lowest effort does not fully tur
 
 Measured numbers, the checks of the answers and the limits: [README](../README.md#inkling-2-mini) and
 [FAQ](../docs/FAQ.md#inkling-2-mini).
+
+<a name="gemma-4-31b-experimental"></a>
+
+## Gemma 4 31B (experimental, since 0.4.3)
+
+`yskn.dll` (and `libyskn.so` on Linux) runs a converted Gemma 4 31B Dense folder whose `yasakani.json` sets `"architecture": "gemma4"`.
+The published folder ([yasakani-dev/Gemma-4-31B-YASAKANI-3bit](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit), ~14.3 GB) contains `gemma4_31b_k6.yskn` (12.64 GB) and `gemma4_bdraft2_k8.yskn` (1.65 GB; the target output head is reused directly so no separate `.shead` file is needed).
+
+* **Commands**: `info`, `verify`, `selfcheck` (including 64-vs-16 bit-exact consistency), `bench`, `chat`, and `serve` (OpenAI-compatible streaming with `reasoning_content` separation).
+* **Auto-context & GPU memory**: 50 sliding-window layers plus 10 global BF16 K=V layers (`81,920 B/tok`), max context `65,536`. On a 24 GB card auto-context selects up to `49,152` tokens; on a 32 GB card (`RTX 5090`) it selects the full `65,536` tokens. Tested on the RTX 5090 only.
+* **Limits**: Text only, one request at a time (`--parallel N` with `N >= 2` falls back to 1 request at a time), and `--yarn2` is refused.
 
 ## Use it from Python
 

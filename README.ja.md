@@ -4,12 +4,12 @@
 
 <a name="これは何か"></a>
 
-YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験的に **Inkling-2 Mini**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップの後はネット接続なしでブラウザー上のチャット・ファイル添付編集・コード生成が使え、Cursor や Cline、Continue などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
+YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップの後はネット接続なしでブラウザー上のチャット・ファイル添付編集・コード生成が使え、Cursor や Cline、Continue などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
 
-* **v0.4.2 の主な更新**：16 GB・24 GB カードでの自動文脈計算の修正（[#37](https://github.com/yasakani-dev/yasakani/issues/37)）、ブラウザー画面の大幅強化（コード・テキストファイル添付、会話の自動保存と Markdown 書き出し、未取得モデルの1クリック取得切替、編集コピー速度測定、エディター設定コピー）、公開用エージェント起動キット（`yasakani-harness-0.4.2.zip`）の5モデル対応を行いました（[詳細](#042-で変わったこと)）。
-* **v0.4.1 / v0.4.0 の主な更新**：VRAM 12 GB 帯向けの **軽量モデル（8.42 GB）** と自動省 VRAM プロファイルを追加し（[0.4.1](#041-で変わったこと)）、多段ブランチ先読みツリー（ω モード）・2〜64行ビット完全一致・パターン置換再利用を標準搭載しました（[0.4.0](#040-で変わったこと)）。
+* **v0.4.3 の主な更新**：**Gemma 4 31B Dense（3-bit＋補助ドラフター）** の推論エンジンを `yskn.dll` に統合し、`START.cmd`（選択肢 6）とブラウザー画面・公開用エージェント（`yasakani-harness-0.4.3.zip`）を全6モデル対応に拡張しました。あわせて Linux ソースビルド（`-DYSKN_WITH_INK2=ON`）の Inkling-2 先読みツリーを独自実装へ刷新し、関連する第三者ライセンス表記を整理しました（[詳細](#043-で変わったこと)）。
+* **v0.4.2 / v0.4.1 / v0.4.0 の主な更新**：16 GB・24 GB カードの自動文脈修正とブラウザー UI 強化（[0.4.2](#042-で変わったこと)）、VRAM 12 GB 帯向け軽量モデル（8.42 GB）（[0.4.1](#041-で変わったこと)）、多段ブランチ先読みツリー・2〜64行ビット完全一致・パターン置換再利用（[0.4.0](#040-で変わったこと)）を備えています。
 
-**[Windows 版をダウンロード（v0.4.2）](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.2/yasakani-quickstart-0.4.2.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.2) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.2/fast_live_uncut.mp4)
+**[Windows 版をダウンロード（v0.4.3）](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/yasakani-quickstart-0.4.3.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.3) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/fast_live_uncut.mp4)
 
 <a name="2-つのモデル"></a>
 <a name="必要なもの"></a>
@@ -21,7 +21,7 @@ YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験
 
 上の速度は RTX 5090 1枚・1件ずつ・思考なし・`--max-ctx 32768`・3回中央値（入力読込を除く生成 tok/s）です。JSONL 編集は 60 行のうち 1 行だけ直して全行を返す自作課題で、未変更部分の広い写し確認（1回最大64トークン）が効くため高速になります。他の GPU では遅くなり、速さと動作は保証しません。
 
-### 選べる5つのモデル
+### 選べる6つのモデル
 
 | 番号 | モデル | 本体容量 | 目安 VRAM | 特徴・配布先 |
 |---:|---|---:|---|---|
@@ -30,13 +30,14 @@ YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験
 | **3** | **最高品質モデル** | 15.72 GB | 24 GB〜 | 各部を品質モデルより 1 bit 多く保持し元の BF16 に最も近い構成（[詳細](#max-quality-model) · [Hugging Face](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality)） |
 | **4** | **軽量モデル** | 8.42 GB | 12 GB〜 | 2/3/4 bit 混合圧縮で 12 GB カードに対応する構成（[詳細](#041-で変わったこと) · [Hugging Face](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-light)） |
 | **5** | **Inkling-2 Mini〈試験的〉** | 15.05 GB | 24 GB〜 | Thinking Machines Lab の MoE モデル。文章と静止画に対応・1件ずつ（[詳細](#inkling-2-mini) · [Hugging Face](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)） |
+| **6** | **Gemma 4 31B〈試験的〉** | 12.64 GB | 24 GB〜 | Google の 31B Dense モデル（3-bit＋補助ドラフター 1.65 GB・Apache-2.0）。文章・1件ずつ（[詳細](#gemma-4-31b) · [Hugging Face](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit)） |
 
 ### GPU ごとの目安
 
 | お使いの GPU | 選べるモデル | Windows での動作確認 |
 |---|---|---|
-| RTX 5090（32 GB） | 全5モデル（品質・最速・最高品質・軽量・Inkling-2 Mini） | 開発者が実機で検証済み |
-| RTX 3090・3090 Ti・4090（24 GB） | 全5モデル（最高品質は文脈を短縮。利用者報告は [#24](https://github.com/yasakani-dev/yasakani/issues/24)・[#29](https://github.com/yasakani-dev/yasakani/issues/29)） | 対応ビルドあり。開発者は未検証・最適化なし |
+| RTX 5090（32 GB） | 全6モデル（品質・最速・最高品質・軽量・Inkling-2 Mini・Gemma 4 31B） | 開発者が実機で検証済み |
+| RTX 3090・3090 Ti・4090（24 GB） | 全6モデル（最高品質・Gemma 4 は文脈を自動短縮。利用者報告は [#24](https://github.com/yasakani-dev/yasakani/issues/24)・[#29](https://github.com/yasakani-dev/yasakani/issues/29)） | 対応ビルドあり。開発者は未検証・最適化なし |
 | 対象の RTX 40・50 シリーズ（16 GB） | 最速・軽量（空き VRAM から文脈長を自動設定。RTX 5080 で約 65K） | 対応ビルドあり。開発者は未検証・最適化なし |
 | 対象の RTX 30・40・50 シリーズ（12 GB） | 軽量（8.42 GB。省 VRAM プロファイルを自動適用・空き 11.7 GiB 以上推奨） | 対応ビルドあり。12 GB 実機は未検証（RTX 5090 での制限検証のみ） |
 
@@ -50,7 +51,7 @@ YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験
 
 Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 以上・Visual C++ 2015–2022 ランタイム（x64）・ディスク空き容量約 20 GB を用意します。
 
-1. `yasakani-quickstart-0.4.2.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します。
+1. `yasakani-quickstart-0.4.3.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します。
 2. **`START.cmd`** をダブルクリックし、番号でモデルを選びます（12 GB カードでは軽量モデルが自動で選ばれます）。初回はエンジンとモデルを取得し、`info`・`verify`・`selfcheck` まで自動で実行します。
 3. メニューで Enter を押すとブラウザー画面（`127.0.0.1` のみで動作）が開きます。2回目以降は `START.cmd` を開くだけでブラウザー画面が直接立ち上がります（メニューを出す時は `START.cmd --menu`）。
 
@@ -68,6 +69,14 @@ Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 �
 <a name="速さ"></a>
 
 ## 速度と品質
+
+<a name="043-で変わったこと"></a>
+
+**0.4.3 で変わったこと**（Gemma 4 31B Dense 試験対応・Linux Inkling-2 先読みツリー刷新）
+
+* **Gemma 4 31B Dense（3-bit＋補助ドラフター）に対応**：`google/gemma-4-31B-it`（Apache-2.0）を 3-bit 圧縮（12.64 GB）＋補助ドラフター（1.65 GB、出力層は本体を共有して 1.62 GB 節約）で `yskn.dll` に統合しました。RTX 5090（`--max-ctx 32768`・貪欲法）で `yasakani bench` 4 課題平均 **286.2 tok/s**（`explain 287.5 / code 321.8 / story 197.0 / proof 338.4 tok/s`）、VRAM 使用量は約 `20.9 GB`、`yasakani selfcheck`（3 課題＋最大 64 行の広い写し 2,207 位置ビット完全一致）に合格しています。`START.cmd` の選択肢 6（`--model gemma4`）、ブラウザー画面の未取得モデル1クリック取得、公開用エージェント（`yasakani-harness-0.4.3.zip`）から利用できます（24 GB 以上のカード向け、実機検証は RTX 5090 のみ）。
+* **Qwen3.8-27B の完全互換を維持**：新 `yskn.dll`（3 世代 `sm_86 / sm_89 / sm_120` ビルド）でも Qwen3.8-27B（品質・軽量モデル）の `selfcheck`（3 課題＋2,206 位置ビット一致）と旧 0.4.2 DLL との貪欲出力一致・速度同等を確認しています。
+* **Linux ソースビルド（`-DYSKN_WITH_INK2=ON`）の先読みツリー刷新**：ダウンロード済み Inkling-2 Mini フォルダー向け Linux 内蔵エンジンの先読みツリーを独自実装へ書き換え、旧 `__half2` エキスパートカーネルと絞り込み出力層（screened output head）を削除しました。あわせて `THIRD_PARTY_NOTICES.md` から不要になった第三者 MIT 表記を削除しています（[BUILDING.md](BUILDING.md#linux-inkling-2)）。
 
 <a name="042-で変わったこと"></a>
 
@@ -217,6 +226,29 @@ Linux でのソースビルド手順（`libyskn.so` 内蔵版 [#28](https://gith
 
 </details>
 
+<a name="gemma-4-31b"></a>
+
+## Gemma 4 31B（試験的・24 GB 以上）
+
+Google が公開した Dense 言語モデル [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it)（31B・Apache-2.0）と補助ドラフター由来の重みを、`yskn.dll`（Linux は `libyskn.so`）に統合した試験対応モデルです。
+
+* **一番簡単な使い方**：`START.cmd` のモデル選択で **6** を選ぶか（`START.cmd --model gemma4`）、ブラウザー画面の「モデル・状態」タブで **「取得して切り替える」** を押します。変換済みモデル一式（[Gemma-4-31B-YASAKANI-3bit](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit)・合計約 14.3 GB）を自動取得して点検します。
+* **対応機能と制限**：思考生成（`reasoning_content` 分離）、最大 64 行の広い写し確認（`widecheck`）、`yasakani selfcheck`、`yasakani serve` ストリーミングに対応しています。文章のみ・**1件ずつ**（`--parallel` と `--yarn2` は非対応）・**24 GB 以上の RTX カード**（自動文脈は 24 GB で最大 49,152、32 GB で 65,536 トークン）が対象です。実機検証は RTX 5090 のみです。
+
+<details>
+<summary>Gemma 4 31B の手動取得・変換コマンドを開く</summary>
+
+```bat
+hf download yasakani-dev/Gemma-4-31B-YASAKANI-3bit --local-dir D:\models\gemma4-31b-3bit
+yasakani verify --model-dir D:\models\gemma4-31b-3bit
+yasakani selfcheck --model-dir D:\models\gemma4-31b-3bit
+START.cmd --model-dir D:\models\gemma4-31b-3bit
+```
+
+元の公開重みから自分で変換する場合は `tools/convert/gemma4_convert.py` を使用します。
+
+</details>
+
 ## コミュニティの変換
 
 [`tools/convert/`](tools/convert/) を使ってコミュニティの方が公開している変換ファイルです（**当プロジェクトでの検証・保守対象外**であり、各作成者が管理しています）。
@@ -236,14 +268,14 @@ YASAKANI は重みの圧縮形式と GPU カーネルを一体設計し、編集
 | [`quickstart/`](quickstart/) | Windows 用ワンクリック起動キット（`START.cmd`・`quickstart.py`・ブラウザー UI `chat.html`） |
 | [`python/`](python/) | CLI（`chat` / `serve` / `bench` / `selfcheck` / `verify` / `info`）と OpenAI 互換サーバー（[python/README.md](python/README.md)） |
 | [`src/`](src/), [`include/`](include/) | C++ / CUDA 推論エンジン本体（`yskn.dll` および `src/inkling2/` の `yskn_inkling2.dll`。[BUILDING.md](BUILDING.md)） |
-| [`harness/`](harness/) | ブラウザーで動くローカルコーディングエージェント起動キット（DeepSeek Harness 連携・全5モデル対応） |
+| [`harness/`](harness/) | ブラウザーで動くローカルコーディングエージェント起動キット（DeepSeek Harness 連携・全6モデル対応） |
 | [`tools/`](tools/) | `.yskn` 検証デコーダー、モデル変換器（`convert/`）、品質・速度の再計算スクリプト（[tools/README.md](tools/README.md)） |
 | [`docs/`](docs/) | [技術解説](docs/TECHNOLOGY.ja.md) · [ファイル形式](docs/FORMAT.ja.md) · [測定詳細](docs/MEASUREMENTS.ja.md) · [FAQ](docs/FAQ.ja.md) · [更新履歴](docs/RELEASE_NOTES.ja.md) |
 | [`bench/`](bench/) | 他エンジン比較・品質測定・実演録画の生ログと再現スクリプト一式（[bench/README.ja.md](bench/README.ja.md)） |
 
 <a name="エージェントとして使う"></a>
 
-* **エージェントとして使う**：Cursor / Cline / Roo Code / Continue からはブラウザー画面の「API 接続」タブの設定でそのまま接続できます。また、リリースページの `yasakani-harness-0.4.2.zip` を使うと、ファイルの読み書きやコマンド実行を行うブラウザーエージェント画面が開きます（0.4.2 から軽量モデル 12 GB〜を含む全5モデルに対応。[導入手順](harness/HARNESS_README.txt) · [開発に参加](CONTRIBUTING.md)）。
+* **エージェントとして使う**：Cursor / Cline / Roo Code / Continue からはブラウザー画面の「API 接続」タブの設定でそのまま接続できます。また、リリースページの `yasakani-harness-0.4.3.zip` を使うと、ファイルの読み書きやコマンド実行を行うブラウザーエージェント画面が開きます（0.4.3 から軽量モデル 12 GB〜・Inkling-2 Mini・Gemma 4 31B を含む全6モデルに対応。[導入手順](harness/HARNESS_README.txt) · [開発に参加](CONTRIBUTING.md)）。
 
 <a name="支援"></a>
 
