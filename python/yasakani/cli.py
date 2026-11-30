@@ -400,8 +400,6 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
             raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Inkling-2)")
         if loop_passes > 1:
             raise YasakaniError("--loop is for Qwen3.8-27B model folders only (not for Inkling-2)")
-        if suppress_paths:
-            raise YasakaniError("--suppress-tokens and YASAKANI_SUPPRESS_TOKENS are for Qwen3.8 model folders only (not for Inkling-2)")
     if getattr(pack, "is_gemma4", False):
         if yarn2:
             raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Gemma 4)")

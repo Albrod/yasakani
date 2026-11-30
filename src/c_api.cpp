@@ -265,9 +265,10 @@ extern "C" YSKN_API int yskn_ink2_encode_rgb(yskn_engine* e, const uint8_t* cons
 }
 #endif
 extern "C" YSKN_API int yskn_set_suppress(yskn_engine* e, const int32_t* token_ids, int n_tokens) {
-  YSKN_TRY(if (e->q) { ms_gate(e); e->q->set_suppress(token_ids, n_tokens); }
+  YSKN_TRY(YSKN_INK2_ONLY(if (e->ink) { e->ink->set_suppress(token_ids, n_tokens); return 0; })
+           if (e->q) { ms_gate(e); e->q->set_suppress(token_ids, n_tokens); }
            else if (e->g4) e->g4->set_suppress(token_ids, n_tokens);
-           else throw std::runtime_error("suppress: qwen3_5 or gemma4 engine only");)
+           else throw std::runtime_error("suppress: qwen3_5, gemma4, or inkling2 engine only");)
 }
 
 

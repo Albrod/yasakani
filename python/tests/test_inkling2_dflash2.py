@@ -88,6 +88,64 @@ class TestInkling2DFlash2Cli(unittest.TestCase):
             self.assertEqual(prof.env["YSKN_INK2_DFLASH_K"], "5")
             self.assertEqual(prof.env["YSKN_INK2_DFLASH"], "1")
 
+    def test_hf_inkling2_suppress_tokens_padded_vocab_and_cli_route(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "config.json").write_text(json.dumps({
+                "model_type": "inkling2_loop",
+                "eos_token_id": 200006,
+                "text_config": {
+                    "model_type": "inkling2_loop_text",
+                    "vocab_size": 201024,
+                    "unpadded_vocab_size": 200058,
+                },
+            }))
+            (root / "generation_config.json").write_text(json.dumps({
+                "eos_token_id": 200006,
+                "pad_token_id": 199999,
+            }))
+            (root / "tokenizer.json").write_text("{}")
+            (root / "tokenizer_config.json").write_text("{}")
+            (root / "model-00001-of-00001.safetensors").write_bytes(b"")
+
+            pack = ModelPack.load(root, hf_inkling2=True)
+            mask = root / "mask.json"
+            mask.write_text(json.dumps({
+                "vocab_size": 201024,
+                "unpadded_vocab_size": 200058,
+                "n_target": 2,
+                "target_token_ids": [123, 200057],
+            }))
+            self.assertEqual(pack.load_suppress_tokens([mask]), (123, 200057))
+
+            oob_mask = root / "oob.json"
+            oob_mask.write_text(json.dumps({"vocab_size": 201024, "target_token_ids": [200058]}))
+            with self.assertRaisesRegex(YasakaniError, "out of range"):
+                pack.load_suppress_tokens([oob_mask])
+
+            eos_mask = root / "eos.json"
+            eos_mask.write_text(json.dumps({"vocab_size": 201024, "target_token_ids": [123, 200006]}))
+            with self.assertRaisesRegex(YasakaniError, "200006"):
+                pack.load_suppress_tokens([eos_mask])
+            self.assertEqual(pack.load_suppress_tokens([eos_mask], allow_special=True), (123, 200006))
+
+            fake_dll = root / "fake.so"
+            fake_dll.write_bytes(b"x")
+            args = cli.build_parser().parse_args(
+                ["serve", "--model-dir", str(root), "--dll", str(fake_dll), "--suppress-tokens", str(mask)]
+            )
+            fake_lib = mock.MagicMock()
+            fake_lib.build_info.return_value = "cuda=13040;wide=1;loop=1;ink2=1"
+            fake_lib.supports_suppress = False
+            with (
+                mock.patch("yasakani.textio.ChatFormatter"),
+                mock.patch.dict(os.environ, {"YASAKANI_NVIDIA_SMI": "none"}),
+                mock.patch("yasakani.cli.NativeLib", return_value=fake_lib),
+                mock.patch("yasakani.cli.lib_has_hf_inkling2", return_value=True),
+            ):
+                with self.assertRaisesRegex(YasakaniError, "yskn_set_suppress"):
+                    cli._open_stack(args, warm=False)
+
 
 class TestInkling2DFlash2Checkpoint(unittest.TestCase):
     def test_bad_draft_tensor_is_reported_before_selecting_cuda_device(self):

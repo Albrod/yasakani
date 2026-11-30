@@ -465,9 +465,12 @@ def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_specia
     if not paths:
         return ()
     vsize = int(getattr(pack, "vocab_size", VOCAB_SIZE))
+    pvsize = int(getattr(pack, "padded_vocab_size", vsize))
     tok_sha, vocab, special_ids = _tokenizer_metadata(pack.root)
     if vsize != VOCAB_SIZE:
-        special_ids = (special_ids - set(EOS_IDS) - {IM_START}) | set(pack.eos_ids) | {getattr(pack, "snap_tok", GEMMA4_TURN_START)}
+        special_ids = (special_ids - set(EOS_IDS) - {IM_START}) | set(pack.eos_ids)
+        if getattr(pack, "is_gemma4", False):
+            special_ids = special_ids | {getattr(pack, "snap_tok", GEMMA4_TURN_START)}
     merged: Set[int] = set()
     for p in paths:
         path = Path(p)
@@ -482,7 +485,7 @@ def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_specia
             raise YasakaniError("%s: expected a JSON array or object" % path)
         if "vocab_size" in data:
             vs = data["vocab_size"]
-            if isinstance(vs, bool) or vs != vsize:
+            if isinstance(vs, bool) or vs not in (vsize, pvsize):
                 raise YasakaniError("%s: vocab_size %r does not match %d" % (path, vs, vsize))
         if "tokenizer_sha256" in data:
             want = data["tokenizer_sha256"]
