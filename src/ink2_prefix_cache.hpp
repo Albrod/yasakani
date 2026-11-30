@@ -289,7 +289,7 @@ class Ink2PrefixCache {
   }
 
   void backup_before_write(int new_max_written_pos, const std::vector<void*>& d_kc, const std::vector<void*>& d_vc,
-                           void* const d_mtp_kc[3], void* const d_mtp_vc[3],
+                           void* const* d_mtp_kc, void* const* d_mtp_vc,
                            const std::vector<Ink2GlobalNearRef>& glob_near, cudaStream_t stream) {
     for (int i = 0; i < kInk2MaxSnapshots; ++i) {
       Ink2Snapshot& s = slots_[i];
@@ -364,7 +364,7 @@ class Ink2PrefixCache {
   }
 
   bool restore(int slot_idx, float* d_conv_base, float* d_mtp_rec_feat, const std::vector<void*>& d_kc,
-               const std::vector<void*>& d_vc, void* const d_mtp_kc[3], void* const d_mtp_vc[3],
+               const std::vector<void*>& d_vc, void* const* d_mtp_kc, void* const* d_mtp_vc,
                const std::vector<Ink2GlobalNearRef>& glob_near, int& max_written_pos,
                std::vector<int32_t>& live_tokens, std::vector<uint64_t>& live_vis_hash, cudaStream_t stream) {
     if (slot_idx < 0 || slot_idx >= kInk2MaxSnapshots || !slots_[slot_idx].valid) {

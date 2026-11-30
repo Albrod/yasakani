@@ -243,9 +243,10 @@ class OutputStream:
 class Inkling2OutputStream:
     """Incremental parser for Inkling-2 structured message blocks (thinking, text, and JSON tool invocations)."""
 
-    def __init__(self, fmt: ChatFormatter, hidden_ids: Sequence[int] = (200006, 199999)):
+    def __init__(self, fmt: ChatFormatter, hidden_ids: Sequence[int] = (200006, 199999), tools: bool = True):
         self.fmt = fmt
         self.hidden = frozenset(int(i) for i in hidden_ids)
+        self.tools = bool(tools)
         self.reason = StreamDecoder(fmt.tok)
         self.answer = StreamDecoder(fmt.tok)
         self.tool = StreamDecoder(fmt.tok)
@@ -257,7 +258,7 @@ class Inkling2OutputStream:
         self.in_reasoning = False
         self.think_end_at: Optional[int] = None
 
-    def _emit_tool(self, events: List[Tuple[str, object]]) -> None:
+    def _emit_tool(self, events: List[Tuple[str, object]], *, allow_text_fallback: bool = True) -> None:
         tail = self.tool.flush()
         if tail:
             self.tool_parts.append(tail)
@@ -268,10 +269,12 @@ class Inkling2OutputStream:
         try:
             obj = json.loads(raw)
         except ValueError:
-            events.append(("content", raw))
+            if allow_text_fallback:
+                events.append(("content", raw))
             return
         if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not obj["name"]:
-            events.append(("content", raw))
+            if allow_text_fallback:
+                events.append(("content", raw))
             return
         args = obj.get("args", obj.get("arguments", {}))
         if isinstance(args, str):
@@ -308,12 +311,12 @@ class Inkling2OutputStream:
         for t in new:
             if t in self.hidden:
                 if self.state == "tool":
-                    self._emit_tool(events)
+                    self._emit_tool(events, allow_text_fallback=False)
                     self.state = "idle"
                 continue
             if t == self.fmt.msg_model:
                 if self.state == "tool":
-                    self._emit_tool(events)
+                    self._emit_tool(events, allow_text_fallback=not self.tools)
                 elif self.state == "thinking":
                     tail = self.reason.flush()
                     if tail:
@@ -360,7 +363,7 @@ class Inkling2OutputStream:
                     if tail:
                         events.append(("content", tail))
                 elif self.state == "tool":
-                    self._emit_tool(events)
+                    self._emit_tool(events, allow_text_fallback=not self.tools)
                 elif self.state == "header" and self.hdr_ids:
                     txt = self.fmt.decode(self.hdr_ids)
                     if txt:
@@ -381,11 +384,7 @@ class Inkling2OutputStream:
                 if tail:
                     events.append(("content", tail))
             elif self.state == "tool":
-                self._emit_tool(events)
-            elif self.state == "header" and self.hdr_ids:
-                txt = self.fmt.decode(self.hdr_ids)
-                if txt:
-                    events.append(("content", txt))
+                self._emit_tool(events, allow_text_fallback=False)
             self.hdr_ids.clear()
             self.state = "idle"
         return events

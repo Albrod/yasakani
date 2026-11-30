@@ -287,4 +287,48 @@ void launch_tree_compact_taps(float* tap_buf0, float* tap_buf1, float* tap_buf2,
 // the engine builds no repeat tree and verifies no tree, so that nothing is committed through a missing commit.
 bool tree_commit_ready();
 
+// Opt-in DFlash2 external block-diffusion drafter kernels
+struct Ink2SampleParams {
+  uint64_t seed;
+  int64_t step_pos;
+  float temp;
+  float _pad;
+};
+
+void launch_dflash_concat_taps(const float* t0, const float* t1, const float* t2, const float* t3,
+                               int row_off, float* out_cat, int m, int H, cudaStream_t s);
+
+void launch_dflash_prep_tokens(const int32_t* d_anchor_tok, int32_t* d_blk_toks,
+                               int B, int32_t mask_token_id, cudaStream_t s);
+
+void launch_dflash_dyn_conv(const float* in, const float* dyn, const __nv_bfloat16* base_kernel,
+                            const float* residual, float* out, int B, int H, int group_size,
+                            bool finish, cudaStream_t s);
+
+void launch_dflash_attn(const float* q, const void* kc, const void* vc, const float* k_blk, const float* v_blk,
+                        float* out, int B, int P, const int32_t* d_pos_ptr, int kv_cap, int Hq, int Hkv, int D,
+                        int swa, bool kv_bf16, cudaStream_t s);
+
+void launch_dflash_top16(const float* logits, int rows, int V, float* tmp_vals, int32_t* tmp_ids,
+                         float* out_vals, int32_t* out_ids, cudaStream_t s);
+
+void launch_dflash_select_chain_greedy(const int32_t* d_anchor_tok, const int32_t* cand_ids, const float* cand_unary,
+                                       const float* sel_h, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
+                                       int32_t* d_out_toks, int Kd, int K_sel, int R,
+                                       float softcap, bool after_correction, cudaStream_t s);
+
+void launch_dflash_select_chain_sampled(const int32_t* d_anchor_tok, const int32_t* cand_ids, const float* cand_unary,
+                                        const float* sel_h, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
+                                        const Ink2SampleParams* d_params, int32_t* d_out_toks, float* d_out_probs,
+                                        int Kd, int K_sel, int R,
+                                        float softcap, bool after_correction, cudaStream_t s);
+
+void launch_verify_row_stats(const float* verify_logits, const int32_t* d_draft_toks, int R, int Kd, int V,
+                             const Ink2SampleParams* d_params, float* d_row_max, double* d_row_sum,
+                             double* d_row_draft_p, cudaStream_t s);
+
+void launch_sample_residual_row(const float* row, int V, float temp, float row_max_in, double row_sum_in,
+                                const int32_t* cand_ids, const float* cand_probs, int K_sel,
+                                double u, int32_t* d_out_tok, cudaStream_t s);
+
 }  // namespace yskn::ink2
