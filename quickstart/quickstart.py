@@ -53,9 +53,9 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.4.3"
-ENGINE_ZIP = "yasakani-0.4.3-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/" + ENGINE_ZIP
+QS_VERSION = "0.4.4"
+ENGINE_ZIP = "yasakani-0.4.4-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/" + ENGINE_ZIP
 ENGINE_SHA256 = "ecff6402ba2248f63b1eab889fb1e4baf4a280e444c6b3d6e9441fbfc0a433d1"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
@@ -71,6 +71,14 @@ REPO_URL = "https://github.com/yasakani-dev/yasakani"
 SUPPORT_URL = "https://camp-fire.jp/projects/992233/view"
 ENGINE_PORT, WEB_PORT = 8765, 8766      # `yasakani serve` and the browser chat; the next free ports are used if these are taken
 MAX_BODY = 16 << 20
+LOOP_MODELS = ("quality", "speed", "max", "light")
+LOOP_REPO = "sliderforthewin/Looped-Qwen3.8-27B"
+LOOP_VERSION = "v3.1"
+LOOP_FILE = "ckpt_200.safetensors"
+LOOP_META = "ckpt_200.json"
+LOOP_SHA256 = "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6"
+LOOP_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VERSION, LOOP_FILE)
+LOOP_META_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VERSION, LOOP_META)
 
 # ---- updates.  The check is one GET of the API below (5 s, no identifiers); the files come only from this repository's release
 # download URLs; the start files are the members of the quickstart zip (release.py: LICENSE + quickstart/*).
@@ -558,6 +566,18 @@ T = {
         "ja": "ブラウザーの画面で{m}の取得と切り替えが選ばれました。サーバーを止めてダウンロードします。",
         "en": "The page asked to download and switch to the {m}. Stopping the server and fetching that model.",
     },
+    "web_loop_switch": {
+        "ja": "ブラウザーの画面で熟考モード（T={t}）への切り替えが選ばれました。サーバーを再起動します。",
+        "en": "The page selected looped reasoning (T={t}). Restarting the server.",
+    },
+    "loop_dl": {
+        "ja": "熟考モード用アダプター（Looped Qwen3.8-27B・約 251 MB・MIT）を取得しています…",
+        "en": "Downloading optional Looped Qwen3.8-27B adapter (~251 MB, MIT)...",
+    },
+    "loop_dl_fail": {
+        "ja": "熟考モード用アダプターを取得できませんでした（{e}）。標準モード（T=1）のまま続けます。",
+        "en": "Could not download the looped reasoning adapter ({e}). Keeping standard mode (T=1).",
+    },
     "dl_switch_back": {
         "ja": "{m}を取得できなかったので、{o}に戻します。",
         "en": "The {m} could not be fetched, so going back to the {o}.",
@@ -733,6 +753,45 @@ def download(url, dst):
                 if total:
                     print("  %3d%%  %.1f / %.1f MB" % (pct, done / 1e6, total / 1e6), flush=True)
     os.replace(tmp, dst)
+
+
+def loop_adapter_path(home):
+    return os.path.join(home, "loop_adapter", LOOP_VERSION, LOOP_FILE)
+
+
+def loop_adapter_ready(home):
+    p = loop_adapter_path(home)
+    return os.path.isfile(p) and os.path.getsize(p) > 0
+
+
+def ensure_loop_adapter(ui, home, fetch=download):
+    """Ensure the optional Looped Qwen3.8-27B adapter exists locally with verified SHA-256."""
+    dst = loop_adapter_path(home)
+    meta = os.path.join(os.path.dirname(dst), LOOP_META)
+    if os.path.isfile(dst) and sha256_of(dst).lower() == LOOP_SHA256:
+        if not os.path.isfile(meta):
+            try:
+                os.makedirs(os.path.dirname(meta), exist_ok=True)
+                fetch(LOOP_META_URL, meta)
+            except Exception:
+                pass
+        return dst, True
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    ui.say("loop_dl")
+    try:
+        fetch(LOOP_META_URL, meta)
+        fetch(LOOP_URL, dst)
+        got = sha256_of(dst)
+        if got.lower() != LOOP_SHA256:
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+            raise RuntimeError("SHA-256 mismatch: %s" % got[:16])
+        return dst, True
+    except Exception as ex:  # noqa: BLE001
+        ui.say("loop_dl_fail", e=str(ex) or type(ex).__name__)
+        return None, False
 
 
 def safe_extract(zip_path, dst):
@@ -1920,14 +1979,14 @@ class ControlRequest:
     def __init__(self):
         self.token = hashlib.sha256(os.urandom(32)).hexdigest()
         self.event = threading.Event()                  # set when the answer to the accepted request has been written
-        self.action, self.model, self.download = None, None, False
+        self.action, self.model, self.download, self.loop_passes = None, None, False, None
         self._lock = threading.Lock()
 
-    def take(self, token, action, model=None, download=False):
+    def take(self, token, action, model=None, download=False, loop_passes=None):
         with self._lock:
             if not self.token or not token or not hmac.compare_digest(self.token.encode(), token.encode("utf-8", "replace")):
                 return False
-            self.token, self.action, self.model, self.download = None, action, model, bool(download)
+            self.token, self.action, self.model, self.download, self.loop_passes = None, action, model, bool(download), loop_passes
             return True
 
     def valid(self, token):
@@ -2001,10 +2060,13 @@ class WebSession:
     the engine reports.  watch() asks the engine's /health in a thread of its own until the model is ready, so that neither a
     request of the page nor the Enter key in the console ever waits for the engine."""
 
-    def __init__(self, model, proc=None, engine_port=None, installed=(), on_ready=None, clock=time.monotonic, available=()):
+    def __init__(self, model, proc=None, engine_port=None, installed=(), on_ready=None, clock=time.monotonic, available=(),
+                 loop_passes=1, loop_installed=False):
         self.model, self.proc, self.engine_port = model, proc, engine_port
         self.installed = tuple(installed)               # the models the page can switch between (empty: no switching)
         self.available = tuple(available)               # compatible models for this GPU, downloaded or downloadable from the page
+        self.loop_passes = int(loop_passes or 1)
+        self.loop_installed = bool(loop_installed)
         self.on_ready, self._clock = on_ready, clock
         self.t0 = clock()                               # `yasakani serve` was started just before
         self.ready = False                              # /health said "ok" once
@@ -2027,6 +2089,8 @@ class WebSession:
 
     def status(self):
         s = {"state": self.state(), "elapsed": self.elapsed(), "model": self.model}
+        if self.loop_passes > 1:
+            s["loop_passes"] = self.loop_passes
         if self.phase:
             s["phase"] = self.phase                     # only while there is something to add to the state
         return s
@@ -2149,7 +2213,10 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
             c["update_check_now"] = True                # the page shows its "check for updates"
         if session is not None:
             c.update(model_id=session.model_id, max_context_tokens=session.max_context,
-                     models_installed=[{"name": m, "current": m == session.model} for m in session.installed])
+                     models_installed=[{"name": m, "current": m == session.model} for m in session.installed],
+                     loop_passes=session.loop_passes,
+                     loop_installed=session.loop_installed,
+                     loop_supported=(session.model in LOOP_MODELS))
             if session.available:
                 inst = set(session.installed)
                 c["models_available"] = [{"name": m, "installed": m in inst, "current": m == session.model,
@@ -2326,7 +2393,7 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
             if n < 0 or n > CONTROL_MAX_BODY:
                 return self._error(413, "request body too large", "invalid_request_error", close=True)
             body = self.rfile.read(n) if n else b""
-            name, want_dl = None, False
+            name, want_dl, want_loop = None, False, None
             if switch:
                 try:
                     j = json.loads(body.decode("utf-8"))
@@ -2334,17 +2401,27 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                     j = None
                 name = j.get("model") if isinstance(j, dict) else None
                 want_dl = bool(isinstance(j, dict) and j.get("download") is True)
+                raw_loop = j.get("loop") if isinstance(j, dict) else None
+                if raw_loop is not None:
+                    if isinstance(raw_loop, bool) or not isinstance(raw_loop, int) or raw_loop not in (1, 2, 3):
+                        return self._error(400, "\"loop\" must be 1, 2 or 3", "invalid_request_error", close=True)
+                    want_loop = raw_loop
                 if not isinstance(name, str) or name not in MODELS:
                     return self._error(400, "the body must be JSON with \"model\": one of " + ", ".join(MODEL_ORDER),
                                        "invalid_request_error", close=True)
-                if name == session.model:
+                if want_loop is not None and want_loop > 1 and name not in LOOP_MODELS:
+                    return self._error(400, "looped reasoning is supported for Qwen3.8 models only",
+                                       "invalid_request_error", close=True)
+                if name == session.model and (want_loop is None or want_loop == session.loop_passes):
                     return self._error(409, "that model is in use already", "conflict", close=True)
-                if name not in session.installed and not (want_dl and name in session.available):
+                if name != session.model and name not in session.installed and not (want_dl and name in session.available):
                     return self._error(409, "that model is not downloaded on this computer", "conflict", close=True)
-            if not control.take(self.headers.get(ControlRequest.HEADER), "switch" if switch else "shutdown", name, want_dl):
+            if not control.take(self.headers.get(ControlRequest.HEADER), "switch" if switch else "shutdown", name, want_dl, want_loop):
                 return self._error(403, "forbidden: token", "forbidden", close=True)
             session.leave("switching" if switch else "stopping")       # /webchat/status says so from now on
             answer = {"status": "switching", "model": name} if switch else {"status": "stopping"}
+            if switch and want_loop is not None:
+                answer["loop"] = want_loop
             try:
                 self._send(202, "application/json; charset=utf-8", json.dumps(answer).encode("utf-8"), close=True)
                 self.wfile.flush()
@@ -2655,7 +2732,8 @@ def stay_for_the_page(session, since, clock=time.monotonic, sleep=time.sleep):
         pass
 
 
-def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, installed=(), reopen=None, check_now=None, available=()):
+def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, installed=(), reopen=None, check_now=None, available=(),
+            loop_passes=1, loop_adapter=None, loop_installed=False):
     """The page in the browser.  Starts `yasakani serve`, opens the page at once (it shows the loading and goes on when the model
     is ready), then waits for Enter, a button of the page or the end of the server.  -> 0, 7 (the server did not start, or it
     ended by itself with an error), 8 (--web-test failed), UPDATE_RC, QUIT_RC, or SWITCH_RC with the model's name in a.web_switch.
@@ -2677,11 +2755,16 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
     checknow = UpdateCheckNow(check_now, update) if check_now and control else None
     before = gpu.get(fresh=True)["used_mib"] if gpu is not None else None     # the GPU memory in use before this model is loaded
     ui.say("web_boot")
-    proc = subprocess.Popen([vpy, "-m", "yasakani", "serve", "--model-dir", mdir, "--dll", dll, "--port", str(eport)], env=env)
+    serve_cmd = [vpy, "-m", "yasakani", "serve", "--model-dir", mdir, "--dll", dll, "--port", str(eport)]
+    eff_loop = int(loop_passes or 1) if (model in LOOP_MODELS and loop_adapter) else 1
+    if eff_loop > 1:
+        serve_cmd += ["--loop", str(eff_loop), "--loop-adapter", loop_adapter]
+    proc = subprocess.Popen(serve_cmd, env=env)
     name = "custom" if a.model_dir else model
     session = WebSession(name, proc, eport, () if a.model_dir else installed,
                          on_ready=lambda seconds: ui.say("web_loaded", s="%.0f" % seconds),
-                         available=() if a.model_dir else available)
+                         available=() if a.model_dir else available,
+                         loop_passes=eff_loop, loop_installed=bool(loop_installed))
     conf = page_settings(ui, name)
 
     def handler(port):
@@ -2736,7 +2819,11 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
         if why == "switch":
             a.web_switch = control.model
             a.web_switch_dl = control.download
-            ui.say("web_dl_switch" if control.download else "web_switch", m=ui.t("m_" + control.model))
+            a.web_switch_loop = control.loop_passes
+            if control.model == name and control.loop_passes is not None:
+                ui.say("web_loop_switch", t=control.loop_passes)
+            else:
+                ui.say("web_dl_switch" if control.download else "web_switch", m=ui.t("m_" + control.model))
             return SWITCH_RC
         if why == "ended" and not session.ready:        # it never loaded the model: the failure of `yasakani serve` is above
             ui.say("web_fail")
@@ -2806,6 +2893,8 @@ def parse_args(argv=None):
     ap.add_argument("--skip-checks", action="store_true", help="do not run info / verify / selfcheck")
     ap.add_argument("--skip-driver-check", action="store_true",
                     help="do not stop when the NVIDIA driver is older than 580 (the engine will most likely not start)")
+    ap.add_argument("--loop", type=int, choices=(1, 2, 3), default=None,
+                    help="Qwen3.8 looped reasoning passes: 1 (standard, default), 2 (deep), 3 (deepest + LoopCD)")
     if INK2_IMAGE:                                      # only while the switch is on: the help of 0.3.4 stays as it was
         ap.add_argument("--image-file", action="store_true",
                         help="Inkling-2 Mini: download the one more file for image input now (also after a no to the question)")
@@ -3152,6 +3241,17 @@ def main(argv=None):
                     % (dll, mdir, os.path.join(vdir, "Scripts")))
             if pin:
                 f.write('set "CUDA_VISIBLE_DEVICES=%s"\n' % pin)
+            if loop_passes > 1 and loop_path and model in LOOP_MODELS:
+                f.write('set "YASAKANI_LOOP=%d"\nset "YASAKANI_LOOP_ADAPTER=%s"\n' % (loop_passes, loop_path))
+
+    loop_passes = int(a.loop if a.loop is not None else (st.get("loop_passes") or 1))
+    if loop_passes not in (1, 2, 3) or a.model_dir or model not in LOOP_MODELS:
+        loop_passes = 1
+    loop_path = loop_adapter_path(home) if loop_adapter_ready(home) else None
+    if loop_passes > 1 and not loop_path:
+        loop_path, ok_lp = ensure_loop_adapter(ui, home)
+        if not ok_lp:
+            loop_passes = 1
 
     # 6. checks
     ui.step(6, n, "s_verify")
@@ -3199,20 +3299,49 @@ def main(argv=None):
             continue
         if cmd == "web":
             reopen = None
-            while True:                                 # once more for every model the page switches to
+            while True:                                 # once more for every model or loop mode the page switches to
                 inst = [] if a.model_dir else installed_models(home, got, quality_fits, speed_fits=speed_fits)
                 avail = [] if a.model_dir else compatible_models(quality_fits, speed_fits=speed_fits)
-                rc = run_web(ui, a, vpy, env, mdir, dll, model, pending, gpu_watch, inst, reopen, check_now, available=avail)
+                eff_lp = loop_passes if (not a.model_dir and model in LOOP_MODELS and loop_path) else 1
+                rc = run_web(ui, a, vpy, env, mdir, dll, model, pending, gpu_watch, inst, reopen, check_now, available=avail,
+                             loop_passes=eff_lp, loop_adapter=loop_path, loop_installed=bool(loop_path))
                 pending = getattr(a, "web_update", None) or pending     # also a release the page's "check for updates" found
                 if rc != SWITCH_RC:
                     break
                 # The page waits at its address.  What the steps above did for the first model, for this one: download it if not
                 # downloaded yet, run the checks if it never passed them, then remember it and write the settings file.  Then
                 # `yasakani serve` again, on the page's port.  While downloading or checking, open_check_server tells the page so.
-                back, reopen = (model, mdir), a.web_port_used
-                model = a.web_switch
+                back, reopen = (model, mdir, loop_passes), a.web_port_used
+                next_model = a.web_switch
+                req_loop = getattr(a, "web_switch_loop", None)
+                same_model = (next_model == model)
+                if req_loop is not None:
+                    next_loop = int(req_loop) if next_model in LOOP_MODELS else 1
+                else:
+                    next_loop = loop_passes if next_model in LOOP_MODELS else 1
+                model = next_model
                 mdir = os.path.join(home, "models", model)
                 env["YASAKANI_MODEL_DIR"] = mdir
+                if next_loop > 1 and not loop_adapter_ready(home):
+                    told_lp = open_check_server(ui, reopen, model, inst, gpu_watch, phase="downloading", available=avail)
+                    try:
+                        loop_path, ok_lp = ensure_loop_adapter(ui, home)
+                    finally:
+                        if told_lp is not None:
+                            close_page_server(told_lp)
+                    if not ok_lp:
+                        model, mdir, loop_passes = back
+                        env["YASAKANI_MODEL_DIR"] = mdir
+                        continue
+                elif next_loop > 1:
+                    loop_path = loop_adapter_path(home)
+                if same_model:
+                    loop_passes = next_loop
+                    st["loop_passes"] = loop_passes
+                    save_state(state_path, st)
+                    write_env()
+                    continue
+                loop_passes = next_loop
                 print()
                 ui.say("picked", m=ui.t("m_" + model))
                 if not (got.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json"))):
@@ -3222,7 +3351,7 @@ def main(argv=None):
                     if free_gb < need_gb:
                         ui.say("disk_short", n=need_gb)
                         ui.say("dl_switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]))
-                        model, mdir = back
+                        model, mdir, loop_passes = back
                         env["YASAKANI_MODEL_DIR"] = mdir
                         continue
                     told_dl = open_check_server(ui, reopen, model, inst, gpu_watch, phase="downloading", available=avail)
@@ -3237,7 +3366,7 @@ def main(argv=None):
                     if dl_rc != 0 or not os.path.isfile(os.path.join(mdir, "yasakani.json")):
                         ui.say("dl_fail", e="exit code %d" % dl_rc)
                         ui.say("dl_switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]))
-                        model, mdir = back
+                        model, mdir, loop_passes = back
                         env["YASAKANI_MODEL_DIR"] = mdir
                         continue
                     got[model] = True
@@ -3255,10 +3384,11 @@ def main(argv=None):
                     # model before.  The page goes on with that one.
                     print()
                     ui.say("switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]))
-                    model, mdir = back
+                    model, mdir, loop_passes = back
                     env["YASAKANI_MODEL_DIR"] = mdir
                     continue
                 st["model"] = model
+                st["loop_passes"] = loop_passes
                 save_state(state_path, st)
                 write_env()
             if rc == QUIT_RC:                           # the quit button of the page ends the launcher, also from the menu
@@ -3289,7 +3419,9 @@ def main(argv=None):
                 return rc
         else:
             ui.say("load_note")
-            yk(cmd)
+            extra_lp = ("--loop", str(loop_passes), "--loop-adapter", loop_path) if (
+                cmd in ("serve", "chat", "bench") and loop_passes > 1 and loop_path and model in LOOP_MODELS) else ()
+            yk(cmd, *extra_lp)
         if action != "menu":
             break
     print()

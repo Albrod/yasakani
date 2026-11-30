@@ -48,6 +48,7 @@ add_library(yskn SHARED
   src/q35_g6.cu
   src/q35_kernels.cu
   src/q35_kz.cu
+  src/q35_loop.cu
   src/q35_prefill.cu
   src/q35_sample.cu
   src/q35_sample_ms.cu

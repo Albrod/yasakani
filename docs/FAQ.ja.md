@@ -568,6 +568,16 @@ RTX 5090 以外の GPU も試していません。0.3.1 では試験的な対応
 この版で動くのは Qwen3.8-27B、0.3.1 からの Inkling-2 Mini（[上](#inkling-2-mini)）、および 0.4.3 からの Gemma 4 31B（試験的・24 GB 以上・[README](../README.ja.md#gemma-4-31b)）です。それぞれ専用の変換プログラム（[tools/convert/](../tools/convert/)）とエンジン実装を使います。別のモデルには、両方の変更が要ります。
 ほかのモデルに対応できるかは 1 つずつ見ていきますが、約束はしません。
 
+## 量子化方式は公開されている？ 自前で変換や FP8 利用はできる？
+
+はい、全モデルの量子化方式・ファイル仕様・CUDA 探索カーネル・変換スクリプトは全て Apache-2.0 で公開しています（[tools/convert/README.md](../tools/convert/README.md) · [docs/FORMAT.ja.md](FORMAT.ja.md) · [docs/TECHNOLOGY.ja.md](TECHNOLOGY.ja.md)）。
+
+* **Qwen3.8-27B**：[`tools/convert/yskn_convert.py`](../tools/convert/yskn_convert.py) と [`trellis_search.cu`](../tools/convert/native/trellis_search.cu)（2/3/4/5 bit トレリス量子化）。
+* **Gemma 4 31B**：[`tools/convert/gemma4_convert.py`](../tools/convert/gemma4_convert.py)（配布は 3-bit `--bits 6`、`--bits 8` の 4-bit や `--bits 10` の 5-bit も指定可能。4・5-bit 版の変換と動作は未確認）。
+* **Inkling-2 Mini**：[`tools/convert/inkling2_convert.py`](../tools/convert/inkling2_convert.py)（公開重みそのまま、または NVFP4＋MXFP8 混合の `--scheme quality`）。
+
+なお、Qwen3.8 と Gemma 4 のエンジンは 2〜5 bit の独自トレリス量子化専用であり、FP8 重みをそのまま動かす機能はありません。
+
 ## 質問や答えが、どこかに送られない？
 
 送られません。Python のパッケージは外へのネットワーク接続を一切しません（待ち受けるだけで、既定では `127.0.0.1` だけです）。エンジンのライブラリも、ネットワークの関数を読み込んでいません。

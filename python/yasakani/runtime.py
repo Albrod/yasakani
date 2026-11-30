@@ -135,7 +135,9 @@ class RuntimeProfile:
             env["YSKN_BDR_SHEAD"] = str(pack.draft_head)
         if pack.kv_profile is not None:
             env["YSKN_TB_PROFILE"] = str(pack.kv_profile)
-        for k in ("YSKN_OMEGA", "YSKN_OMEGA_T12", "YSKN_OMEGA_T16", "YSKN_HCAP", "YSKN_BLK16_LOG", "YSKN_G4_KV8", "YSKN_G4_WANT"):
+        for k in ("YSKN_OMEGA", "YSKN_OMEGA_T12", "YSKN_OMEGA_T16", "YSKN_HCAP", "YSKN_BLK16_LOG", "YSKN_G4_KV8", "YSKN_G4_WANT",
+                  "YSKN_LOOP_ADAPTER", "YSKN_LOOP_PASSES", "YSKN_LOOP_OMEGA", "YSKN_LOOP_REF", "YSKN_LOOP_CD_RMS", "YSKN_LOOP_ZERO", "YSKN_LOOP_CLAMP_SLOT",
+                  "YSKN_LOOP_THINK_ONLY", "YSKN_LOOP_THINK_START", "YSKN_LOOP_THINK_END"):
             if k in os.environ:      # experimental getenv() knobs of the engine library: the shell value passes through
                 env[k] = os.environ[k]
         for k, v in (overrides or {}).items():
@@ -318,6 +320,7 @@ class ModelPack:
 # "inkling2_loop" (the published safetensors as downloaded), and only where the caller runs an engine library with that engine.
 HF_INKLING2_ARCH = "inkling2_loop"
 HF_INKLING2_BUILD_FLAG = "ink2=1"           # in yskn_build_info of a library built with -DYSKN_WITH_INK2=ON
+LOOP_BUILD_FLAG = "loop=1"                  # in yskn_build_info of a library with native Looped Qwen3.8 support
 
 
 def _hf_inkling2_config(root) -> Optional[dict]:
@@ -365,6 +368,15 @@ def lib_has_hf_inkling2(lib) -> bool:
     except Exception:
         return False
     return HF_INKLING2_BUILD_FLAG in (info or "").split(";")
+
+
+def lib_has_loop(lib) -> bool:
+    """The engine library supports native Looped Qwen3.8-27B adapters (``loop=1`` in ``yskn_build_info``)."""
+    try:
+        info = lib.build_info()
+    except Exception:
+        return False
+    return LOOP_BUILD_FLAG in (info or "").split(";")
 
 
 def _hf_inkling2_hint(root) -> str:

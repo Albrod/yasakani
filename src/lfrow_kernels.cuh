@@ -195,7 +195,8 @@ __global__ void __launch_bounds__(512) wk_attn_post_kernel(WkAttnPostArgs W) {
   buf[tid] = A.xsm.us ? (A.xsm.mode == 3 ? __fmul_rn(__uint_as_float((unsigned)acc), c_tau) : __fmul_rn(__fmul_rn(q35_xsm_fin(acc, A.xsm.mode, nrs.x), nrs.y), c_tau))
                       : __fmul_rn(c_tau, q35_combine(part, nw, A.M, N, tok, n)); __syncthreads();
   q35_inv_h512s(buf, (float)c_sg);
-  const float y = rbf(buf[tid]);
+  const float* lptr = blk < Q35_NH ? A.lora_q : (blk < Q35_NH + 2 ? A.lora_k : A.lora_v);
+  const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
   if (blk >= Q35_NH + 2) {
     const int kvh = (blk - Q35_NH - 2) * 2 + (tid >> 8);
     if (A.v8) {

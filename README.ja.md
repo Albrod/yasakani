@@ -6,10 +6,11 @@
 
 YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップの後はネット接続なしでブラウザー上のチャット・ファイル添付編集・コード生成が使え、Cursor や Cline、Continue などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
 
-* **v0.4.3 の主な更新**：**Gemma 4 31B Dense（3-bit＋補助ドラフター）** の推論エンジンを `yskn.dll` に統合し、`START.cmd`（選択肢 6）とブラウザー画面・公開用エージェント（`yasakani-harness-0.4.3.zip`）を全6モデル対応に拡張しました。あわせて Linux ソースビルド（`-DYSKN_WITH_INK2=ON`）の Inkling-2 先読みツリーを独自実装へ刷新し、関連する第三者ライセンス表記を整理しました（[詳細](#043-で変わったこと)）。
+* **v0.4.4 の主な更新**：**Looped Qwen3.8-27B（熟考モード `T=2 / T=3`）** を `yskn.dll` とブラウザー画面へ統合しました。チャット画面や「モデル・状態」タブから **1 クリック** で `T=2`（熟考）／`T=3`（深考）へ切り替えでき、初回だけ MIT アダプター（約 251 MB）を自動取得・SHA-256 検証します。あわせて全 3 モデル系統の量子化方式・変換ツール導線（`tools/convert/`）を整理しました（[詳細](#044-で変わったこと)）。
+* **v0.4.3 の主な更新**：**Gemma 4 31B Dense（3-bit＋補助ドラフター）** の推論エンジンを `yskn.dll` に統合し、`START.cmd`（選択肢 6）とブラウザー画面・公開用エージェント（`yasakani-harness-0.4.3.zip`）を全6モデル対応に拡張しました（[詳細](#043-で変わったこと)）。
 * **v0.4.2 / v0.4.1 / v0.4.0 の主な更新**：16 GB・24 GB カードの自動文脈修正とブラウザー UI 強化（[0.4.2](#042-で変わったこと)）、VRAM 12 GB 帯向け軽量モデル（8.42 GB）（[0.4.1](#041-で変わったこと)）、多段ブランチ先読みツリー・2〜64行ビット完全一致・パターン置換再利用（[0.4.0](#040-で変わったこと)）を備えています。
 
-**[Windows 版をダウンロード（v0.4.3）](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/yasakani-quickstart-0.4.3.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.3) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/fast_live_uncut.mp4)
+**[Windows 版をダウンロード（v0.4.4）](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/yasakani-quickstart-0.4.4.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.4) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/fast_live_uncut.mp4)
 
 <a name="2-つのモデル"></a>
 <a name="必要なもの"></a>
@@ -51,13 +52,13 @@ YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験
 
 Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 以上・Visual C++ 2015–2022 ランタイム（x64）・ディスク空き容量約 20 GB を用意します。
 
-1. `yasakani-quickstart-0.4.3.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します。
+1. `yasakani-quickstart-0.4.4.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します。
 2. **`START.cmd`** をダブルクリックし、番号でモデルを選びます（12 GB カードでは軽量モデルが自動で選ばれます）。初回はエンジンとモデルを取得し、`info`・`verify`・`selfcheck` まで自動で実行します。
 3. メニューで Enter を押すとブラウザー画面（`127.0.0.1` のみで動作）が開きます。2回目以降は `START.cmd` を開くだけでブラウザー画面が直接立ち上がります（メニューを出す時は `START.cmd --menu`）。
 
-### ブラウザー画面の4つのタブ（0.4.2 で強化）
+### ブラウザー画面の4つのタブ（0.4.4 で熟考モードを追加）
 
-* **チャット**：全モデルでコード・テキストファイルの添付とドラッグ＆ドロップ（最大6ファイル）に対応しています。会話はブラウザー内（`localStorage`）に自動保存され、履歴切替・Markdown 書き出し・返答ごとのコピー／再生成／編集再送・思考量や温度・システムプロンプトの調整が使えます。Inkling-2 Mini では静止画の添付もできます。
+* **チャット**：全モデルでコード・テキストファイルの添付とドラッグ＆ドロップ（最大6ファイル）に対応しています。会話はブラウザー内（`localStorage`）に自動保存され、履歴切替・Markdown 書き出し・返答ごとのコピー／再生成／編集再送・思考量や温度・システムプロンプトの調整が使えます。Qwen3.8 系モデルでは **「熟考：標準 (T=1) / 熟考 (T=2) / 深考 (T=3)」** をチャット画面から 1 クリックで切り替えられ、初回のみ MIT アダプター（約 251 MB）を自動取得・検証します。Inkling-2 Mini では静止画の添付もできます。
 * **スピード測定**：通常の文章生成に加えて、YASAKANI が得意とする編集コピー（JSONL 書き換え）の速度もワンクリックで実測できます（公式ベンチマークは `yasakani bench` / `yasakani bench --edit`）。
 * **API 接続**：Cursor / Cline / Roo Code・VS Code Continue・Python・`curl` からローカルサーバーにつなぐ設定をそのままコピーできます（既定でサーバーを起動する時はメニューから選びます。通常は `http://127.0.0.1:8765/v1`）。
 * **モデル・状態**：GPU メモリーの使用量確認、ダウンロード済みモデルの切り替えに加え、対応する未取得モデルも **「取得して切り替える」** ボタン1つで自動ダウンロード・点検・切り替えできます。
@@ -69,6 +70,16 @@ Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 �
 <a name="速さ"></a>
 
 ## 速度と品質
+
+<a name="044-で変わったこと"></a>
+
+**0.4.4 で変わったこと**（Looped Qwen3.8-27B 熟考モード 1 クリック対応・量子化と変換導線の整理）
+
+* **Looped Qwen3.8-27B（熟考モード `T=2 / T=3`）を `yskn.dll` とブラウザー画面へ統合**：[jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen)（MIT ライセンス・アダプター約 251 MB）の反復中間層と `</think>` 連動の思考区間限定 LoopCD-Hidden（既定 `T=3` で `ω=0.15`）を CUDA エンジンへ組み込みました。Qwen3.8 全 4 モデル（品質・最速・最高品質・軽量）で、ブラウザー画面から **1 クリック**（初回自動ダウンロード・SHA-256 検証・設定保存）、または `START.cmd --loop 2|3`／`yasakani serve --loop 3` で利用できます（既定 `T=1` の動作と出力は従来と完全一致、`--parallel 2` 以上とは併用不可）。
+* **AIME 2025 全 30 問での実測（RTX 5090 1 枚・`temperature=1.0, top_p=0.95, top_k=20, max_new=16384`・問題ごと同一乱数条件 1 回・補助ドラフター有効）**：
+  * **品質モデル（12.37 GB）**：標準 `T=1` の **20/30（66.7%、702.8 秒）** から、`T=2` で **21/30（70.0%、651.9 秒・思考トークン `-19.1%`）** へ伸びました。`T=3`（LoopCD `ω=0.15`）では **23/30（76.7%、+10.0 pt、上限内で完了した 23 問は全て正解）** となり、標準 `T=1` の最高品質モデル（21/30）を上回りました。共通正解 19 問の思考量は `-33.3%` で、先読み受理数も `4.96 → 6.13 tok/pass` へ上がり、共通正解の経過時間は `T=1` と同等（`1.01×`）でした。
+  * **最高品質モデル（15.72 GB）**：標準 `T=1` の **21/30（70.0%）** から、`T=2`・`T=3` とも **22/30（73.3%、思考トークン `-13.1%` / `-11.6%`）** へ向上しました。
+* **量子化方式と変換ツール（Apache-2.0）の導線整理**：`README.ja.md`・`README.md`・`tools/convert/README.md`・`docs/FAQ*.md` を整理し、Qwen3.8・Gemma 4 31B（`gemma4_convert.py`）・Inkling-2 Mini の全 3 変換器と量子化方式（Qwen3.8・Gemma 4 は 2〜5 bit トレリス量子化専用・FP8 非対応）を先頭からたどれるようにしました。
 
 <a name="043-で変わったこと"></a>
 
@@ -234,9 +245,10 @@ Google が公開した Dense 言語モデル [google/gemma-4-31B-it](https://hug
 
 * **一番簡単な使い方**：`START.cmd` のモデル選択で **6** を選ぶか（`START.cmd --model gemma4`）、ブラウザー画面の「モデル・状態」タブで **「取得して切り替える」** を押します。変換済みモデル一式（[Gemma-4-31B-YASAKANI-3bit](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit)・合計約 14.3 GB）を自動取得して点検します。
 * **対応機能と制限**：思考生成（`reasoning_content` 分離）、最大 64 行の広い写し確認（`widecheck`）、`yasakani selfcheck`、`yasakani serve` ストリーミングに対応しています。文章のみ・**1件ずつ**（`--parallel` と `--yarn2` は非対応）・**24 GB 以上の RTX カード**（自動文脈は 24 GB で最大 49,152、32 GB で 65,536 トークン）が対象です。実機検証は RTX 5090 のみです。
+* **量子化方式と自前変換**：方式・ファイル形式・変換コードは全て Apache-2.0 で公開しています（[`tools/convert/gemma4_convert.py`](tools/convert/gemma4_convert.py) · [変換ガイド](tools/convert/README.md#gemma-4-31b) · [ファイル形式](docs/FORMAT.ja.md)）。FP8 重みそのままには非対応で、2〜5 bit の独自トレリス量子化専用です。配布中の 3-bit（`--bits 6`）以外に 4-bit（`--bits 8`）や 5-bit（`--bits 10`）も指定できます（4・5-bit 版の変換と動作は未確認）。
 
 <details>
-<summary>Gemma 4 31B の手動取得・変換コマンドを開く</summary>
+<summary>Gemma 4 31B の手動取得・自前変換コマンドを開く</summary>
 
 ```bat
 hf download yasakani-dev/Gemma-4-31B-YASAKANI-3bit --local-dir D:\models\gemma4-31b-3bit
@@ -245,9 +257,21 @@ yasakani selfcheck --model-dir D:\models\gemma4-31b-3bit
 START.cmd --model-dir D:\models\gemma4-31b-3bit
 ```
 
-元の公開重みから自分で変換する場合は `tools/convert/gemma4_convert.py` を使用します。
+元の公開重みから自分で変換する場合は [`tools/convert/gemma4_convert.py`](tools/convert/gemma4_convert.py)（手順は [tools/convert/README.md](tools/convert/README.md#gemma-4-31b)）を使います。
 
 </details>
+
+<a name="convert-yourself"></a>
+
+## 自分でモデルを変換・量子化する（Apache-2.0 全公開）
+
+YASAKANI が配布している全モデルの量子化方式・ファイル仕様・CUDA 探索カーネル・変換スクリプトは全てリポジトリ内で公開しています（[変換ガイド](tools/convert/README.md) · [技術解説](docs/TECHNOLOGY.ja.md) · [ファイル形式](docs/FORMAT.ja.md)）。
+
+| モデル系統 | 公開変換ツール | 対応する量子化方式 |
+|---|---|---|
+| **Qwen3.8-27B** | [`tools/convert/yskn_convert.py`](tools/convert/yskn_convert.py)＋[`trellis_search.cu`](tools/convert/native/trellis_search.cu) | 独自トレリス格子量子化（2/3/4/5 bit：`K=4/6/8/10`、FP8 非対応） |
+| **Gemma 4 31B** | [`tools/convert/gemma4_convert.py`](tools/convert/gemma4_convert.py)＋[`trellis_search.cu`](tools/convert/native/trellis_search.cu) | 独自トレリス格子量子化（2/3/4/5 bit：`K=4/6/8/10`、配布は 3-bit、FP8 非対応） |
+| **Inkling-2 Mini** | [`tools/convert/inkling2_convert.py`](tools/convert/inkling2_convert.py)＋[`inkling2_quant.py`](tools/convert/inkling2_quant.py) | 公開重みそのまま / NVFP4＋MXFP8 混合（`--scheme quality`） |
 
 ## コミュニティの変換
 

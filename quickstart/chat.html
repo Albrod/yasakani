@@ -50,6 +50,7 @@
   .meter .what { display: block; font-family: var(--sans); font-size: 12px; color: var(--dim); line-height: 1.3; min-height: 1.3em; }
   .btn2 { background: none; border: 1px solid var(--line); border-radius: 6px; padding: 5px 14px; font-size: 14px; color: var(--ink); cursor: pointer; white-space: nowrap; }
   .btn2:hover { border-color: var(--accent); }
+  .btn2.on { border-color: var(--accent); color: var(--accent); font-weight: 700; cursor: default; }
   .btn2[disabled] { opacity: 0.45; cursor: default; border-color: var(--line); }
   header .btn2 { color: var(--ink2); }
 
@@ -131,6 +132,7 @@
   .send.stop { background: none; color: var(--ink); border: 1px solid var(--ink2); }
   .opts { display: flex; flex-wrap: wrap; gap: 6px 26px; align-items: center; margin-top: 8px; color: var(--ink2); font-size: 14px; }
   .opts label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+  .opts label[hidden] { display: none; }
   .opts input { width: 17px; height: 17px; accent-color: var(--accent-fill); }
   .opts select { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; cursor: pointer; }
   .opts select[disabled] { opacity: 0.45; cursor: default; }
@@ -264,6 +266,7 @@
     <div class="opts">
       <label><input type="checkbox" id="think" checked><span id="l_think"></span></label>
       <label><span id="l_effort"></span><select id="effort"><option value="xhigh" selected></option><option value="medium"></option><option value="low"></option></select></label>
+      <label id="wrap_loop" hidden><span id="l_loop"></span><select id="loop_sel"><option value="1" selected></option><option value="2"></option><option value="3"></option></select></label>
       <button class="link" id="toggle_adv" type="button"></button>
       <button class="link" id="fresh" type="button"></button>
       <span class="local" id="l_local"></span>
@@ -305,6 +308,7 @@
   <h2 id="md_title"></h2>
   <div class="kv"><div class="k" id="md_l_state"></div><div class="v" id="m_state"></div></div>
   <div class="kv"><div class="k" id="md_l_models"></div><div class="v"><div id="m_list"></div><p class="hint bad" id="m_note"></p><p class="hint" id="m_hint"></p></div></div>
+  <div class="kv" id="row_loop" hidden><div class="k" id="md_l_loop"></div><div class="v"><div class="line" id="loop_btns"></div><p class="hint" id="loop_hint"></p></div></div>
   <div class="kv"><div class="k" id="md_l_gpu"></div><div class="v"><span id="gpu_name"></span><span class="sub" id="gpu_drv"></span></div></div>
   <div class="kv"><div class="k" id="md_l_mem"></div><div class="v"><div class="mem" id="mem_bar" hidden><i id="mem_fill"></i></div><span id="mem_text"></span></div></div>
   <div class="kv"><div class="k" id="md_l_ctx"></div><div class="v" id="ctx_v"></div></div>
@@ -322,7 +326,7 @@ const CSV = 'name,age,city\nSato,34,Tokyo\nSuzuki,28,Osaka\nTakahashi,41,Nagoya\
 const TEXT = {
   ja: {
     title: 'YASAKANI チャット', me: 'あなた', ai: 'YASAKANI',
-    m_speed: '最速モデル', m_quality: '品質モデル', m_max: '最高品質モデル', m_light: '軽量モデル', m_inkling2: 'Inkling-2 Mini（試験的）', m_gemma4: 'Gemma 4 31B（3-bit・試験的）', m_custom: 'モデル', ctx: '文脈 {n} トークンまで',
+    m_speed: '最速モデル', m_quality: '品質モデル', m_max: '最高品質モデル', m_light: '軽量モデル', m_inkling2: 'Inkling-2 Mini（試験的）', m_gemma4: 'Gemma 4 31B（3-bit・試験的）', m_custom: 'モデル', ctx: '文脈 {n} トークンまで', loop_tag: '熟考 T={t}',
     loading: 'モデルを読み込んでいます…', gone: 'サーバーに届きません',
     ph: 'メッセージを書く（Enter で送る、Shift+Enter で改行）', send: '送る', stop: '止める',
     think: '考えてから答える', fresh: '新しい会話', local: 'このパソコンの中だけで動いています。会話はどこにも送られません。',
@@ -406,13 +410,16 @@ const TEXT = {
     md_sw_fail: '切り替えられませんでした（{m}）。',
     md_sw_back: '切り替えは終わりませんでした。前のモデルを使っています。黒い画面に出ている内容を確認してください。',
     md_quit: '終了', md_quit_go: 'YASAKANI を終了する', md_quit_hint: 'モデルを止めて、GPU のメモリを空けます。',
+    loop_l: '熟考', md_loop: '熟考モード', lp_1: '標準 (T=1)', lp_2: '熟考 (T=2)', lp_3: '深考 (T=3)',
+    lp_hint_dl: 'Qwen3.8 の推論精度を高める熟考モード（MIT ライセンス・約 251 MB）です。T=2 / T=3 を選ぶと初回だけ自動取得・検証して切り替えます。',
+    lp_hint_ok: '熟考アダプター導入済みです。T=1（標準）・T=2（速く深い）・T=3（最高精度）を 1 クリックで切り替えられます。',
     chk: '更新を確認', chk_run: '確認しています…', chk_tip: 'github.com に新しい版を 1 回だけ問い合わせます（このパソコンの情報は送りません）',
     chk_latest: '最新の版です（{v}）', chk_fail: '新しい版を確かめられませんでした（{m}）。今の版のまま使えます。',
     chk_busy: '確認がまだ終わっていません。少し待って、もう一度押してください。',
   },
   en: {
     title: 'YASAKANI chat', me: 'You', ai: 'YASAKANI',
-    m_speed: 'fastest model', m_quality: 'quality model', m_max: 'max-quality model', m_light: 'lightweight model', m_inkling2: 'Inkling-2 Mini model (experimental)', m_gemma4: 'Gemma 4 31B (3-bit, experimental)', m_custom: 'model', ctx: 'context up to {n} tokens',
+    m_speed: 'fastest model', m_quality: 'quality model', m_max: 'max-quality model', m_light: 'lightweight model', m_inkling2: 'Inkling-2 Mini model (experimental)', m_gemma4: 'Gemma 4 31B (3-bit, experimental)', m_custom: 'model', ctx: 'context up to {n} tokens', loop_tag: 'Loop T={t}',
     loading: 'Loading the model…', gone: 'The server cannot be reached',
     ph: 'Write a message (Enter sends, Shift+Enter starts a new line)', send: 'Send', stop: 'Stop',
     think: 'Think before answering', fresh: 'New conversation', local: 'Runs on this computer only. The conversation is not sent anywhere.',
@@ -496,6 +503,9 @@ const TEXT = {
     md_sw_fail: 'Could not switch ({m}).',
     md_sw_back: 'The switch did not finish. The model before is in use. Look at the messages in the black window.',
     md_quit: 'Quit', md_quit_go: 'Quit YASAKANI', md_quit_hint: 'Stops the model and frees the GPU memory.',
+    loop_l: 'Loop', md_loop: 'Looped reasoning', lp_1: 'Standard (T=1)', lp_2: 'Deep (T=2)', lp_3: 'Max (T=3)',
+    lp_hint_dl: 'Looped reasoning adapter for Qwen3.8 (MIT license, ~251 MB). Selecting T=2 or T=3 downloads, verifies and enables it automatically on first use.',
+    lp_hint_ok: 'Looped reasoning adapter is installed. Switch between T=1 (standard), T=2 (faster deep) and T=3 (highest accuracy) in one click.',
     chk: 'Check for updates', chk_run: 'Checking…', chk_tip: 'Asks github.com once for a new version (nothing about this computer is sent)',
     chk_latest: 'You have the latest version ({v})', chk_fail: 'Could not check for a new version ({m}). The current version stays in use.',
     chk_busy: 'The check has not finished yet. Wait a moment and press again.',
@@ -503,13 +513,13 @@ const TEXT = {
 };
 // The fixed labels of the page: element id -> key of TEXT.
 const LABELS = { l_think: 'think', fresh: 'fresh', attach: 'attach', attach_file: 'attach_f', l_hist: 'hist_label', export_md: 'hist_export',
-  del_chat: 'hist_del', toggle_adv: 'adv_btn', l_sys: 'sys_label', l_temp: 'temp_label', sp_edit: 'sp_edit_run', l_local: 'local', l_effort: 'effort',
+  del_chat: 'hist_del', toggle_adv: 'adv_btn', l_sys: 'sys_label', l_temp: 'temp_label', sp_edit: 'sp_edit_run', l_local: 'local', l_effort: 'effort', l_loop: 'loop_l',
   quit: 'quit', quit2: 'md_quit_go',
   t_chat: 'tab_chat', t_speed: 'tab_speed', t_api: 'tab_api', t_model: 'tab_model', ask_yes: 'q_yes', ask_no: 'q_no',
   sp_title: 'sp_title', sp_lead: 'sp_lead', sp_l_avg: 'sp_avg', sp_l_peak: 'sp_peak', sp_l_ttft: 'sp_ttft', sp_l_tok: 'sp_tok', sp_u_sec: 'sec',
   sp_note: 'sp_note', api_title: 'api_title', api_lead: 'api_lead', api_l_base: 'api_base', api_l_model: 'api_model', api_l_key: 'api_key',
   api_key_v: 'api_key_v', api_local: 'api_local', c_base: 'copy', c_model: 'copy', md_title: 'md_title', md_l_state: 'md_state',
-  md_l_models: 'md_models', md_l_gpu: 'md_gpu', md_l_mem: 'md_mem', md_l_ctx: 'md_ctx', md_l_ver: 'md_ver', md_l_quit: 'md_quit',
+  md_l_models: 'md_models', md_l_loop: 'md_loop', md_l_gpu: 'md_gpu', md_l_mem: 'md_mem', md_l_ctx: 'md_ctx', md_l_ver: 'md_ver', md_l_quit: 'md_quit',
   md_quit_hint: 'md_quit_hint' };
 let L = TEXT[(navigator.language || 'en').toLowerCase().startsWith('ja') ? 'ja' : 'en'];
 const t = (k, v) => String(L[k]).replace(/\{(\w)\}/g, (m, a) => (v && a in v ? v[a] : m));
@@ -540,7 +550,7 @@ let statusApi = true;          // false once /webchat/status answered 404 (an ol
 let controls = false;          // the launcher takes "quit" and "switch model" from this page (its config has control_token)
 let health = null;             // the last ready answer of /health, for a config without the model id and the context limit
 let loadBase = 0, loadAt = performance.now();     // the model had been loading for loadBase seconds at the time loadAt
-let switchAt = 0, switchTo = '';                  // a model switch that is under way: since when, and (if this page asked) to what
+let switchAt = 0, switchTo = '', switchLoop = 0;  // a model or loop switch under way: since when, and (if this page asked) to what
 let checking = false;          // the launcher says that it runs the first-time checks of a model ("phase": "checking" in the status)
 let downloading = false;       // the launcher says that it downloads a model ("phase": "downloading" in the status)
 let ran = false;               // the model was ready at least once since it was started
@@ -580,6 +590,7 @@ function applyLanguage() {
   $('sys_prompt').placeholder = L.sys_ph;
   $('temp_sel').options[0].textContent = L.temp_auto;
   for (const o of $('effort').options) o.textContent = L['ef_' + o.value];
+  for (const o of $('loop_sel').options) o.textContent = L['lp_' + o.value];
   $('sp_cond').textContent = t('sp_cond', { n: fmt(BENCH_MAX) });
   const f = $('support'); f.textContent = '';
   for (const [tag, text, key] of L.sup) {
@@ -620,8 +631,9 @@ function paintStatus() {
   let cls = '', st = '', more = '', text = '', hint = '', bad = false;
   if (phase === 'ready') {
     const id = modelId(), ctx = ctxLimit();
+    const lp = Number(cfg.loop_passes) || (health && Number(health.loop_passes)) || 1;
     cls = 'ready'; st = L.st_ready;
-    more = modelName(cfg.model) + (id ? '　' + id : '') + (ctx ? '　' + t('ctx', { n: fmt(ctx) }) : '');
+    more = modelName(cfg.model) + (id ? '　' + id : '') + (ctx ? '　' + t('ctx', { n: fmt(ctx) }) : '') + (lp > 1 ? '　' + t('loop_tag', { t: lp }) : '');
   } else if (phase === 'loading' && !checking) {
     cls = 'wait'; st = t('st_loading', { n }); more = modelName(cfg.model); text = t('ld_load', { m: more, n }); hint = L.ld_hint;
   } else if (waiting()) {               // a model switch, download, or the checks that run before a model is used for the first time
@@ -1291,7 +1303,30 @@ function paintApi() {
 
 // ---- the model tab: the GPU and its memory (read again every few seconds while the tab is on screen), the context limit,
 //      and every compatible model (downloaded or downloadable with one click)
-let modelsShown = null;
+let modelsShown = null, loopShown = null;
+function paintLoop(can, custom) {
+  const show = !custom && cfg.loop_supported === true;
+  const lp = Number(cfg.loop_passes) || 1;
+  const shownLp = phase === 'switching' && switchLoop ? switchLoop : lp;
+  $('wrap_loop').hidden = !(show && controls);
+  const sel = $('loop_sel');
+  sel.disabled = !can;
+  if (sel.value !== String(shownLp)) sel.value = String(shownLp);
+  $('row_loop').hidden = !show;
+  if (!show) return;
+  put('loop_hint', cfg.loop_installed ? L.lp_hint_ok : L.lp_hint_dl);
+  const key = JSON.stringify([shownLp, can, !!cfg.loop_installed, L.title]);
+  if (key === loopShown) return;
+  loopShown = key;
+  const box = $('loop_btns'); box.textContent = '';
+  for (const n of [1, 2, 3]) {
+    const b = el('button', 'btn2' + (n === shownLp ? ' on' : ''), L['lp_' + n]);
+    b.type = 'button'; b.dataset.loop = String(n);
+    b.setAttribute('aria-pressed', n === shownLp ? 'true' : 'false');
+    b.disabled = n === shownLp ? false : !can;
+    box.appendChild(b);
+  }
+}
 function paintModel() {
   const g = cfg.gpu && typeof cfg.gpu === 'object' ? cfg.gpu : {};
   put('gpu_name', g.name ? String(g.name) : L.unknown);
@@ -1318,6 +1353,7 @@ function paintModel() {
            : phase === 'switching' ? (m.name === switchTo ? coming : '') : '';
   }
   const can = controls && !custom && (phase === 'ready' || phase === 'loading') && !busy && !bench && !pending;
+  paintLoop(can, custom);
   const hasUninstalled = rows.some(r => !r.installed) || rows.length < Object.keys(KNOWN).length;
   put('m_hint', custom ? L.md_custom : !controls ? L.md_old : busy || bench ? L.md_busy : hasUninstalled && !dead ? L.md_hint : '');
   const key = JSON.stringify([rows, can, L.title]);
@@ -1437,13 +1473,14 @@ async function onStatus(s) {
   downloading = s.phase === 'downloading';
   if (s.state === 'switching') {
     // a switch this page did not ask for (another tab, or the page was loaded during it): the launcher tells how long the step runs
-    if (was !== 'switching') { switchAt = now - ((checking || downloading) && typeof s.elapsed === 'number' && s.elapsed > 0 ? s.elapsed * 1000 : 0); switchTo = ''; health = null; }
+    if (was !== 'switching') { switchAt = now - ((checking || downloading) && typeof s.elapsed === 'number' && s.elapsed > 0 ? s.elapsed * 1000 : 0); switchTo = ''; switchLoop = 0; health = null; }
     if ((checking || downloading) && !switchTo && typeof s.model === 'string' && s.model in KNOWN) switchTo = s.model;
     phase = 'switching'; ready = false; ran = false; return;
   }
-  const up = s.state === 'ready', other = typeof s.model === 'string' && s.model !== cfg.model;
-  // Right after a switch was accepted, an answer that still names another model is the old server's last word.
-  if (was === 'switching' && switchTo && typeof s.model === 'string' && s.model !== switchTo && now - switchAt < 15000) return;
+  const sLoop = Number(s.loop_passes) || 1, curLoop = Number(cfg.loop_passes) || 1;
+  const up = s.state === 'ready', other = (typeof s.model === 'string' && s.model !== cfg.model) || sLoop !== curLoop;
+  // Right after a switch was accepted, an answer that still names another model or loop pass is the old server's last word.
+  if (was === 'switching' && ((switchTo && typeof s.model === 'string' && s.model !== switchTo) || (switchLoop && sLoop !== switchLoop)) && now - switchAt < 15000) return;
   if (gap || other || was === 'switching' || was === 'gone' || (up && was !== 'ready')) {
     gap = false;
     if (other || was === 'switching') health = null;
@@ -1455,8 +1492,8 @@ async function onStatus(s) {
   if (typeof s.elapsed === 'number') { loadBase = s.elapsed; loadAt = now; }
   else if (!up && was !== 'loading') { loadBase = 0; loadAt = now; }
   phase = up ? 'ready' : 'loading'; ready = up;
-  if (switchTo && typeof s.model === 'string' && s.model !== switchTo) $('m_note').textContent = L.md_sw_back;      // the launcher went back to the model before
-  switchAt = 0; switchTo = '';                              // the switch is over: the seconds shown are the launcher's own again
+  if ((switchTo && typeof s.model === 'string' && s.model !== switchTo) || (switchLoop && sLoop !== switchLoop)) { $('m_note').textContent = L.md_sw_back; if (tab === 'chat') imgNote(L.md_sw_back); }
+  switchAt = 0; switchTo = ''; switchLoop = 0;              // the switch is over: the seconds shown are the launcher's own again
   if (up) { ran = true; checking = false; downloading = false; }
 }
 function pollIn(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(tick, ms); }
@@ -1543,10 +1580,36 @@ $('m_list').addEventListener('click', async e => {
   $('m_note').textContent = res.ok || res.dropped ? '' : res.later ? L.c_later : res.retry ? L.c_retry : t('md_sw_fail', { m: res.message });
   if (res.ok && !quiet()) {
     phase = 'switching'; ready = false; ran = false; checking = false; downloading = wantDl; health = null;
-    switchAt = performance.now(); switchTo = name; lostAt = 0; lostTries = 0;
+    switchAt = performance.now(); switchTo = name; switchLoop = 0; lostAt = 0; lostTries = 0;
     pollIn(1000);
   }
   refresh();
+});
+async function switchLoopMode(passes) {
+  const lp = Number(cfg.loop_passes) || 1;
+  if (passes === lp || pending || busy || bench || !controls || cfg.loop_supported !== true) { paintModel(); return; }
+  const wantDl = passes > 1 && !cfg.loop_installed;
+  pending = true; $('m_note').textContent = ''; imgNote(''); paintModel();
+  const res = await control('/webchat/switch_model', { model: cfg.model, loop: passes }, text => { $('m_note').textContent = text; if (tab === 'chat') imgNote(text); });
+  pending = false;
+  const note = res.ok || res.dropped ? '' : res.later ? L.c_later : res.retry ? L.c_retry : t('md_sw_fail', { m: res.message });
+  $('m_note').textContent = note; if (tab === 'chat') imgNote(note);
+  if (res.ok && !quiet()) {
+    phase = 'switching'; ready = false; ran = false; checking = false; downloading = wantDl; health = null;
+    switchAt = performance.now(); switchTo = cfg.model; switchLoop = passes; lostAt = 0; lostTries = 0;
+    pollIn(1000);
+  }
+  refresh();
+}
+$('loop_btns').addEventListener('click', e => {
+  const b = e.target instanceof Element ? e.target.closest('button[data-loop]') : null;
+  if (!b || b.disabled) return;
+  const n = Number(b.dataset.loop);
+  if (n === 1 || n === 2 || n === 3) switchLoopMode(n);
+});
+$('loop_sel').addEventListener('change', e => {
+  const n = Number(e.target.value);
+  if (n === 1 || n === 2 || n === 3) switchLoopMode(n);
 });
 
 // The launcher found a newer version.  The page itself asks nothing of GitHub; the button asks the launcher (this address),

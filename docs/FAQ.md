@@ -716,6 +716,16 @@ Not in this release: it runs Qwen3.8-27B, Inkling-2 Mini since 0.3.1 ([above](#i
 [tools/convert/](../tools/convert/) and engine support, so another model needs changes in both.
 Whether other models can be supported is decided one by one, and nothing is promised.
 
+## Are the quantization method and converters open source? Can I run FP8 weights?
+
+Yes. Every quantization method, file specification, CUDA trellis search kernel, and converter is open source under Apache-2.0 ([tools/convert/README.md](../tools/convert/README.md) · [docs/FORMAT.md](FORMAT.md) · [docs/TECHNOLOGY.md](TECHNOLOGY.md)):
+
+* **Qwen3.8-27B**: [`tools/convert/yskn_convert.py`](../tools/convert/yskn_convert.py) + [`trellis_search.cu`](../tools/convert/native/trellis_search.cu) (2/3/4/5-bit trellis quantization).
+* **Gemma 4 31B**: [`tools/convert/gemma4_convert.py`](../tools/convert/gemma4_convert.py) (3-bit `--bits 6` released; `--bits 8` 4-bit and `--bits 10` 5-bit are also supported by the format, though 4/5-bit conversion and runtime are untested).
+* **Inkling-2 Mini**: [`tools/convert/inkling2_convert.py`](../tools/convert/inkling2_convert.py) (upstream weights as-is, or NVFP4 + MXFP8 via `--scheme quality`).
+
+The Qwen3.8 and Gemma 4 engines run YASAKANI's 2–5 bit trellis format only and do not load FP8 weights directly.
+
 ## Does it send my prompts anywhere?
 
 No. The Python package makes no outgoing network connections (it only listens, on `127.0.0.1` unless you choose otherwise), and the engine library

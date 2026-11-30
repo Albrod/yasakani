@@ -172,10 +172,22 @@ is in the release; you download them yourself.
 `python/yasakani/_mtmd.py` declares, with Python's ctypes, the structures and functions of the llama.cpp b10488 headers (`llama.h`,
 `mtmd.h`) that it calls; no llama.cpp source file or binary is part of the release.
 
+### Optional: Looped Qwen3.8-27B reasoning adapter
+
+Needed only if you start `serve`, `chat` or `bench` with `--loop 2` (or higher). None of these files is in the release; you download
+them yourself and pass `--loop-adapter PATH` (or place them in `<model-dir>/loop_adapter/` or `~/.cache/yasakani/loop_adapters/v3.1/`).
+
+| What | Why | License | Tested with |
+|---|---|---|---|
+| `v3.1/ckpt_200.safetensors` and `v3.1/ckpt_200.json` (<https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B>, code & docs <https://github.com/jasontitus/loopedqwen>) | recurrent workspace entry, cross-pass mixers and LoRA adapters for looped Qwen3.8-27B inference (`src/q35_loop.cu`) | MIT | `v3.1/ckpt_200.safetensors` with SHA-256 `f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6` |
+
 ## Published work this builds on (no code taken from it unless listed above)
 
 * Jian Chen, Yesheng Liang, Zhijian Liu. *DFlash: Block Diffusion for Flash Speculative Decoding.* arXiv:2602.06036, February 2026.
   The helper model above is a drafter of this kind.
+* Jason Titus (`jasontitus/loopedqwen`, MIT License) and *LoopCD-Hidden* (arXiv:2610.02185). The native CUDA implementation in
+  `src/q35_loop.hpp`, `src/q35_loop.cu` and `python/yasakani/loop_adapter.py` computes the published gated-workspace looped forward pass
+  and LoopCD-Hidden extrapolation against YASAKANI's quantized Qwen3.8-27B layers; it was written for YASAKANI.
 * Qwen team. The Qwen3.8 model family (see above).
 * Thinking Machines Lab. Inkling-2 Mini (<https://huggingface.co/thinkingmachines/Inkling-2-Mini>, Apache License 2.0; its model card
   also names a Model Acceptable Use Policy, <https://thinkingmachines.ai/model-acceptable-use-policy/>). The engine in `src/inkling2/`,

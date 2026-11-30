@@ -15,9 +15,14 @@ Linux では CUDA Toolkit 13、GCC、CMake を入れ、下の「Linux (building 
 | Build tools | CMake (3.24 or newer is required) and Ninja |
 | Target | one DLL with machine code for compute capability 8.6 (`sm_86`, RTX 30 series), 8.9 (`sm_89`, RTX 40 series) and 12.0 (`sm_120`, RTX 50 series), plus PTX for `compute_120`. Tested on the RTX 5090 only |
 
-The `yskn.dll` on the release page is the build of 0.4.3 (SHA-256 `f440a917ac21d988e6dbddd7867964ccf748b0abcf978f53ca76fe447b30ae8d`,
+The `yskn.dll` on the release page is the build of 0.4.4 (SHA-256 `d1daad6733cc285583fe6e68b594b5faa3a5b6e32839226e8de1360bde9562e8`,
+72,824,832 bytes), compiled cleanly from the 0.4.4 source for all three GPU generations (`86-real;89-real;120`) with the tool versions of
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It adds optional **Looped Qwen3.8-27B** recurrent middle-layer
+reasoning (`T=2 / T=3`) and CUDA-Graph-safe `</think>`-gated LoopCD-Hidden (`src/q35_loop.cu`, `src/q35_loop.hpp`, `src/engine35.cpp`,
+`src/engine35.hpp`, `src/q35.hpp`, `src/q35_kernels.cu`, `src/lfrow_kernels.cuh`, `src/c_api.cpp`).
+Earlier, the `yskn.dll` of 0.4.3 (SHA-256 `f440a917ac21d988e6dbddd7867964ccf748b0abcf978f53ca76fe447b30ae8d`,
 72,242,688 bytes), compiled cleanly from the 0.4.3 source for all three GPU generations (`86-real;89-real;120`) with the tool versions of
-the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It adds experimental **Gemma 4 31B Dense** inference and block-drafter
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja), added experimental **Gemma 4 31B Dense** inference and block-drafter
 support (`src/engine_gemma4.cpp`, `src/engine_gemma4.hpp`, `src/gemma4_kernels.cu`, `src/gemma4_kernels.hpp`, `src/gemma4_bdraft.cu`,
 `src/specx.cpp`, `src/c_api.cpp`) alongside the Qwen3.8-27B engine.
 Earlier, the `yskn.dll` of 0.4.0 to 0.4.2 (SHA-256 `9b4d867c75f8fd99c73adb4310e00770aeffe6f3fdd3c29858131f78ea6fadcc`,

@@ -6,10 +6,11 @@ English · [日本語](README.ja.md)
 
 YASAKANI is a fast local inference engine that runs **Qwen3.8-27B** (and experimentally **Inkling-2 Mini** and **Gemma 4 31B**) on a Windows PC with a single NVIDIA RTX GPU (tested by the developer on the RTX 5090 only). After setup, you can chat, attach source files, and edit code completely offline in your browser, or connect tools like Cursor, Cline, Roo Code, and Continue through its OpenAI-compatible API (`http://127.0.0.1:8765/v1`).
 
-* **New in v0.4.3**: Integrates **Gemma 4 31B Dense (3-bit + helper draft model)** into `yskn.dll`, adds choice 6 in `START.cmd` and the browser UI, and updates the optional browser agent (`yasakani-harness-0.4.3.zip`) to support all 6 models. Also replaces the Linux `-DYSKN_WITH_INK2=ON` Inkling-2 drafter tree with a cleanroom implementation and removes the obsolete third-party MIT notice ([details](#what-043-changed)).
+* **New in v0.4.4**: Integrates **Looped Qwen3.8-27B (`T=2 / T=3` looped reasoning)** into `yskn.dll` and the browser UI. Switch between Standard (`T=1`), Deep (`T=2`), and Max (`T=3`) in **one click** from the Chat or Model tab—the optional MIT adapter (~251 MB) downloads and verifies automatically on first use. Also clarifies quantization methods and converter links (`tools/convert/`) across all three model families ([details](#what-044-changed)).
+* **New in v0.4.3**: Integrates **Gemma 4 31B Dense (3-bit + helper draft model)** into `yskn.dll`, adds choice 6 in `START.cmd` and the browser UI, and updates the optional browser agent (`yasakani-harness-0.4.3.zip`) to support all 6 models ([details](#what-043-changed)).
 * **New in v0.4.2, v0.4.1 & v0.4.0**: 16 GB / 24 GB auto-context fix and browser UI upgrade ([0.4.2](#what-042-changed)), 8.42 GB lightweight model & automatic 12 GB VRAM profile ([0.4.1](#what-041-changed)), and multi-branch look-ahead tree, 2-to-64-row bit-exact width invariance, and pattern edit copy ([0.4.0](#what-040-changed)).
 
-**[Download for Windows (v0.4.3)](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/yasakani-quickstart-0.4.3.zip)** · [Release files & SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.3) · [Compare eight engines](docs/MEASUREMENTS.md#thinking-off-the-table-of-the-readme-average-without-repetition-loops-etc-toks) · [Watch an uncut code edit](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.3/fast_live_uncut.mp4)
+**[Download for Windows (v0.4.4)](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/yasakani-quickstart-0.4.4.zip)** · [Release files & SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.4) · [Compare eight engines](docs/MEASUREMENTS.md#thinking-off-the-table-of-the-readme-average-without-repetition-loops-etc-toks) · [Quantization & converters (Apache-2.0)](tools/convert/README.md) · [Watch an uncut code edit](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/fast_live_uncut.mp4)
 
 <a name="two-models"></a>
 <a name="what-you-need"></a>
@@ -51,13 +52,13 @@ All speed figures above were measured on one RTX 5090, one request at a time, th
 
 You need 64-bit Windows 11, Python 3.10+, NVIDIA driver 580+, the Visual C++ 2015–2022 x64 runtime, and about 20 GB of free disk space.
 
-1. Extract `yasakani-quickstart-0.4.3.zip` to a plain ASCII path such as `C:\yasakani`.
+1. Extract `yasakani-quickstart-0.4.4.zip` to a plain ASCII path such as `C:\yasakani`.
 2. Double-click **`START.cmd`** and pick a model (12 GB cards select the lightweight model automatically). On the first run it downloads the engine and model, verifies SHA-256 checksums, and runs `selfcheck`.
 3. Press Enter at the menu to open the local browser page (`127.0.0.1` only). From the second run on, double-clicking `START.cmd` opens the browser page directly (run `START.cmd --menu` for the terminal menu).
 
-### Inside the browser UI (upgraded in 0.4.2)
+### Inside the browser UI (upgraded with Looped Reasoning in 0.4.4)
 
-* **Chat**: Attach or drag-and-drop code and text files (up to 6 files) with any model, plus still images with Inkling-2 Mini. Conversations auto-save locally in your browser (`localStorage`) with session switching, Markdown export, per-reply copy / regenerate / edit-and-resend, and collapsible system prompt and temperature controls.
+* **Chat**: Attach or drag-and-drop code and text files (up to 6 files) with any model, plus still images with Inkling-2 Mini. Conversations auto-save locally in your browser (`localStorage`) with session switching, Markdown export, per-reply copy / regenerate / edit-and-resend, and collapsible system prompt and temperature controls. On Qwen3.8 models, switch **Loop: Standard (T=1) / Deep (T=2) / Max (T=3)** right in the composer (downloads and verifies the ~251 MB MIT adapter automatically on first use).
 * **Speed**: Benchmark both standard prose generation and high-speed edit copy (JSONL rewrite) directly in the browser (`yasakani bench` and `yasakani bench --edit` provide the CLI benchmarks).
 * **API**: Copy ready-to-use configuration snippets for Cursor / Cline / Roo Code, VS Code Continue, Python, and `curl` (the menu item “start the server” runs the headless server on `http://127.0.0.1:8765/v1`).
 * **Model & status**: View live VRAM use, switch between installed models, or click **Download & switch** to fetch, verify, and load any other model compatible with your GPU without leaving the browser.
@@ -69,6 +70,16 @@ In terminal chat, type `/effort medium` for shorter thinking or `/think off` to 
 <a name="speed"></a>
 
 ## Speed and quality
+
+<a name="what-044-changed"></a>
+
+**What 0.4.4 changed** (one-click Looped Qwen3.8-27B reasoning & clearer quantization/converter documentation)
+
+* **Looped Qwen3.8-27B (`T=2 / T=3`) native in `yskn.dll` and the browser UI**: Integrates recurrent middle-layer passes from [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) (MIT license, ~251 MB adapter) with `</think>`-gated LoopCD-Hidden (default `ω=0.15` at `T=3`, active inside `<think>...</think>` only, CUDA-Graph safe) across all four Qwen3.8 models (`quality`, `fastest`, `max-quality`, `lightweight`). Switch in **one click** in the browser UI (auto-download + SHA-256 verification + saved setting), or via `START.cmd --loop 2|3` and `yasakani serve --loop 3` (default `T=1` output is bit-for-bit unchanged; `--parallel 2+` is incompatible with `--loop`).
+* **Full 30-problem AIME 2025 benchmark (one RTX 5090, `temperature=1.0, top_p=0.95, top_k=20, max_new=16384`, one matched run per problem, helper draft model on)**:
+  * **Quality model (`12.37 GB`)**: rose from **20/30 (`66.7%`, `702.8 s`)** at `T=1` to **21/30 (`70.0%`, `651.9 s`, `-19.1%` thinking tokens)** at `T=2` and **23/30 (`76.7%`, `+10.0 pt`, `23/23` completed answers correct)** at `T=3` (`ω=0.15`), beating the standard `T=1` max-quality model (`21/30`). Across the 19 common solved problems, thinking tokens fell by `-33.3%`, look-ahead acceptance rose from `4.96` to `6.13 tok/pass`, and wall time matched `T=1` (`1.01×`).
+  * **Max-quality model (`15.72 GB`)**: rose from **21/30 (`70.0%`)** at `T=1` to **22/30 (`73.3%`)** at both `T=2` (`-13.1%` thinking tokens) and `T=3` (`-11.6%` thinking tokens).
+* **Clearer quantization & converter navigation**: Updated `README.md`, `README.ja.md`, `tools/convert/README.md`, and `docs/FAQ*.md` so every Apache-2.0 converter (`yskn_convert.py`, `gemma4_convert.py`, `inkling2_convert.py`) and weight format (2–5 bit trellis quantization for Qwen3.8 & Gemma 4, not FP8) is linked from the top of the repository.
 
 <a name="what-043-changed"></a>
 
@@ -234,6 +245,7 @@ YASAKANI runs [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-
 
 * **Quickest setup**: Pick **6** in `START.cmd` (`START.cmd --model gemma4`), or click **Download & switch** on the Model tab of the browser UI. It downloads and verifies our converted folder ([Gemma-4-31B-YASAKANI-3bit](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit), ~14.3 GB total).
 * **Capabilities & limits**: Supports thinking generation (`reasoning_content` separation), wide copy passes up to 64 rows (`widecheck`), `yasakani selfcheck`, and `yasakani serve` streaming. Text only, **one request at a time** (no `--parallel` or `--yarn2`), targeting **24 GB+ RTX cards** (auto-context up to 49,152 on 24 GB and 65,536 on 32 GB; tested on RTX 5090 only).
+* **Quantization & self-conversion**: The format, CUDA search kernels, and converter are all open source under Apache-2.0 ([`tools/convert/gemma4_convert.py`](tools/convert/gemma4_convert.py) · [Converter guide](tools/convert/README.md#gemma-4-31b) · [File format](docs/FORMAT.md)). The Gemma 4 engine runs YASAKANI's 2–5 bit trellis format (not FP8 weights); besides the released 3-bit (`--bits 6`), `gemma4_convert.py` accepts `--bits 8` (4-bit) and `--bits 10` (5-bit) (4/5-bit conversion and runtime are untested).
 
 <details>
 <summary>Manual download & conversion commands for Gemma 4 31B</summary>
@@ -245,9 +257,21 @@ yasakani selfcheck --model-dir D:\models\gemma4-31b-3bit
 START.cmd --model-dir D:\models\gemma4-31b-3bit
 ```
 
-To convert the upstream weights yourself, use `tools/convert/gemma4_convert.py`.
+To convert the upstream weights yourself, use [`tools/convert/gemma4_convert.py`](tools/convert/gemma4_convert.py) (see [tools/convert/README.md](tools/convert/README.md#gemma-4-31b)).
 
 </details>
+
+<a name="convert-yourself"></a>
+
+## Convert & quantize models yourself (Apache-2.0)
+
+Every quantization method, file specification, CUDA trellis search kernel, and conversion script behind our released packs is published in this repository ([Converter guide](tools/convert/README.md) · [Technical notes](docs/TECHNOLOGY.md) · [File format](docs/FORMAT.md)).
+
+| Model family | Converter in this repo | Weight format supported by engine |
+|---|---|---|
+| **Qwen3.8-27B** | [`tools/convert/yskn_convert.py`](tools/convert/yskn_convert.py) + [`trellis_search.cu`](tools/convert/native/trellis_search.cu) | 2/3/4/5-bit trellis quantization (`K=4/6/8/10`; not FP8) |
+| **Gemma 4 31B** | [`tools/convert/gemma4_convert.py`](tools/convert/gemma4_convert.py) + [`trellis_search.cu`](tools/convert/native/trellis_search.cu) | 2/3/4/5-bit trellis quantization (`K=4/6/8/10`; 3-bit released; not FP8) |
+| **Inkling-2 Mini** | [`tools/convert/inkling2_convert.py`](tools/convert/inkling2_convert.py) + [`inkling2_quant.py`](tools/convert/inkling2_quant.py) | Upstream published weights or NVFP4 + MXFP8 (`--scheme quality`) |
 
 ## Community conversions
 

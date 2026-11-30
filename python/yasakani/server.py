@@ -64,6 +64,9 @@ class ServerConfig:
         self.keep_tool_ids = False                        # keep tool_call ids / tool_call_id / name of tool messages (Inkling-2)
         self.vision_parts = False                         # image parts are checked by the model's runner (Inkling-2 model folders)
         self.vision_problem = ""                          # why that model reads no images (the message of a refused image)
+        self.loop_passes = 1                              # Looped Qwen3.8 passes (1 = off, 2..8 = active)
+        self.loop_omega = 0.0                             # LoopCD-Hidden weight
+        self.loop_think_only = True                       # LoopCD gated to <think>...</think> only
 
 
 class ApiState:
@@ -261,8 +264,13 @@ def model_json(state: "ApiState") -> dict:
     """The entry of /v1/models: the model id, and whether the loaded model reads images (the chat page shows its image button
     only then)."""
     runner = state.runner
-    return dict(id=state.cfg.model_id, object="model", owned_by="local",
-                vision=runner is not None and getattr(runner, "vision", None) is not None)
+    obj = dict(id=state.cfg.model_id, object="model", owned_by="local",
+               vision=runner is not None and getattr(runner, "vision", None) is not None)
+    if state.cfg.loop_passes > 1:
+        obj["loop_passes"] = state.cfg.loop_passes
+        obj["loop_omega"] = state.cfg.loop_omega
+        obj["loop_think_only"] = state.cfg.loop_think_only
+    return obj
 
 
 def make_handler(state: ApiState):
@@ -357,6 +365,10 @@ def make_handler(state: ApiState):
                 if state.runner:
                     body["max_context_tokens"] = state.runner.engine.max_ctx
                     body["thinking_budget"] = cfg.default_thinking_budget
+                    if cfg.loop_passes > 1:
+                        body["loop_passes"] = cfg.loop_passes
+                        body["loop_omega"] = cfg.loop_omega
+                        body["loop_think_only"] = cfg.loop_think_only
                     sched = state.sched
                     if sched is not None:                          # --parallel N: the context above is that of every request
                         st = sched.status()

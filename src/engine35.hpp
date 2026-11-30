@@ -18,6 +18,7 @@
 #include "q35.hpp"
 #include "args.hpp"
 #include "q35_g6.hpp"
+#include "q35_loop.hpp"
 namespace yskn {
 struct Shared35Weights;
 struct Q35Layer {
@@ -362,11 +363,15 @@ private:
   DevTensor up(const std::string& name, int force_workers = 0, const Container* src = nullptr);
   uint16_t* vec(const std::string& name, size_t n, const Container* src = nullptr, bool host = false);
   void gemv(std::initializer_list<DevTensor*> ts, int M);
-  void res_norm(const DevTensor* src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out);
+  void res_norm(const DevTensor* src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out, const float* lora_add = nullptr);
+  void norm_from_h(int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out);
   void emb_src(const int* ids, int M, const uint16_t*& emb, const int*& gids);   
-  void attn_block(Q35Layer& Y, int M, const int* dpos, int* slices);
-  void mlp_block(Q35Layer& Y, int M, bool down = true);   
+  void attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slices, const LoopLayerPass* lp = nullptr);
+  void mlp_block(Q35Layer& Y, int M, bool down = true, const LoopLayerPass* lp = nullptr);   
   void layer(int l, int M, int n_commit);
+  void layer_run(Q35Layer& Y, int l, int M, int n_commit, const LoopLayerPass* lp, const Q35Layer* next_Y, bool do_next_norm, bool next_need_xn);
+  Q35LoopState loop_;
+  std::vector<std::vector<Q35Layer>> loop_L_;
   void mtp_pass(int M, bool head);                          
   void run_mtp(int M, bool head, bool use_graph);
   void mtp_catchup(int M);                                  
@@ -418,7 +423,7 @@ private:
   void gemv(std::initializer_list<DevTensor*> ts, int M, bool normed, const GemvLaunch* fin = nullptr);   
   
   
-  void gemv_res(DevTensor& src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out);
+  void gemv_res(DevTensor& src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out, const float* lora_add = nullptr);
   
   
   
@@ -452,7 +457,7 @@ private:
   
   unsigned long long* flow_trace_ = nullptr;
   int opt_flow_ = 0; int8_t* qxd_ = nullptr; float* ald_ = nullptr; float* usd_ = nullptr; unsigned* flow_cnt_ = nullptr;
-  bool flow_ok(int M) const { return opt_flow_ && xsmc_ && !xsm_part_ && M <= 8 && !kskip_ && !opt_fin_ && !in2_; }
+  bool flow_ok(int M) const { return opt_flow_ && !loop_.on && xsmc_ && !xsm_part_ && M <= 8 && !kskip_ && !opt_fin_ && !in2_; }
   void flow_mlp(Q35Layer& Y, int M, int l, bool prepare_only = false);
   void flow_trace_read(float* out, int n);
   void flow_prepare() { if (opt_flow_ && xsm_ && !xsm_part_) for (int M = 1; M <= 8; ++M) flow_mlp(L_[0], M, 0, true); }

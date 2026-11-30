@@ -1,4 +1,4 @@
-YASAKANI quickstart 0.4.3
+YASAKANI quickstart 0.4.4
 =========================
 
 日本語
@@ -38,7 +38,8 @@ START.cmd がすること
   - ブラウザーの画面（chat.html）は、このパソコンの中だけで動きます（127.0.0.1）。会話はどこにも送られません。
     タブは「チャット」「スピード測定」「API 接続」「モデル・状態」の 4 つです。
     ・「チャット」：全モデルでコードやテキストファイルの添付・ドラッグ＆ドロップができ、会話の自動保存・切り替え・Markdown 書き出し、
-      返答のコピー・再生成・編集再送、システムプロンプトと温度の調整が使えます。
+      返答のコピー・再生成・編集再送、システムプロンプトと温度の調整が使えます。Qwen3.8 系モデルでは「熟考（標準 T=1 / 熟考 T=2 / 深考 T=3）」を
+      1 クリックで切り替えでき、初回のみ MIT アダプター（約 251 MB）を自動取得・SHA-256 検証します（起動時は START.cmd --loop 2|3 でも指定可能）。
     ・「スピード測定」：通常の文章生成に加えて、編集コピー（JSONL 書き換え）の速さもその場で測れます。
     ・「API 接続」：Cursor / Cline / Roo Code や Continue、Python、curl からつなぐ設定をそのままコピーできます。
     ・「モデル・状態」：対応するモデルの一覧が出て、ダウンロード済みの切り替えに加えて、未取得のモデルも「取得して切り替える」ボタン 1 つで追加できます。
@@ -107,7 +108,8 @@ Good to know
   - The browser page (chat.html) runs on this computer only (127.0.0.1). The conversation is not sent anywhere.
     It has four tabs: Chat, Speed, API and Model.
     - Chat: code and text file attachment (drag-and-drop), automatic local conversation saving, session switching, Markdown export,
-      per-reply copy / regenerate / edit, and system prompt / temperature options.
+      per-reply copy / regenerate / edit, and system prompt / temperature options. On Qwen3.8 models, switch Loop (Standard T=1 / Deep T=2 / Max T=3)
+      in one click; on first use it downloads and SHA-256 verifies the optional MIT adapter (~251 MB) automatically (or pass START.cmd --loop 2|3).
     - Speed: measures both standard prose generation and high-speed edit copy (JSONL rewrite).
     - API: shows ready-to-copy settings for Cursor / Cline / Roo Code, Continue, Python and curl.
     - Model: switches between downloaded models and can download & switch compatible models in one click ("Download & switch").

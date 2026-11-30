@@ -1,14 +1,14 @@
 # The converter: from the original weights to a `.yskn` file
 
-日本語：元のモデル（Qwen3.8-27B の BF16 の重み）から `.yskn` ファイルを作るプログラムです。公開している品質モデルと最速モデルの本体はこの方法で作りました。
-手元で変換し直して、公開ファイルと突き合わせられます。私たちが同じPCで変換し直した結果は下の「What we got」にあります。
+日本語：元のモデル（Qwen3.8-27B・Gemma 4 31B・Inkling-2 Mini の公開重み）から `.yskn` ファイルを作る変換プログラム一式です。方式・探索カーネル・値表まで Apache-2.0 で公開しています。手元で変換し直して、公開ファイルと突き合わせられます。
 
-This folder holds the program that makes a YASAKANI model file (`.yskn`, defined in [docs/FORMAT.md](../../docs/FORMAT.md)) from
-the original checkpoint of Qwen3.8-27B, the data it needs, and what we got when we ran it again.
+This folder holds the converters that make YASAKANI model files (`.yskn`, defined in [docs/FORMAT.md](../../docs/FORMAT.md)) from
+the original checkpoints of **Qwen3.8-27B**, **Gemma 4 31B**, and **Inkling-2 Mini**, the data they need, and our reproduction records.
 
 | | |
 |---|---|
-| [`yskn_convert.py`](yskn_convert.py) | the conversion: `convert` (GPU: statistics and codes), `assemble` (CPU: the file), `compare` (two files, tensor by tensor), `selftest` |
+| [`yskn_convert.py`](yskn_convert.py) | **Qwen3.8-27B** converter: `convert` (GPU: statistics and codes), `assemble` (CPU: `.yskn`), `compare` (tensor by tensor), `selftest` |
+| [`gemma4_convert.py`](gemma4_convert.py) | **Gemma 4 31B** (`google/gemma-4-31B-it`) streaming trellis converter (`--bits 6` 3-bit released; `--bits 8` 4-bit / `--bits 10` 5-bit supported by format) and helper drafter (`bdraft2`) converter |
 | [`trellis_search.py`](trellis_search.py) | the search for the codes: a call into the CUDA kernel, and a PyTorch version of the same kernel that gives the same symbols |
 | [`inkling2_convert.py`](inkling2_convert.py) | the model folder of Inkling-2 Mini: the published weights unchanged (`--scheme published`) or re-quantised into one `.yskn` file of version 2 (`--scheme quality`, [docs/FORMAT.md](../../docs/FORMAT.md) section 10), with `selfcheck.json`; with `--scheme quality` also the drafter converted to 4 bits (`mtp_d4.yskn`, section 10.6) |
 | [`inkling2_quant.py`](inkling2_quant.py) | its quantisers (NVFP4, MXFP8; numpy, and the same steps in PyTorch for a GPU) |
@@ -97,6 +97,23 @@ use), about 60 GB of disk for the work folder and 10 to 12 GB for every file you
 
    The quality can be measured with [`tools/quality/`](../quality/), the weights against the original with `tools/yskn_decode.py compare`.
 
+<a name="gemma-4-31b"></a>
+
+## Gemma 4 31B (`gemma4_convert.py`)
+
+`gemma4_convert.py` converts [`google/gemma-4-31B-it`](https://huggingface.co/google/gemma-4-31B-it) (BF16) into a `.yskn` file using the same two-sided second-order trellis quantizer (`yskn_trellis.dll` / `libyskn_trellis.so`) as Qwen3.8-27B, zero-padding `hidden_size` `5376 → 5632` (`11 × 512`) so the 512-block Hadamard rotation applies without approximation.
+
+* **Weight format**: YASAKANI's Qwen3.8 and Gemma 4 engines run **2–5 bit trellis quantization (`K = 4, 6, 8, 10`)**, not FP8 weights (MXFP8 is used only in `inkling2_convert.py`).
+* **Released pack**: 3-bit (`--bits 6 --head-bits 6 --embedding-bits 6`, `12.64 GB` body + `1.65 GB` `bdraft2` helper draft model).
+* **Higher precision (untested)**: `--bits 8` (4-bit) or `--bits 10` (5-bit) can be passed for body matrices and `--head-bits` (`--embedding-bits` supports up to `8`, matching `EngineGemma4`). End-to-end 4-bit / 5-bit Gemma 4 conversion and runtime have not yet been verified by the developer.
+
+```bat
+python tools/convert/gemma4_convert.py selftest --native tools/convert/native/build/bin/yskn_trellis.dll
+python tools/convert/gemma4_convert.py convert  --root <gemma4_folder> --work <work_dir> --bits 6 --head-bits 6 --embedding-bits 6 --native tools/convert/native/build/bin/yskn_trellis.dll
+python tools/convert/gemma4_convert.py assemble --root <gemma4_folder> --work <work_dir> --bits 6 --head-bits 6 --embedding-bits 6 --out gemma4_31b_k6.yskn
+python tools/convert/gemma4_convert.py bdraft2  --root <gemma4_folder> --drafter-dir <RedHatAI_dflash2_folder> --native tools/convert/native/build/bin/yskn_trellis.dll
+```
+
 ## What we got
 
 On November 14, 2026 we ran the steps above on the PC that made the released files (the software is listed under "Limits"),
@@ -143,8 +160,7 @@ program is those steps, cleaned up and put together. Part by part:
 * **Tested on one system**: Windows 11, one RTX 5090 (32 GB), 93 GB of main memory, Python 3.14.4, numpy 2.4.4, PyTorch 2.10.0+cu128,
   transformers 5.5.0, CUDA 13.2 for the kernel. Not tested on Linux or on other GPUs; the kernel needs 75,152 bytes of shared memory
   per block.
-* **Qwen3.8-27B only.** The program knows the layers and matrices of this model. Another model needs changes in the lists at the top of
-  `yskn_convert.py` and an engine that runs it.
+* **`yskn_convert.py` is Qwen3.8-27B only.** Use `gemma4_convert.py` for Gemma 4 31B and `inkling2_convert.py` for Inkling-2 Mini. Another architecture needs its own layer table and engine.
 * **The PyTorch search is slow.** It exists to read and to check the kernel.
 
 ## Data and licences

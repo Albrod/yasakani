@@ -21,9 +21,10 @@ from typing import List, Optional, Sequence
 
 from . import __version__, BUILD_NOTE
 from . import gpu as gpus
+from . import loop_adapter
 from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
-from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, lib_has_hf_inkling2, suppress_fingerprint
+from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, lib_has_hf_inkling2, lib_has_loop, suppress_fingerprint
 from .selfcheck import FORMAT as SELFCHECK_FORMAT
 from .selfcheck import cases as _selfcheck_cases, ids_sha as _ids_sha, run as _selfcheck_run    # noqa: F401  (names of 0.1.3: bench scripts use them)
 
@@ -182,6 +183,20 @@ def _add_yarn2_args(sp: argparse.ArgumentParser) -> None:
                     help="experimental: 2x YaRN rotary scaling, planning context up to %d tokens (or --max-ctx up to %d).  "
                          "Outputs differ from the native rotary table at every length; quality beyond 262144 tokens and with the "
                          "5-bit KV cache has not been measured" % (gpus.YARN2_MAX_CTX, gpus.YARN2_MAX_CTX))
+
+
+def _add_loop_args(sp: argparse.ArgumentParser) -> None:
+    g = sp.add_argument_group("looped reasoning (optional Qwen3.8-27B add-on)")
+    g.add_argument("--loop", type=int, default=None, metavar="T",
+                   help="repeat the middle 16 layers T times with the optional 251 MB Looped Qwen3.8 adapter "
+                        "(1 = off, 2 = deeper reasoning, 3 = deepest + LoopCD; default: $YASAKANI_LOOP or 1)")
+    g.add_argument("--loop-omega", type=float, default=None, metavar="W",
+                   help="LoopCD-Hidden extrapolation weight in [-1, 1] applied inside <think>...</think> "
+                        "(default: 0.15 for T>=3, 0.0 for T=2, or $YASAKANI_LOOP_OMEGA)")
+    g.add_argument("--loop-adapter", default=None, metavar="PATH",
+                   help="local path to ckpt_200.safetensors (default: $YASAKANI_LOOP_ADAPTER, <model-dir>/loop_adapter/, or local cache)")
+    g.add_argument("--loop-all-tokens", action="store_true",
+                   help="apply LoopCD-Hidden on all tokens instead of gating to <think>...</think> only")
 
 
 def _add_wide_args(sp: argparse.ArgumentParser) -> None:
@@ -367,6 +382,11 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         raise YasakaniError("selfcheck does not support --yarn2: the reference files were made with the native rotary table")
     if yarn2 and args.max_ctx is not None and args.max_ctx > gpus.YARN2_MAX_CTX:
         raise YasakaniError("--yarn2 supports at most %d context tokens (got %d)" % (gpus.YARN2_MAX_CTX, args.max_ctx))
+    loop_passes = loop_adapter.parse_loop_passes(getattr(args, "loop", None), env=True)
+    loop_omega = loop_adapter.parse_loop_omega(getattr(args, "loop_omega", None), loop_passes, env=True)
+    loop_think_only = not bool(getattr(args, "loop_all_tokens", False))
+    if loop_passes > 1 and cmd == "selfcheck":
+        raise YasakaniError("selfcheck does not support --loop: the reference files were made with T=1")
     pack = ModelPack.load(_model_dir(args), hf_inkling2=True)    # a folder of the #28 engine: the library is checked below
     if getattr(args, "vision", None) and not pack.is_hf_inkling2:
         raise YasakaniError("--vision is for Inkling-2 Mini model folders; Qwen3.8 image input uses --mmproj, --llama-dir and "
@@ -374,10 +394,15 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
     if pack.is_hf_inkling2:                      # Qwen3.8 options this engine does not have: refused, not silently ignored
         if yarn2:
             raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Inkling-2)")
+        if loop_passes > 1:
+            raise YasakaniError("--loop is for Qwen3.8-27B model folders only (not for Inkling-2)")
         if suppress_paths:
             raise YasakaniError("--suppress-tokens and YASAKANI_SUPPRESS_TOKENS are for Qwen3.8 model folders only (not for Inkling-2)")
-    if getattr(pack, "is_gemma4", False) and yarn2:
-        raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Gemma 4)")
+    if getattr(pack, "is_gemma4", False):
+        if yarn2:
+            raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Gemma 4)")
+        if loop_passes > 1:
+            raise YasakaniError("--loop is for Qwen3.8-27B model folders only (not for Gemma 4)")
     fmt = ChatFormatter(pack.root)
     if pack.is_hf_inkling2:
         _validate_ink2_vision_args(args)
@@ -408,6 +433,19 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         _say("note: --parallel %d is not supported for %s yet: serving one request at a time"
              % (n, "Gemma 4" if getattr(pack, "is_gemma4", False) else "Inkling-2"))
         n = 1
+    if loop_passes > 1 and n >= 2:
+        _say("note: --parallel %d is not supported with --loop %d: serving one request at a time" % (n, loop_passes))
+        n = 1
+    if loop_passes > 1:
+        if lib is None:
+            lib = NativeLib(args.dll)
+        if not lib_has_loop(lib):
+            raise YasakaniError("this engine library does not support --loop (update yskn.dll / libyskn.so)")
+    loop_adapter_path = None
+    if loop_passes > 1:
+        loop_adapter_path = loop_adapter.resolve_loop_adapter(
+            getattr(args, "loop_adapter", None), pack.root
+        )
     if n >= 2:                                   # several requests at once, if the engine library has the entries
         lib = NativeLib(args.dll)
         if not lib.supports_parallel:
@@ -453,6 +491,14 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         if max_ctx is not None and max_ctx > gpus.YARN2_MAX_CTX:
             raise YasakaniError("--yarn2 supports at most %d context tokens (got %d)" % (gpus.YARN2_MAX_CTX, max_ctx))
         extra_env["YSKN_Q35_YARN2"] = "1"
+    args.loop_info = dict(passes=loop_passes, omega=loop_omega, think_only=loop_think_only,
+                          adapter=str(loop_adapter_path) if loop_adapter_path else "")
+    if loop_passes > 1:
+        extra_env.update(loop_adapter.loop_env_overrides(
+            loop_passes, loop_omega, loop_adapter_path, think_only=loop_think_only
+        ))
+        _say("looped reasoning: T=%d, omega=%.2f (%s), adapter %s"
+             % (loop_passes, loop_omega, "<think> only" if loop_think_only else "all tokens", loop_adapter_path.name))
     profile = RuntimeProfile.default(pack, extra_env) if (extra_env or pack.is_hf_inkling2) else None
     replaced = [k for k in extra_env if k in os.environ]     # set in the shell, but the plan's value is used: named with the removed ones
     wide = "off" if pack.is_hf_inkling2 else widecheck.mode_of(getattr(args, "wide", None))         # 0.1.7: a wrong YASAKANI_WIDE fails here, before the long load
@@ -822,6 +868,10 @@ def cmd_serve(args) -> int:
         else:
             pack, eng, fmt, runner = _open_stack(args, warm=not args.no_warmup)
         cfg.model_id = pack.model_id
+        li = getattr(args, "loop_info", None) or {}
+        cfg.loop_passes = int(li.get("passes", 1))
+        cfg.loop_omega = float(li.get("omega", 0.0))
+        cfg.loop_think_only = bool(li.get("think_only", True))
         if pack.is_hf_inkling2:                  # as the 0.3.0 Inkling-2 path: the model's sampling, the tool ids its template reads
             cfg.hf_inkling2 = True
             cfg.keep_tool_ids = True
@@ -829,8 +879,12 @@ def cmd_serve(args) -> int:
             cfg.vision_parts = True              # the image parts and messages of a converted folder (image_url, input_image, image)
             cfg.vision_problem = getattr(args, "ink2_vision_problem", "") or ""
         state.runner = runner
-        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s%s)" % (base, cfg.model_id, ", API key required" if cfg.api_key else "",
-                                                                         ", image input on" if runner.vision is not None else ""))
+        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s%s%s)" % (
+            base, cfg.model_id,
+            ", API key required" if cfg.api_key else "",
+            ", image input on" if runner.vision is not None else "",
+            ", loop T=%d" % cfg.loop_passes if cfg.loop_passes > 1 else "",
+        ))
         if sched is not None:
             _say("serving up to %d requests at once (experimental), each with a context of %d tokens; up to %d more wait"
                  % (sched.n_slots, eng.max_ctx, sched.max_queue))
@@ -1356,6 +1410,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_engine_args(sp)
     _add_suppress_args(sp)
     _add_yarn2_args(sp)
+    _add_loop_args(sp)
     sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1: this computer only)")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
     sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"), help="require this key (or set YASAKANI_API_KEY); needed for any non-local --host")
@@ -1388,6 +1443,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_engine_args(sp)
     _add_suppress_args(sp)
     _add_yarn2_args(sp)
+    _add_loop_args(sp)
     sp.add_argument("--system", help="system prompt")
     sp.add_argument("--max-tokens", type=int, default=32768)
     sp.add_argument("--temperature", type=float, default=None, help="default: the model's (1.0 for Qwen3.8 and Inkling-2)")
@@ -1425,6 +1481,7 @@ def build_parser() -> argparse.ArgumentParser:
                                       "--edit --think samples)")
     _add_engine_args(sp)
     _add_yarn2_args(sp)
+    _add_loop_args(sp)
     sp.add_argument("--edit", action="store_true",
                     help="run the 3 edit tasks of the speed tables in the README (code edit, JSONL edit, long JSONL edit) until the model "
                          "ends its answer; prints tokens, seconds, tok/s, tokens per pass, wide copy passes and whether each answer is "

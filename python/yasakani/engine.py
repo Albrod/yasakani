@@ -20,6 +20,7 @@ from .runtime import (DEFAULT_SPEC, EOS_IDS, N_STATS, STAT_INDEX, STATE_FIELDS, 
 # engine option keys (yskn_set_opt)
 OPT_TEMPERATURE, OPT_TOP_P, OPT_TOP_K, OPT_SEED, OPT_SAMPLER, OPT_MIN_P = 10, 11, 12, 13, 16, 29
 OPT_WIDE_MASK, OPT_WIDE_T16 = 38, 39       # 0.1.7: widths of copy passes (bit 0 = 32 rows, 1 = 48, 2 = 64); 39..42 cycle times in us
+OPT_LOOP_OMEGA, OPT_LOOP_THINK_ONLY = 46, 47  # Looped Qwen3.8 LoopCD-Hidden weight (x1000) and <think>-only gating (0/1)
 _NO_STOP = 0x7FFFFFFF                      # a stop id no token can have (ignore_eos)
 CONTEXT_MARGIN = 64                        # ids kept free at the end of the context
 READ_CHUNK = 1 << 20                       # 0.1.8: Engine.read_prompt reads a prompt in ONE piece (see read_prompt).  0.1.7 read in pieces of
@@ -49,6 +50,7 @@ MS_UNSUPPORTED = {                         # yskn_ms_info out[1]: why the multi-
     9: "the weights are not shared",
     10: "the pass tables are not made for 16 rows",
     11: "the attention settings of this process (environment) are not the package's",
+    12: "looped reasoning is on (--loop)",
 }
 
 
@@ -883,6 +885,17 @@ class Engine:
         with self._lock:
             self._need_open()
             self._check(self._f["yskn_set_opt"](self._e, OPT_EXACT_WIDE, 1 if on else 0))
+
+    def set_loop_omega(self, omega: float, *, think_only: Optional[bool] = None) -> None:
+        """Update LoopCD-Hidden extrapolation weight (``omega`` in ``[-1.0, 1.0]``) and optional ``<think>``-only gating."""
+        val = int(round(float(omega) * 1000.0))
+        if val < -1000 or val > 1000:
+            raise ValueError("loop omega must be in [-1.0, 1.0]")
+        with self._lock:
+            self._need_open()
+            self._check(self._f["yskn_set_opt"](self._e, OPT_LOOP_OMEGA, val))
+            if think_only is not None:
+                self._check(self._f["yskn_set_opt"](self._e, OPT_LOOP_THINK_ONLY, 1 if think_only else 0))
 
     def time_cycles(self, ids: Sequence[int], n: int) -> np.ndarray:
         """``n`` copy cycles of ``len(ids)`` rows at the current position (yskn_time_cycle): wall time of each, ms."""

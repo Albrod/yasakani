@@ -391,6 +391,57 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) : flags_(fla
       Y.gate.part = part_; Y.up.part = part_ + sz(Y.gate, Mmax_); Y.down.part = part_;
     }
     head_.part = dz35<float>((size_t)head_.dev.n_workers * HM_ * head_.dev.N * 4); }
+  if (const char* le = std::getenv("YSKN_LOOP_ADAPTER"); le && le[0]) {
+    if (!xsm_) throw std::runtime_error("Engine35: YSKN_LOOP_ADAPTER requires YSKN_Q35_XSUM=1");
+    std::vector<bool> lfull((size_t)nlayers_, false);
+    for (int l = 0; l < nlayers_; ++l) lfull[(size_t)l] = L_[(size_t)l].full;
+    size_t abytes = 0;
+    q35_loop_load(loop_, le, lfull, Pmax_, H_, F_, &abytes);
+    if (loop_.on) {
+      const int n_extra = loop_.T - 1, n_core = loop_.core_end - loop_.core_start;
+      size_t cbytes = 0;
+      loop_L_.assign((size_t)n_extra, std::vector<Q35Layer>((size_t)n_core));
+      for (int e = 0; e < n_extra; ++e) {
+        for (int i = 0; i < n_core; ++i) {
+          const int lid = loop_.core_start + i;
+          Q35Layer E = L_[(size_t)lid];
+          if (E.full) {
+            E.kp = E.vp = nullptr; E.kps = E.vps = nullptr;
+            const size_t rows = (size_t)Q35_KVH * max_ctx_;
+            if (kv8_) {
+              E.kc = E.vc = nullptr;
+              E.k8 = dz35<int8_t>(rows * Q35_HD); E.ks = dz35<float>(rows * 4);
+              E.v8 = dz35<int8_t>(rows * Q35_HD); E.vs = dz35<float>(rows * 4);
+              cbytes += rows * 520;
+            } else {
+              E.k8 = E.v8 = nullptr; E.ks = E.vs = nullptr;
+              E.kc = dz35<uint16_t>(rows * Q35_HD * 2); E.vc = dz35<uint16_t>(rows * Q35_HD * 2);
+              cbytes += rows * Q35_HD * 4;
+            }
+          } else {
+            E.S = dz35<float>((size_t)Q35_GV * Q35_GD * Q35_GD * 4);
+            E.hist = dz35<uint16_t>((size_t)3 * Q35_CONV * 2);
+            E.pmix = dz35<uint16_t>((size_t)Mmax_ * Q35_CONV * 2);
+            E.pab = dz35<float>((size_t)Mmax_ * 96 * 4);
+            E.tq = dz35<float>((size_t)HM_ * Q35_GK * Q35_GD * 4);
+            E.tk = dz35<float>((size_t)HM_ * Q35_GK * Q35_GD * 4);
+            E.tv = dz35<float>((size_t)HM_ * Q35_Z * 4);
+            E.tbeta = dz35<float>((size_t)HM_ * Q35_GV * 4);
+            E.tg = dz35<float>((size_t)HM_ * Q35_GV * 4);
+            cbytes += (size_t)Q35_GV * Q35_GD * Q35_GD * 4 + (size_t)3 * Q35_CONV * 2 +
+                      (size_t)Mmax_ * (Q35_CONV * 2 + 96 * 4) +
+                      (size_t)HM_ * (2 * Q35_GK * Q35_GD + Q35_Z + 2 * Q35_GV) * 4;
+          }
+          loop_L_[(size_t)e][(size_t)i] = E;
+        }
+      }
+      layer_rows_ = 0; mlp_stripe_rows_ = 0; sh_max_ = 0;
+      std::fprintf(stderr, "[loop] loaded %s: T=%d core=%d..%d coda_lora=%d omega=%.3f ref=%s rms=%d think_only=%d%s (adapter %.1f MiB, extra_caches %.1f MiB)\n",
+                   le, loop_.T, loop_.core_start, loop_.core_end, (int)loop_.coda_w.size(),
+                   loop_.cd_omega, loop_.cd_ref_first ? "first" : "prev", loop_.cd_rms_match, loop_.cd_think_only,
+                   loop_.zero_mode ? " [ZERO]" : "", abytes / 1048576.0, cbytes / 1048576.0);
+    }
+  }
   
   { const char* e = std::getenv("YSKN_Q35_G6"); if (e && std::atoi(e) != 0 && xsm_ && !xsm_part_) {
       auto n = [](const DevTensor& t) { return (size_t)t.dev.N * t.dev.Kc; };
@@ -434,6 +485,7 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) : flags_(fla
   cudaMemcpy(d_smp_, &smp_p_, sizeof(Q35SmpParams), cudaMemcpyHostToDevice);
   { const char* f = std::getenv("YSKN_Q35_FIN"); if (f && f[0]) opt_fin_ = std::atoi(f); }
   { const char* f = std::getenv("YSKN_Q35_FLOW"); if (f && f[0]) opt_flow_ = std::atoi(f); }
+  if (loop_.on) { opt_fin_ = 0; opt_flow_ = 0; mlp_stripe_rows_ = 0; layer_rows_ = 0; sh_max_ = 0; }
   qxd_ = dz35<int8_t>((size_t)8 * F_); ald_ = dz35<float>((size_t)8 * (F_ / 512) * 4); usd_ = dz35<float>(64 * 4);   
   flow_cnt_ = dz35<unsigned>((size_t)nlayers_ * 64 * 4);
   { const char* f = std::getenv("YSKN_Q35_FLOW_TRACE"); if (f && f[0] == '1') flow_trace_ = dz35<unsigned long long>((size_t)4 * 16384 * 8); }
@@ -492,6 +544,11 @@ void Engine35::reset() {
   if (xsm_) { cudaMemsetAsync(part_, 0, part_floats_ * 4, st_);          
               cudaMemsetAsync(head_.part, 0, (size_t)head_.dev.n_workers * HM_ * head_.dev.N * 4, st_); }
   for (Q35Layer& Y : L_) if (!Y.full) { cudaMemsetAsync(Y.S, 0, (size_t)Q35_GV * Q35_GD * Q35_GD * 4, st_); cudaMemsetAsync(Y.hist, 0, (size_t)3 * Q35_CONV * 2, st_); }
+  for (auto& passL : loop_L_) for (Q35Layer& E : passL) if (!E.full) {
+    cudaMemsetAsync(E.S, 0, (size_t)Q35_GV * Q35_GD * Q35_GD * 4, st_);
+    cudaMemsetAsync(E.hist, 0, (size_t)3 * Q35_CONV * 2, st_);
+  }
+  if (loop_.on && loop_.d_think_state) cudaMemsetAsync(loop_.d_think_state, 0, 4, st_);
   if (mtp_.on) cudaMemsetAsync(mtp_.pend, 0, (size_t)H_ * 2, st_);   
   cudaStreamSynchronize(st_);
 }
@@ -768,20 +825,26 @@ Q35Pf Engine35::pf_of(std::initializer_list<const DevTensor*> ts, double mb) con
     const size_t n = (size_t)(t->dev.N / 16) * (size_t)(t->dev.Kc / 512) * (size_t)t->dev.k_default * 512;
     f.p[s] = t->dev.lno; f.n[s] = std::min(n, cap) & ~(size_t)15; ++s; }
   return f; }
-void Engine35::res_norm(const DevTensor* src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out) {
+void Engine35::res_norm(const DevTensor* src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out, const float* lora_add) {
   const Q35Pf pf = next_pf_; next_pf_ = Q35Pf{};                         
   if (ks(64)) return;
   if (xsmc_) {                                                           
     const uint16_t* E = nullptr; const int* I = d_toks_; if (!src) emb_src(d_toks_, M, E, I);
     launch_q35_res_norm_xsm(Q35XsmResArgs{src ? pt(*src, M) : nullptr, us_, src ? src->tau : nullptr, src ? src->signs_out : nullptr,
-                                          E, I, M, h_, w, sg_in, qx_, alpha_, S_, nmode(M), src ? src->dev.n_workers : 0, xn_out, pf, lo_now_ ? 1 : 0}, st_);
+                                          E, I, M, h_, w, sg_in, qx_, alpha_, S_, nmode(M), src ? src->dev.n_workers : 0, xn_out, pf, lo_now_ ? 1 : 0, lora_add}, st_);
     return; }
-  Q35ResNormArgs A{}; A.M = M; A.N = H_; A.h = h_; A.w = w; A.eps = eps_; A.sg_in = sg_in; A.qx = qx_; A.alpha = alpha_; A.xn = xn_out; A.cnt = cnt_;
+  Q35ResNormArgs A{}; A.M = M; A.N = H_; A.h = h_; A.w = w; A.eps = eps_; A.sg_in = sg_in; A.qx = qx_; A.alpha = alpha_; A.xn = xn_out; A.cnt = cnt_; A.lora_add = lora_add;
   if (src) { A.part = src->part; A.tau = src->tau; A.nw = nwk(*src, M); A.sg_out = src->signs_out; }
   else emb_src(d_toks_, M, A.emb, A.ids);
   if (M > Mmax_) { launch_q35_res_norm_row(A, st_); return; }            
   if (src && M > 16) { launch_q35_residual(A, st_); A.part = nullptr; }
   launch_q35_res_norm(A, st_);
+}
+void Engine35::norm_from_h(int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out) {
+  const Q35Pf pf = next_pf_; next_pf_ = Q35Pf{};
+  if (ks(64)) return;
+  launch_q35_res_norm_xsm(Q35XsmResArgs{nullptr, us_, nullptr, nullptr, nullptr, nullptr,
+                                        M, h_, w, sg_in, qx_, alpha_, S_, nmode(M), 0, xn_out, pf, lo_now_ ? 1 : 0, nullptr}, st_);
 }
 
 
@@ -902,32 +965,43 @@ void Engine35::set_suppress(const int32_t* ids, int n) {
   suppress_on_ = true;
   if (!was_on) drop_pass_graphs();
 }
-void Engine35::gemv_res(DevTensor& src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out) {
+void Engine35::gemv_res(DevTensor& src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out, const float* lora_add) {
   const bool G = !(kskip_ & 16), S = !(kskip_ & 32);
-  if (opt_fin_ && !tq_qx_ && M == 1 && xsmc_ && nmode(M) == 0 && !in2_ && G && S && !ks(64) && src.dev.N == H_) {
+  if (opt_fin_ && !loop_.on && !lora_add && w && !tq_qx_ && M == 1 && xsmc_ && nmode(M) == 0 && !in2_ && G && S && !ks(64) && src.dev.N == H_) {
     GemvLaunch F{}; F.f_mode = opt_fin_; F.f_tau = src.tau; F.f_sg_out = src.signs_out; F.f_h = h_; F.f_w = w; F.f_sg_in = sg_in;
     F.f_qx = qx2_; F.f_alpha = alpha2_; F.f_S = S_; F.f_xu = xn_out; F.f_cnt = fin_cnt_;
     next_pf_ = Q35Pf{}; gemv({&src}, M, false, &F); in2_ = true; return; }
   if (G) gemv({&src}, M);
   if (tq_qx_ && src.dev.N==H_ && src.dev.Kc==F_) { qx_=tq_qx_;alpha_=tq_al_; }
-  if (S) res_norm(&src, M, w, sg_in, xn_out);
+  if (S) res_norm(&src, M, w, sg_in, xn_out, lora_add);
 }
-void Engine35::attn_block(Q35Layer& Y, int M, const int* dpos, int* slices) {
+void Engine35::attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slices, const LoopLayerPass* lp) {
   int cap_ord = -1;                                                    
-  if (tbcap_ && (Y.kp || Y.vp)) { cap_ord = 0; for (const Q35Layer& Z : L_) { if (&Z == &Y) break; if (Z.full) ++cap_ord; } if (kz_) throw std::runtime_error("YSKN_TB_CAP=1 does not support PMATH"); }
+  if (tbcap_ && (Y.kp || Y.vp) && l >= 0 && l < (int)L_.size() && L_[(size_t)l].full) { cap_ord = 0; for (int i = 0; i < l; ++i) if (L_[(size_t)i].full) ++cap_ord; if (kz_) throw std::runtime_error("YSKN_TB_CAP=1 does not support PMATH"); }
 #if YSKN_KVX_MODE == 2 || YSKN_KVX_MODE == 3
   if (!atx_ || kz_) throw std::runtime_error("Rotated INT8 requires ATX attention");
 #endif
   const bool G = !(kskip_ & 16), S = !(kskip_ & 32);
   if (G) gemv({&Y.q, &Y.k, &Y.v}, M, true);
   if(tq_qx_) {qx_=scr_qx_;alpha_=scr_al_;}
+  float *dq = nullptr, *dk = nullptr, *dv = nullptr;
+  if (lp && S && !ks(8192)) {
+    const float* sptr = xsmc_ ? S_ : nullptr;
+    dq = loop_.delta_buf;
+    dk = dq + (size_t)M * (2 * Q35_NH * Q35_HD);
+    dv = dk + (size_t)M * (Q35_KVH * Q35_HD);
+    launch_loop_lora_write_f32(xn_, sptr, eps_, lp->w->q, lp->g_q, loop_.ws_mid, dq, M, st_);
+    launch_loop_lora_write_f32(xn_, sptr, eps_, lp->w->k, lp->g_k, loop_.ws_mid, dk, M, st_);
+    launch_loop_lora_write_f32(xn_, sptr, eps_, lp->w->v, lp->g_v, loop_.ws_mid, dv, M, st_);
+  }
   if (S && !ks(8192)) { Q35AttnPostArgs X{pt(Y.q, M), pt(Y.k, M), pt(Y.v, M), Y.q.tau, Y.k.tau, Y.v.tau, nwk(Y.q, M), nwk(Y.k, M), nwk(Y.v, M),
                                         Y.q.signs_out, Y.k.signs_out, Y.v.signs_out, Y.qn, Y.kn, eps_, M, dpos, rope_, q16_, gate16_, Y.kc, Y.vc, max_ctx_};
     if (xsmc_) X.xsm = Q35Xsm{us_, S_, eps_, nmode(M, true)};
-    X.k8 = Y.k8; X.v8 = Y.v8; X.ks = Y.ks; X.vs = Y.vs; X.kv_fp16 = kv_fp16_;   
+    X.k8 = Y.k8; X.v8 = Y.v8; X.ks = Y.ks; X.vs = Y.vs; X.kv_fp16 = kv_fp16_;
+    X.lora_q = dq; X.lora_k = dk; X.lora_v = dv;   
 #if YSKN_KVX_MODE == 3
-    { const long li = (long)(&Y - L_.data()); int ord = -1;                
-      if (li >= 0 && li < (long)L_.size() && &L_[(size_t)li] == &Y && L_[(size_t)li].full) { ord = 0; for (long i = 0; i < li; ++i) if (L_[(size_t)i].full) ++ord; }
+    { int ord = -1;
+      if (l >= 0 && l < (int)L_.size() && L_[(size_t)l].full) { ord = 0; for (int i = 0; i < l; ++i) if (L_[(size_t)i].full) ++ord; }
       X.tb = ord >= 0 ? tb_dev_ptr() : nullptr; X.tb_layer = ord < 0 ? 0 : ord; X.tb_scr = tb_scr_; }
 #endif
 #if YSKN_KVX_MODE == 3
@@ -947,11 +1021,11 @@ void Engine35::attn_block(Q35Layer& Y, int M, const int* dpos, int* slices) {
 #endif
     }
   }
-  if (cap_ && cap_stage_ == 3) for (size_t k = 0; k < cap_layers_.size(); ++k) if (cap_layers_[k] == &Y - L_.data())
+  if (cap_ && cap_stage_ == 3) for (size_t k = 0; k < cap_layers_.size(); ++k) if (cap_layers_[k] == l)
     cudaMemcpyAsync(cap_ + k * (size_t)Pmax_ * H_, q16_, (size_t)M * H_ * 2, cudaMemcpyDeviceToDevice, st_);
   const bool fa = fa_ && M > HM_; const int sp = atx_ ? atx_splits_ : (fa ? fa_splits_ : splits_);   
   const bool kz = kz_ && atx_ && Y.k8;                                    
-  float* const kdbg = (kz && kz_dbg_ && (int)(&Y - L_.data()) == kz_dbg_layer_) ? kz_dbg_ : nullptr;
+  float* const kdbg = (kz && kz_dbg_ && l == kz_dbg_layer_) ? kz_dbg_ : nullptr;
   if (kdbg && S) { cudaMemcpyAsync(kz_dbgq_, q16_, (size_t)M * Q35_NH * Q35_HD * 2, cudaMemcpyDeviceToDevice, st_); kz_dbg_rows_ = M; }
   if (S && M <= Mmax_) {
     bool head_first = false;
@@ -964,6 +1038,7 @@ void Engine35::attn_block(Q35Layer& Y, int M, const int* dpos, int* slices) {
                       else if (wk_now_) launch_wk_attention(AT, d_wk_, st_);
                       else if (fa) launch_q35_fa(AT, st_); else launch_q35_attention(AT, st_); }
     if (!ks(16384)) { Q35CombineArgs CB{pm_, pl_, pacc_, sp, M, gate16_, Y.o.signs_in, qx_, alpha_}; CB.lo = lo_now_ ? 1 : 0;
+                      if (lp) CB.x_out = loop_.x_act;
                       if (atx_ && atx_long_ > 0 && sp != atx_short_) { CB.d_pos = dpos; CB.wk = wk_now_ ? d_wk_ : nullptr; CB.splits_short = atx_short_; CB.long_len = atx_long_; }
                       if (ms_now_) launch_q35_combine_ms(CB, ms_pos_, st_);
                       else if (kz) launch_q35_kz_combine(CB, kdbg, st_); else if (head_first) launch_q35_head_first_combine(CB, st_); else launch_q35_combine(CB, st_); }
@@ -977,12 +1052,18 @@ void Engine35::attn_block(Q35Layer& Y, int M, const int* dpos, int* slices) {
       AS.vsp = atx_vsp_;
       if (kz) launch_q35_kz(AS, nullptr, st_); else if (atx_) { if (cap_ord >= 0) head_first = launch_q35_prefill_atx_pk(AS, nullptr, Q35PkArgs{Y.kp, Y.vp, Y.kps, Y.vps, tb_rec_, cap_ord, tbcap_kb_}, st_); else launch_q35_atx(AS, nullptr, st_); } else if (fa) launch_q35_fa(AS, st_); else launch_q35_attention(AS, st_);
       Q35CombineArgs CB{pm_, pl_, pacc_, sp, Ms, gate16_ + qo, Y.o.signs_in, qx_ + qo, alpha_ + (size_t)s * (Q35_NH * Q35_HD / 512)};
+      if (lp) CB.x_out = loop_.x_act + qo;
       if (atx_ && atx_long_ > 0 && sp != atx_short_) { CB.d_pos = slices + s / Mmax_; CB.splits_short = atx_short_; CB.long_len = atx_long_; }
       if (kz) launch_q35_kz_combine(CB, kdbg ? kdbg + qo : nullptr, st_); else if (head_first) launch_q35_head_first_combine(CB, st_); else launch_q35_combine(CB, st_);
     }
   }
   if (pf_on(4, M)) next_pf_ = pf_of({&Y.gate, &Y.up}, l2pf_mb_[0]);
-  gemv_res(Y.o, M, Y.ln2, Y.gate.signs_in, nullptr);
+  if (lp) {
+    launch_loop_lora_write_f32(loop_.x_act, nullptr, eps_, lp->w->o, lp->g_o, loop_.ws_mid, loop_.delta_buf, M, st_);
+    gemv_res(Y.o, M, Y.ln2, Y.gate.signs_in, xn_, loop_.delta_buf);
+  } else {
+    gemv_res(Y.o, M, Y.ln2, Y.gate.signs_in, nullptr);
+  }
 }
 void Engine35::flow_mlp(Q35Layer& Y, int M, int l, bool prepare_only) {
   Q35FlowMlpArgs A;
@@ -1040,23 +1121,31 @@ bool Engine35::prefill_mlp_stripes(Q35Layer& Y, int M) {
   return true;
 }
 
-void Engine35::mlp_block(Q35Layer& Y, int M, bool down) {
-  if (mlp_stripe_rows_ && prefill_mlp_stripes(Y, M)) {
+void Engine35::mlp_block(Q35Layer& Y, int M, bool down, const LoopLayerPass* lp) {
+  if (!lp && mlp_stripe_rows_ && prefill_mlp_stripes(Y, M)) {
     if (down) gemv({&Y.down}, M);
     return;
   }
   const bool G = !(kskip_ & 16), S = !(kskip_ & 32);
   if (G) gemv({&Y.gate, &Y.up}, M, true);
+  if (lp && S && !ks(128)) {
+    launch_loop_lora_write_f32(xn_, xsmc_ ? S_ : nullptr, eps_, lp->w->up, lp->g_up, loop_.ws_mid, loop_.delta_buf, M, st_);
+  }
   if (S && !ks(128)) { Q35MlpArgs X{pt(Y.gate, M), pt(Y.up, M), Y.gate.tau, Y.up.tau, nwk(Y.gate, M), nwk(Y.up, M), Y.gate.signs_out, Y.up.signs_out, M, F_,
                             Y.down.signs_in, qx_, alpha_};
     if (xsmc_) X.xsm = Q35Xsm{us_, S_, eps_, nmode(M, true)};
     if (pf_on(8, M)) X.pf = pf_of({&Y.down}, l2pf_mb_[1]);
     X.lo = lo_now_ ? 1 : 0;
+    if (lp) { X.lora_u = loop_.delta_buf; X.x_out = loop_.x_act; }
     launch_q35_mlp(X, st_); }
   if (G && down) gemv({&Y.down}, M);
 }
 void Engine35::layer(int l, int M, int n_commit) {
-  Q35Layer& Y = L_[l]; const bool G = !(kskip_ & 16), S = !(kskip_ & 32);
+  const Q35Layer* nx = (l + 1 < nlayers_) ? &L_[l + 1] : nullptr;
+  layer_run(L_[l], l, M, n_commit, nullptr, nx, true, nx ? !nx->full : mtp_.on);
+}
+void Engine35::layer_run(Q35Layer& Y, int l, int M, int n_commit, const LoopLayerPass* lp, const Q35Layer* next_Y, bool do_next_norm, bool next_need_xn) {
+  const bool G = !(kskip_ & 16), S = !(kskip_ & 32);
   if (!Y.full) {
     uint16_t* const pmx = M > Mmax_ ? pmix_big_ : Y.pmix; float* const pab = M > Mmax_ ? pab_big_ : Y.pab;
     const bool fuse_ab = M <= 32 || (M <= xw_rows_ && xsmc_);             // exact-sum wide passes: the gates in the mix launch up to 64 rows
@@ -1072,6 +1161,14 @@ void Engine35::layer(int l, int M, int n_commit) {
       if (pf_on(1, M)) X.pf = pf_of({&Y.out}, -1.0);                       
       launch_q35_mix(X, st_);
     } else if (S && fuse_ab && !ks(256)) launch_q35_ab(AB, st_);
+    if (lp && S) {
+      const float* sptr = xsmc_ ? S_ : nullptr;
+      if (!ks(512)) launch_loop_lora_add_bf16(xn_, sptr, eps_, lp->w->qkv, lp->g_qkv, loop_.ws_mid, pmx, Q35_CONV, 0, M, st_);
+      if (!ks(256)) {
+        launch_loop_lora_add_f32(xn_, sptr, eps_, lp->w->b, lp->g_b, loop_.ws_mid, pab, 96, 0, M, st_);
+        launch_loop_lora_add_f32(xn_, sptr, eps_, lp->w->a, lp->g_a, loop_.ws_mid, pab, 96, 48, M, st_);
+      }
+    }
     const bool keep = opt_kconv_ && M <= HM_;                         
     float *cq = keep ? Y.tq : gq_, *ck = keep ? Y.tk : gk_, *cv = keep ? Y.tv : gv_, *cb = keep ? Y.tbeta : gbeta_, *cg = keep ? Y.tg : gg_;
     if (ms_now_) { if (!keep) throw std::runtime_error("multi-stream pass: needs the kept conv outputs (set_opt 5)");
@@ -1083,20 +1180,35 @@ void Engine35::layer(int l, int M, int n_commit) {
                           if (ms_now_) { const MsKeep& Kp = ms_keep_[ms_par_ ^ 1][(size_t)l];   // the accepted rows of the pass before
                                          launch_q35_state_ms(SA, Q35StateMs{ms_rows(), ms_tab_[l].S, ms_tab_[l].hist, Kp.tk, Kp.tv, Kp.tbeta, Kp.tg}, st_); }
                           else if (wk_now_) launch_wk_state(SA, d_wk_, st_); else launch_q35_state(SA, st_); }
-    if (S && !ks(4096)) launch_q35_gdn_out(Q35GdnOutArgs{core_, z_, Y.gnorm, eps_, M, Y.out.signs_in, qx_, alpha_, lo_now_ ? 1 : 0}, st_);
+    if (S && !ks(4096)) launch_q35_gdn_out(Q35GdnOutArgs{core_, z_, Y.gnorm, eps_, M, Y.out.signs_in, qx_, alpha_, lo_now_ ? 1 : 0, lp ? loop_.x_act : nullptr}, st_);
     if (cap_ && cap_stage_ == 2) for (size_t k = 0; k < cap_layers_.size(); ++k) if (cap_layers_[k] == l) {
       for (int rr = 0; rr < M; ++rr) cudaMemcpyAsync(cap_ + k * (size_t)Pmax_ * H_ + (size_t)rr * H_, core_ + (size_t)rr * Q35_Z,
                                                  (size_t)H_ * 4, cudaMemcpyDeviceToDevice, st_); }
     if (pf_on(4, M)) next_pf_ = pf_of({&Y.gate, &Y.up}, l2pf_mb_[0]);
-    gemv_res(Y.out, M, Y.ln2, Y.gate.signs_in, nullptr);
-  } else attn_block(Y, M, d_pos_, pos_slices_);
+    if (lp) {
+      launch_loop_lora_write_f32(loop_.x_act, nullptr, eps_, lp->w->out, lp->g_out, loop_.ws_mid, loop_.delta_buf, M, st_);
+      gemv_res(Y.out, M, Y.ln2, Y.gate.signs_in, xn_, loop_.delta_buf);
+    } else {
+      gemv_res(Y.out, M, Y.ln2, Y.gate.signs_in, nullptr);
+    }
+  } else attn_block(Y, l, M, d_pos_, pos_slices_, lp);
   if (cap_ && cap_stage_ == 1) for (size_t k = 0; k < cap_layers_.size(); ++k) if (cap_layers_[k] == l)
     cudaMemcpyAsync(cap_ + k * (size_t)Pmax_ * H_, h_, (size_t)M * H_ * 4, cudaMemcpyDeviceToDevice, st_);
-  if (!tq_qx_ && flow_ok(M)) { flow_mlp(Y, M, l); return; }                       
-  mlp_block(Y, M, false);
-  if (l + 1 < nlayers_ && pf_on(16, M)) { const Q35Layer& Nx = L_[l + 1]; next_pf_ = Nx.full ? pf_of({&Nx.q, &Nx.k}, l2pf_mb_[2]) : pf_of({&Nx.qkv, &Nx.z}, l2pf_mb_[2]); }
-  if (l + 1 < nlayers_) { const Q35Layer& Nx = L_[l + 1]; gemv_res(Y.down, M, Nx.ln1, Nx.full ? Nx.q.signs_in : Nx.qkv.signs_in, Nx.full ? nullptr : xn_); }
-  else gemv_res(Y.down, M, fnorm_, head_.signs_in, mtp_.on ? xn_ : nullptr);   
+  if (!lp && !tq_qx_ && flow_ok(M)) { flow_mlp(Y, M, l); return; }                       
+  mlp_block(Y, M, false, lp);
+  if (do_next_norm && next_Y && pf_on(16, M)) { next_pf_ = next_Y->full ? pf_of({&next_Y->q, &next_Y->k}, l2pf_mb_[2]) : pf_of({&next_Y->qkv, &next_Y->z}, l2pf_mb_[2]); }
+  const float* dn_lora = nullptr;
+  if (lp) {
+    launch_loop_lora_write_f32(loop_.x_act, nullptr, eps_, lp->w->down, lp->g_down, loop_.ws_mid, loop_.delta_buf, M, st_);
+    dn_lora = loop_.delta_buf;
+  }
+  if (!do_next_norm) {
+    gemv_res(Y.down, M, nullptr, nullptr, nullptr, dn_lora);
+  } else if (next_Y) {
+    gemv_res(Y.down, M, next_Y->ln1, next_Y->full ? next_Y->q.signs_in : next_Y->qkv.signs_in, next_need_xn ? xn_ : nullptr, dn_lora);
+  } else {
+    gemv_res(Y.down, M, fnorm_, head_.signs_in, mtp_.on ? xn_ : nullptr, dn_lora);
+  }
 }
 
 
@@ -1175,10 +1287,75 @@ void Engine35::pass_body(int M, bool commit, int upto, int head_mode, bool topk,
   const int pass_nc = run_nc_ >= 0 ? run_nc_ : (commit ? M : 0);
   const Q35Layer& L0 = L_[0];
   res_norm(nullptr, M, L0.ln1, L0.full ? L0.q.signs_in : L0.qkv.signs_in, L0.full ? nullptr : xn_);   
-  for (int l = 0; l < upto; ++l) {
-    layer(l, M, pass_nc);
-    if (cap_ && cap_stage_ == 0) for (size_t k = 0; k < cap_layers_.size(); ++k) if (cap_layers_[k] == l)   
-      cudaMemcpyAsync(cap_ + k * (size_t)Pmax_ * H_, h_, (size_t)M * H_ * 4, cudaMemcpyDeviceToDevice, st_);
+  if (!loop_.on) {
+    for (int l = 0; l < upto; ++l) {
+      layer(l, M, pass_nc);
+      if (cap_ && cap_stage_ == 0) for (size_t k = 0; k < cap_layers_.size(); ++k) if (cap_layers_[k] == l)   
+        cudaMemcpyAsync(cap_ + k * (size_t)Pmax_ * H_, h_, (size_t)M * H_ * 4, cudaMemcpyDeviceToDevice, st_);
+    }
+  } else {
+    auto do_cap = [&](int l) {
+      if (cap_ && cap_stage_ == 0) for (size_t k = 0; k < cap_layers_.size(); ++k) if (cap_layers_[k] == l)
+        cudaMemcpyAsync(cap_ + k * (size_t)Pmax_ * H_, h_, (size_t)M * H_ * 4, cudaMemcpyDeviceToDevice, st_);
+    };
+    const int cs = loop_.core_start, ce = loop_.core_end, n_core = ce - cs;
+    const int pre_end = std::min(upto, cs);
+    for (int l = 0; l < pre_end; ++l) {
+      layer(l, M, pass_nc);
+      do_cap(l);
+    }
+    if (upto > cs) {
+      const size_t hbytes = (size_t)M * H_ * 4;
+      cudaMemcpyAsync(loop_.anchor, h_, hbytes, cudaMemcpyDeviceToDevice, st_);
+      const int p0_end = std::min(upto, ce);
+      for (int l = cs; l < p0_end; ++l) {
+        if (l + 1 < ce) {
+          layer_run(L_[l], l, M, pass_nc, nullptr, &L_[l + 1], true, !L_[l + 1].full);
+        } else {
+          layer_run(L_[l], l, M, pass_nc, nullptr, nullptr, false, false);
+        }
+      }
+      if (upto >= ce) {
+        cudaMemcpyAsync(loop_.m0, h_, hbytes, cudaMemcpyDeviceToDevice, st_);
+        cudaMemcpyAsync(loop_.m_prev, h_, hbytes, cudaMemcpyDeviceToDevice, st_);
+        cudaMemcpyAsync(loop_.m_penult, h_, hbytes, cudaMemcpyDeviceToDevice, st_);
+        for (int e = 0; e < loop_.T - 1; ++e) {
+          if (e >= 1) cudaMemcpyAsync(loop_.m_penult, loop_.m_prev, hbytes, cudaMemcpyDeviceToDevice, st_);
+          launch_loop_workspace_entry(loop_.anchor, loop_.m_prev, loop_.ws, e, h_, loop_.ws_cat, loop_.ws_scale, loop_.ws_mid, M, st_);
+          for (int i = 0; i < n_core; ++i) {
+            const int lid = cs + i;
+            Q35Layer& E = loop_L_[(size_t)e][(size_t)i];
+            launch_loop_cross_mixer(h_, loop_.m_prev, loop_.mixers[(size_t)i], e, loop_.ws_cat, loop_.ws_mid, M, st_);
+            norm_from_h(M, E.ln1, E.full ? E.q.signs_in : E.qkv.signs_in, xn_);
+            layer_run(E, lid, M, pass_nc, &loop_.core_p[(size_t)e][(size_t)i], nullptr, false, false);
+            if (e == loop_.T - 2) do_cap(lid);
+          }
+          if (e + 1 < loop_.T - 1) cudaMemcpyAsync(loop_.m_prev, h_, hbytes, cudaMemcpyDeviceToDevice, st_);
+        }
+        launch_loop_think_mask(d_toks_, wk_now_ ? d_wk_ : nullptr, M, pass_nc,
+                               loop_.think_start_id, loop_.think_end_id,
+                               loop_.d_think_state, loop_.d_row_think_mask, st_);
+        if (loop_.cd_omega != 0.f) {
+          const float* m_ref = loop_.cd_ref_first ? loop_.m0 : loop_.m_penult;
+          const int32_t* rmask = loop_.cd_think_only ? loop_.d_row_think_mask : nullptr;
+          launch_loop_cd_hidden(h_, m_ref, loop_.cd_omega, loop_.cd_rms_match, rmask, M, st_);
+        }
+        if (upto > ce) {
+          const Q35Layer& Lce = L_[ce];
+          const bool ce_has_lora = !loop_.coda_p.empty();
+          norm_from_h(M, Lce.ln1, Lce.full ? Lce.q.signs_in : Lce.qkv.signs_in, (!Lce.full || ce_has_lora) ? xn_ : nullptr);
+          for (int l = ce; l < upto; ++l) {
+            const int cidx = l - ce;
+            const LoopLayerPass* clp = (cidx >= 0 && cidx < (int)loop_.coda_p.size()) ? &loop_.coda_p[(size_t)cidx] : nullptr;
+            const bool nx_has_lora = (cidx + 1 >= 0 && cidx + 1 < (int)loop_.coda_p.size());
+            const Q35Layer* nx = (l + 1 < nlayers_) ? &L_[l + 1] : nullptr;
+            const bool nx_xn = nx ? (!nx->full || nx_has_lora) : mtp_.on;
+            layer_run(L_[l], l, M, pass_nc, clp, nx, true, nx_xn);
+            do_cap(l);
+          }
+        }
+      }
+    }
   }
   g_pdl_rows = std::min(M, HM_);
   if (head_mode == HEAD_LAST) head_slice(M - 1, 1, advance, topk, nll);
@@ -1194,12 +1371,17 @@ void Engine35::replay_commit(int rows) {
   if (rows > Mmax_) throw std::runtime_error("replay_commit: rows out of range");
   auto body = [&] {
     g_pdl_rows = rows;
-    for (Q35Layer& Y : L_) {
-      if (Y.full) continue;
-      if (keep) {                                               
-        launch_q35_state(Q35StateArgs{Y.tq, Y.tk, Y.tv, Y.tbeta, Y.tg, Y.S, rows, rows, core_, Y.pmix, Y.hist}, st_); continue; }
+    auto replay_one = [&](Q35Layer& Y) {
+      if (Y.full) return;
+      if (keep) {
+        launch_q35_state(Q35StateArgs{Y.tq, Y.tk, Y.tv, Y.tbeta, Y.tg, Y.S, rows, rows, core_, Y.pmix, Y.hist}, st_); return; }
       launch_q35_conv(Q35ConvArgs{Y.pmix, Y.conv, Y.hist, Y.pab, Y.A_log, Y.dt_bias, rows, rows, gq_, gk_, gv_, gbeta_, gg_}, st_);
       launch_q35_state(Q35StateArgs{gq_, gk_, gv_, gbeta_, gg_, Y.S, rows, rows, core_, Y.pmix, Y.hist}, st_);
+    };
+    for (Q35Layer& Y : L_) replay_one(Y);
+    for (auto& passL : loop_L_) for (Q35Layer& E : passL) replay_one(E);
+    if (loop_.on && rows > 0) {
+      launch_loop_think_commit(loop_.d_row_think_mask, rows - 1, loop_.d_think_state, st_);
     }
   };
   if (!opt_replay_graph_) { replay_fence(); body(); return; }
@@ -1228,7 +1410,7 @@ void Engine35::hcap_cfg(int* out16) const { std::memcpy(out16, h_pin_ + PIN_HB, 
 void Engine35::lfrow_promote(int src, int dst) {
   if (!d_wkcopy_) {                                                   
     std::vector<WkCopy> v;
-    for (Q35Layer& Y : L_) {
+    auto push_wk = [&](Q35Layer& Y) {
       if (!Y.full) {
         v.push_back({(unsigned long long)Y.pmix, Q35_CONV * 2, 0}); v.push_back({(unsigned long long)Y.pab, 96 * 4, 0});
         v.push_back({(unsigned long long)Y.tq, Q35_GK * Q35_GD * 4, 0}); v.push_back({(unsigned long long)Y.tk, Q35_GK * Q35_GD * 4, 0});
@@ -1240,8 +1422,11 @@ void Engine35::lfrow_promote(int src, int dst) {
       } else if (Y.k8) { v.push_back({(unsigned long long)Y.k8, 0, 2}); v.push_back({(unsigned long long)Y.v8, 0, 2});
                          v.push_back({(unsigned long long)Y.ks, 0, 3}); v.push_back({(unsigned long long)Y.vs, 0, 3}); }
       else { v.push_back({(unsigned long long)Y.kc, 0, 1}); v.push_back({(unsigned long long)Y.vc, 0, 1}); }
-    }
+    };
+    for (Q35Layer& Y : L_) push_wk(Y);
+    for (auto& passL : loop_L_) for (Q35Layer& E : passL) push_wk(E);
     v.push_back({(unsigned long long)xn_, H_ * 2, 0}); v.push_back({(unsigned long long)d_next8_, 4, 0}); v.push_back({(unsigned long long)d_toks_, 4, 0});
+    if (loop_.on && loop_.d_row_think_mask) v.push_back({(unsigned long long)loop_.d_row_think_mask, 4, 0});
     for (size_t k = 0; cap_ && k < cap_layers_.size(); ++k)            
       v.push_back({(unsigned long long)(cap_ + k * (size_t)Pmax_ * H_), H_ * 4, 0});
     { DevMemScope dm_scope(this); d_wkcopy_ = dz35<WkCopy>(v.size() * sizeof(WkCopy)); }
@@ -1275,12 +1460,14 @@ void Engine35::set_opt(int key, int value) {
                        fa_ = value; }
   else if (key == 9) { if (value != atx_) { std::swap(gexec_, gexec_alt_); ms_drop_graphs(); }   
                        atx_ = value; }
-  else if (key == 14) { if (value != opt_flow_) {                  
-                         ms_drop_graphs();
-                         for (auto& kv : pgraph_) cudaGraphExecDestroy(kv.second);
-                         pgraph_.clear(); if (gexec_) { cudaGraphExecDestroy(gexec_); gexec_ = nullptr; } if (gexec_alt_) { cudaGraphExecDestroy(gexec_alt_); gexec_alt_ = nullptr; } }
-                       opt_flow_ = value; flow_prepare(); }
-  else if (key == 7) { if (value != opt_fin_) {                     
+  else if (key == 14) { if (loop_.on) value = 0;
+                        if (value != opt_flow_) {                  
+                          ms_drop_graphs();
+                          for (auto& kv : pgraph_) cudaGraphExecDestroy(kv.second);
+                          pgraph_.clear(); if (gexec_) { cudaGraphExecDestroy(gexec_); gexec_ = nullptr; } if (gexec_alt_) { cudaGraphExecDestroy(gexec_alt_); gexec_alt_ = nullptr; } }
+                        opt_flow_ = value; flow_prepare(); }
+  else if (key == 7) { if (loop_.on) value = 0;
+                       if (value != opt_fin_) {                     
                          ms_drop_graphs();
                          for (auto& kv : pgraph_) cudaGraphExecDestroy(kv.second);
                          pgraph_.clear(); if (gexec_) { cudaGraphExecDestroy(gexec_); gexec_ = nullptr; } if (gexec_alt_) { cudaGraphExecDestroy(gexec_alt_); gexec_alt_ = nullptr; } }
@@ -1328,6 +1515,10 @@ void Engine35::set_opt(int key, int value) {
   else if (key == 45) { if (value < 0 || value > 3) throw std::runtime_error("set_opt 45: capture stage must be 0..3");
   else if (value != cap_stage_) drop_pass_graphs(); cap_stage_ = value; }
   else if (key == 44) { const int n = std::max(0, std::min(HM_, value)); if (n != decl_nc_) drop_pass_graphs(); decl_nc_ = n; }
+  else if (key == 46) { if (value < -1000 || value > 1000) throw std::runtime_error("set_opt 46: loop_cd_omega x 1000 must be -1000..1000");
+                        const float om = loop_.zero_mode ? 0.f : (value / 1000.0f);
+                        if (om != loop_.cd_omega) drop_pass_graphs(); loop_.cd_omega = om; }
+  else if (key == 47) { const int on = value ? 1 : 0; if (on != loop_.cd_think_only) drop_pass_graphs(); loop_.cd_think_only = on; }
   else throw std::runtime_error("set_opt: unknown key " + std::to_string(key));
 }
 
@@ -1721,6 +1912,7 @@ void Engine35::ms_flush() {
 //   7 debug skips, 8 kept conv outputs off, 9 no shared weights, 10 rows of a pass, 11 attention profile (environment)
 int Engine35::ms_unsupported(std::string* why, bool profile) const {
   auto no = [&](int code, const std::string& s) { if (why) *why = s; return code; };
+  if (loop_.on) return no(12, "looped reasoning is on (YSKN_LOOP_ADAPTER); serve one request at a time");
   if (kv_fp16_ || !kv8_) return no(1, "the KV is kept in 16 bits (YSKN_Q35_KV_FP16=1 or YSKN_Q35_KV8=0); the multi-stream pass is built for KV5 (YSKN_TB_CAP=1) only");
   if (!tbcap_) return no(2, "the KV is kept in 8 bits (YSKN_TB_CAP=0); the multi-stream pass is built for KV5 (YSKN_TB_CAP=1) only: serve one request at a time");
   if (visual_on_) return no(3, "image input is on (the streams share this engine's position table; a request with images runs alone)");
@@ -2052,7 +2244,7 @@ void Engine35::upload_rows(const int32_t* ids, int M, const int32_t* targets) {
 }
 int Engine35::prefill(const int32_t* ids,int n) {
   if (n<1 || pos_+n>max_ctx_) throw std::runtime_error("prefill: context overflow");
-  if(layer_rows_>0 && n>=1024 && !mtp_.on && !visual_on_ && xsm_ && !xsm_part_ && !kz_ && atx_ && !kskip_ && layer_prepare())
+  if(!loop_.on && layer_rows_>0 && n>=1024 && !mtp_.on && !visual_on_ && xsm_ && !xsm_part_ && !kz_ && atx_ && !kskip_ && layer_prepare())
     return prefill_vsp(ids,n);
   return prefill_chunks(ids,n);
 }
@@ -2391,7 +2583,7 @@ int Engine35::prefill_prompt_rows(const int32_t* ids, int n, int grid, int32_t* 
     const bool multiple = grid_left == PM_ && left >= 2 * PM_;
     const bool sparse_pass = keep && count >= 1024 &&
         std::count(keep + done, keep + done + count, uint8_t(1)) <= count - count / 8;
-    if ((multiple || sparse_pass) && layer_rows_ && !mtp_.on && !visual_on_ &&
+    if (!loop_.on && (multiple || sparse_pass) && layer_rows_ && !mtp_.on && !visual_on_ &&
         (!cap_ || (bdr_.on && cap_layers_.size() == 5)) &&
         xsm_ && !xsm_part_ && !kz_ && atx_ && !kskip_ && layer_prepare()) {
       // A saved-state boundary is always the end of this call. Do not change the size
@@ -2547,7 +2739,7 @@ void Engine35::mtp_pass(int M, bool head) {
   cudaMemsetAsync(h_, 0, (size_t)M * H_ * 4, st_);
   gemv({&T.fc}, M);
   res_norm(&T.fc, M, T.L.ln1, T.L.q.signs_in, nullptr);                 
-  attn_block(T.L, M, T.d_pos, mtp_pos_slices_);
+  attn_block(T.L, -1, M, T.d_pos, mtp_pos_slices_);
   mlp_block(T.L, M);
   res_norm(&T.L.down, M, T.norm, T.head.signs_in, T.hout);             
   if (head) {

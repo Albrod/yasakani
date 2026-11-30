@@ -47,7 +47,8 @@ struct Q35ResNormArgs { const float* part; const float* tau; int nw; const int8_
                         uint16_t* xn; unsigned* cnt;
                         int keep_h = 0;      
                         int qx_stride = 0;   
-                        int al_stride = 0; };
+                        int al_stride = 0;
+                        const float* lora_add = nullptr; };
 void launch_q35_res_norm(const Q35ResNormArgs&, cudaStream_t);
 
 
@@ -90,7 +91,7 @@ void launch_q35_state_ms(const Q35StateArgs&, const Q35StateMs&, cudaStream_t);
 struct Q35MsHistArgs { const uint16_t* const* mixed; uint16_t* const* const* hist; const int* grp; int layers; int groups; };
 void launch_q35_ms_hist(const Q35MsHistArgs&, cudaStream_t);
 
-struct Q35GdnOutArgs { const float* core; const float* z; const uint16_t* gw; float eps; int M; const int8_t* sg_in; int8_t* qx; float* alpha; int lo = 0; };
+struct Q35GdnOutArgs { const float* core; const float* z; const uint16_t* gw; float eps; int M; const int8_t* sg_in; int8_t* qx; float* alpha; int lo = 0; uint16_t* x_out = nullptr; };
 void launch_q35_gdn_out(const Q35GdnOutArgs&, cudaStream_t);
 
 
@@ -101,7 +102,8 @@ struct Q35AttnPostArgs { const float *part_q, *part_k, *part_v; const float *tau
                          const unsigned char* tb = nullptr; int tb_layer = 0; unsigned char* tb_scr = nullptr;
                          
                          
-                         int kstg = 0, vstg = 0; int pks = 128; uint8_t* kp = nullptr; uint8_t* vp = nullptr; float* kps = nullptr; float* vps = nullptr; };   
+                         int kstg = 0, vstg = 0; int pks = 128; uint8_t* kp = nullptr; uint8_t* vp = nullptr; float* kps = nullptr; float* vps = nullptr;
+                         const float *lora_q = nullptr, *lora_k = nullptr, *lora_v = nullptr; };   
 void launch_q35_attn_post(const Q35AttnPostArgs&, cudaStream_t);
 void launch_tb_requant(const Q35AttnPostArgs&, cudaStream_t);   
 // multi-stream pass (at most 16 rows): the KV containers of each stream (by slot); the rows of a staged (packed) layer go through
@@ -152,7 +154,8 @@ void launch_q35_smp_ms(const Q35SmpArgs&, const int* pos, const Q35SmpParams* pr
 
 struct Q35CombineArgs { const float* pm; const float* pl; const float* pacc; int splits; int M; const uint16_t* gate16;
                         const int8_t* sg_in; int8_t* qx; float* alpha;
-                        const int* d_pos = nullptr; const uint8_t* wk = nullptr; int splits_short = 0, long_len = 0; int lo = 0; };   
+                        const int* d_pos = nullptr; const uint8_t* wk = nullptr; int splits_short = 0, long_len = 0; int lo = 0;
+                        uint16_t* x_out = nullptr; };   
 void launch_q35_combine(const Q35CombineArgs&, cudaStream_t);
 void launch_q35_combine_ms(const Q35CombineArgs&, const int* pos, cudaStream_t);   // multi-stream pass: pos[r] = the position of row r
 
@@ -161,13 +164,14 @@ void launch_q35_kz(const Q35AttnArgs&, const uint8_t* wk, cudaStream_t);
 void launch_q35_kz_combine(const Q35CombineArgs&, float* dbg, cudaStream_t);
 
 struct Q35MlpArgs { const float *part_g, *part_u; const float *tau_g, *tau_u; int nw_g, nw_u; const int8_t *sg_g, *sg_u; int M; int F;
-                    const int8_t* sg_in; int8_t* qx; float* alpha; Q35Xsm xsm; Q35Pf pf; int lo = 0; };
+                    const int8_t* sg_in; int8_t* qx; float* alpha; Q35Xsm xsm; Q35Pf pf; int lo = 0;
+                    const float* lora_u = nullptr; uint16_t* x_out = nullptr; };
 void launch_q35_mlp(const Q35MlpArgs&, cudaStream_t);
 
 
 struct Q35XsmResArgs { const float* part; const float* us; const float* tau; const int8_t* sg_out; const uint16_t* emb; const int* ids;
                        int M; float* h; const uint16_t* w; const int8_t* sg_in; int8_t* qx; float* alpha; float* S; int mode = 0; int nw = 0;
-                       uint16_t* xu = nullptr; Q35Pf pf; int lo = 0; };   
+                       uint16_t* xu = nullptr; Q35Pf pf; int lo = 0; const float* lora_add = nullptr; };   
 void launch_q35_res_norm_xsm(const Q35XsmResArgs&, cudaStream_t);
 
 void launch_q35_xsm_xn(const float* h, const float* S, const uint16_t* w, float eps, int M, uint16_t* xn, cudaStream_t);
