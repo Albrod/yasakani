@@ -966,10 +966,19 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int device, int /*f
         throw std::runtime_error("YSKN_INK2_DFLASH_K must be between 1 and " + std::to_string(df_cfg_.block - 1));
       dflash_k_ = int(k);
     }
+    dflash_q8_head_ = ((H & 255) == 0);
     if (const char* eh = std::getenv("YSKN_INK2_DFLASH_HEAD")) {
-      if (std::strcmp(eh, "q8") == 0 || std::strcmp(eh, "Q8") == 0) dflash_q8_head_ = true;
+      if (std::strcmp(eh, "bf16") == 0 || std::strcmp(eh, "BF16") == 0 || std::strcmp(eh, "0") == 0) {
+        dflash_q8_head_ = false;
+      } else if (std::strcmp(eh, "q8") == 0 || std::strcmp(eh, "Q8") == 0 || std::strcmp(eh, "1") == 0) {
+        dflash_q8_head_ = true;
+      }
     }
     if (use_q8_head_) dflash_q8_head_ = true;
+    cert_argmax_enabled_ = !use_q8_head_ && ((H & 255) == 0);
+    if (const char* ec = std::getenv("YSKN_INK2_CERT_ARGMAX")) {
+      if (std::strcmp(ec, "0") == 0) cert_argmax_enabled_ = false;
+    }
   }
 
   // Tree drafting with tree verification (greedy decoding): on unless YSKN_INK2_TREE=0.  Every tree, a repeat tree
@@ -1359,6 +1368,13 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int device, int /*f
   d_row_max_ = static_cast<float*>(alloc_gpu(size_t(kMtpBlock) * sizeof(float)));
   d_row_sum_ = static_cast<double*>(alloc_gpu(size_t(kMtpBlock) * sizeof(double)));
   d_row_draft_p_ = static_cast<double*>(alloc_gpu(size_t(kMtpBlock) * sizeof(double)));
+  d_res_tile_max_ = static_cast<float*>(alloc_gpu(size_t(kMtpBlock) * 32 * sizeof(float)));
+  d_res_tile_sum_ = static_cast<double*>(alloc_gpu(size_t(kMtpBlock) * 32 * sizeof(double)));
+  d_res_blk_v_ = static_cast<float*>(alloc_gpu(64 * sizeof(float)));
+  d_res_blk_i_ = static_cast<int32_t*>(alloc_gpu(64 * sizeof(int32_t)));
+  d_res_blk_last_ = static_cast<int32_t*>(alloc_gpu(64 * sizeof(int32_t)));
+  d_res_u_ = static_cast<double*>(alloc_gpu(sizeof(double)));
+  d_accept_out_ = static_cast<int32_t*>(alloc_gpu(size_t(kMtpBlock + 1) * sizeof(int32_t)));
 
   cuda_ok(cudaMallocHost(&h_logits_, V * sizeof(float)), "cudaMallocHost logits");
   cuda_ok(cudaMallocHost(&h_verify_logits_, size_t(kMtpBlock) * V * sizeof(float)), "cudaMallocHost verify_logits");
@@ -1369,6 +1385,7 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int device, int /*f
   cuda_ok(cudaMallocHost(&h_row_max_, size_t(kMtpBlock) * sizeof(float)), "cudaMallocHost row_max");
   cuda_ok(cudaMallocHost(&h_row_sum_, size_t(kMtpBlock) * sizeof(double)), "cudaMallocHost row_sum");
   cuda_ok(cudaMallocHost(&h_row_draft_p_, size_t(kMtpBlock) * sizeof(double)), "cudaMallocHost row_draft_p");
+  cuda_ok(cudaMallocHost(&h_accept_out_, size_t(kMtpBlock + 1) * sizeof(int32_t)), "cudaMallocHost accept_out");
   cuda_ok(cudaMemsetAsync(d_suppress_, 0, V, stream_), "clear suppress");
 
   if (mtp_enabled_) {
@@ -1721,10 +1738,29 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int device, int /*f
   }
 
   if (dflash_enabled_) {
-    if (dflash_q8_head_ && !use_q8_head_ && ((H & 31) == 0)) {
+    if ((H & 31) == 0) {
+      d_cert_hq_ = static_cast<int8_t*>(alloc_gpu(size_t(kMtpBlock) * size_t(H)));
+      d_cert_hsc_ = static_cast<float*>(alloc_gpu(size_t(kMtpBlock) * size_t(H / 32) * sizeof(float)));
+    }
+    if (cert_argmax_enabled_) {
+      d_cert_hnorm_ = static_cast<float*>(alloc_gpu(size_t(kMtpBlock) * sizeof(float)));
+      d_cert_herr_ = static_cast<float*>(alloc_gpu(size_t(kMtpBlock) * sizeof(float)));
+      d_cert_max_lb_ = static_cast<int32_t*>(alloc_gpu(size_t(kMtpBlock) * sizeof(int32_t)));
+      d_cert_cnt_ = static_cast<int32_t*>(alloc_gpu(size_t(kMtpBlock) * sizeof(int32_t)));
+      d_cert_ovf_ = static_cast<int32_t*>(alloc_gpu(size_t(kMtpBlock) * sizeof(int32_t)));
+      d_cert_cands_ = static_cast<int32_t*>(alloc_gpu(size_t(kMtpBlock) * 2048 * sizeof(int32_t)));
+    }
+    if ((dflash_q8_head_ || cert_argmax_enabled_) && !use_q8_head_ && ((H & 31) == 0)) {
       d_draft_u_q8_ = static_cast<int8_t*>(alloc_gpu(size_t(V) * size_t(H)));
       d_draft_u_sc_ = static_cast<__half*>(alloc_gpu(size_t(V) * size_t(H / 32) * sizeof(__half)));
-      ink2::launch_quantize_q8_32(u_bf16_for_fold, d_draft_u_q8_, d_draft_u_sc_, int(V), int(H), stream_);
+      if (cert_argmax_enabled_) {
+        d_draft_u_err_ = static_cast<float*>(alloc_gpu(size_t(V) * sizeof(float)));
+        d_draft_u_norm_ = static_cast<float*>(alloc_gpu(size_t(V) * sizeof(float)));
+        ink2::launch_quantize_q8_32_bounds(u_bf16_for_fold, d_draft_u_q8_, d_draft_u_sc_,
+                                           d_draft_u_err_, d_draft_u_norm_, int(V), int(H), stream_);
+      } else {
+        ink2::launch_quantize_q8_32(u_bf16_for_fold, d_draft_u_q8_, d_draft_u_sc_, int(V), int(H), stream_);
+      }
       cuda_ok(cudaStreamSynchronize(stream_), "sync df u_q8");
     }
     auto& dreader = *draft_reader;
@@ -1924,6 +1960,14 @@ void EngineInk2::destroy_graphs() {
         cudaGraphDestroy(df_dv_sampled_graph_[k][s]);
         df_dv_sampled_graph_[k][s] = nullptr;
       }
+      if (df_dv_filtered_graph_exec_[k][s]) {
+        cudaGraphExecDestroy(df_dv_filtered_graph_exec_[k][s]);
+        df_dv_filtered_graph_exec_[k][s] = nullptr;
+      }
+      if (df_dv_filtered_graph_[k][s]) {
+        cudaGraphDestroy(df_dv_filtered_graph_[k][s]);
+        df_dv_filtered_graph_[k][s] = nullptr;
+      }
     }
   }
   for (int r = 0; r < 2; ++r) {
@@ -1949,6 +1993,23 @@ void EngineInk2::free_all() noexcept {
   if (d_vis_map_) cudaFree(d_vis_map_);
   d_vis_feats_ = nullptr;
   d_vis_map_ = nullptr;
+  d_draft_u_err_ = nullptr;
+  d_draft_u_norm_ = nullptr;
+  d_cert_hq_ = nullptr;
+  d_cert_hsc_ = nullptr;
+  d_cert_hnorm_ = nullptr;
+  d_cert_herr_ = nullptr;
+  d_cert_max_lb_ = nullptr;
+  d_cert_cnt_ = nullptr;
+  d_cert_ovf_ = nullptr;
+  d_cert_cands_ = nullptr;
+  d_res_tile_max_ = nullptr;
+  d_res_tile_sum_ = nullptr;
+  d_res_blk_v_ = nullptr;
+  d_res_blk_i_ = nullptr;
+  d_res_blk_last_ = nullptr;
+  d_res_u_ = nullptr;
+  d_accept_out_ = nullptr;
   vis_cap_ = 0;
   vis_map_cap_ = 0;
   if (h_logits_) cudaFreeHost(h_logits_);
@@ -1963,6 +2024,7 @@ void EngineInk2::free_all() noexcept {
   if (h_row_max_) cudaFreeHost(h_row_max_);
   if (h_row_sum_) cudaFreeHost(h_row_sum_);
   if (h_row_draft_p_) cudaFreeHost(h_row_draft_p_);
+  if (h_accept_out_) cudaFreeHost(h_accept_out_);
   if (tdb_.host_node_tok) cudaFreeHost(tdb_.host_node_tok);
   if (tdb_.host_node_parent) cudaFreeHost(tdb_.host_node_parent);
   if (tdb_.host_node_depth) cudaFreeHost(tdb_.host_node_depth);
@@ -1983,6 +2045,7 @@ void EngineInk2::free_all() noexcept {
   h_row_max_ = nullptr;
   h_row_sum_ = nullptr;
   h_row_draft_p_ = nullptr;
+  h_accept_out_ = nullptr;
   tdb_ = TreeDraftBufs{};
   cublas_ = nullptr;
   gpu_allocs_.clear();
@@ -2537,12 +2600,12 @@ void EngineInk2::forward_tokens(const int32_t* ids, int T, int pos0, bool need_l
     if (need_all_logits) {
       if (use_q8_head_) {
         ink2::launch_linear_q8_32(d_h_norm_, d_unembed_q8_, d_unembed_q8_sc_, d_verify_logits_, T, cfg_.vocab, H, stream_);
+        ink2::launch_softcap(d_verify_logits_, T * cfg_.vocab, cfg_.logit_softcap, stream_);
+        if (suppress_active_) ink2::launch_suppress_mask_rows(d_verify_logits_, T, cfg_.vocab, d_suppress_, stream_);
       } else {
-        ink2::launch_linear(cublas_, d_h_norm_, unembed_.d_ptr, unembed_.f32, d_x_bf16_, d_verify_logits_, T,
-                            cfg_.vocab, H, false, stream_);
+        ink2::launch_linear_unembed(cublas_, d_h_norm_, unembed_.d_ptr, unembed_.f32, d_x_bf16_, d_verify_logits_, T,
+                                    cfg_.vocab, H, cfg_.logit_softcap, suppress_active_ ? d_suppress_ : nullptr, stream_);
       }
-      ink2::launch_softcap(d_verify_logits_, T * cfg_.vocab, cfg_.logit_softcap, stream_);
-      if (suppress_active_) ink2::launch_suppress_mask_rows(d_verify_logits_, T, cfg_.vocab, d_suppress_, stream_);
     } else {
       const float* h_last = d_h_norm_ + size_t(T - 1) * size_t(H);
       if (use_q8_head_) {
@@ -2879,12 +2942,12 @@ void EngineInk2::forward_tree_verify(int M, int pos0, const int32_t* d_pos_ptr) 
   // The target's greedy choice for every tree row: the full head and the argmax of each row, as in mtp_verify_step
   if (use_q8_head_) {
     ink2::launch_linear_q8_32(d_h_norm_, d_unembed_q8_, d_unembed_q8_sc_, d_verify_logits_, M, cfg_.vocab, H, stream_);
+    ink2::launch_softcap(d_verify_logits_, M * cfg_.vocab, cfg_.logit_softcap, stream_);
+    if (suppress_active_) ink2::launch_suppress_mask_rows(d_verify_logits_, M, cfg_.vocab, d_suppress_, stream_);
   } else {
-    ink2::launch_linear(cublas_, d_h_norm_, unembed_.d_ptr, unembed_.f32, d_x_bf16_, d_verify_logits_, M,
-                        cfg_.vocab, H, false, stream_);
+    ink2::launch_linear_unembed(cublas_, d_h_norm_, unembed_.d_ptr, unembed_.f32, d_x_bf16_, d_verify_logits_, M,
+                                cfg_.vocab, H, cfg_.logit_softcap, suppress_active_ ? d_suppress_ : nullptr, stream_);
   }
-  ink2::launch_softcap(d_verify_logits_, M * cfg_.vocab, cfg_.logit_softcap, stream_);
-  if (suppress_active_) ink2::launch_suppress_mask_rows(d_verify_logits_, M, cfg_.vocab, d_suppress_, stream_);
   ink2::launch_argmax_rows(d_verify_logits_, M, cfg_.vocab, d_verify_samples_, d_blk_v_, d_blk_i_, stream_);
 }
 
@@ -3006,6 +3069,15 @@ void EngineInk2::mtp_draft_step(int pos0, int Kd, const int32_t* d_pos_ptr, bool
 }
 
 void EngineInk2::mtp_verify_step(int pos0, int R, const int32_t* d_pos_ptr, bool greedy) {
+  if (greedy && cert_argmax_enabled_ && dflash_enabled_ && d_draft_u_q8_ && unembed_.d_ptr && R <= 8) {
+    forward_tokens(nullptr, R, pos0, false, true, true, false, d_pos_ptr);
+    ink2::launch_cert_argmax_bf16(
+        d_h_norm_, static_cast<const __nv_bfloat16*>(unembed_.d_ptr), d_draft_u_q8_, d_draft_u_sc_,
+        d_draft_u_err_, d_draft_u_norm_, suppress_active_ ? d_suppress_ : nullptr, d_verify_logits_,
+        d_cert_hq_, d_cert_hsc_, d_cert_hnorm_, d_cert_herr_, d_cert_max_lb_, d_cert_cnt_, d_cert_ovf_,
+        d_cert_cands_, d_verify_samples_, R, cfg_.vocab, cfg_.hidden, cfg_.logit_softcap, stream_);
+    return;
+  }
   forward_tokens(nullptr, R, pos0, false, true, true, true, d_pos_ptr);
   if (greedy) {
     ink2::launch_argmax_rows(d_verify_logits_, R, cfg_.vocab, d_verify_samples_, d_blk_v_, d_blk_i_, stream_);
@@ -3096,19 +3168,20 @@ void EngineInk2::dflash_draft_step(int pos0, int Kd, const int32_t* d_pos_ptr, b
   const float* h_prop = df_blk_norm_ + size_t(H);
   const int8_t* df_q8 = d_draft_u_q8_ ? d_draft_u_q8_ : d_unembed_q8_;
   const __half* df_sc = d_draft_u_sc_ ? d_draft_u_sc_ : d_unembed_q8_sc_;
+  const float df_cap = (!df_cfg_.after_correction && df_cfg_.logit_softcap > 0.0f) ? df_cfg_.logit_softcap : 0.0f;
+  const uint8_t* df_sup = suppress_active_ ? d_suppress_ : nullptr;
   if (dflash_q8_head_ && df_q8) {
-    ink2::launch_linear_q8_32(h_prop, df_q8, df_sc, df_logits_, Kd, V, H, stream_);
+    ink2::launch_linear_q8_32_dp4a(h_prop, d_cert_hq_, d_cert_hsc_, df_q8, df_sc, df_logits_,
+                                   Kd, V, H, df_cap, df_sup, stream_);
   } else if (unembed_.d_ptr) {
-    ink2::launch_linear(cublas_, h_prop, unembed_.d_ptr, unembed_.f32, d_x_bf16_, df_logits_, Kd, V, H, false, stream_);
+    ink2::launch_linear_unembed(cublas_, h_prop, unembed_.d_ptr, unembed_.f32, d_x_bf16_, df_logits_,
+                                Kd, V, H, df_cap, df_sup, stream_);
   } else if (df_q8) {
-    ink2::launch_linear_q8_32(h_prop, df_q8, df_sc, df_logits_, Kd, V, H, stream_);
+    ink2::launch_linear_q8_32_dp4a(h_prop, d_cert_hq_, d_cert_hsc_, df_q8, df_sc, df_logits_,
+                                   Kd, V, H, df_cap, df_sup, stream_);
   } else {
     throw std::runtime_error("dflash: no output head buffer available");
   }
-  if (!df_cfg_.after_correction && df_cfg_.logit_softcap > 0.0f) {
-    ink2::launch_softcap(df_logits_, Kd * V, df_cfg_.logit_softcap, stream_);
-  }
-  if (suppress_active_) ink2::launch_suppress_mask_rows(df_logits_, Kd, V, d_suppress_, stream_);
 
   ink2::launch_linear(cublas_, h_prop, df_sel_hidden_proj_.d_ptr, df_sel_hidden_proj_.f32, d_x_bf16_,
                       df_sel_h_, Kd, R, H, false, stream_);
@@ -3685,8 +3758,10 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
           cuda_ok(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "begin sampled df dv graph");
           dflash_draft_step(0, Kd, d_step_pos_, false, step_ctr);
           mtp_verify_step(0, R, d_step_pos_, false);
-          ink2::launch_verify_row_stats(d_verify_logits_, d_tokens_ + 1, R, Kd, V, d_sample_params_,
-                                       d_row_max_, d_row_sum_, d_row_draft_p_, stream_);
+          ink2::launch_dflash_verify_accept_sample(
+              d_verify_logits_, d_tokens_ + 1, df_cand_ids_, df_sparse_probs_,
+              R, Kd, Ksel, V, d_sample_params_, d_row_max_, d_row_sum_, d_res_tile_max_, d_res_tile_sum_,
+              d_res_blk_v_, d_res_blk_i_, d_res_blk_last_, d_res_u_, d_accept_out_, stream_);
           cuda_ok(cudaStreamEndCapture(stream_, &dvg), "end sampled df dv graph");
           cuda_ok(cudaGraphInstantiate(&dvge, dvg, nullptr, nullptr, 0), "instantiate sampled df dv graph");
         }
@@ -3694,71 +3769,50 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
       } else {
         dflash_draft_step(pos_, Kd, nullptr, false, step_ctr);
         mtp_verify_step(pos_, R, nullptr, false);
-        ink2::launch_verify_row_stats(d_verify_logits_, d_tokens_ + 1, R, Kd, V, d_sample_params_,
-                                     d_row_max_, d_row_sum_, d_row_draft_p_, stream_);
+        ink2::launch_dflash_verify_accept_sample(
+            d_verify_logits_, d_tokens_ + 1, df_cand_ids_, df_sparse_probs_,
+            R, Kd, Ksel, V, d_sample_params_, d_row_max_, d_row_sum_, d_res_tile_max_, d_res_tile_sum_,
+            d_res_blk_v_, d_res_blk_i_, d_res_blk_last_, d_res_u_, d_accept_out_, stream_);
       }
-      cuda_ok(cudaMemcpyAsync(h_pair_toks_ + 1, d_tokens_ + 1, size_t(Kd) * sizeof(int32_t),
-                              cudaMemcpyDeviceToHost, stream_), "copy df sampled drafts");
-      cuda_ok(cudaMemcpyAsync(h_df_cand_ids_, df_cand_ids_, size_t(Kd) * size_t(Ksel) * sizeof(int32_t),
-                              cudaMemcpyDeviceToHost, stream_), "copy df cand ids");
-      cuda_ok(cudaMemcpyAsync(h_df_sparse_probs_, df_sparse_probs_, size_t(Kd) * size_t(Ksel) * sizeof(float),
-                              cudaMemcpyDeviceToHost, stream_), "copy df sparse probs");
-      cuda_ok(cudaMemcpyAsync(h_row_max_, d_row_max_, size_t(R) * sizeof(float),
-                              cudaMemcpyDeviceToHost, stream_), "copy row max");
-      cuda_ok(cudaMemcpyAsync(h_row_sum_, d_row_sum_, size_t(R) * sizeof(double),
-                              cudaMemcpyDeviceToHost, stream_), "copy row sum");
-      cuda_ok(cudaMemcpyAsync(h_row_draft_p_, d_row_draft_p_, size_t(R) * sizeof(double),
-                              cudaMemcpyDeviceToHost, stream_), "copy row draft p");
-      cuda_ok(cudaStreamSynchronize(stream_), "sync sampled df verify stats");
-
-      for (; a < Kd; ++a) {
-        if (!(h_row_sum_[a] > 0.0) || !std::isfinite(h_row_max_[a])) {
-          throw std::runtime_error("Inkling-2: no finite logit to sample from (the weights or a kernel gave NaN or inf)");
-        }
-        const int32_t dt = h_pair_toks_[1 + a];
-        const int32_t* ids = h_df_cand_ids_ + size_t(a) * size_t(Ksel);
-        const float* ps = h_df_sparse_probs_ + size_t(a) * size_t(Ksel);
-        double qa = 0.0;
-        for (int j = 0; j < Ksel; ++j) {
-          if (ids[j] == dt) qa += double(ps[j]);
-        }
-        const double u_acc = sample_uniform(seed_ ^ kSaltAccept, step_ctr + a);
-        if (qa > 0.0 && u_acc * qa < h_row_draft_p_[a]) {
-          accepted_out[a] = dt;
-          continue;
-        }
-        break;
-      }
-      if (!(h_row_sum_[a] > 0.0) || !std::isfinite(h_row_max_[a])) {
+      cuda_ok(cudaMemcpyAsync(h_accept_out_, d_accept_out_, size_t(R + 1) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, stream_), "copy df sampled accept out");
+      cuda_ok(cudaStreamSynchronize(stream_), "sync sampled df accept out");
+      a = h_accept_out_[0];
+      if (a < 0 || a > Kd || h_accept_out_[1 + a] < 0) {
         throw std::runtime_error("Inkling-2: no finite logit to sample from (the weights or a kernel gave NaN or inf)");
       }
-      const float* row_ptr = d_verify_logits_ + size_t(a) * size_t(V);
-      if (a < Kd) {
-        const double u_res = sample_uniform(seed_ ^ kSaltResidual, step_ctr + a);
-        ink2::launch_sample_residual_row(row_ptr, V, temp_, h_row_max_[a], h_row_sum_[a],
-                                        df_cand_ids_ + size_t(a) * size_t(Ksel),
-                                        df_sparse_probs_ + size_t(a) * size_t(Ksel), Ksel, u_res, d_tok_out_, stream_);
-      } else {
-        const double u_bonus = sample_uniform(seed_, step_ctr + Kd);
-        ink2::launch_sample_residual_row(row_ptr, V, temp_, h_row_max_[Kd], h_row_sum_[Kd],
-                                        nullptr, nullptr, 0, u_bonus, d_tok_out_, stream_);
-      }
-      cuda_ok(cudaMemcpyAsync(h_tok_, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_),
-              "copy sampled residual tok");
-      cuda_ok(cudaStreamSynchronize(stream_), "sync sampled residual tok");
-      if (*h_tok_ < 0) {
-        throw std::runtime_error("Inkling-2: no finite logit to sample from (the weights or a kernel gave NaN or inf)");
-      }
-      accepted_out[a] = *h_tok_;
+      for (int j = 0; j <= a; ++j) accepted_out[j] = h_accept_out_[1 + j];
     } else {
       if (dflash_enabled_ && !greedy) {
         const ink2::Ink2SampleParams sp_sample{seed_, step_ctr, temp_, 0.0f};
         cuda_ok(cudaMemcpyAsync(d_sample_params_, &sp_sample, sizeof(sp_sample), cudaMemcpyHostToDevice, stream_),
                 "upload sample params");
+        if (use_graph_) {
+          const int32_t sp = int32_t(pos_);
+          cuda_ok(cudaMemcpyAsync(d_step_pos_, &sp, sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
+                  "upload step pos");
+          const int gidx = Kd - 1;
+          const int sup_idx = suppress_active_ ? 1 : 0;
+          cudaGraph_t& dvg = df_dv_filtered_graph_[gidx][sup_idx];
+          cudaGraphExec_t& dvge = df_dv_filtered_graph_exec_[gidx][sup_idx];
+          if (!dvge) {
+            cuda_ok(cudaStreamSynchronize(stream_), "sync before filtered df dv graph");
+            cuda_ok(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "begin filtered df dv graph");
+            dflash_draft_step(0, Kd, d_step_pos_, false, step_ctr);
+            mtp_verify_step(0, R, d_step_pos_, false);
+            cuda_ok(cudaStreamEndCapture(stream_, &dvg), "end filtered df dv graph");
+            cuda_ok(cudaGraphInstantiate(&dvge, dvg, nullptr, nullptr, 0), "instantiate filtered df dv graph");
+          }
+          cuda_ok(cudaGraphLaunch(dvge, stream_), "launch filtered df dv graph");
+        } else {
+          dflash_draft_step(pos_, Kd, nullptr, false, step_ctr);
+          mtp_verify_step(pos_, R, nullptr, false);
+        }
+      } else {
+        if (dflash_enabled_) dflash_draft_step(pos_, Kd, nullptr, greedy, step_ctr);
+        else mtp_draft_step(pos_, Kd, nullptr, greedy, step_ctr);
+        mtp_verify_step(pos_, R, nullptr, greedy);
       }
-      if (dflash_enabled_) dflash_draft_step(pos_, Kd, nullptr, greedy, step_ctr);
-      else mtp_draft_step(pos_, Kd, nullptr, greedy, step_ctr);
-      mtp_verify_step(pos_, R, nullptr, greedy);
       if (greedy) {
         cuda_ok(cudaMemcpyAsync(h_pair_toks_ + 1, d_tokens_ + 1, size_t(Kd) * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, stream_),

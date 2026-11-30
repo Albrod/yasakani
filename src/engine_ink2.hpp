@@ -364,6 +364,14 @@ class EngineInk2 {
   float* h_row_max_ = nullptr;
   double* h_row_sum_ = nullptr;
   double* h_row_draft_p_ = nullptr;
+  float* d_res_tile_max_ = nullptr;
+  double* d_res_tile_sum_ = nullptr;
+  float* d_res_blk_v_ = nullptr;
+  int32_t* d_res_blk_i_ = nullptr;
+  int32_t* d_res_blk_last_ = nullptr;
+  double* d_res_u_ = nullptr;
+  int32_t* d_accept_out_ = nullptr;
+  int32_t* h_accept_out_ = nullptr;
   // The tree step's accepted path on its way to d_acc_path_.  Nothing waits for that upload, so its source must not be
   // written again before the stream has run it: only the tree step writes this buffer, after its stream sync.
   int32_t* h_acc_path_ = nullptr;
@@ -461,7 +469,12 @@ class EngineInk2 {
   // DFlash2 external block-diffusion drafter & graphs
   bool dflash_enabled_ = false;
   bool dflash_q8_head_ = false;
+  bool cert_argmax_enabled_ = false;
   int dflash_k_ = 7;
+  float *d_draft_u_err_ = nullptr, *d_draft_u_norm_ = nullptr;
+  int8_t* d_cert_hq_ = nullptr;
+  float *d_cert_hsc_ = nullptr, *d_cert_hnorm_ = nullptr, *d_cert_herr_ = nullptr;
+  int32_t *d_cert_max_lb_ = nullptr, *d_cert_cnt_ = nullptr, *d_cert_ovf_ = nullptr, *d_cert_cands_ = nullptr;
   std::string dflash_dir_;
   Ink2DFlashConfig df_cfg_;
   Ink2Tensor df_fc_, df_hidden_norm_, df_norm_;
@@ -484,6 +497,8 @@ class EngineInk2 {
   cudaGraphExec_t df_dv_graph_exec_[7][2] = {};
   cudaGraph_t df_dv_sampled_graph_[7][2] = {};
   cudaGraphExec_t df_dv_sampled_graph_exec_[7][2] = {};
+  cudaGraph_t df_dv_filtered_graph_[7][2] = {};
+  cudaGraphExec_t df_dv_filtered_graph_exec_[7][2] = {};
   cudaGraph_t df_commit_graph_[2][8] = {};
   cudaGraphExec_t df_commit_graph_exec_[2][8] = {};
 
