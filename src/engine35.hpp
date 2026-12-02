@@ -19,6 +19,8 @@
 #include "args.hpp"
 #include "q35_g6.hpp"
 #include "q35_loop.hpp"
+#include "kvx_host_runtime.hpp"
+#include <cstdio>
 namespace yskn {
 struct Shared35Weights;
 struct Q35Layer {
@@ -31,7 +33,10 @@ struct Q35Layer {
   float *tq = nullptr, *tk = nullptr, *tv = nullptr, *tbeta = nullptr, *tg = nullptr;           
   uint16_t *kc = nullptr, *vc = nullptr;                                                           
   int8_t *k8 = nullptr, *v8 = nullptr; float *ks = nullptr, *vs = nullptr;                        
-  uint8_t *kp = nullptr, *vp = nullptr; float *kps = nullptr, *vps = nullptr;                      
+  uint8_t *kp = nullptr, *vp = nullptr; float *kps = nullptr, *vps = nullptr;
+  uint16_t *kps_bf16 = nullptr, *vps_bf16 = nullptr; int kvx_ord = -1;
+  uint16_t *ksink = nullptr, *vsink = nullptr;
+  uint16_t *kring = nullptr, *vring = nullptr;
 };
 
 
@@ -259,13 +264,19 @@ public:
   void ms_gate() { if (ms_ns_ > 0 && (ms_open_ || ms_dtoks_ || ms_ctx_pending_ || ms_pending())) ms_flush(); }
 private:
   struct MsTab { float** S = nullptr; uint16_t** hist = nullptr; int8_t** k8 = nullptr; float** ks = nullptr; int8_t** v8 = nullptr; float** vs = nullptr;
-                 uint8_t** kp = nullptr; float** kps = nullptr; uint8_t** vp = nullptr; float** vps = nullptr; };
+                 uint8_t** kp = nullptr; float** kps = nullptr; uint8_t** vp = nullptr; float** vps = nullptr;
+                 uint16_t** kps_bf16 = nullptr; uint16_t** vps_bf16 = nullptr;
+                 uint16_t** ksink = nullptr; uint16_t** vsink = nullptr;
+                 uint16_t** kring = nullptr; uint16_t** vring = nullptr; };
   // kept conv outputs of a pass (16 rows per recurrent layer): the accepted drafts of a pass go into the state at the start of the next
   // pass (or in ms_settle), so a pass writes one set while the rows of the pass before are read from the other.  The single-request
   // path keeps its own rows in Q35Layer::tq.. for its commit replay; the two never share a buffer.
   struct MsKeep { float *tq = nullptr, *tk = nullptr, *tv = nullptr, *tbeta = nullptr, *tg = nullptr; };
   struct MsPend { int row0 = 0, n = 0; };                                // accepted rows of the last pass that the state does not hold yet
   struct MsLay { float* S = nullptr; uint16_t* hist = nullptr; uint8_t* kp = nullptr; float* kps = nullptr; uint8_t* vp = nullptr; float* vps = nullptr;
+                 uint16_t* kps_bf16 = nullptr; uint16_t* vps_bf16 = nullptr;
+                 uint16_t* ksink = nullptr; uint16_t* vsink = nullptr;
+                 uint16_t* kring = nullptr; uint16_t* vring = nullptr;
                  int8_t* k8 = nullptr; float* ks = nullptr; int8_t* v8 = nullptr; float* vs = nullptr; };   // the state containers of one layer of a stream
   // the sampling of a stream slot, as set_opt keeps it for this engine (smp_, smp_p_): on = temperature > 0 (else the argmax)
   struct MsSmp { int on = 0; Q35SmpParams p{0.6, 0.95, 20, 0, 0ull}; };
@@ -277,7 +288,8 @@ private:
   // load_pos + tail.size() = pos and ms_unload can check every token of ids it did not get from the source's live sequence.
   // front = the stream's frontier (-1 = not known: loaded from a source without a live sequence and no pass since); filled = an
   // ms_load has put a stream into the slot (a slot made by ms_bind holds none).
-  struct MsLight { std::vector<MsLay> L; int pos = 0; MsSmp smp; bool out = false, src_self = false, src_known = false, ring = false;
+  struct MsLight { std::vector<MsLay> L; uint16_t* sink_pool = nullptr; uint16_t* ring_pool = nullptr;
+                   int pos = 0; MsSmp smp; bool out = false, src_self = false, src_known = false, ring = false;
                    unsigned long long src_tick = 0; std::vector<int32_t> src_ids; int load_pos = 0; std::vector<int32_t> tail;
                    int32_t front = -1; bool filled = false; };
   std::vector<MsLight> ms_light_; int ms_ns_ = 0;                        // light slots that exist; slots of the current binding (engines + light)
@@ -434,6 +446,13 @@ private:
   int kv8_ = 1;
   int tbcap_ = 0;        
   int tbcap_kb_ = 4;     
+  bool kvx_on_ = true;
+  int kvx_stride_ = 128;
+  int rotg4_sink_ = 16, rotg4_sink_cap_ = 32, rotg4_kmode_ = 0, rotg4_adapt_ = 1;
+  int rotg4_local_ = 512, rotg4_local_shift_ = 9, rotg4_ring_cap_ = 0;
+  uint16_t *rotg4_pf_kring_ = nullptr, *rotg4_pf_vring_ = nullptr;
+  std::string kvx_mode_name_ = "rotg4";
+  yskn_kvx::KvxRuntime kvx_rt_;
   int stg_rows_ = 0; int8_t *stg_k8_ = nullptr, *stg_v8_ = nullptr; float *stg_ks_ = nullptr, *stg_vs_ = nullptr; unsigned char* tb_rec_ = nullptr; unsigned char* tb_scr_ = nullptr;   
   int kv_fp16_ = 0; 
   int emb_host_ = 0;     
@@ -541,7 +560,7 @@ private:
   bool specx_scope_ = false;  
   bool pre_committed_ = false;   
   
-  struct SnapSlot { float* S = nullptr; uint16_t* hist = nullptr; uint16_t* ring = nullptr; uint16_t* pend = nullptr; int pos = -1; unsigned long long tick = 0;
+  struct SnapSlot { float* S = nullptr; uint16_t* hist = nullptr; uint16_t* ring = nullptr; uint16_t* pend = nullptr; uint16_t* kvx_ring = nullptr; int pos = -1; unsigned long long tick = 0;
                     unsigned long long born = 0; bool extra = false; };   // born: the tick of the save (a restore moves tick, not born)
   std::vector<SnapSlot> sh_slots_; int sh_max_ = 1, sh_step_ = 1024, sh_tail_ = 4096, sh_sparse_ = 65536, sh_min_ = 8192, sh_last_ = -1;
   unsigned long long sh_tick_ = 0; bool sh_warned_ = false;

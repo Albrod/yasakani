@@ -108,9 +108,9 @@ DRAFT_ENV, DRAFT_DEPTH_ENV = "YASAKANI_DRAFT", "YASAKANI_DRAFT_DEPTH"
 ROLLBACK_ENV = "YASAKANI_INK2_ROLLBACK"
 FAST_MODES = ("auto", "on", "off")
 FAST_ENV = "YASAKANI_INK2_FAST"
-# The fast path: (before the load) rows of the largest prompt pass and of a feed_many pass, the 8-bit cache and its BF16 copies
+# The fast path: (before the load) rows of the largest prompt pass and of a feed_many pass, the 4-bit RotG4 cache and its BF16 copies
 # of the last positions; (after it) the engine options in this order.  "nvfp4_prefill" only where nvfp4_prompt() says so.
-FAST_LOAD_OPTIONS = (("max_rows", 256), ("chunk", 256), ("kv_mxfp8", 1), ("kv_hot", 128))
+FAST_LOAD_OPTIONS = (("max_rows", 256), ("chunk", 256), ("kv_rotg4", 1), ("kv_hot", 256))
 FAST_ENGINE_OPTIONS = (("packed_prefill", 1), ("nvfp4_prefill", 4), ("flash_attn", 3), ("rel_t", 1), ("fast", 1),
                        ("splitk_attn", 1), ("flash_min_rows", 9), ("splitk_max_rows", 8))
 # positions the engine can drop without reading the prompt again (its option "rollback"; the engine's own default is 64).  The next
@@ -186,7 +186,7 @@ def fast_choice(mode: str, compute_cap, nvfp4: bool, has_fast: bool, backend: st
         return False, False, "fast path: off (it runs on the GPU only; the %s backend runs the standard path)" % backend
     if want:
         nv = cuda and bool(nvfp4)
-        return True, nv, "fast path: on (8-bit key/value cache%s; --fast off for the standard path)" % (
+        return True, nv, "fast path: on (4-bit RotG4 key/value cache%s; --fast off for the standard path)" % (
             ", NVFP4 prompt products" if nv else "; this GPU has no NVFP4 prompt products")
     if mode == "off":
         return False, False, "fast path: off (--fast off or %s=off; auto turns it on for RTX 30, 40 and 50 cards)" % FAST_ENV
@@ -1475,9 +1475,9 @@ class Ink2Engine:
             self._yskn = None
 
 
-def bytes_per_position(config: dict, mxfp8: bool = False) -> int:
-    """Key/value cache of the full-attention layer visits per position, from config.json: float32, or with ``mxfp8`` (the fast path)
-    one byte per value and one scale byte per 32 values."""
+def bytes_per_position(config: dict, mxfp8: bool = False, *, rotg4: bool = False) -> int:
+    """Key/value cache of the full-attention layer visits per position, from config.json: float32, or with ``rotg4`` / ``mxfp8``
+    (the fast path since 0.5.0: RotG4-128, 72 B per 128-dim head = 9/16 B per value)."""
     t = config.get("text_config") or config
     n = int(t.get("num_hidden_layers", 24))
     types = t.get("layer_types") or ["hybrid" if (i + 1) % 6 == 0 else "hybrid_sliding" for i in range(n)]
@@ -1485,7 +1485,7 @@ def bytes_per_position(config: dict, mxfp8: bool = False) -> int:
     a, b, passes = loop.get("core_start", 6), loop.get("core_end", 18), loop.get("num_passes", 3)
     visits = sum((passes if a <= i < b else 1) for i, ty in enumerate(types) if ty != "hybrid_sliding")
     values = visits * 2 * int(t.get("num_key_value_heads", 8)) * int(t.get("head_dim", 128))
-    return values + values // 32 if mxfp8 else values * 4
+    return (values * 9) // 16 if (rotg4 or mxfp8) else values * 4
 
 
 # ---- generation loop -----------------------------------------------------------------------------------------------------------------

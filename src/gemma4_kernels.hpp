@@ -28,16 +28,17 @@ void launch_g4_qkv_gl_post(long long* aq, long long* ak, const float* us,
                            const int8_t* sg_q, const int8_t* sg_k,
                            const uint16_t* qn_w, const uint16_t* kn_w, float eps,
                            const float* inv_gl, const int* d_pos, const uint8_t* wk, int M, int max_ctx,
-                           uint16_t* q16, uint16_t* kc, uint16_t* vc,
-                           int8_t* k8, float* ks, int8_t* v8, float* vs, cudaStream_t st);
+                           uint16_t* q16, uint8_t* kp, uint16_t* kps, uint8_t* vp, uint16_t* vps,
+                           uint16_t* ksink, uint16_t* vsink, uint16_t* kring, uint16_t* vring, cudaStream_t st);
 
 void launch_g4_attn_sl(const uint16_t* q16, const uint16_t* kc, const uint16_t* vc,
                        const int* d_pos, const uint8_t* wk, int M,
                        float* pm, float* pl, float* pacc,
                        const int8_t* sg_o_in, int8_t* qx, float* alpha, int lo, cudaStream_t st);
 
-void launch_g4_attn_gl(const uint16_t* q16, const uint16_t* kc, const uint16_t* vc,
-                       const int8_t* k8, const float* ks, const int8_t* v8, const float* vs,
+void launch_g4_attn_gl(const uint16_t* q16,
+                       const uint8_t* kp, const uint16_t* kps, const uint8_t* vp, const uint16_t* vps,
+                       const uint16_t* ksink, const uint16_t* vsink, const uint16_t* kring, const uint16_t* vring,
                        const int* d_pos, const uint8_t* wk, int M, int max_ctx,
                        float* pm, float* pl, float* pacc,
                        const int8_t* sg_o_in, int8_t* qx, float* alpha, int lo, cudaStream_t st);
@@ -69,13 +70,17 @@ void launch_g4_argmax_softcap(long long* ahead, const float* us, const float* ta
 struct G4KvPromoteEntry {
   void* ptr1;
   void* ptr2;
-  float* sc1;
-  float* sc2;
+  uint16_t* sc1;
+  uint16_t* sc2;
+  uint16_t* ksink;
+  uint16_t* vsink;
+  uint16_t* kring;
+  uint16_t* vring;
   int max_slots;
   int kvh;
   int hd;
   int is_ring;
-  int is_i8;
+  int is_rotg4;
 };
 
 void launch_g4_kv_promote(const G4KvPromoteEntry* entries, int n_layers,

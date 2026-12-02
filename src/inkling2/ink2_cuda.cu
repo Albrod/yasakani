@@ -54,9 +54,12 @@
 #define KSYNC() __syncthreads()
 #define KSHFL_DOWN(v, d) __shfl_down_sync(0xffffffffu, (v), (d))
 #define KSHFL(v, src) __shfl_sync(0xffffffffu, (v), (src))
+#define KSHFL_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
+#define KSHFL_XOR_U(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
 #define KSHARED(T, name, n) __shared__ T name[n]
 #define KLOAD64(p) (*(const unsigned long long*)(p))
 #define KLOAD32(p) (*(const unsigned*)(p))
+#define KLOAD16(p) (*(const unsigned short*)(p))
 #define KF4 float4
 #define KLOADF4(p) (*(const float4*)(p))
 #define KF4ZERO make_float4(0.0f, 0.0f, 0.0f, 0.0f)

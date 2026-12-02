@@ -91,6 +91,12 @@ enum class Ink2SnapKind : int {
   kEndMessage = 1,
 };
 
+struct Ink2GlobalNearRef {
+  void* k_near = nullptr;
+  void* v_near = nullptr;
+  int32_t* tags = nullptr;
+};
+
 struct Ink2Snapshot {
   bool valid = false;
   int pos = 0;
@@ -99,6 +105,7 @@ struct Ink2Snapshot {
   bool swa_backed_up = false;
   int swa_base_rows = 0;
   int swa_mtp_rows = 0;
+  int glob_near_rows = 0;
   uint64_t lru_seq = 0;
   uint32_t hit_count = 0;
   bool has_visual = false;
@@ -107,13 +114,15 @@ struct Ink2Snapshot {
   Ink2PinnedBuf h_conv;
   Ink2PinnedBuf h_mtp_rec_feat;
   Ink2PinnedBuf h_swa_kv;
+  Ink2PinnedBuf h_glob_tags;
 };
 
 class Ink2PrefixCache {
  public:
   void init(size_t conv_bytes, size_t mtp_rec_bytes, bool mtp_enabled, int base_swa, int mtp_swa, int max_swa,
             int ring_rows, size_t base_kv_row_bytes, size_t mtp_kv_row_bytes, std::vector<int> base_local_visits,
-            std::vector<int> mtp_local_layers, bool debug_log) {
+            std::vector<int> mtp_local_layers, std::vector<int> base_global_visits, int glob_sinks, int glob_hot,
+            int glob_hot_slots, size_t glob_near_row_bytes, bool debug_log) {
     conv_bytes_ = conv_bytes;
     mtp_rec_bytes_ = mtp_rec_bytes;
     mtp_enabled_ = mtp_enabled;
@@ -125,6 +134,11 @@ class Ink2PrefixCache {
     mtp_kv_row_bytes_ = mtp_kv_row_bytes;
     base_local_visits_ = std::move(base_local_visits);
     mtp_local_layers_ = std::move(mtp_local_layers);
+    base_global_visits_ = std::move(base_global_visits);
+    glob_sinks_ = glob_sinks;
+    glob_hot_ = glob_hot;
+    glob_hot_slots_ = glob_hot_slots;
+    glob_near_row_bytes_ = glob_near_row_bytes;
     debug_log_ = debug_log;
     clock_ = 0;
     for (int i = 0; i < kInk2MaxSnapshots; ++i) invalidate_slot(slots_[i], false);
@@ -137,6 +151,7 @@ class Ink2PrefixCache {
       slots_[i].h_conv.release(nullptr);
       slots_[i].h_mtp_rec_feat.release(nullptr);
       slots_[i].h_swa_kv.release(nullptr);
+      slots_[i].h_glob_tags.release(nullptr);
     }
   }
 
@@ -146,6 +161,7 @@ class Ink2PrefixCache {
     for (int i = 0; i < kInk2MaxSnapshots; ++i) {
       invalidate_slot(slots_[i], false);
       slots_[i].h_swa_kv.release(nullptr);
+      slots_[i].h_glob_tags.release(nullptr);
     }
   }
 
@@ -252,6 +268,7 @@ class Ink2PrefixCache {
     s.swa_backed_up = false;
     s.swa_base_rows = 0;
     s.swa_mtp_rows = 0;
+    s.glob_near_rows = 0;
     s.lru_seq = ++clock_;
     s.hit_count = 0;
     s.tokens.assign(live_tokens.begin(), live_tokens.begin() + pos);
@@ -272,7 +289,8 @@ class Ink2PrefixCache {
   }
 
   void backup_before_write(int new_max_written_pos, const std::vector<void*>& d_kc, const std::vector<void*>& d_vc,
-                           void* const d_mtp_kc[3], void* const d_mtp_vc[3], cudaStream_t stream) {
+                           void* const d_mtp_kc[3], void* const d_mtp_vc[3],
+                           const std::vector<Ink2GlobalNearRef>& glob_near, cudaStream_t stream) {
     for (int i = 0; i < kInk2MaxSnapshots; ++i) {
       Ink2Snapshot& s = slots_[i];
       if (!s.valid || !s.gpu_kv_live) continue;
@@ -281,12 +299,17 @@ class Ink2PrefixCache {
       if (!s.swa_backed_up) {
         const int n_base = std::min(s.pos, base_swa_);
         const int n_mtp = mtp_enabled_ ? std::min(s.pos, mtp_swa_) : 0;
+        const int glob_start = std::max(glob_sinks_, s.pos - glob_hot_);
+        const int n_glob = (glob_hot_slots_ > 0 && !base_global_visits_.empty()) ? std::max(0, s.pos - glob_start) : 0;
         const size_t base_slice_bytes = size_t(n_base) * base_kv_row_bytes_;
         const size_t mtp_slice_bytes = size_t(n_mtp) * mtp_kv_row_bytes_;
+        const size_t glob_slice_bytes = size_t(n_glob) * glob_near_row_bytes_;
         const size_t need = base_local_visits_.size() * 2 * base_slice_bytes +
-                            mtp_local_layers_.size() * 2 * mtp_slice_bytes;
+                            mtp_local_layers_.size() * 2 * mtp_slice_bytes +
+                            base_global_visits_.size() * 2 * glob_slice_bytes;
         if (need > 0) {
-          if (!s.h_swa_kv.try_ensure(need, stream)) {
+          if (!s.h_swa_kv.try_ensure(need, stream) ||
+              (n_glob > 0 && !s.h_glob_tags.try_ensure(size_t(n_glob) * sizeof(int32_t), stream))) {
             invalidate_slot(s, true);  // the window cannot be kept: the snapshot is dropped before its rows are overwritten
             if (debug_log_) std::fprintf(stderr, "[ink2_snap] backup skipped pos=%d: no pinned host memory\n", s.pos);
             continue;
@@ -312,13 +335,28 @@ class Ink2PrefixCache {
               h_dst += mtp_slice_bytes;
             }
           }
+          if (n_glob > 0) {
+            const size_t sink_bytes = size_t(glob_sinks_) * glob_near_row_bytes_;
+            for (int v : base_global_visits_) {
+              const Ink2GlobalNearRef& gr = glob_near[size_t(v)];
+              copy_ring_slice(h_dst, static_cast<uint8_t*>(gr.k_near) + sink_bytes, glob_start, n_glob,
+                              glob_hot_slots_, glob_near_row_bytes_, cudaMemcpyDeviceToHost, stream);
+              h_dst += glob_slice_bytes;
+              copy_ring_slice(h_dst, static_cast<uint8_t*>(gr.v_near) + sink_bytes, glob_start, n_glob,
+                              glob_hot_slots_, glob_near_row_bytes_, cudaMemcpyDeviceToHost, stream);
+              h_dst += glob_slice_bytes;
+            }
+            int32_t* ht = static_cast<int32_t*>(s.h_glob_tags.ptr);
+            for (int k = 0; k < n_glob; ++k) ht[k] = glob_start + k + 1;
+          }
         }
         s.swa_backed_up = true;
         s.swa_base_rows = n_base;
         s.swa_mtp_rows = n_mtp;
+        s.glob_near_rows = n_glob;
         if (debug_log_) {
-          std::fprintf(stderr, "[ink2_snap] backup pos=%d base_rows=%d mtp_rows=%d bytes=%zu trigger_write_end=%d\n",
-                       s.pos, n_base, n_mtp, need, new_max_written_pos);
+          std::fprintf(stderr, "[ink2_snap] backup pos=%d base_rows=%d mtp_rows=%d glob_rows=%d bytes=%zu trigger_write_end=%d\n",
+                       s.pos, n_base, n_mtp, n_glob, need, new_max_written_pos);
         }
       }
       s.gpu_kv_live = false;
@@ -327,8 +365,8 @@ class Ink2PrefixCache {
 
   bool restore(int slot_idx, float* d_conv_base, float* d_mtp_rec_feat, const std::vector<void*>& d_kc,
                const std::vector<void*>& d_vc, void* const d_mtp_kc[3], void* const d_mtp_vc[3],
-               int& max_written_pos, std::vector<int32_t>& live_tokens, std::vector<uint64_t>& live_vis_hash,
-               cudaStream_t stream) {
+               const std::vector<Ink2GlobalNearRef>& glob_near, int& max_written_pos,
+               std::vector<int32_t>& live_tokens, std::vector<uint64_t>& live_vis_hash, cudaStream_t stream) {
     if (slot_idx < 0 || slot_idx >= kInk2MaxSnapshots || !slots_[slot_idx].valid) {
       throw std::runtime_error("ink2 prefix cache: invalid snapshot slot");
     }
@@ -354,8 +392,10 @@ class Ink2PrefixCache {
       }
       const int n_base = s.swa_base_rows;
       const int n_mtp = s.swa_mtp_rows;
+      const int n_glob = s.glob_near_rows;
       const size_t base_slice_bytes = size_t(n_base) * base_kv_row_bytes_;
       const size_t mtp_slice_bytes = size_t(n_mtp) * mtp_kv_row_bytes_;
+      const size_t glob_slice_bytes = size_t(n_glob) * glob_near_row_bytes_;
       const uint8_t* h_src = static_cast<const uint8_t*>(s.h_swa_kv.ptr);
       if (n_base > 0) {
         const int base_start = target_pos - n_base;
@@ -377,6 +417,23 @@ class Ink2PrefixCache {
           copy_ring_slice(const_cast<uint8_t*>(h_src), d_mtp_vc[l], mtp_start, n_mtp, ring_rows_, mtp_kv_row_bytes_,
                           cudaMemcpyHostToDevice, stream);
           h_src += mtp_slice_bytes;
+        }
+      }
+      if (n_glob > 0 && glob_hot_slots_ > 0) {
+        const int glob_start = target_pos - n_glob;
+        const size_t sink_bytes = size_t(glob_sinks_) * glob_near_row_bytes_;
+        for (int v : base_global_visits_) {
+          const Ink2GlobalNearRef& gr = glob_near[size_t(v)];
+          copy_ring_slice(const_cast<uint8_t*>(h_src), static_cast<uint8_t*>(gr.k_near) + sink_bytes, glob_start,
+                          n_glob, glob_hot_slots_, glob_near_row_bytes_, cudaMemcpyHostToDevice, stream);
+          h_src += glob_slice_bytes;
+          copy_ring_slice(const_cast<uint8_t*>(h_src), static_cast<uint8_t*>(gr.v_near) + sink_bytes, glob_start,
+                          n_glob, glob_hot_slots_, glob_near_row_bytes_, cudaMemcpyHostToDevice, stream);
+          h_src += glob_slice_bytes;
+          if (gr.tags) {
+            copy_ring_slice(s.h_glob_tags.ptr, gr.tags, glob_start, n_glob, glob_hot_slots_, sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream);
+          }
         }
       }
       s.gpu_kv_live = true;
@@ -406,12 +463,16 @@ class Ink2PrefixCache {
     s.swa_backed_up = false;
     s.swa_base_rows = 0;
     s.swa_mtp_rows = 0;
+    s.glob_near_rows = 0;
     s.lru_seq = 0;
     s.hit_count = 0;
     s.has_visual = false;
     s.tokens.clear();
     s.vis_hashes.clear();
-    if (release_swa_buf) s.h_swa_kv.release(nullptr);
+    if (release_swa_buf) {
+      s.h_swa_kv.release(nullptr);
+      s.h_glob_tags.release(nullptr);
+    }
   }
 
   static void copy_ring_slice(void* host_ptr, void* dev_base, int start_pos, int n_rows, int ring_rows,
@@ -504,6 +565,11 @@ class Ink2PrefixCache {
   size_t mtp_kv_row_bytes_ = 0;
   std::vector<int> base_local_visits_;
   std::vector<int> mtp_local_layers_;
+  std::vector<int> base_global_visits_;
+  int glob_sinks_ = 16;
+  int glob_hot_ = 256;
+  int glob_hot_slots_ = 1280;
+  size_t glob_near_row_bytes_ = 0;
   bool debug_log_ = false;
 };
 

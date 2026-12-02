@@ -39,6 +39,8 @@ add_library(yskn SHARED
   src/pm_test.cu
   src/post_kernels.cu
   src/q35_atx.cu
+  src/q35_atx_kvx.cu
+  src/q35_atx_rotg4_ms.cu
   src/q35_atxpk.cu
   src/q35_atxpk_ms.cu
   src/q35_bdraft.cu
@@ -57,7 +59,7 @@ add_library(yskn SHARED
   src/test_hooks.cpp
 )
 target_include_directories(yskn PRIVATE src include third_party)
-target_compile_definitions(yskn PRIVATE YSKN_BUILD YSKN_KVX_MODE=3 NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(yskn PRIVATE YSKN_BUILD YSKN_KVX_MODE=3 KVX_ROTG4=1 NOMINMAX _CRT_SECURE_NO_WARNINGS)
 if(MSVC)
   target_compile_options(yskn PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/bigobj;/O2;/d1trimfile:${CMAKE_SOURCE_DIR}/>

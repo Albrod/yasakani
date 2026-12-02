@@ -15,9 +15,15 @@ Linux では CUDA Toolkit 13、GCC、CMake を入れ、下の「Linux (building 
 | Build tools | CMake (3.24 or newer is required) and Ninja |
 | Target | one DLL with machine code for compute capability 8.6 (`sm_86`, RTX 30 series), 8.9 (`sm_89`, RTX 40 series) and 12.0 (`sm_120`, RTX 50 series), plus PTX for `compute_120`. Tested on the RTX 5090 only |
 
-The `yskn.dll` on the release page is the build of 0.4.4 (SHA-256 `d1daad6733cc285583fe6e68b594b5faa3a5b6e32839226e8de1360bde9562e8`,
+The `yskn.dll` on the release page is the build of 0.5.0 (SHA-256 `92b8bcaa3847ecba3adc6ccd9f349047f4c39fae5b8d658e87812a549bce2cc9`,
+86,416,896 bytes), compiled cleanly from the 0.5.0 source for all three GPU generations (`86-real;89-real;120`) with the tool versions of
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It unifies Qwen3.8-27B (`Engine35`, including `--loop` and `--parallel N`
+multi-stream) and Gemma 4 31B (`EngineGemma4`) onto the zero-calibration 4-bit **RotG4** (Rotated Gaussian 4-Bit) KV cache (`YSKN_KVX_MODE=3
+KVX_ROTG4=1`, retiring KV8 and KV5; `src/q35_atx_rotg4.cuh`, `src/q35_atx_rotg4_ms.cu`, `src/q35_atx_kvx.cu`, `src/gemma4_kernels.cu`,
+`src/engine35.cpp`, `src/engine_gemma4.cpp`, `src/c_api.cpp`).
+Earlier, the `yskn.dll` of 0.4.4 (SHA-256 `d1daad6733cc285583fe6e68b594b5faa3a5b6e32839226e8de1360bde9562e8`,
 72,824,832 bytes), compiled cleanly from the 0.4.4 source for all three GPU generations (`86-real;89-real;120`) with the tool versions of
-the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It adds optional **Looped Qwen3.8-27B** recurrent middle-layer
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja), added optional **Looped Qwen3.8-27B** recurrent middle-layer
 reasoning (`T=2 / T=3`) and CUDA-Graph-safe `</think>`-gated LoopCD-Hidden (`src/q35_loop.cu`, `src/q35_loop.hpp`, `src/engine35.cpp`,
 `src/engine35.hpp`, `src/q35.hpp`, `src/q35_kernels.cu`, `src/lfrow_kernels.cuh`, `src/c_api.cpp`).
 Earlier, the `yskn.dll` of 0.4.3 (SHA-256 `f440a917ac21d988e6dbddd7867964ccf748b0abcf978f53ca76fe447b30ae8d`,
@@ -137,10 +143,11 @@ What is in `src/inkling2/`:
   can also be given as they are stored in a converted drafter file (`mtp_d4.yskn`, [docs/FORMAT.md](docs/FORMAT.md) section 10.6;
   bit 4, drafter interface version 2). The pass checks the guesses only up to the first one the drafter is unsure of (the
   confidence cut of `--draft auto`).
-* The fast path (since 0.3.3; the package's `--fast`, see `python/yasakani/inkling2.py`): `ink2_kv_codec.inc` and
-  `ink2_kv_mxfp8.inc` (an 8-bit key/value cache for the full-attention visits: E4M3 codes with one power-of-two scale per 32
-  values, BF16 copies of the first 8 and the most recent positions; option `kv_mxfp8`), `ink2_kv_attention.inc` (attention over
-  that cache), `ink2_splitk_attention.inc` (Split-K attention for single steps and short passes; with the option `pass_exact`,
+* The fast path (since 0.3.3; upgraded to 4-bit **RotG4-128** in 0.5.0; the package's `--fast`, see `python/yasakani/inkling2.py`):
+  `ink2_kv_codec.inc` and `ink2_kv_rotg4.inc` (a zero-calibration 4-bit rotated Gaussian key/value cache for the 8 full-attention visits:
+  Walsh-Hadamard 128-point rotation + 4-bit Lloyd-Max codes with FP16 per-head scale, `9,216 B/pos`, BF16 copies of the first 8 and the most
+  recent positions, replacing the 0.3.3–0.4.4 8-bit MXFP8 `ink2_kv_mxfp8.inc`), `ink2_kv_attention.inc` (attention over that cache),
+  `ink2_splitk_attention.inc` (Split-K attention for single steps and short passes; with the option `pass_exact`,
   on by default, every row of a pass with logits gets the bits of a single step), `ink2_flash_attn.inc` and `ink2_flash_tc.cuh`
   (tiled Flash-GQA attention of prompt passes, FP32 and BF16 tensor cores), `ink2_packed_prefill.cuh`, `ink2_decode_experts.cuh`
   and `ink2_expert_tile.cuh` (products of prompt and verification passes), `ink2_fast.cu`, `ink2_fast.h`, `ink2_fast2.h`,
@@ -153,10 +160,10 @@ What is in `src/inkling2/`:
   `ink2_feed_many_img`; `ink2_capabilities()` bit 32). `build.cmd cuda` builds it in; the host build has no image tower.
 * `build.cmd`: the build. There is no CMake file for this library.
 
-The released `yskn_inkling2.dll` of 0.3.5 has SHA-256 `84916af8672a428f5aa512c54161ee7594a19b6d0cf719623fe6c7f2f18d9771` (25,181,184 bytes): the
-engine with the drafter (also from a converted drafter file, `mtp_d4.yskn`), with the products for packed dense matrices, with the
-fast path and, new in 0.3.5, with the image tower, built from `src/inkling2/` of this release. 0.3.3 and 0.3.4 shipped the file
-`282ddcc470e570207dae1362c188be57e6170518e03283475790a28c46a28c7f` (24,137,728 bytes), without the image tower. It was built with the tools of
+The released `yskn_inkling2.dll` of 0.5.0 has SHA-256 `0d4e9067d218135480aae181c500d892d8f812a162773680f5c1fba9a5f68144` (26,212,864 bytes),
+upgrading the fast path from 8-bit MXFP8 to 4-bit **RotG4-128** (`ink2_kv_rotg4.inc`) while keeping interface version 4, capabilities 63
+(packed dense matrices, drafter, converted drafter files, fast path, image tower), and bit-exact `--fast off` standard path compatibility.
+Earlier, the released `yskn_inkling2.dll` of 0.3.5 to 0.4.4 had SHA-256 `84916af8672a428f5aa512c54161ee7594a19b6d0cf719623fe6c7f2f18d9771` (25,181,184 bytes), and 0.3.3 to 0.3.4 shipped `282ddcc470e570207dae1362c188be57e6170518e03283475790a28c46a28c7f` (24,137,728 bytes) without the image tower. It was built with the tools of
 the table above (Visual C++ 19.44, CUDA Toolkit 13.2) by `build.cmd cuda`. Like `yskn.dll` it has machine code for compute capability 8.6
 (RTX 30 series), 8.9 (RTX 40 series) and 12.0 (RTX 50 series), plus PTX for `compute_120`, and machine code for `sm_120a` for the NVFP4
 prompt products; the CUDA runtime is linked statically. It
@@ -328,7 +335,7 @@ square of the image tokens, so with the variable set `--vision-max-image-tokens`
 
 ### Inkling-2 Mini on Linux: the engine inside `libyskn.so` (`-DYSKN_WITH_INK2=ON`; #28, #30, #32)
 
-日本語：Linux では、Inkling-2 Mini のエンジンを `libyskn.so` に入れて組み立てられます。@audreyt さんの寄稿です（[#28](https://github.com/yasakani-dev/yasakani/pull/28)・[#30](https://github.com/yasakani-dev/yasakani/pull/30)・[#32](https://github.com/yasakani-dev/yasakani/pull/32)）。CMake の `-DYSKN_WITH_INK2=ON` を付けます（標準は付けません）。この時は実行に cuBLAS（CUDA Toolkit の `libcublas.so`）が要ります。ダウンロードしたままのモデルのフォルダー（`yasakani.json` が無い物）を変換せずに読みます。0.3.5 で速くなり、先読み用のモデル（`mtp.safetensors`）も使います。0.4.3 では、貪欲法で使う先読みの木を新しくしました。先読み用のモデルが下書きのトークンを木の形に伸ばし、モデルが木の全体を 1 回で確認します。木は 0.3.5 と同じく標準で使い、`YSKN_INK2_TREE=0` で切れます。0.3.5 の `__half2` のエキスパートのカーネルと、出力層の絞り込み（screened output head）は外しました。エキスパートはエンジンのほかのカーネルで動き、出力層は BF16 で全て計算します。キーと値は標準で bf16 で持ちます。`YSKN_INK2_KV=fp32` で 32 ビットになります。先読みは、標準では貪欲法の時だけです。環境変数で、サンプリングにも使うか読み込まないかを選べます（下）。画像も読めます。オプションと決まりは Windows と同じです（チャットの `/image` はありません）。画像には Pillow が要るので、パッケージは `pip install "./python[vision]"` で入れます。会話の次の番では、プレフィックスキャッシュで前の部分を読み直しません。ソースからの組み立てで、公式の配布物ではありません。配布する Windows の `yskn.dll` には入っていません。
+日本語：Linux では、Inkling-2 Mini のエンジンを `libyskn.so` に入れて組み立てられます。@audreyt さんの寄稿です（[#28](https://github.com/yasakani-dev/yasakani/pull/28)・[#30](https://github.com/yasakani-dev/yasakani/pull/30)・[#32](https://github.com/yasakani-dev/yasakani/pull/32)）。CMake の `-DYSKN_WITH_INK2=ON` を付けます（標準は付けません）。この時は実行に cuBLAS（CUDA Toolkit の `libcublas.so`）が要ります。ダウンロードしたままのモデルのフォルダー（`yasakani.json` が無い物）を変換せずに読みます。0.3.5 で速くなり、先読み用のモデル（`mtp.safetensors`）も使います。0.4.3 では、貪欲法で使う先読みの木を新しくしました。先読み用のモデルが下書きのトークンを木の形に伸ばし、モデルが木の全体を 1 回で確認します。木は 0.3.5 と同じく標準で使い、`YSKN_INK2_TREE=0` で切れます。0.3.5 の `__half2` のエキスパートのカーネルと、出力層の絞り込み（screened output head）は外しました。エキスパートはエンジンのほかのカーネルで動き、出力層は BF16 で全て計算します。0.5.0 からは、全層アテンション層のキーと値を 4 ビット **RotG4-128**（1 位置 9,216 バイト＋先頭 16 シンク・直近 256 位置の BF16 回転リング）へ統一しました（局所 SWA 層は固定 BF16、または `YSKN_INK2_KV=fp32` 指定時 32 ビット）。先読みは、標準では貪欲法の時だけです。環境変数で、サンプリングにも使うか読み込まないかを選べます（下）。画像も読めます。オプションと決まりは Windows と同じです（チャットの `/image` はありません）。画像には Pillow が要るので、パッケージは `pip install "./python[vision]"` で入れます。会話の次の番では、プレフィックスキャッシュで前の部分を読み直しません。ソースからの組み立てで、公式の配布物ではありません。配布する Windows の `yskn.dll` には入っていません。
 
 [#28](https://github.com/yasakani-dev/yasakani/pull/28) (@audreyt) contributed a second engine for Inkling-2 Mini, inside `libyskn.so`;
 [#30](https://github.com/yasakani-dev/yasakani/pull/30) and [#32](https://github.com/yasakani-dev/yasakani/pull/32), by the same author,
@@ -352,8 +359,8 @@ release, and the released Windows `yskn.dll` does not contain it:
 * **Faster since 0.3.5 ([#30](https://github.com/yasakani-dev/yasakani/pull/30)):** vectorized kernels, prompt reading on the Tensor
   Cores in BF16, CUDA graphs, and the model's drafter (`mtp.safetensors`, loaded when the folder has it). We added three changes on
   top:
-  * **Keys and values are stored in bf16 by default**, 16 bits per value like the engine of 0.3.4 (which used FP16).
-    `YSKN_INK2_KV=fp32` in the environment stores them in 32 bits, as the pull request did by default; that takes more GPU memory.
+  * **Full-attention keys and values use 4-bit RotG4-128 since 0.5.0** (`9,216 B/pos` + 16-token sink and 256-token local BF16 rotated ring,
+    replacing the 0.3.5–0.4.4 BF16 global store). Sliding-window visits stay on a fixed BF16 ring (or FP32 with `YSKN_INK2_KV=fp32`).
   * **The drafter drafts for greedy decoding only by default** (temperature 0 or top-k 1). With sampling few drafted tokens are kept,
     so drafting costs more than it gives (numbers below). The drafter is still loaded and follows the text, so that a later greedy
     request can draft. `YSKN_INK2_MTP=1` makes it draft for sampling too, and `YSKN_INK2_MTP=0` does not load it.
@@ -390,6 +397,11 @@ release, and the released Windows `yskn.dll` does not contain it:
   of earlier prompts, matched on the tokens and on the images at their places, so that the next turn of a conversation reads only the
   new part. The snapshots are kept in pinned host memory: by our reading of the code up to about 1 GiB with the bf16 store, and about
   2 GiB with `YSKN_INK2_KV=fp32`. When that memory cannot be allocated, the engine skips the snapshot and goes on.
+* **What we ran for 0.5.0** (December 2, 2026, one RTX 5090 under WSL2, Ubuntu 24.04, CUDA 13.1, GCC 13.3, 3-arch `86-real;89-real;120`, `-DYSKN_WITH_INK2=ON`, `libyskn.so` `106,384,984` bytes):
+  * `cuobjdump --dump-resource-usage`: verified all three targets `sm_86`, `sm_89`, `sm_120`, max shared memory `44,288` bytes (`43.2 KB`).
+  * `yskn_build_info`: `"cuda=13010;wide=1;loop=1;rotg4=1;ink2=1"`.
+  * `yasakani selfcheck` passed on Qwen3.8-27B quality (3/3 + 2,206 positions bit-exact 64-vs-16; `4,426.0 MiB` RotG4 KV at 262K) and Gemma 4 31B (3/3 + 2,207 positions bit-exact; `3.20 GB` RotG4 global + BF16 sliding KV at 65K), and `--loop 3` generation passed.
+  * Published Inkling-2 Mini folder (`EngineInk2` with 4-bit `RotG4-128` global KV): verified at `4,096 / 16,384 / 32,768` contexts with GPU memory `22,196 / 22,370 / 22,578 MiB` (`+382 MiB` from 4K to 32K), `163.8 tok/s` at 32K, and exact prefix-cache reuse.
 * **What we ran for 0.4.3** (November 29, 2026, one RTX 5090 under WSL2, Ubuntu 24.04, CUDA 13.1, GCC 13.3, `-DCMAKE_CUDA_ARCHITECTURES=120`,
   the published Inkling-2 Mini folder with `mtp.safetensors`, the 0.4.3 source):
   * The 30 tokens that the official test of the model expects: 30 of 30, both with the tree on (default) and with `YSKN_INK2_TREE=0`.
@@ -496,20 +508,21 @@ reporter of #20 on a PC with two GPUs on November 18, 2026.
 
 日本語：品質の表の「素の8bit」と「FP16」の行を測り直すための、測定専用のビルドです。ソースのフォルダーを写し、写しの `CMakeLists.txt` で `YSKN_KVX_MODE=3` を `2`（素の8bit）か `0`（FP16）に変え、別のビルドフォルダーで同じ 2 つのコマンドを実行します。配布はしていません。測り方は [tools/quality/README.md](tools/quality/README.md) にあります。
 
-The released `yskn.dll` is built with `YSKN_KVX_MODE=3`: the keys and values are rotated and stored with KV5. The same source builds two
+The released `yskn.dll` is built with `YSKN_KVX_MODE=3 KVX_ROTG4=1`: since 0.5.0, keys and values are Walsh-Hadamard rotated and stored
+in zero-calibration 4-bit **RotG4** (retiring the 0.1.0–0.4.4 KV5 and KV8 caches). The same source builds two
 other key-value caches. They are there to repeat the rows of [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) that were measured with a plain
 8-bit or an FP16 cache. They are not released.
 
 | `YSKN_KVX_MODE` | Key-value cache | Option of `tools/quality/score_yasakani.py` |
 |---|---|---|
-| `3` (the release) | KV5 | `--kv default` |
+| `3` + `KVX_ROTG4=1` (0.5.0 release) | 4-bit RotG4 (zero-calibration) | `--kv default` |
 | `2` | plain 8-bit: rotated like mode 3, one 32-bit float scale per row, no KV5 | `--kv int8` |
 | `0` | FP16, not rotated | `--kv fp16` |
 
 There is no CMake option for the mode. It is set in one line of `CMakeLists.txt`:
 
 ```cmake
-target_compile_definitions(yskn PRIVATE YSKN_BUILD YSKN_KVX_MODE=3 NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(yskn PRIVATE YSKN_BUILD YSKN_KVX_MODE=3 KVX_ROTG4=1 NOMINMAX _CRT_SECURE_NO_WARNINGS)
 ```
 
 Copy the source folder (`CMakeLists.txt`, `src/`, `include/` and `third_party/` are enough), so that the release configuration stays as it is.

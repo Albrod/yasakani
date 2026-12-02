@@ -1,4 +1,4 @@
-YASAKANI quickstart 0.4.4
+YASAKANI quickstart 0.5.0
 =========================
 
 日本語
@@ -31,7 +31,7 @@ START.cmd がすること
   - GPU：確認したのは RTX 5090 だけです。RTX 30・40・50 シリーズで GPU のメモリが 12 GB 以上のカードでも
     動くように作ってあります（ただし最適化も実機確認もしていません）。12 GB 帯（16 GB 未満）では軽量モデル（8.42 GB）、
     16 GB 帯では最速モデルまたは軽量モデルを使い（品質モデルと最高品質モデルは 24 GB 以上が必要）、文脈の長さは空きメモリから
-    自動で決めます（0.4.2 で 8 ビット KV キャッシュに合わせて 16 GB・24 GB 帯の見積もりを修正しました）。AMD・Intel の GPU と Mac には対応していません。
+    自動で決めます（0.5.0 で全モデル共通の 4 ビット RotG4 KV キャッシュに一本化し、12 GB・16 GB・24 GB・32 GB 帯の文脈長を広げました）。AMD・Intel の GPU と Mac には対応していません。
   - 「先読みあり・なしを比べる」（lookahead_check.py）は、同じ 4 つの課題を、先読みなしと出荷時の設定で書かせます。
     1 回の計算の時間、1 回で確定したトークン数、速さ、書かれた文章が同じかどうかを表示します。
     技術の解説（docs/TECHNOLOGY.ja.md）の 1.3 の表と比べられます。
@@ -100,8 +100,8 @@ Good to know
     the downloads and says so (https://www.nvidia.com/en-us/drivers/).
   - GPU: only the RTX 5090 has been tested. Since 0.4.1 YASAKANI is also built to run on RTX 30, 40 and 50 series cards with
     12 GB or more, though it is not optimized or tested on them. On 12 GB cards (< 16 GB) only the lightweight model (8.42 GB) is used,
-    on 16 GB cards the fastest or lightweight model is used, and the context length is chosen from the free GPU memory (updated in 0.4.2
-    for the 8-bit KV cache on 16 GB and 24 GB cards). AMD and Intel GPUs and Macs are not supported.
+    on 16 GB cards the fastest or lightweight model is used, and the context length is chosen from the free GPU memory (updated in 0.5.0
+    for the unified 4-bit RotG4 KV cache across all models, expanding auto-context on 12 GB, 16 GB, 24 GB and 32 GB cards). AMD and Intel GPUs and Macs are not supported.
   - "Compare look-ahead on and off" (lookahead_check.py) writes the same four tasks without look-ahead and with the
     shipping settings. It prints the time of one pass, the tokens confirmed per pass, the speed, and whether the text is
     the same. Compare the result with table 1.3 of the technical notes (docs/TECHNOLOGY.md).

@@ -98,7 +98,7 @@ def auto_context(args, pack: ink.Ink2Pack, det=None, say=None) -> int:
     args.ink2_compute_cap = g.compute_cap
     fast = ink.fast_expected(ink.fast_mode_of(getattr(args, "fast", None)), g.compute_cap)
     files = pack.weights.stat().st_size + (pack.drafter.stat().st_size if drafter else 0)
-    per = gpus.ink2_bytes_per_position(ink.bytes_per_position(ink.read_config(pack.root), mxfp8=fast), drafter, fast=fast)
+    per = gpus.ink2_bytes_per_position(ink.bytes_per_position(ink.read_config(pack.root), rotg4=fast), drafter, fast=fast)
     rollback = ink.rollback_positions()
     vmib = vision_mib(args, pack)
     n = gpus.ink2_context(g.free_mib, files, per, default, rollback, fast=fast, vision_mib=vmib)
@@ -177,8 +177,8 @@ def open_stack(args, warm: bool = True, images: bool = False, image_option: bool
     _select_gpu(args)
     if cap is None:
         cap = ink.CAP_UNKNOWN                                                   # asked (or not needed): the engine does not ask again
-    mxfp8 = ink.fast_expected(fast, cap)                                        # the same rule as the engine's (ink.fast_choice)
-    kv = ink.bytes_per_position(ink.read_config(pack.root), mxfp8=mxfp8) * ctx
+    rotg4 = ink.fast_expected(fast, cap)                                        # the same rule as the engine's (ink.fast_choice)
+    kv = ink.bytes_per_position(ink.read_config(pack.root), rotg4=rotg4) * ctx
     _say("loading %s (%s of weights, context %d tokens, key/value cache %s) ..." % (pack.model_id, _gb(pack.weights.stat().st_size), ctx, _gb(kv)))
     t0 = time.time()
     try:

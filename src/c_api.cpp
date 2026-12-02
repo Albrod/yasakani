@@ -99,9 +99,9 @@ extern "C" const char* yskn_last_error(void) { return g_err.c_str(); }
 #define YSKN_STR(x) YSKN_STR_(x)
 // ink2=1: a library built with YSKN_WITH_INK2 (the Inkling-2 engine of #28 opens a folder of the published safetensors).
 #if YSKN_WITH_INK2
-extern "C" YSKN_API const char* yskn_build_info(void) { return "cuda=" YSKN_STR(CUDART_VERSION) ";wide=1;loop=1;ink2=1"; }
+extern "C" YSKN_API const char* yskn_build_info(void) { return "cuda=" YSKN_STR(CUDART_VERSION) ";wide=1;loop=1;rotg4=1;ink2=1"; }
 #else
-extern "C" YSKN_API const char* yskn_build_info(void) { return "cuda=" YSKN_STR(CUDART_VERSION) ";wide=1;loop=1"; }
+extern "C" YSKN_API const char* yskn_build_info(void) { return "cuda=" YSKN_STR(CUDART_VERSION) ";wide=1;loop=1;rotg4=1"; }
 #endif
 extern "C"  int yskn_debug_buffer(yskn_engine* e, int which, int M, uint16_t* out) { YSKN_TRY(E(e).debug_buffer(which, M, out)) }
 extern "C"  int yskn_debug_hidden(yskn_engine* e, const int32_t* ids, int n, int upto, int mode, float* out) { YSKN_TRY(YSKN_NO_INK2("debug_hidden") ms_gate(e); if (e->q) e->q->debug_hidden(ids, n, upto, mode, out); else if (e->g4) e->g4->debug_hidden(ids, n, upto, mode, out); else e->e->debug_hidden(ids, n, upto, mode, out)) }

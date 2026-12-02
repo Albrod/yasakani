@@ -10,6 +10,7 @@ import importlib
 import json
 import os
 import platform
+import re
 import shutil                                    # noqa: F401  (gpu.smi_path looks nvidia-smi up through it; tests patch cli.shutil.which)
 import signal
 import subprocess
@@ -476,7 +477,7 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         _say(line)
     if yarn2:
         _say("note: --yarn2 (experimental): 2x YaRN rotary scaling is on; outputs differ from the native rotary table at every length, "
-             "and quality beyond %d tokens or with the 5-bit KV cache has not been measured" % pack.max_ctx)
+             "and quality beyond %d tokens has not been measured" % pack.max_ctx)
         if args.max_ctx is not None and args.max_ctx <= pack.max_ctx:
             _say("note: --yarn2 with --max-ctx %d does not exceed the model's native %d-token context (outputs still differ from the "
                  "native rotary table)" % (args.max_ctx, pack.max_ctx))
@@ -485,8 +486,6 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         _say("edit copy: on")
     max_ctx = plan.max_ctx
     extra_env = dict(plan.env) if plan.env else {}
-    if n >= 2:                                   # multi-stream passes require KV5 (YSKN_TB_CAP=1; default is 0 since 0.4.0)
-        extra_env.setdefault("YSKN_TB_CAP", "1")
     if yarn2:
         if max_ctx is not None and max_ctx > gpus.YARN2_MAX_CTX:
             raise YasakaniError("--yarn2 supports at most %d context tokens (got %d)" % (gpus.YARN2_MAX_CTX, max_ctx))
@@ -1342,6 +1341,9 @@ def _selfcheck_one(args, pack, eng, fmt) -> int:
         return 2
     det = getattr(args, "gpu_detected", None)
     other = det is not None and det.untested           # a GPU that is known and is not the RTX 5090
+    ref_nums = re.findall(r"\d+", str(ref.get("yasakani") or ""))
+    pre050 = bool(ref_nums) and tuple(int(x) for x in ref_nums[:3]) < (0, 5, 0)
+    tol_ok = other or (pre050 and len(sc.full_data(ref)) >= len(got) and eng.supports_forced)
     want = {c["name"]: c for c in ref.get("cases", [])}
     bad = differs = 0
     for g in got:
@@ -1354,19 +1356,22 @@ def _selfcheck_one(args, pack, eng, fmt) -> int:
             bad += 1
         elif w["sha256"] != g["sha256"] or w["tokens"] != g["tokens"]:
             n = next((i for i, (a, b) in enumerate(zip(w["head"], g["head"])) if a != b), None)
-            print("  %-14s %s  the output differs%s" % (g["name"], "DIFF" if other else "FAIL",
+            print("  %-14s %s  the output differs%s" % (g["name"], "DIFF" if tol_ok else "FAIL",
                                                         "" if n is None else " (first different token: #%d)" % (n + 1)))
             differs += 1
         else:
             print("  %-14s PASS  (%d tokens)" % (g["name"], g["tokens"]))
-    if bad or (differs and not other):
+    if bad or (differs and not tol_ok):
         print("self-check FAILED for %d case(s)." % (bad + differs))
         return 1
-    if not other or (not differs and (len(sc.full_data(ref)) < len(got) or not eng.supports_forced)):
+    if (not other and not (differs and pre050)) or (not differs and (len(sc.full_data(ref)) < len(got) or not eng.supports_forced)):
         print(SELFCHECK_PASSED)                         # the RTX 5090 (or an unknown GPU): the same output; as before 0.1.4
         return _selfcheck_consistency(eng, fmt, 0)
-    # 0.1.4: on a GPU other than the RTX 5090 the predictions on the reference output decide (teacher forcing, yasakani/selfcheck.py)
-    print(SELFCHECK_OTHER_GPU % differs if differs else SELFCHECK_OTHER_SAME)
+    # 0.1.4: on a GPU other than the RTX 5090 (or pre-0.5.0 reference under 0.5.0 RotG4 KV) teacher forcing decides
+    if other:
+        print(SELFCHECK_OTHER_GPU % differs if differs else SELFCHECK_OTHER_SAME)
+    else:
+        print("note: %d case(s) differed from this pre-0.5.0 reference; checking teacher-forced predictions under the 0.5.0 RotG4 KV cache." % differs)
     res = sc.close_check(eng, got, ref)
     for line in sc.close_lines(res):
         print(line)

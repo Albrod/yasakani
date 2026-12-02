@@ -930,6 +930,153 @@ void t_dhead(TB& t, int fmtv) {
   t.b->run(KID_dfold, &f, G, 256);
 }
 
+// RotG4-128 KV cache end-to-end test: prep (RHT-128 + RotG4-128 store + BF16 near) across sinks/cold/hot positions,
+// followed by kv_capture, attn_gqa_splitk + reduce, kv_stripes + kv_merge, kv_attention, and attn_flash.
+void t_rotg4_kv(TB& t) {
+  const int nh = 24, nkv = 8, hd = 128, drel = 16, K = 4, C = nkv * hd, cap = 320, R = 8, pos0 = 290;
+  KvStorage kv{};
+  kv.mode = INK2_KV_ROTG4;
+  kv.sinks = 16;
+  kv.hot = 64;
+  kv.hot_slots = 128;  // hot(64) + chunk(64): wraps cleanly with no intra-pass slot collision
+  kv.key = (u8*)t.b->alloc((size_t)cap * nkv * 64);
+  t.allocs.push_back(kv.key);
+  kv.value = (u8*)t.b->alloc((size_t)cap * nkv * 64);
+  t.allocs.push_back(kv.value);
+  kv.ks = (u64*)t.b->alloc((size_t)cap * nkv * sizeof(u64));
+  t.allocs.push_back(kv.ks);
+  kv.vs = (u64*)t.b->alloc((size_t)cap * nkv * sizeof(u64));
+  t.allocs.push_back(kv.vs);
+  kv.near_k = (u16*)t.b->alloc((size_t)(kv.sinks + kv.hot_slots) * C * sizeof(u16));
+  t.allocs.push_back(kv.near_k);
+  kv.near_v = (u16*)t.b->alloc((size_t)(kv.sinks + kv.hot_slots) * C * sizeof(u16));
+  t.allocs.push_back(kv.near_v);
+  kv.tags = (int*)t.b->alloc((size_t)kv.hot_slots * sizeof(int));
+  t.allocs.push_back(kv.tags);
+
+  // Fill positions 0 .. pos0+R-1 via prep in two passes (0..pos0-1 in bulk, then R rows)
+  const int Ntot = pos0 + R;
+  std::vector<StepState> st_all(Ntot);
+  for (int i = 0; i < Ntot; ++i) st_all[i] = StepState{i, i, 1.0f + 0.05f * (float)(i & 7), 0};
+  StepState* d_st = (StepState*)t.up(st_all.data(), st_all.size() * sizeof(StepState));
+  const int hr = K - 1 + Ntot;
+  PrepArgs p{};
+  p.q = t.f((size_t)Ntot * nh * hd, -2, 2);
+  p.q_scale = t.bf((size_t)nh * hd, 0.5f, 1.5f);
+  p.r = t.f((size_t)Ntot * nh * drel, -1, 1);
+  p.r_scale = t.bf((size_t)nh * drel, 0.5f, 1.5f);
+  p.kraw = t.f((size_t)Ntot * C, -2, 2);
+  p.vraw = t.f((size_t)Ntot * C, -2, 2);
+  p.khist = t.zf((size_t)hr * C);
+  p.vhist = t.zf((size_t)hr * C);
+  p.k_w = t.bf((size_t)K * C, -0.5f, 0.5f);
+  p.v_w = t.bf((size_t)K * C, -0.5f, 0.5f);
+  p.k_dyn = t.f((size_t)Ntot * nkv * K, -0.3f, 0.3f);
+  p.v_dyn = t.f((size_t)Ntot * nkv * K, -0.3f, 0.3f);
+  p.st = d_st;
+  p.nh = nh;
+  p.nkv = nkv;
+  p.hd = hd;
+  p.drel = drel;
+  p.K = K;
+  p.sliding = 0;
+  p.ring = 0;
+  p.qk_thr = 22.627417f;
+  p.rel_thr = 8.0f;
+  p.eps = 1e-6f;
+  p.conv_div = 3.0f;
+  p.bpr = (2 * nh + 2 * nkv + 7) / 8;
+  p.hr = hr;
+  p.kv = kv;
+  float *q_base = p.q, *r_base = p.r;
+  const float *kr_base = p.kraw, *vr_base = p.vraw, *kd_base = p.k_dyn, *vd_base = p.v_dyn;
+  for (int off = 0; off < Ntot; off += 64) {
+    int ch = Ntot - off < 64 ? Ntot - off : 64;
+    p.q = q_base + (size_t)off * nh * hd;
+    p.r = r_base + (size_t)off * nh * drel;
+    p.kraw = kr_base + (size_t)off * C;
+    p.vraw = vr_base + (size_t)off * C;
+    p.k_dyn = kd_base + (size_t)off * nkv * K;
+    p.v_dyn = vd_base + (size_t)off * nkv * K;
+    p.st = d_st + off;
+    p.rows = ch;
+    t.b->run(KID_prep, &p, p.bpr * ch, 256);
+  }
+  p.q = q_base;
+  p.r = r_base;
+
+  // Capture last position (verifies RotG4/near read + inverse RHT-128)
+  KvCaptureArgs ca{};
+  ca.kv = kv;
+  ca.st = d_st + pos0;
+  ca.k = t.zf(C);
+  ca.v = t.zf(C);
+  ca.ring = 0;
+  ca.channels = C;
+  t.b->run(KID_kv_capture, &ca, (C + 511) / 512, 128);
+  t.out("rotg4 kv_capture k", ca.k, C);
+  t.out("rotg4 kv_capture v", ca.v, C);
+
+  AttnArgs a{};
+  a.q = p.q + (size_t)pos0 * nh * hd;
+  a.r = p.r + (size_t)pos0 * nh * drel;
+  a.sink = t.f((size_t)R * nh, -1, 1);
+  a.gate = t.f((size_t)R * nh * hd, 0.1f, 0.9f);
+  a.rel_proj = t.bf((size_t)drel * 256, -0.5f, 0.5f);
+  a.st = d_st + pos0;
+  a.nh = nh;
+  a.nkv = nkv;
+  a.hd = hd;
+  a.drel = drel;
+  a.rel_extent = 256;
+  a.ring = 0;
+  a.window = 0;
+  a.rows = R;
+  a.scale = (float)pow((double)hd, -0.5);
+  a.kv = kv;
+
+  // 1. splitk (splits = 4, exercises both cold RotG4 and BF16 sink/hot + reduce)
+  a.out = t.zf((size_t)R * nh * hd);
+  a.partial = t.zf((size_t)R * nh * 4 * 132);
+  a.splits = 4;
+  a.sk_chunk = 32;
+  t.b->run(KID_attn_gqa_splitk, &a, R * nkv * a.splits, 256);
+  t.b->run(KID_attn_splitk_reduce, &a, R * nh, 32);
+  t.out("rotg4 splitk4 out", a.out, (size_t)R * nh * hd);
+
+  // 2. splitk (splits = 1, exercises active==1 in-block inverse RHT-128)
+  a.out = t.zf((size_t)R * nh * hd);
+  a.splits = 1;
+  a.sk_chunk = 512;
+  t.b->run(KID_attn_gqa_splitk, &a, R * nkv, 256);
+  t.out("rotg4 splitk1 out", a.out, (size_t)R * nh * hd);
+
+  // 3. kv_stripes + kv_merge (splits = 3)
+  a.out = t.zf((size_t)R * nh * hd);
+  a.partial = t.zf((size_t)R * nh * 3 * 130);
+  a.splits = 3;
+  t.b->run(KID_kv_stripes, &a, R * a.splits * nkv, 256);
+  t.b->run(KID_kv_merge, &a, R * nh, 32);
+  t.out("rotg4 stripes3 out", a.out, (size_t)R * nh * hd);
+
+  // 4. kv_attention (splits = 1, multi-row hot/cold straddle!)
+  a.out = t.zf((size_t)R * nh * hd);
+  a.splits = 1;
+  a.row_tile = 8;
+  t.b->run(KID_kv_attention, &a, nkv, 256);
+  t.out("rotg4 kv_attn1 out", a.out, (size_t)R * nh * hd);
+
+  // 5. attn_rel + attn_flash FP32 (splits = 1)
+  a.out = t.zf((size_t)R * nh * hd);
+  a.rel_logits = t.zf((size_t)R * nh * 256);
+  a.rel_stride = 256;
+  a.flash_tc = 0;
+  a.splits = 1;
+  t.b->run(KID_attn_rel, &a, R * nh, 256);
+  t.b->run(KID_attn_flash, &a, nkv, 256);
+  t.out("rotg4 flash1 out", a.out, (size_t)R * nh * hd);
+}
+
 }  // namespace
 
 int ink2_run_selftest(Backend* ref, Backend* dut, std::string& report) {
@@ -940,7 +1087,7 @@ int ink2_run_selftest(Backend* ref, Backend* dut, std::string& report) {
                          "pgemvcm", "pgemvcm8", "pgemvcm4", "pgemvcm2",
                          "experts small nvfp4", "experts small mxfp8", "pgcm h2 (16 8 4 2 rows, R 2 and 5)",
                          "pgcm h4 (16 8 4 2 rows, R 3 and 4)", "pgemvcm8 R 6", "q3 products", "drafter head nvfp4",
-                         "drafter head mxfp8", "drafter head q3"};
+                         "drafter head mxfp8", "drafter head q3", "rotg4 kv + attn"};
   const int ntests = (int)(sizeof names / sizeof names[0]);
   int failures = 0;
   float t1[256], t2[256];
@@ -1008,6 +1155,7 @@ int ink2_run_selftest(Backend* ref, Backend* dut, std::string& report) {
         case 38: t_dhead(*t, INK2_DFMT_NVFP4); break;
         case 39: t_dhead(*t, INK2_DFMT_MXFP8); break;
         case 40: t_dhead(*t, INK2_DFMT_Q3); break;
+        case 41: t_rotg4_kv(*t); break;
       }
       t->b->sync();
     }

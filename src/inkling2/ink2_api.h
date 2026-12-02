@@ -26,7 +26,7 @@ enum {
   INK2_CAP_DRAFTER = 2,       // the model's drafter (ink2_drafter_api.h: ink2_draft_abi, ink2_spec_pass, ...)
   INK2_CAP_DRAFTER_PACKED = 4,  // drafter matrices and folded head accepted packed (nvfp4 / mxfp8), ink2_draft_abi() >= 2
   INK2_CAP_Q3 = 8,              // the 3-bit format q3 (INK2_DFMT_Q3) for the drafter matrices
-  INK2_CAP_KV = 16,             // options kv_mxfp8, kv_hot, kv_split and ink2_kv_memory
+  INK2_CAP_KV = 16,             // options kv_rotg4 (legacy alias kv_mxfp8), kv_hot, kv_split and ink2_kv_memory
   INK2_CAP_VISION = 32          // the image tower and image positions (ink2_vision_api.h)
 };
 
@@ -97,9 +97,9 @@ INK2_API int ink2_feed(void* h, int token);
 // before ink2_finalize only: "max_rows" = largest R of a pass (default 128, R * top_k <= 2048),
 // "rollback" = positions ink2_truncate can always drop (default 64; the rings keep
 // max(max_rows, rollback) extra positions); "chunk" = rows per pass of ink2_feed_many (default 128).
-// With INK2_CAP_KV, before finalize: "kv_mxfp8" = 1 stores the keys and values of the full-attention
-// visits as MXFP8 (E4M3 codes, one power-of-two scale per 32 values; default 0 = FP32), "kv_hot" = the
-// recent positions that also keep a BF16 copy (default 128; 0 or a power of two from 16 through 256).
+// With INK2_CAP_KV, before finalize: "kv_rotg4" (legacy alias "kv_mxfp8") stores the keys and values of the
+// full-attention visits in RotG4-128 4-bit rotated format (always active on CUDA; optional on host), "kv_hot" =
+// recent positions with BF16 copies (default 256; 0 or power of two 16..512; sinks = 16).
 // "kv_split" selects 1..32 partitions of global attention; it may be changed between passes after finalize.
 INK2_API int ink2_set_option(void* h, const char* name, int value);
 

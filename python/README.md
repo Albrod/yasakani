@@ -6,7 +6,7 @@ This package is the part you talk to: a local **OpenAI-compatible server**, a **
 whether your files and your installation are the reference ones. The engine itself is the DLL; the package loads it, applies the
 default settings the published numbers were measured with, handles the chat template and the tokenizer, and streams the answer.
 
-Status: version `0.4.4`. Text, and optionally still images (new in 0.1.2; on Linux only with llama.cpp built from source, see [Image input](#image-input-optional)). One request is generated at a time, unless the server is started with `--parallel N` (experimental, see [Several requests at once](#several-requests-at-once-experimental)). Tool calling is new in 0.1.1. Since 0.1.3 the engine also runs on other RTX 30, 40 and 50 series cards, without tuning or tests (see [GPUs other than the RTX 5090](#gpus-other-than-the-rtx-5090)). 0.2.0 reads prompts faster on cards with 30,000 MiB or more and adds the edit copy, which is on by default (see [Prompt reading and edit copy](#prompt-reading-and-edit-copy)). 0.3.1 adds Inkling-2 Mini as an experimental, text-only model on a second engine library (see [Inkling-2 Mini](#inkling-2-mini-experimental)); 0.3.2 makes it the fourth model of the quickstart and chooses its context from the free GPU memory; 0.3.5 lets it read still images (see [Image input](#inkling-2-mini-image-input); on Linux too, built from source). 0.4.0–0.4.2 add the multi-branch look-ahead tree, bit-exact width invariance, the 8.42 GB lightweight model for 12 GB cards, and updated auto-context sizing. 0.4.3 adds **Gemma 4 31B Dense** (3-bit + helper draft model, experimental, 24 GB+ VRAM; see [Gemma 4 31B](#gemma-4-31b-experimental)) inside `yskn.dll` and replaces the Linux `-DYSKN_WITH_INK2=ON` Inkling-2 drafter tree with a cleanroom implementation. 0.4.4 adds optional **Looped Qwen3.8-27B** recurrent reasoning (`--loop 2|3` and one-click browser switching; see [Looped Qwen3.8-27B](#looped-qwen38-27b-experimental)).
+Status: version `0.5.0`. Text, and optionally still images (new in 0.1.2; on Linux only with llama.cpp built from source, see [Image input](#image-input-optional)). One request is generated at a time, unless the server is started with `--parallel N` (experimental, see [Several requests at once](#several-requests-at-once-experimental)). Tool calling is new in 0.1.1. Since 0.1.3 the engine also runs on other RTX 30, 40 and 50 series cards, without tuning or tests (see [GPUs other than the RTX 5090](#gpus-other-than-the-rtx-5090)). 0.2.0 reads prompts faster on cards with 30,000 MiB or more and adds the edit copy, which is on by default (see [Prompt reading and edit copy](#prompt-reading-and-edit-copy)). 0.3.1 adds Inkling-2 Mini as an experimental, text-only model on a second engine library (see [Inkling-2 Mini](#inkling-2-mini-experimental)); 0.3.2 makes it the fourth model of the quickstart and chooses its context from the free GPU memory; 0.3.5 lets it read still images (see [Image input](#inkling-2-mini-image-input); on Linux too, built from source). 0.4.0–0.4.2 add the multi-branch look-ahead tree, bit-exact width invariance, the 8.42 GB lightweight model for 12 GB cards, and updated auto-context sizing. 0.4.3 adds **Gemma 4 31B Dense** (3-bit + helper draft model, experimental, 24 GB+ VRAM; see [Gemma 4 31B](#gemma-4-31b-experimental)) inside `yskn.dll` and replaces the Linux `-DYSKN_WITH_INK2=ON` Inkling-2 drafter tree with a cleanroom implementation. 0.4.4 adds optional **Looped Qwen3.8-27B** recurrent reasoning (`--loop 2|3` and one-click browser switching; see [Looped Qwen3.8-27B](#looped-qwen38-27b-experimental)). 0.5.0 unifies all three model families (`Qwen3.8-27B`, `Gemma 4 31B`, `Inkling-2 Mini`) onto a zero-calibration 4-bit **RotG4** (Rotated Gaussian 4-Bit) KV cache, retiring KV8, KV5, Inkling-2 MXFP8, and Linux Inkling-2 global BF16 KV while keeping 100% compatibility with existing model folders.
 
 ## What you need
 
@@ -31,7 +31,7 @@ qwen38_27b_speed.yskn         the weights of the fastest model (10.3 GB)   - or 
 qwen38_27b_max_quality.yskn   the weights of the max-quality model (15.7 GB)
 bdraft2_k8.yskn               small draft model used to speed up generation (1.2 GB)
 bdraft2_k8.shead              its output table (1.4 GB)
-kvq_u5.bin                    settings of the compressed key-value cache (17 KB)
+kvq_u5.bin                    legacy KV5 table (17 KB; no longer needed since 0.5.0 RotG4, kept ignored for existing folders)
 tokenizer.json                } from the Qwen3.8-27B repository, unchanged
 tokenizer_config.json         }
 chat_template.jinja           }
@@ -300,7 +300,7 @@ on a GPU with less than 30,000 MiB the package chooses the context before it ope
 
 ```
 room    = free GPU memory (nvidia-smi: total - used) - the three model files - 2,100 MiB (fastest model) or 2,300 MiB (quality and max-quality model) - 512 MiB
-context = room / 22,400 bytes per token, rounded down to a multiple of 16,384, at most the model's 262,144
+context = room / 18,000 bytes per token, rounded down to a multiple of 16,384, at most the model's 262,144
 ```
 
 If that is less than 65,536 tokens and leaving out the output head of the draft model (`bdraft2_k8.shead`, 1.3 GiB) gives more, the head
@@ -430,13 +430,13 @@ platform path separator) to mask output token IDs (`-inf` logits before greedy a
 (`YSKN_Q35_YARN2=1`) for contexts up to **524,288 tokens** (2x the model's native 262,144-token context).
 
 * **Experimental.** With `--yarn2` on, the rotary table changes and outputs differ from the native rotary table at **every** length,
-  not only past 262,144 tokens. Quality has not been measured beyond 262,144 tokens or with the 5-bit KV cache (whose quantization
-  table was fitted with the native rotary table).
+  not only past 262,144 tokens. Quality has not been measured beyond 262,144 tokens (since 0.5.0 the zero-calibration 4-bit RotG4 KV cache
+  needs no rotary-fitted calibration table).
 * **Context length and memory.** When you pass `--yarn2` without `--max-ctx`, the package plans the longest context up to 524,288
   tokens that fits the free GPU memory (a multiple of 16,384, accounting for the larger 0.2.0 prefill buffers on cards with 30,000 MiB
   or more); if `nvidia-smi` cannot query free GPU memory, it keeps the native 262,144-token context and asks for `--max-ctx`. Passing `--max-ctx` sets the length yourself (at most 524,288) and leaves out the draft output head (`bdraft2_k8.shead`)
-  when it does not fit beside that context. With the shipped `bdraft2` drafter, per-token GPU memory stays 22,400 bytes/token
-  (~10.9 GiB at 524,288 tokens); the engine's separate built-in draft path (`yskn_load_draft`, not used by this package) also allocates a
+  when it does not fit beside that context. With 0.5.0 RotG4 and the shipped `bdraft2` drafter, per-token GPU memory is 18,000 bytes/token
+  (~8.8 GiB at 524,288 tokens, fitting the full 524,288 context on 32 GB cards for quality and max-quality); the engine's separate built-in draft path (`yskn_load_draft`, not used by this package) also allocates a
   `max_ctx × 5,120 × 2` byte hidden-state history (~5.4 GB at 524,288).
 * `yasakani selfcheck` does not accept `--yarn2`, because `selfcheck.json` references are made with the native rotary table.
 * Qwen3.8 model folders only: with an Inkling-2 model folder, `--yarn2` is refused.
@@ -543,7 +543,7 @@ request at a time.
 `yasakani bench --concurrency N` are described below.
 
 * **Context.** Every request has a context of its own, and all of them have the same length. Without `--max-ctx` it is chosen from the free
-  GPU memory, on every card: N + 1 contexts of 22,400 bytes per token and about 256 MiB per request must fit beside the model (the same
+  GPU memory, on every card: since 0.5.0 (unified 4-bit RotG4 KV), N + 1 contexts of 18,000 bytes per token and about 336 MiB per request (ring buffer and per-slot state) must fit beside the model (the same
   rounding and the same rule for `bdraft2_k8.shead` as above). The server prints the length at start and `/health` reports it as
   `max_context_tokens`. If not even 16,384 tokens fit, the server stops and names the largest N that fits.
 * **The check at start.** The first time the server starts with an engine library, a GPU and a driver, it lets N short requests run at once
@@ -651,7 +651,7 @@ A folder of the published model as downloaded, with no `yasakani.json`, runs on 
 (the Qwen3.8 files are missing), with a hint. That engine uses the model's sampling defaults (temperature 1.0, top-p 1.0, no top-k),
 takes tool calls in `yasakani serve`, and opens 32,768 tokens unless `--max-ctx` is given; `--yarn2`, `--suppress-tokens` and `--parallel` are refused or not used for it.
 Since 0.3.5 it uses the model's drafter (`mtp.safetensors`) for greedy decoding by default (an environment variable makes it draft for sampling too, or not load it),
-stores keys and values in bf16 (`YSKN_INK2_KV=fp32` for 32 bits), keeps up to 6 snapshots of earlier prompts (a prefix cache), and reads
+stores full-attention keys and values in 4-bit **RotG4-128** since 0.5.0 (`9,216 B/pos`, replacing the 0.3.5–0.4.4 BF16 default), keeps up to 6 snapshots of earlier prompts (a prefix cache), and reads
 images with the options and rules of [Image input](#inkling-2-mini-image-input), with three differences: the chat has no `/image`,
 `--vision-cache DIR` keeps image vectors on disk, and the GPU memory of the image tower is not counted when the context is chosen.
 
@@ -702,14 +702,14 @@ itself or a folder that holds it, and `YASAKANI_INK2_DLL` names it directly. Its
 
 **The drafter.** `chat`, `serve`, `bench` and `selfcheck` take `--draft auto|on|off` (default `auto`, or `YASAKANI_DRAFT`) and `--draft-depth N` (1 to 7, or `YASAKANI_DRAFT_DEPTH`; default: the engine's). `auto` lets the engine use the drafter only while it makes generation faster; `on` always drafts; `off` does not load it. The output does not change: greedy gives the same tokens as without the drafter, and sampling picks each token with the same probabilities (one random number per emitted token, so a seed gives the same tokens as long as the engine's logits are the same). The start-up lines say whether the drafter was loaded and the mode; `info` shows the `drafter` entry (for a converted drafter file also its scheme), whether the binding has the drafter calls and the capabilities of the engine library (packed dense matrices, drafter, converted drafter files). With `--draft auto` the drafter guesses up to 7 tokens per pass, and the model checks them up to the first one the drafter is unsure of. A converted drafter file needs a library that multiplies it as stored (the one of 0.3.1); with an older library the package generates without drafting and says so (with `--draft on` it stops with a message). The package needs a library of interface version 3 (the one of 0.3.1); an older `yskn_inkling2.dll` stops with a message. `chat` and `bench` print the tokens per pass, and `serve` adds `draft_mode`, `draft_passes`, `tokens_per_pass`, `draft_n` and `draft_n_accepted` to `timings`. `selfcheck` gives the same tokens with `--draft on` and `--draft off`.
 
-**The fast path** (new in 0.3.3). `chat`, `serve` and `bench` take `--fast auto|on|off` (default `auto`, or `YASAKANI_INK2_FAST`). The fast path uses an 8-bit key/value cache (MXFP8) for the 8 layer visits that attend to the whole context, attention kernels for long contexts and faster prompt reading; on RTX 50 cards the prompt passes also use the NVFP4 tensor cores. Since 0.3.4 `auto` is on for the RTX 30, 40 and 50 series (compute capability 8.6, 8.9 and 12.0; 0.3.3: RTX 50 only) and off for other GPUs, after a user's run of 0.3.3 on an RTX 3090 Ti ([#29](https://github.com/yasakani-dev/yasakani/issues/29): `selfcheck` passed with it on and off, and generation and prompt reading were faster with it on; the reporter's numbers are in the [README](../README.md#inkling-2-mini-033)). We have run it on the RTX 5090 only, and no RTX 40 card has been reported. `on` uses it on any GPU, without the NVFP4 part where there is none (RTX 30 and 40 cards included); `off` (or `YASAKANI_INK2_FAST=off`) computes as 0.3.2 did. Because the output of the fast path is close to, but not the same as, that of `off`, the default output on RTX 30 and 40 cards changes with 0.3.4. With it on, the output can differ from `off` after some tokens ([numbers and conditions](../README.md#inkling-2-mini)). The start-up lines say `fast path: on (...)` or `fast path: off (...)`, and since 0.3.4 `bench --json` records the settings in use: `fast` (`mode`, `on`, `nvfp4_prompt`, `compute_cap`) and `copy` (`mode`, `on`, `min_match`). `selfcheck` compares the standard path unless `--fast` is given on its command line, because its reference tokens are those of the standard path and the fast path can pick another token at a near tie.
+**The fast path** (new in 0.3.3; upgraded to 4-bit **RotG4-128** in 0.5.0). `chat`, `serve` and `bench` take `--fast auto|on|off` (default `auto`, or `YASAKANI_INK2_FAST`). Since 0.5.0 the fast path uses a zero-calibration 4-bit **RotG4-128** key/value cache (`9,216 B/pos`, replacing 8-bit MXFP8) for the 8 layer visits that attend to the whole context, attention kernels for long contexts and faster prompt reading; on RTX 50 cards the prompt passes also use the NVFP4 tensor cores. Since 0.3.4 `auto` is on for the RTX 30, 40 and 50 series (compute capability 8.6, 8.9 and 12.0; 0.3.3: RTX 50 only) and off for other GPUs, after a user's run of 0.3.3 on an RTX 3090 Ti ([#29](https://github.com/yasakani-dev/yasakani/issues/29): `selfcheck` passed with it on and off, and generation and prompt reading were faster with it on; the reporter's numbers are in the [README](../README.md#inkling-2-mini-033)). We have run it on the RTX 5090 only, and no RTX 40 card has been reported. `on` uses it on any GPU, without the NVFP4 part where there is none (RTX 30 and 40 cards included); `off` (or `YASAKANI_INK2_FAST=off`) computes as 0.3.2 did. Because the output of the fast path is close to, but not the same as, that of `off`, the default output on RTX 30 and 40 cards changes with 0.3.4. With it on, the output can differ from `off` after some tokens ([numbers and conditions](../README.md#inkling-2-mini)). The start-up lines say `fast path: on (...)` or `fast path: off (...)`, and since 0.3.4 `bench --json` records the settings in use: `fast` (`mode`, `on`, `nvfp4_prompt`, `compute_cap`) and `copy` (`mode`, `on`, `min_match`). `selfcheck` compares the standard path unless `--fast` is given on its command line, because its reference tokens are those of the standard path and the fast path can pick another token at a near tie.
 
 **Copy decoding for edits** (new in 0.3.3, off by default). `--copy auto` (or `YASAKANI_INK2_COPY=auto`) proposes ids that repeat the context and the model checks them in one pass; the output does not change. `--copy-min N` (4 to 64, default 8, or `YASAKANI_INK2_COPY_MIN`) is the shortest match it uses.
 
-**Context** (new in 0.3.2). Without `--max-ctx` the commands take the folder's default (32,768 tokens for our folders) when it fits the
+**Context** (new in 0.3.2; updated for 4-bit RotG4-128 in 0.5.0). Without `--max-ctx` the commands take the folder's default (32,768 tokens for our folders) when it fits the
 free GPU memory that nvidia-smi reports, else the longest multiple of 4,096 that fits; when not even 8,192 fit they stop before loading
 and name `--max-ctx`. The rule counts the weights file, the drafter file when it is loaded, the engine's memory per position of context
-(77,824 bytes, 87,296 with the drafter; with the fast path 16,896 and 27,136, and 500 MiB more in the fixed part), the rollback positions and a fixed part, as measured on the RTX 5090 with the `--scheme quality`
+(77,824 bytes, 87,296 with the drafter; with the 0.5.0 RotG4-128 fast path 9,216 and 19,456, and 500 MiB more in the fixed part), the rollback positions and a fixed part, as measured on the RTX 5090 with the `--scheme quality`
 folder. Without an answer of nvidia-smi the default stays. One line at start says what was chosen.
 
 `--max-ctx` (256 to the model's limit), `--device` and `--seed` work as for the Qwen models. These stop with a message instead: `--parallel` and `--concurrency`
@@ -799,7 +799,7 @@ Measured numbers, the checks of the answers and the limits: [README](../README.m
 The published folder ([yasakani-dev/Gemma-4-31B-YASAKANI-3bit](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit), ~14.3 GB) contains `gemma4_31b_k6.yskn` (12.64 GB) and `gemma4_bdraft2_k8.yskn` (1.65 GB; the target output head is reused directly so no separate `.shead` file is needed).
 
 * **Commands**: `info`, `verify`, `selfcheck` (including 64-vs-16 bit-exact consistency), `bench`, `chat`, and `serve` (OpenAI-compatible streaming with `reasoning_content` separation).
-* **Auto-context & GPU memory**: 50 sliding-window layers plus 10 global BF16 K=V layers (`81,920 B/tok`), max context `65,536`. On a 24 GB card auto-context selects up to `49,152` tokens; on a 32 GB card (`RTX 5090`) it selects the full `65,536` tokens. Tested on the RTX 5090 only.
+* **Auto-context & GPU memory**: 50 sliding-window layers plus 10 global K=V layers compressed with 4-bit **RotG4** since 0.5.0 (`22,016 B/tok` vs `81,920 B/tok` BF16 in 0.4.3–0.4.4, with a 1,024-token BF16 ring + 16-token BF16 sink), max context `65,536`. Since 0.5.0, both 24 GB and 32 GB cards can select the full `65,536` tokens automatically. Tested on the RTX 5090 only.
 * **Limits**: Text only, one request at a time (`--parallel N` with `N >= 2` falls back to 1 request at a time), and `--yarn2` is refused.
 
 <a name="looped-qwen38-27b-experimental"></a>

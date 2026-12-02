@@ -810,19 +810,44 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
   prefill_chunk_ = std::min(kPrefillChunk, ring_rows_ - max_swa_);
   if (prefill_chunk_ <= 0) throw std::runtime_error("inkling2: the sliding window does not fit in the key/value ring");
 
-  // KV caches (BF16 default, FP32 opt-in via YSKN_INK2_KV=fp32) & contiguous short-conv history across 48 visits
+  // KV caches: SWA visits stay on fixed BF16/FP32 ring (YSKN_INK2_KV=fp32 opt-in);
+  // global full-attention visits use RotG4-128 (72 B/head) + Sink16 + Local256 BF16 rotated ring.
   const size_t nv = cfg_.schedule.size();
   const size_t kv_row_elems = size_t(cfg_.hkv) * size_t(cfg_.head_dim);
   const size_t kv_eb = kv_bf16_ ? sizeof(__nv_bfloat16) : sizeof(float);
-  d_kc_.resize(nv);
-  d_vc_.resize(nv);
+  rotg4_sinks_ = std::min(16, max_ctx_);
+  rotg4_hot_ = 256;
+  const int rotg4_margin = std::max(ring_rows_ - max_swa_, prefill_chunk_);
+  rotg4_hot_slots_ = (max_ctx_ > rotg4_sinks_) ? std::min(rotg4_hot_ + rotg4_margin, max_ctx_ - rotg4_sinks_) : 0;
+  d_kc_.resize(nv, nullptr);
+  d_vc_.resize(nv, nullptr);
+  rotg4_visits_.resize(nv);
+  glob_near_refs_.resize(nv);
   d_conv_.resize(nv);
   d_conv_base_ = static_cast<float*>(alloc_gpu(nv * size_t(kVisitConvFloats) * sizeof(float)));
   for (size_t v = 0; v < nv; ++v) {
     const int ip = cfg_.schedule[v];
-    const size_t cap = cfg_.is_local[size_t(ip)] ? size_t(ring_rows_) : size_t(max_ctx_);
-    d_kc_[v] = alloc_gpu(cap * kv_row_elems * kv_eb);
-    d_vc_[v] = alloc_gpu(cap * kv_row_elems * kv_eb);
+    if (cfg_.is_local[size_t(ip)]) {
+      d_kc_[v] = alloc_gpu(size_t(ring_rows_) * kv_row_elems * kv_eb);
+      d_vc_[v] = alloc_gpu(size_t(ring_rows_) * kv_row_elems * kv_eb);
+    } else {
+      ink2::Ink2RotG4Visit& g = rotg4_visits_[v];
+      const size_t pay_bytes = size_t(max_ctx_) * size_t(cfg_.hkv) * 64;
+      const size_t scl_bytes = size_t(max_ctx_) * size_t(cfg_.hkv) * sizeof(uint64_t);
+      const size_t near_slots = size_t(rotg4_sinks_ + rotg4_hot_slots_);
+      const size_t near_bytes = near_slots * kv_row_elems * sizeof(uint16_t);
+      g.k_pay = static_cast<uint8_t*>(alloc_gpu(pay_bytes));
+      g.v_pay = static_cast<uint8_t*>(alloc_gpu(pay_bytes));
+      g.k_scl = static_cast<uint64_t*>(alloc_gpu(scl_bytes));
+      g.v_scl = static_cast<uint64_t*>(alloc_gpu(scl_bytes));
+      g.k_near = static_cast<uint16_t*>(alloc_gpu(near_bytes));
+      g.v_near = static_cast<uint16_t*>(alloc_gpu(near_bytes));
+      g.tags = (rotg4_hot_slots_ > 0) ? static_cast<int32_t*>(alloc_gpu(size_t(rotg4_hot_slots_) * sizeof(int32_t))) : nullptr;
+      g.sinks = rotg4_sinks_;
+      g.hot = rotg4_hot_;
+      g.hot_slots = rotg4_hot_slots_;
+      glob_near_refs_[v] = Ink2GlobalNearRef{g.k_near, g.v_near, g.tags};
+    }
     d_conv_[v] = d_conv_base_ + v * size_t(kVisitConvFloats);
   }
   d_verify_conv_ = static_cast<float*>(alloc_gpu(size_t(kMtpBlock) * nv * size_t(kVisitConvFloats) * sizeof(float)));
@@ -1195,6 +1220,7 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
       d_vc_ptrs_ = static_cast<void**>(alloc_gpu(nv_t * sizeof(void*)));
       d_kv_cap_ = static_cast<int32_t*>(alloc_gpu(nv_t * sizeof(int32_t)));
       d_kv_is_swa_ = static_cast<uint8_t*>(alloc_gpu(nv_t * sizeof(uint8_t)));
+      d_rotg4_visits_ = static_cast<ink2::Ink2RotG4Visit*>(alloc_gpu(nv_t * sizeof(ink2::Ink2RotG4Visit)));
       std::vector<void*> kc_h(nv_t), vc_h(nv_t);
       std::vector<int32_t> kv_cap_h(nv_t);
       std::vector<uint8_t> kv_swa_h(nv_t);
@@ -1209,6 +1235,9 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
       cuda_ok(cudaMemcpyAsync(d_vc_ptrs_, vc_h.data(), nv_t * sizeof(void*), cudaMemcpyHostToDevice, stream_), "vc ptrs");
       cuda_ok(cudaMemcpyAsync(d_kv_cap_, kv_cap_h.data(), nv_t * sizeof(int32_t), cudaMemcpyHostToDevice, stream_), "kv cap");
       cuda_ok(cudaMemcpyAsync(d_kv_is_swa_, kv_swa_h.data(), nv_t * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_), "kv swa");
+      cuda_ok(cudaMemcpyAsync(d_rotg4_visits_, rotg4_visits_.data(), nv_t * sizeof(ink2::Ink2RotG4Visit),
+                              cudaMemcpyHostToDevice, stream_),
+              "rotg4 visits");
       cuda_ok(cudaStreamSynchronize(stream_), "sync tree tables");
     }
   }
@@ -1223,9 +1252,11 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
   }
   {
     std::vector<int> base_local_visits;
+    std::vector<int> base_global_visits;
     base_local_visits.reserve(cfg_.schedule.size());
     for (size_t v = 0; v < cfg_.schedule.size(); ++v) {
       if (cfg_.is_local[size_t(cfg_.schedule[v])]) base_local_visits.push_back(int(v));
+      else base_global_visits.push_back(int(v));
     }
     std::vector<int> mtp_local_layers;
     if (mtp_enabled_) {
@@ -1239,7 +1270,9 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int /*flags*/) {
                        size_t(cfg_.hidden) * sizeof(float), mtp_enabled_, cfg_.swa, mtp_cfg_.swa, max_swa_,
                        ring_rows_, size_t(cfg_.hkv) * size_t(cfg_.head_dim) * kv_elem_bytes(),
                        size_t(mtp_cfg_.hkv) * size_t(mtp_cfg_.head_dim) * kv_elem_bytes(),
-                       std::move(base_local_visits), std::move(mtp_local_layers), snap_debug);
+                       std::move(base_local_visits), std::move(mtp_local_layers), std::move(base_global_visits),
+                       rotg4_sinks_, rotg4_hot_, rotg4_hot_slots_,
+                       size_t(cfg_.hkv) * size_t(cfg_.head_dim) * sizeof(uint16_t), snap_debug);
   }
   if (const char* eg = std::getenv("YSKN_INK2_GRAPH")) use_graph_ = (std::strcmp(eg, "0") != 0);
   reset();
@@ -1353,6 +1386,11 @@ void EngineInk2::reset_kv() {
   cuda_ok(cudaMemsetAsync(d_conv_base_, 0, cfg_.schedule.size() * size_t(kVisitConvFloats) * sizeof(float), stream_),
           "memset conv");
   if (d_mtp_rec_feat_) cuda_ok(cudaMemsetAsync(d_mtp_rec_feat_, 0, size_t(cfg_.hidden) * sizeof(float), stream_), "memset rec_feat");
+  for (const auto& g : rotg4_visits_) {
+    if (g.tags && g.hot_slots > 0) {
+      cuda_ok(cudaMemsetAsync(g.tags, 0, size_t(g.hot_slots) * sizeof(int32_t), stream_), "memset rotg4 tags");
+    }
+  }
   cuda_ok(cudaStreamSynchronize(stream_), "reset sync");
   pos_ = 0;
   max_written_pos_ = 0;
@@ -1375,7 +1413,7 @@ void EngineInk2::reset() {
 void EngineInk2::prepare_swa_write(int write_end) {
   const int new_max = std::max(max_written_pos_, write_end);
   if (new_max > max_written_pos_) {
-    prefix_cache_.backup_before_write(new_max, d_kc_, d_vc_, d_mtp_kc_, d_mtp_vc_, stream_);
+    prefix_cache_.backup_before_write(new_max, d_kc_, d_vc_, d_mtp_kc_, d_mtp_vc_, glob_near_refs_, stream_);
     max_written_pos_ = new_max;
   }
 }
@@ -1773,25 +1811,26 @@ void EngineInk2::forward_tokens(const int32_t* ids, int T, int pos0, bool need_l
       }
 
       const int kv_cap = L.is_swa ? ring_rows_ : max_ctx_;
+      const ink2::Ink2RotG4Visit* rotg4 = L.is_swa ? nullptr : &rotg4_visits_[v_idx];
       ink2::launch_qkvr_prep(d_q_, d_k_, d_v_, d_r_, L.q_scale.d_ptr, L.rel_scale.d_ptr, L.q_scale.f32, d_kc_[v_idx],
                              d_vc_[v_idx], T, cfg_.hq, cfg_.hkv, cfg_.head_dim, cfg_.d_rel, pos0, kv_cap, L.is_swa,
                              cfg_.qk_clip, cfg_.rel_clip, cfg_.rms_eps, cfg_.log_floor, cfg_.log_alpha, d_pos_ptr,
-                             kv_bf16_, stream_);
+                             kv_bf16_, stream_, rotg4);
       ink2::launch_rel_bias(cublas_, d_r_, L.rel_proj.d_ptr, L.rel_proj.f32, d_x_bf16_, d_rb_, T, cfg_.hq,
                             cfg_.d_rel, cfg_.rel_extent, stream_);
 
       if (T == 1) {
         ink2::launch_attn_decode(d_q_, d_kc_[v_idx], d_vc_[v_idx], d_rb_, d_sinks_, d_gate_attn_, d_part_m_, d_part_l_,
                                  d_part_o_, d_att_out_, pos0, kv_cap, cfg_.hq, cfg_.hkv, cfg_.head_dim, cfg_.rel_extent,
-                                 L.is_swa, cfg_.swa, d_pos_ptr, kv_bf16_, stream_);
+                                 L.is_swa, cfg_.swa, d_pos_ptr, kv_bf16_, stream_, rotg4);
       } else if (T <= kMtpBlock) {
         ink2::launch_attn_verify(d_q_, d_kc_[v_idx], d_vc_[v_idx], d_rb_, d_sinks_, d_gate_attn_, d_part_m_, d_part_l_,
                                  d_part_o_, d_att_out_, T, pos0, kv_cap, cfg_.hq, cfg_.hkv, cfg_.head_dim, cfg_.rel_extent,
-                                 L.is_swa, cfg_.swa, d_pos_ptr, kv_bf16_, stream_);
+                                 L.is_swa, cfg_.swa, d_pos_ptr, kv_bf16_, stream_, rotg4);
       } else {
         ink2::launch_attn_prefill(d_q_, d_kc_[v_idx], d_vc_[v_idx], d_rb_, d_sinks_, d_gate_attn_, d_att_out_, T, pos0,
                                   kv_cap, cfg_.hq, cfg_.hkv, cfg_.head_dim, cfg_.rel_extent, L.is_swa, cfg_.swa,
-                                  kv_bf16_, stream_);
+                                  kv_bf16_, stream_, rotg4);
       }
 
       mm(L.wo_ud, d_att_out_, d_a_out_);
@@ -2128,6 +2167,7 @@ void EngineInk2::forward_tree_verify(int M, int pos0, const int32_t* d_pos_ptr) 
     }
 
     const int kv_cap = L.is_swa ? ring_rows_ : max_ctx_;
+    const ink2::Ink2RotG4Visit* rotg4 = L.is_swa ? nullptr : &rotg4_visits_[v_idx];
     ink2::launch_qkvr_prep_tree(d_q_, d_k_, d_v_, d_r_, L.q_scale.d_ptr, L.rel_scale.d_ptr, L.q_scale.f32,
                                 stage_k_v, stage_v_v, M, cfg_.hq, cfg_.hkv, cfg_.head_dim, cfg_.d_rel,
                                 pos0, d_pos_ptr, d_tree_depth_, cfg_.qk_clip, cfg_.rel_clip, cfg_.rms_eps,
@@ -2137,7 +2177,7 @@ void EngineInk2::forward_tree_verify(int M, int pos0, const int32_t* d_pos_ptr) 
     ink2::launch_attn_tree(d_q_, d_kc_[v_idx], d_vc_[v_idx], stage_k_v, stage_v_v, d_rb_, d_sinks_, d_gate_attn_,
                            d_part_m_, d_part_l_, d_part_o_, d_att_out_, M, pos0, d_pos_ptr, d_tree_depth_,
                            d_tree_anc_mask_, kv_cap, cfg_.hq, cfg_.hkv, cfg_.head_dim, cfg_.rel_extent,
-                           L.is_swa, cfg_.swa, kv_bf16_, stream_);
+                           L.is_swa, cfg_.swa, kv_bf16_, stream_, rotg4);
 
     mm(L.wo_ud, d_att_out_, d_a_out_);
     const float* ffn_ptr = d_a_out_;
@@ -2458,7 +2498,7 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
     if (slot >= 0) {
       const auto rs_t0 = clk::now();
       prefix_cache_.restore(slot, d_conv_base_, d_mtp_rec_feat_, d_kc_, d_vc_, d_mtp_kc_, d_mtp_vc_,
-                            max_written_pos_, live_tokens_, live_vis_hash_, stream_);
+                            glob_near_refs_, max_written_pos_, live_tokens_, live_vis_hash_, stream_);
       st.snap_ms += ms(clk::now() - rs_t0).count();
       pos_ = int(live_tokens_.size());
       cached = pos_;
@@ -2778,9 +2818,9 @@ void EngineInk2::generate(const int32_t* prompt, int n_prompt, int n_gen, int eo
                   "upload acc path");
           const int KVD_m = cfg_.hkv * cfg_.head_dim;
           prepare_swa_write(step_p0 + commit_len);
-          ink2::launch_commit_kv_all48(d_kc_ptrs_, d_vc_ptrs_, d_kv_cap_, d_kv_is_swa_, d_stage_k_, d_stage_v_,
-                                       d_acc_path_, step_p0, commit_len, int(cfg_.schedule.size()), kMaxTree,
-                                       cfg_.hkv, cfg_.head_dim, kv_bf16_, stream_);
+          ink2::launch_commit_kv_all48(d_kc_ptrs_, d_vc_ptrs_, d_kv_cap_, d_kv_is_swa_, d_rotg4_visits_,
+                                       d_stage_k_, d_stage_v_, d_acc_path_, step_p0, commit_len,
+                                       int(cfg_.schedule.size()), kMaxTree, cfg_.hkv, cfg_.head_dim, kv_bf16_, stream_);
           ink2::launch_tree_compact_taps(d_tap_[0], d_tap_[1], d_tap_[2], d_h_norm_, d_tap_scratch_, d_acc_path_,
                                          commit_len, cfg_.hidden, stream_);
 

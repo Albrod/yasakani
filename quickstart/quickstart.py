@@ -53,9 +53,9 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.4.4"
-ENGINE_ZIP = "yasakani-0.4.4-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/" + ENGINE_ZIP
+QS_VERSION = "0.5.0"
+ENGINE_ZIP = "yasakani-0.5.0-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/" + ENGINE_ZIP
 ENGINE_SHA256 = "828818d638f5e6423e48099201ad08e2f2a1b872cfeaf001beec2c35ed2f15f8"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
@@ -167,25 +167,24 @@ MIN_TOTAL_MIB = 15000                 # "16 GB": fastest and lightweight models
 QUALITY_MIN_TOTAL_MIB = 23000         # "24 GB": the quality and the max-quality model need this much
 FULL_CONTEXT_MIN_TOTAL_MIB = 30000    # cards with this much memory keep the full context (the RTX 5090)
 KV_BYTES_PER_TOKEN, KV5_BYTES_PER_TOKEN, CONTEXT_STEP, MIN_CONTEXT, HEAD_OFF_BELOW, MARGIN_MIB, FULL_CONTEXT = (
-    36000, 22400, 16384, 16384, 65536, 512, 262144)
-TIGHT_OVERHEAD_MIB = 1650             # GPU memory above weights + draft on 12 GB cards with TIGHT_CARD_ENV (gpu.py)
+    18000, 18000, 16384, 16384, 65536, 512, 262144)
+TIGHT_OVERHEAD_MIB = 1730             # GPU memory above weights + draft on 12 GB cards with TIGHT_CARD_ENV (gpu.py)
 MODEL_BYTES = {   # weights, draft model, its output head (the published files)
     "quality": (12365242368, 1164969472, 1411010584),
     "speed": (10311344128, 1164969472, 1411010584),
     "max": (15723962368, 1164969472, 1411010584),
     "light": (8422596608, 1164969472, 1411010584),
 }
-OVERHEAD_MIB = {"quality": 2300, "speed": 2100, "max": 2300, "light": 2100}
+OVERHEAD_MIB = {"quality": 2380, "speed": 2180, "max": 2380, "light": 2180}
 # Inkling-2 Mini (0.3.2): the rule of yasakani/gpu.py ink2_context() with the files of the published folder (weights, drafter), the
 # drafter loaded (the default) and 512 rollback positions, repeated here only to tell the context before anything is downloaded
 # (python/tests/test_gpu.py checks that the two agree).
 INK2_FILES_BYTES = (INK2_FOLDER_SIZES["inkling_2_mini_quality.yskn"], INK2_FOLDER_SIZES["mtp_d4.yskn"])
 INK2_BYTES_PER_POSITION = 65536 + 12288 + 10240       # config.json's cache + the engine's rest + the drafter's, per position
 INK2_ROLLBACK_MIB, INK2_OVERHEAD_MIB = (512 - 64) * 1.8, 1800
-# The fast path (0.3.3; since 0.3.4 --fast auto turns it on for compute capability 8.6, 8.9 and 12.0, the RTX 30, 40 and 50 series): an
-# 8-bit cache (one byte per value and one scale byte per 32 values) and no score buffer per position, and INK2_FAST_OVERHEAD_MIB more
-# (gpu.py ink2_bytes_per_position).
-INK2_FAST_BYTES_PER_POSITION = 65536 // 4 + 65536 // 4 // 32 + 10240
+# The fast path (0.5.0: RotG4-128 4-bit cache, 72 B per 128-dim head = 9/16 B per value, and no score buffer per position,
+# plus INK2_FAST_OVERHEAD_MIB; gpu.py ink2_bytes_per_position).
+INK2_FAST_BYTES_PER_POSITION = (65536 // 4) * 9 // 16 + 10240
 INK2_FAST_OVERHEAD_MIB = 500
 INK2_FAST_ENV = "YASAKANI_INK2_FAST"
 INK2_DEFAULT_CONTEXT, INK2_CONTEXT_STEP, INK2_MIN_CONTEXT = 32768, 4096, 8192
@@ -195,11 +194,11 @@ INK2_DEFAULT_CONTEXT, INK2_CONTEXT_STEP, INK2_MIN_CONTEXT = 32768, 4096, 8192
 INK2_VISION_WEIGHTS_BYTES, INK2_VISION_SCRATCH_BYTES, INK2_VISION_SCRATCH_BYTES_PER_TOKEN = 636512256, 20480, 86720
 INK2_VISION_FEATURE_BYTES_PER_ROW, INK2_VISION_IMAGE_TOKENS, INK2_VISION_REQUEST_FACTOR = 2304 * 2, 1024, 8
 INK2_VISION_ENV = "YASAKANI_INK2_VISION"
-# Gemma 4 31B Dense (0.4.3): weights + drafter (target lm_head is reused, no separate draft_head), 10 global BF16 K=V layers +
+# Gemma 4 31B Dense (0.5.0): weights + drafter (target lm_head is reused, no separate draft_head), 10 global RotG4 4-bit K=V layers +
 # 50 sliding-window layers; repeated here from yasakani/gpu.py gemma4_context() (tests/test_gpu.py checks that the two agree).
 GEMMA4_FILES_BYTES = (12640305152, 1653302784)
-GEMMA4_KV_BYTES_PER_TOKEN = 81920
-GEMMA4_OVERHEAD_MIB = 4200
+GEMMA4_KV_BYTES_PER_TOKEN = 22016
+GEMMA4_OVERHEAD_MIB = 4300
 GEMMA4_DEFAULT_CONTEXT = 65536
 
 # ---- the NVIDIA driver (0.1.4).  yskn.dll carries the CUDA 13.2 runtime (linked in, there is no separate runtime DLL).  Under CUDA minor

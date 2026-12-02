@@ -1967,6 +1967,7 @@ class LauncherTests(RunWebBase):
                 box["error"] = e
 
         with mock.patch.object(QS, "ask", answer), \
+                mock.patch.object(QS.shutil, "disk_usage", lambda p: mock.Mock(total=100 << 30, used=20 << 30, free=80 << 30)), \
                 mock.patch.dict(os.environ, {"YASAKANI_QS_TEST_MODEL_SRC_INKLING2": str(src),
                                              "YSKN_FAKE_MODEL_ID": "inkling-2-mini-quality"}):
             t = threading.Thread(target=run, daemon=True)

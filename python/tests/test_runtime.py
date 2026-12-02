@@ -25,7 +25,7 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             pack = support.make_pack(Path(t))
             prof = R.RuntimeProfile.default(pack)
-        self.assertEqual(len(prof.env), 22)
+        self.assertEqual(len(prof.env), 17)
         self.assertEqual(prof.env["YSKN_SNAP_SLOTS"], "8")
         self.assertEqual(set(R.PATH_ENV) - set(prof.env), set())
         self.assertTrue(all(k.startswith("YSKN_") for k in prof.env))

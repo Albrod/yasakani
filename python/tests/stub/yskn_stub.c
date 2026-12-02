@@ -441,16 +441,13 @@ static void drop_drafts_of(yskn_engine *e, int slot) {
 static int ms_reason(void) {
     int o = env_i("STUB_MS_UNSUPPORTED", -1);
     if (o >= 0) return o;
-    const char *fp = getenv("YSKN_Q35_KV_FP16"), *k8 = getenv("YSKN_Q35_KV8"), *tb = getenv("YSKN_TB_CAP");
-    if ((fp && fp[0] && atoi(fp) == 1) || (k8 && k8[0] && atoi(k8) == 0)) return 1;
-    if (tb && tb[0] && atoi(tb) == 0) return 2;
     return 0;
 }
 static int ms_reason_of(const yskn_engine *e) { int r = ms_reason(); return r ? r : (e->visual_on ? 3 : 0); }
 static const char *ms_why(int r) {
     switch (r) {
-    case 1: return "the KV is kept in 16 bits; the multi-stream pass is built for KV5 only";
-    case 2: return "the KV is kept in 8 bits (YSKN_TB_CAP=0); the multi-stream pass is built for KV5 (YSKN_TB_CAP=1) only";
+    case 1: return "the KV is kept in 16 bits; the multi-stream pass is built for RotG4 only";
+    case 2: return "the KV is kept in 8 bits; the multi-stream pass is built for RotG4 only";
     case 3: return "image input is on";
     case 4: return "the built-in draft head is loaded";
     default: return "these settings are not the ones the multi-stream pass is built for";
@@ -481,11 +478,11 @@ static int ms_layout(const char *what, yskn_engine *e, int M, const int32_t *slo
 
 EXPORT int yskn_ms_info(yskn_engine *e, int64_t *out, int max_out, int *n_out) {
     if (!n_out || (max_out > 0 && !out)) return ms_err("ms_info: no output array");
-    int r = ms_reason_of(e), fmt = r == 1 ? 16 : r == 2 ? 8 : 5;
-    long long kvb = env_ll("STUB_MS_KV_BYTES", fmt == 5 ? 22400 : fmt == 8 ? 33280 : 65536);
-    long long slotb = env_ll("STUB_MS_SLOT_BYTES", 230LL << 20);
-    int64_t v[15] = { 1, r, fmt, fmt == 5 ? 5 : 0, kvb, slotb, e->max_ctx, MS_ROWS, MS_MAX, e->draft, e->draft, e->ms_made, e->ms_ns,
-                      196083712, 8 };
+    int r = ms_reason_of(e), fmt = r == 1 ? 16 : r == 2 ? 8 : 4;
+    long long kvb = env_ll("STUB_MS_KV_BYTES", fmt == 4 ? 17408 : fmt == 8 ? 33280 : 65536);
+    long long slotb = env_ll("STUB_MS_SLOT_BYTES", 269287424LL);
+    int64_t v[15] = { 1, r, fmt, fmt == 4 ? 4 : 0, kvb, slotb, e->max_ctx, MS_ROWS, MS_MAX, e->draft, e->draft, e->ms_made, e->ms_ns,
+                      267190272, 8 };
     int k = max_out < 0 ? 0 : max_out > 15 ? 15 : max_out;
     for (int i = 0; i < k; i++) out[i] = v[i];
     *n_out = k;

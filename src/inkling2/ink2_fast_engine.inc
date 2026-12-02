@@ -57,7 +57,7 @@ bool fast_bar(const BarArgs& a) const {
   return fast && (fsmall == 1 || fsmall == 2) && a.H % 4 == 0 && a.H / 4 <= 576 /* second set: fbar block bound */ && a.job[0].ns <= 6 && a.job[0].nq <= 4 &&
          (a.nj < 2 || (a.job[1].ns <= 6 && a.job[1].nq <= 4));
 }
-// fprep writes the FP32 cache only (the MXFP8 visits keep the general prep)
+// fprep writes the FP32 cache only (the RotG4-128 visits keep the general prep)
 bool fast_prep(const PrepArgs& a) const { return fast && (fsmall == 1 || fsmall == 3) && a.kv.mode == INK2_KV_FP32 && a.hd <= 128 && a.K <= 8 && a.drel <= 128; }
 void run_fx(int fid, const void* a, int grid, int block, int smem, int cat) {
   f2_flush();  // second set

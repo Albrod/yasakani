@@ -28,9 +28,9 @@ def given(sizes, det, ctx, mode="auto"):
 class AutoOn24GbTests(unittest.TestCase):
 
     def test_reporters_card(self):
-        """The RTX 3090 Ti of #24 (24,563 MiB, desktop about 1.1 GB, quality model): new up to 131,072, the 0.1.7 reading above that."""
+        """The RTX 3090 Ti of #24 (24,563 MiB, desktop about 1.1 GB, quality model): with 0.5.0 RotG4 (18 KB/tok), new fits up to 262,144."""
         det = card(24563, 1100)
-        want = {40960: "new", 65536: "new", 131072: "new", 163840: "old", 196608: "old", 262144: "old"}
+        want = {40960: "new", 65536: "new", 131072: "new", 163840: "new", 196608: "new", 262144: "new"}
         for ctx, reading in want.items():
             plan = given(QUALITY, det, ctx)
             self.assertEqual(plan.prefill, reading, ctx)
@@ -43,8 +43,9 @@ class AutoOn24GbTests(unittest.TestCase):
             else:
                 self.assertEqual(plan.env["YSKN_Q35_PF_V2"], "0")
                 self.assertEqual(plan.reserve_mib, 0)
-        self.assertEqual(given(QUALITY, det, 131072).room_mib, 1901)
-        self.assertEqual(given(QUALITY, det, 196608).room_mib, 997)
+        self.assertEqual(given(QUALITY, det, 131072).room_mib, 4071)
+        self.assertEqual(given(QUALITY, det, 196608).room_mib, 2946)
+        self.assertEqual(given(QUALITY, card(24563, 2500), 262144).prefill, "old")
 
     def test_room_is_the_reserve_of_new(self):
         """The room is what fit_tokens leaves: the same context fits with the reserve of --prefill new exactly when auto takes new."""
@@ -111,9 +112,9 @@ class AutoOn24GbTests(unittest.TestCase):
         """The start-up line says which reading, why, and how to take the other one."""
         det = card(24563, 1100)
         self.assertEqual(given(QUALITY, det, 131072).prefill_line,
-                         "prompt reading: new (setting auto: 24563 MiB card, 1901 MiB free beside --max-ctx 131072; "
+                         "prompt reading: new (setting auto: 24563 MiB card, 4071 MiB free beside --max-ctx 131072; "
                          "--prefill old for the 0.1.7 one)")
-        self.assertEqual(given(QUALITY, det, 262144).prefill_line,
+        self.assertEqual(given(QUALITY, card(24563, 5000), 262144).prefill_line,
                          "prompt reading: as in 0.1.7 (setting auto: 24563 MiB card, 0 MiB free beside --max-ctx 262144, "
                          "new needs 1800; --prefill new to try it)")
         for ctx in (16384, 131072, 262144):
@@ -152,11 +153,11 @@ class AutoOn24GbParallelTests(unittest.TestCase):
         """The RTX 3090 of the measurement (24,576 MiB, 272 MiB in use): new at 2 x 65,536, the 0.1.7 reading at 2 x 98,304."""
         det = card(24576, 272, "NVIDIA GeForce RTX 3090")
         plan = given_parallel(QUALITY, det, 65536, 2)
-        self.assertEqual((plan.prefill, plan.max_ctx, plan.parallel, plan.room_mib), ("new", 65536, 2, 2530))
+        self.assertEqual((plan.prefill, plan.max_ctx, plan.parallel, plan.room_mib), ("new", 65536, 2, 3115))
         self.assertEqual({k: plan.env[k] for k in ("YSKN_Q35_PMAX", "YSKN_Q35_LAYER_ROWS")}, G.SMALL_CARD_ENV)
         self.assertNotIn("YSKN_Q35_PF_V2", plan.env)
         self.assertEqual(plan.reserve_mib, G.NEW_PREFILL_RESERVE_MIB)
-        self.assertEqual(plan.prefill_line, "prompt reading: new (setting auto: 24576 MiB card, 2530 MiB free beside --max-ctx 65536; "
+        self.assertEqual(plan.prefill_line, "prompt reading: new (setting auto: 24576 MiB card, 3115 MiB free beside --max-ctx 65536; "
                                             "--prefill old for the 0.1.7 one)")
         plan = given_parallel(QUALITY, det, 98304, 2)
         self.assertEqual((plan.prefill, plan.reserve_mib), ("old", 0))
@@ -164,11 +165,10 @@ class AutoOn24GbParallelTests(unittest.TestCase):
         self.assertIn("free beside --max-ctx 98304, new needs 1800", plan.prefill_line)
 
     def test_the_limit_of_the_room(self):
-        """The rule is the one of one request: 1,800 MiB of room beside 2 x 65,536 counts, 1,799 does not (RTX 3090, quality model:
-        1,002 MiB in use leaves 1,800, 1,003 leaves 1,799); the room may be negative, and the line then says 0."""
+        """The rule is the one of one request: 1,800 MiB of room beside 2 x 65,536 counts, 1,799 does not; the room may be negative, and the line then says 0."""
         r = lambda used: given_parallel(QUALITY, card(24576, used, "NVIDIA GeForce RTX 3090"), 65536, 2)
-        self.assertEqual((r(1002).room_mib, r(1002).prefill), (G.NEW_PREFILL_RESERVE_MIB, "new"))
-        self.assertEqual((r(1003).room_mib, r(1003).prefill), (G.NEW_PREFILL_RESERVE_MIB - 1, "old"))
+        self.assertEqual((r(1587).room_mib, r(1587).prefill), (G.NEW_PREFILL_RESERVE_MIB, "new"))
+        self.assertEqual((r(1588).room_mib, r(1588).prefill), (G.NEW_PREFILL_RESERVE_MIB - 1, "old"))
         plan = given_parallel(QUALITY, card(24576, 272, "NVIDIA GeForce RTX 3090"), 262144, 2)
         self.assertLess(plan.room_mib, 0)
         self.assertEqual(plan.prefill, "old")
@@ -195,16 +195,16 @@ class AutoOn24GbParallelTests(unittest.TestCase):
                     plan = given_parallel(sizes, det, ctx, n)
                     if plan.prefill != "new":
                         continue
-                    info = SimpleNamespace(unsupported=0, reason="", max_ctx=ctx, kv_bytes_per_position=22144,
-                                           slot_bytes=195887104, draft_head=plan.env.get("YSKN_BDR_SHEAD") != "0")
+                    info = SimpleNamespace(unsupported=0, reason="", max_ctx=ctx, kv_bytes_per_position=17408,
+                                           slot_bytes=269287424, draft_head=plan.env.get("YSKN_BDR_SHEAD") != "0")
                     self.assertEqual(G.check_parallel(FakePack(sizes), plan, info, n), (n, None), (sizes[0], n, ctx))
 
     def test_reporters_card_and_line(self):
-        """The RTX 3090 Ti of #24 (desktop about 1.1 GB): new at 2 x 40,960, the 0.1.7 reading at 2 x 65,536; the line no longer
+        """The RTX 3090 Ti of #24 (desktop about 1.1 GB): new at 2 x 65,536, the 0.1.7 reading at 2 x 98,304; the line no longer
         says "no --max-ctx" when one was given."""
         det = card(24563, 1100)
-        self.assertEqual(given_parallel(QUALITY, det, 40960, 2).prefill, "new")
-        plan = given_parallel(QUALITY, det, 65536, 2)
+        self.assertEqual(given_parallel(QUALITY, det, 65536, 2).prefill, "new")
+        plan = given_parallel(QUALITY, det, 98304, 2)
         self.assertEqual(plan.prefill, "old")
         self.assertNotIn("no --max-ctx", plan.prefill_line)
 

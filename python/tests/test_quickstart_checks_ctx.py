@@ -62,12 +62,12 @@ class LauncherNoteTests(W.LauncherTests):
     def test_inkling2_note_follows_the_fast_path(self):
         """The note gives the context of chat and serve: the fast path on RTX 30, 40 and 50 cards (0.3.4; the launcher takes no
         other cards, so the standard path's note is covered by test_fast_expected_as_package)."""
-        used = 24564 - 19000
+        used = 24564 - 18400
         for name, cc in (("NVIDIA GeForce RTX 5090 D", (12, 0)), ("NVIDIA GeForce RTX 4090", (8, 9)),
                          ("NVIDIA GeForce RTX 3090 Ti", (8, 6))):
             h = self.tmp / ("h_%d%d" % cc)
             card = dict(index=0, uuid="GPU-b", name=name, cc=cc, total=24564, used=used, driver="616.92")
-            want = QS.estimate_ink2_context(19000, fast=True)
+            want = QS.estimate_ink2_context(18400, fast=True)
             self.assertTrue(ink.fast_expected("auto", cc), cc)
             self.assertTrue(8192 <= want < 32768, want)
             self.out.truncate(0)

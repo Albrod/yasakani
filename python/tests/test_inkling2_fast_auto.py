@@ -32,8 +32,8 @@ class FakeNative:
         self.options, self.vocab = {}, 16
 
     def load(self, root, backend=None, max_positions=0, dll=None, weights=None, log=None, rollback=0, max_rows=0, chunk=0,
-             kv_mxfp8=0, kv_hot=0):
-        self.kw = dict(max_rows=max_rows, chunk=chunk, kv_mxfp8=kv_mxfp8, kv_hot=kv_hot)
+             kv_rotg4=0, kv_mxfp8=0, kv_hot=0):
+        self.kw = dict(max_rows=max_rows, chunk=chunk, kv_rotg4=kv_rotg4, kv_hot=kv_hot)
         return self
 
     def set_option(self, name, value):
@@ -107,7 +107,7 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(eng.fast, ink.fast_expected(mode, cc), (cc, mode))
                 self.assertEqual(eng.fast_nvfp4, eng.fast and nvfp4, (cc, mode))
                 self.assertEqual(eng.asked, [], (cc, mode))                         # given: nvidia-smi is not asked again
-                self.assertEqual(eng.native.kw["kv_mxfp8"], 1 if eng.fast else 0, (cc, mode))
+                self.assertEqual(eng.native.kw["kv_rotg4"], 1 if eng.fast else 0, (cc, mode))
                 self.assertEqual("nvfp4_prefill" in eng.native.options, eng.fast_nvfp4, (cc, mode))
                 self.assertLessEqual(len(eng.fast_note), 140, eng.fast_note)
 
@@ -124,7 +124,7 @@ class EngineTests(unittest.TestCase):
         eng = engine("auto", nvfp4=True, detect=OSError("must not be asked"))
         self.assertTrue(eng.fast and eng.fast_nvfp4)
         self.assertEqual(eng.asked, [])
-        self.assertEqual(eng.fast_note, "fast path: on (8-bit key/value cache, NVFP4 prompt products; --fast off for the standard path)")
+        self.assertEqual(eng.fast_note, "fast path: on (4-bit RotG4 key/value cache, NVFP4 prompt products; --fast off for the standard path)")
 
     def test_nvidia_smi_fails(self):
         eng = engine("auto", detect=RuntimeError("broken"))
@@ -146,9 +146,9 @@ class EngineTests(unittest.TestCase):
 
     def test_start_up_lines(self):
         want = {
-            ("auto", (8, 6)): "fast path: on (8-bit key/value cache; this GPU has no NVFP4 prompt products; --fast off for the standard path)",
-            ("auto", (8, 9)): "fast path: on (8-bit key/value cache; this GPU has no NVFP4 prompt products; --fast off for the standard path)",
-            ("on", (7, 5)): "fast path: on (8-bit key/value cache; this GPU has no NVFP4 prompt products; --fast off for the standard path)",
+            ("auto", (8, 6)): "fast path: on (4-bit RotG4 key/value cache; this GPU has no NVFP4 prompt products; --fast off for the standard path)",
+            ("auto", (8, 9)): "fast path: on (4-bit RotG4 key/value cache; this GPU has no NVFP4 prompt products; --fast off for the standard path)",
+            ("on", (7, 5)): "fast path: on (4-bit RotG4 key/value cache; this GPU has no NVFP4 prompt products; --fast off for the standard path)",
             ("auto", (7, 5)): "fast path: off (auto turns it on for RTX 30, 40 and 50 cards; --fast on turns it on here)",
             ("auto", (9, 0)): "fast path: off (auto turns it on for RTX 30, 40 and 50 cards; --fast on turns it on here)",
             ("auto", ink.CAP_UNKNOWN): "fast path: off (the GPU's compute capability is unknown; auto turns it on for RTX 30, 40 and 50 "
@@ -281,7 +281,7 @@ class Card24Tests(unittest.TestCase):
                          G.ink2_context(self.FREE, files, self.per(fast), 1 << 20, 512, fast=fast),   # the longest that fits
                          G.ink2_need_mib(131072, files, self.per(fast), 512, fast=fast))              # what --max-ctx 131072 needs
         self.assertEqual(got[False], (32768, 65536, 28682))
-        self.assertEqual(got[True], (32768, 200704, 21566))
+        self.assertEqual(got[True], (32768, 282624, 20606))
         self.assertGreater(got[False][2], self.FREE)                                 # standard path: 131,072 does not fit
         self.assertLessEqual(got[True][2], self.FREE)                                # fast path: it fits, as reported
 
@@ -295,7 +295,7 @@ class Card24Tests(unittest.TestCase):
                                      weights=SimpleNamespace(stat=lambda: SimpleNamespace(st_size=WEIGHTS)),
                                      drafter=SimpleNamespace(stat=lambda: SimpleNamespace(st_size=DRAFTER)))
                 n = C.auto_context(args, pk, det=one_gpu((8, 6)), say=lines.append)
-                self.assertEqual(n, 200704 if want else 65536, mode)
+                self.assertEqual(n, 282624 if want else 65536, mode)
                 self.assertEqual(args.ink2_compute_cap, (8, 6))
 
 

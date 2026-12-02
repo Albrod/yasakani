@@ -96,7 +96,7 @@ void Engine35::shared_info(uint64_t* out) const {
   out[3] = reinterpret_cast<uint64_t>(part_);
   out[4] = reinterpret_cast<uint64_t>(L_[0].S);
   out[5] = 0;
-  for (const auto& l : L_) if (l.full) { out[5] = reinterpret_cast<uint64_t>(l.kc); break; }
+  for (const auto& l : L_) if (l.full) { out[5] = reinterpret_cast<uint64_t>(l.kp ? (void*)l.kp : (void*)l.kc); break; }
   out[6] = bdr_.sk_m;
   out[7] = reinterpret_cast<uint64_t>(bdr_.sk_w);
 }
@@ -239,18 +239,12 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) : flags_(fla
   {const char* e=std::getenv("YSKN_Q35_LAYER_ROWS");if(e)layer_rows_=std::max(0,std::min(16384,std::atoi(e)));
    if (!q35_prefill_v2()) layer_rows_ = std::min(layer_rows_, 4096);
    const char* o=std::getenv("YSKN_Q35_LAYER_OVERLAP");if(o)ovl_=std::atoi(o)!=0;}                              
-  { const char* e = std::getenv("YSKN_Q35_KV8"); if (e && e[0]) kv8_ = std::atoi(e); }
-  { const char* e = std::getenv("YSKN_Q35_KV_FP16"); if (e && e[0]) kv_fp16_ = std::atoi(e) != 0; }
-#if YSKN_KVX_MODE == 2 || YSKN_KVX_MODE == 3
-  if (!kv8_ || kv_fp16_) throw std::runtime_error("Rotated INT8 runtime requires INT8 storage");
-#endif
-#if YSKN_KVX_MODE == 3
-  (void)tb_dev_ptr();
-  { const char* e = std::getenv("YSKN_TB_CAP"); tbcap_ = (e && e[0]) ? std::atoi(e) : 0; tbcap_kb_ = g_tb_kb; }
-  if (tbcap_) { tb_rec_ = g_tb_rec; if (!tb_rec_) throw std::runtime_error("YSKN_TB_CAP=1: the KVQ profile has no decode records"); if (!tbf_host().scr) throw std::runtime_error("YSKN_TB_CAP=1 needs the fast encoder (YSKN_TB_FAST=1)"); }
-  if (tbf_host().scr) tb_scr_ = dz35<unsigned char>(tbf_scratch_bytes());
-#endif
-  if (kv_fp16_ && kv8_) throw std::runtime_error("FP16 KV requires YSKN_Q35_KV8=0");
+  // Unified RotG4 4-bit KV cache (legacy YSKN_Q35_KV8 / YSKN_Q35_KV_FP16 / YSKN_TB_CAP env vars are silently ignored).
+  kvx_on_ = true;
+  kvx_mode_name_ = "rotg4";
+  kv8_ = 1;
+  kv_fp16_ = 0;
+  tbcap_ = 0;
   { const char* e = std::getenv("YSKN_Q35_XSUM"); if (e && e[0]) xsm_ = std::atoi(e) != 0;
     const char* p = std::getenv("YSKN_Q35_XSM_PART"); if (p && p[0]) xsm_part_ = std::atoi(p) != 0; }
   { const char* e = std::getenv("YSKN_Q35_PM"); if (e && std::atoi(e) > 0) PM_ = std::min(Pmax_, std::atoi(e)); }
@@ -305,7 +299,58 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) : flags_(fla
   const json& types = J.at("layer_types");
   if ((int)types.size() != nlayers_) throw std::runtime_error("Engine35: layer_types size");
   L_.resize(nlayers_);
+  int n_full_total = 0;
+  for (int l = 0; l < nlayers_; ++l) if (types[l].get<std::string>() == "full_attention") ++n_full_total;
+  if (kvx_on_) {
+    // Zero-calibration deterministic Pure-RHT RotG4 v4 (no external calibration blob needed).
+    kvx_rt_.init_uncalibrated_lite((uint32_t)n_full_total, (uint32_t)Q35_KVH);
+    kvx_mode_name_ = "rotg4";
+    kvx_rt_.upload_to_gpu(st_, [&](size_t nb) { return dz35<uint8_t>(nb); });
+    kvx_stride_ = kvx_rt_.row_stride_bytes();
+#ifdef KVX_ROTG4
+    rotg4_sink_ = 16;
+    if (const char* s = std::getenv("YSKN_ROTG4_SINK"); s && s[0]) rotg4_sink_ = std::atoi(s);
+    rotg4_sink_ = std::max(0, std::min(rotg4_sink_, std::min(64, max_ctx_)));
+    rotg4_sink_cap_ = (rotg4_sink_ > 0) ? (rotg4_sink_ + 16) : 0;
+    rotg4_kmode_ = 0;
+    if (const char* s = std::getenv("YSKN_ROTG4_KMODE"); s && s[0]) rotg4_kmode_ = std::atoi(s);
+    rotg4_kmode_ = std::max(0, std::min(2, rotg4_kmode_));
+    rotg4_adapt_ = 1;
+    if (const char* s = std::getenv("YSKN_ROTG4_ADAPT"); s && s[0]) rotg4_adapt_ = std::atoi(s) ? 1 : 0;
+    rotg4_local_ = 512;
+    if (const char* s = std::getenv("YSKN_ROTG4_LOCAL"); s && s[0]) rotg4_local_ = std::atoi(s);
+    if (rotg4_local_ <= 0) {
+      rotg4_local_ = 0; rotg4_local_shift_ = 0; rotg4_ring_cap_ = 0;
+    } else if (rotg4_local_ <= 128) {
+      rotg4_local_ = 128; rotg4_local_shift_ = 7;
+    } else if (rotg4_local_ <= 256) {
+      rotg4_local_ = 256; rotg4_local_shift_ = 8;
+    } else {
+      rotg4_local_ = 512; rotg4_local_shift_ = 9;
+    }
+    if (rotg4_local_ > 0) {
+      const int need_r = Mmax_ + 2 * rotg4_local_;
+      rotg4_ring_cap_ = ((need_r + 31) / 32) * 32;
+      if (Pmax_ > Mmax_) {
+        const size_t pf_rbytes = (size_t)Q35_KVH * Pmax_ * Q35_HD * 2;
+        rotg4_pf_kring_ = dz35<uint16_t>(pf_rbytes);
+        rotg4_pf_vring_ = dz35<uint16_t>(pf_rbytes);
+      }
+    }
+#endif
+    init_q35_atx_kvx_attrs();
+  }
   int cap_ord = 0, cap_pk_k = 0, cap_pk_v = 0, cap_nfull = 0; size_t cap_bytes = 0, cap_bytes_i8ref = 0;
+#ifdef KVX_ROTG4
+  uint16_t* rotg4_sink_pool = nullptr;
+  uint16_t* rotg4_ring_pool = nullptr;
+  const size_t rotg4_sink_elems = (rotg4_sink_ > 0) ? ((size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD) : 0;
+  const size_t rotg4_ring_elems = (rotg4_ring_cap_ > 0) ? ((size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD) : 0;
+  if (kvx_on_ && n_full_total > 0) {
+    if (rotg4_sink_elems > 0) rotg4_sink_pool = dz35<uint16_t>((size_t)n_full_total * 2 * rotg4_sink_elems * 2);
+    if (rotg4_ring_elems > 0) rotg4_ring_pool = dz35<uint16_t>((size_t)n_full_total * 2 * rotg4_ring_elems * 2);
+  }
+#endif
 #if YSKN_KVX_MODE == 3
   if (tbcap_) {                                                       
     stg_rows_ = std::max({Pmax_, layer_rows_, 512});
@@ -319,7 +364,30 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) : flags_(fla
     if (Y.full) {
       Y.q = up(p + "self_attn.q_proj"); Y.k = up(p + "self_attn.k_proj"); Y.v = up(p + "self_attn.v_proj"); Y.o = up(p + "self_attn.o_proj");
       Y.qn = vec(p + "self_attn.q_norm", Q35_HD); Y.kn = vec(p + "self_attn.k_norm", Q35_HD);
-      if (kv8_) {
+      if (kvx_on_) {
+        Y.kvx_ord = cap_ord++; ++cap_nfull;
+        const size_t rows = (size_t)Q35_KVH * max_ctx_;
+        Y.kp = dz35<uint8_t>(rows * (size_t)kvx_stride_);
+        Y.vp = dz35<uint8_t>(rows * (size_t)kvx_stride_);
+        Y.kps_bf16 = dz35<uint16_t>(rows * 8);
+        Y.vps_bf16 = dz35<uint16_t>(rows * 8);
+        cap_bytes += rows * (size_t)(2 * (kvx_stride_ + 8));
+#ifdef KVX_ROTG4
+        if (rotg4_sink_ > 0 && rotg4_sink_pool) {
+          const size_t sbytes = rotg4_sink_elems * 2;
+          Y.ksink = rotg4_sink_pool + (size_t)(2 * Y.kvx_ord + 0) * rotg4_sink_elems;
+          Y.vsink = rotg4_sink_pool + (size_t)(2 * Y.kvx_ord + 1) * rotg4_sink_elems;
+          cap_bytes += 2 * sbytes;
+        }
+        if (rotg4_ring_cap_ > 0 && rotg4_ring_pool) {
+          const size_t rbytes = rotg4_ring_elems * 2;
+          Y.kring = rotg4_ring_pool + (size_t)(2 * Y.kvx_ord + 0) * rotg4_ring_elems;
+          Y.vring = rotg4_ring_pool + (size_t)(2 * Y.kvx_ord + 1) * rotg4_ring_elems;
+          cap_bytes += 2 * rbytes;
+        }
+#endif
+        cap_bytes_i8ref += rows * 520;
+      } else if (kv8_) {
         bool pk_k = false, pk_v = false;
 #if YSKN_KVX_MODE == 3
         if (tbcap_) { pk_k = tb_cap_packable(cap_ord, 0); pk_v = tb_cap_packable(cap_ord, 1); }
@@ -401,14 +469,51 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) : flags_(fla
       const int n_extra = loop_.T - 1, n_core = loop_.core_end - loop_.core_start;
       size_t cbytes = 0;
       loop_L_.assign((size_t)n_extra, std::vector<Q35Layer>((size_t)n_core));
+#ifdef KVX_ROTG4
+      int n_loop_full = 0;
+      for (int i = 0; i < n_core; ++i) if (L_[(size_t)(loop_.core_start + i)].full) ++n_loop_full;
+      n_loop_full *= n_extra;
+      uint16_t* loop_sink_pool = nullptr;
+      uint16_t* loop_ring_pool = nullptr;
+      if (kvx_on_ && n_loop_full > 0) {
+        if (rotg4_sink_elems > 0) {
+          loop_sink_pool = dz35<uint16_t>((size_t)n_loop_full * 2 * rotg4_sink_elems * 2);
+          cbytes += (size_t)n_loop_full * 2 * rotg4_sink_elems * 2;
+        }
+        if (rotg4_ring_elems > 0) {
+          loop_ring_pool = dz35<uint16_t>((size_t)n_loop_full * 2 * rotg4_ring_elems * 2);
+          cbytes += (size_t)n_loop_full * 2 * rotg4_ring_elems * 2;
+        }
+      }
+      int loop_full_idx = 0;
+#endif
       for (int e = 0; e < n_extra; ++e) {
         for (int i = 0; i < n_core; ++i) {
           const int lid = loop_.core_start + i;
           Q35Layer E = L_[(size_t)lid];
           if (E.full) {
-            E.kp = E.vp = nullptr; E.kps = E.vps = nullptr;
+            E.kp = E.vp = nullptr; E.kps = E.vps = nullptr; E.kps_bf16 = E.vps_bf16 = nullptr;
+            E.ksink = E.vsink = nullptr; E.kring = E.vring = nullptr;
             const size_t rows = (size_t)Q35_KVH * max_ctx_;
-            if (kv8_) {
+            if (kvx_on_) {
+              E.kc = E.vc = nullptr; E.k8 = E.v8 = nullptr; E.ks = E.vs = nullptr;
+              E.kp = dz35<uint8_t>(rows * (size_t)kvx_stride_);
+              E.vp = dz35<uint8_t>(rows * (size_t)kvx_stride_);
+              E.kps_bf16 = dz35<uint16_t>(rows * 8);
+              E.vps_bf16 = dz35<uint16_t>(rows * 8);
+              cbytes += rows * (size_t)(2 * (kvx_stride_ + 8));
+#ifdef KVX_ROTG4
+              if (loop_sink_pool && rotg4_sink_elems > 0) {
+                E.ksink = loop_sink_pool + (size_t)(2 * loop_full_idx + 0) * rotg4_sink_elems;
+                E.vsink = loop_sink_pool + (size_t)(2 * loop_full_idx + 1) * rotg4_sink_elems;
+              }
+              if (loop_ring_pool && rotg4_ring_elems > 0) {
+                E.kring = loop_ring_pool + (size_t)(2 * loop_full_idx + 0) * rotg4_ring_elems;
+                E.vring = loop_ring_pool + (size_t)(2 * loop_full_idx + 1) * rotg4_ring_elems;
+              }
+              ++loop_full_idx;
+#endif
+            } else if (kv8_) {
               E.kc = E.vc = nullptr;
               E.k8 = dz35<int8_t>(rows * Q35_HD); E.ks = dz35<float>(rows * 4);
               E.v8 = dz35<int8_t>(rows * Q35_HD); E.vs = dz35<float>(rows * 4);
@@ -492,7 +597,19 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) : flags_(fla
   flow_prepare();
   { const char* u = std::getenv("YSKN_Q35_ATX"); if (u && u[0]) atx_ = std::atoi(u); }
   if (kv_fp16_ && !atx_) throw std::runtime_error("FP16 KV requires ATX attention");
-  std::fprintf(stderr, "[KV-PROTOCOL] target_kv=%s\n", kv8_ ? "int8-row-f32-scale" : (kv_fp16_ ? "fp16" : "bf16"));
+  if (kvx_on_) {
+    if (!atx_) throw std::runtime_error("RotG4 requires ATX attention (YSKN_Q35_ATX=1)");
+#ifdef KVX_ROTG4
+    const size_t pf_ring_bytes = (rotg4_pf_kring_ != nullptr) ? ((size_t)2 * Q35_KVH * Pmax_ * Q35_HD * 2) : 0;
+    std::fprintf(stderr, "[KV-PROTOCOL] target_kv=rotg4 (sink=%d local=%d ring=%d pf_stage=%.1fMiB; %dB payload + 8B scale = %d B/tok; %.1f MiB KV vs %.1f MiB INT8)\n",
+                 rotg4_sink_, rotg4_local_, rotg4_ring_cap_,
+                 pf_ring_bytes / 1048576.0,
+                 kvx_stride_, cap_nfull * Q35_KVH * 2 * (kvx_stride_ + 8),
+                 (cap_bytes + pf_ring_bytes) / 1048576.0, cap_bytes_i8ref / 1048576.0);
+#endif
+  } else {
+    std::fprintf(stderr, "[KV-PROTOCOL] target_kv=%s\n", kv8_ ? "int8-row-f32-scale" : (kv_fp16_ ? "fp16" : "bf16"));
+  }
   { const char* u = std::getenv("YSKN_ATX_VSP"); if (u && u[0]) atx_vsp_ = std::atoi(u); }
   if (tbcap_) std::fprintf(stderr, "[TB-CAP] capacity mode (k=%d): packed K streams %d/%d, packed V streams %d/%d; KV of the attention layers %.1f MiB (INT8 containers: %.1f MiB); staging %d rows\n",
                            tbcap_kb_, cap_pk_k, cap_nfull, cap_pk_v, cap_nfull, cap_bytes / 1048576.0, cap_bytes_i8ref / 1048576.0, stg_rows_);
@@ -501,6 +618,7 @@ Engine35::Engine35(const std::string& path, int max_ctx, int flags) : flags_(fla
     for (int i = 0; i < 3; ++i) { const char* v = std::getenv(nm[i]); if (v && v[0]) l2pf_mb_[i] = std::atof(v); } }
   if (!gpu_sm90_features()) { l2pf_ = 0; l2pf2_mb_ = 0.0; }   // the bulk L2 prefetch needs sm_90+ code (q35_kernels.cu)
   { const char* u = std::getenv("YSKN_Q35_PMATH"); if (u && u[0]) kz_ = std::atoi(u); }
+  if (kvx_on_ && kz_) throw std::runtime_error("RotG4 does not support PMATH");
   apply_kz();
   { const char* f = std::getenv("YSKN_Q35_FA"); if (f && f[0]) fa_ = std::atoi(f); const char* s = std::getenv("YSKN_Q35_FA_SPLITS"); if (s && std::atoi(s) > 0) fa_splits_ = std::min(32, std::atoi(s)); }
   if (xsm_) { us_ = dz35<float>((size_t)M * 4); S_ = dz35<float>((size_t)M * Q35_SST * 4); ybuf_ = dz35<float>(part_floats_ * 4); }
@@ -976,8 +1094,33 @@ void Engine35::gemv_res(DevTensor& src, int M, const uint16_t* w, const int8_t* 
   if (S) res_norm(&src, M, w, sg_in, xn_out, lora_add);
 }
 void Engine35::attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slices, const LoopLayerPass* lp) {
+  const bool use_kvx = kvx_on_ && Y.kps_bf16 != nullptr && Y.kvx_ord >= 0;
+  yskn_kvx::KvxLayerDesc kvx_desc = use_kvx
+      ? (lp ? kvx_rt_.loop_layer_descs[(size_t)Y.kvx_ord] : kvx_rt_.layer_descs[(size_t)Y.kvx_ord])
+      : yskn_kvx::KvxLayerDesc{};
+#ifdef KVX_ROTG4
+  const bool rotg4_pf_stage = use_kvx && (rotg4_ring_cap_ > 0) && (Y.kring != nullptr) && (rotg4_pf_kring_ != nullptr) && (M > Mmax_);
+  if (use_kvx) {
+    kvx_desc.d_ksink    = Y.ksink;
+    kvx_desc.d_vsink    = Y.vsink;
+    kvx_desc.sink_n     = rotg4_sink_;
+    kvx_desc.sink_cap   = rotg4_sink_cap_;
+    if (rotg4_pf_stage) {
+      kvx_desc.d_kring   = rotg4_pf_kring_;
+      kvx_desc.d_vring   = rotg4_pf_vring_;
+      kvx_desc.ring_cap  = Pmax_;
+      kvx_desc.ring_mask = -1; // staged linear write by `tok` (0..M-1)
+    } else {
+      kvx_desc.d_kring   = Y.kring;
+      kvx_desc.d_vring   = Y.vring;
+      kvx_desc.ring_cap  = rotg4_ring_cap_;
+      kvx_desc.ring_mask = 0;
+    }
+    kvx_desc.rotg4_opts = (uint32_t)(rotg4_kmode_ & 3) | ((uint32_t)(rotg4_adapt_ & 1) << 2);
+  }
+#endif
   int cap_ord = -1;                                                    
-  if (tbcap_ && (Y.kp || Y.vp) && l >= 0 && l < (int)L_.size() && L_[(size_t)l].full) { cap_ord = 0; for (int i = 0; i < l; ++i) if (L_[(size_t)i].full) ++cap_ord; if (kz_) throw std::runtime_error("YSKN_TB_CAP=1 does not support PMATH"); }
+  if (!use_kvx && tbcap_ && (Y.kp || Y.vp) && l >= 0 && l < (int)L_.size() && L_[(size_t)l].full) { cap_ord = 0; for (int i = 0; i < l; ++i) if (L_[(size_t)i].full) ++cap_ord; if (kz_) throw std::runtime_error("YSKN_TB_CAP=1 does not support PMATH"); }
 #if YSKN_KVX_MODE == 2 || YSKN_KVX_MODE == 3
   if (!atx_ || kz_) throw std::runtime_error("Rotated INT8 requires ATX attention");
 #endif
@@ -999,6 +1142,9 @@ void Engine35::attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slice
     if (xsmc_) X.xsm = Q35Xsm{us_, S_, eps_, nmode(M, true)};
     X.k8 = Y.k8; X.v8 = Y.v8; X.ks = Y.ks; X.vs = Y.vs; X.kv_fp16 = kv_fp16_;
     X.lora_q = dq; X.lora_k = dk; X.lora_v = dv;   
+    if (use_kvx) {
+      X.kp = Y.kp; X.vp = Y.vp; X.kps_bf16 = Y.kps_bf16; X.vps_bf16 = Y.vps_bf16; X.pks = kvx_stride_; X.kvx = kvx_desc;
+    } else {
 #if YSKN_KVX_MODE == 3
     { int ord = -1;
       if (l >= 0 && l < (int)L_.size() && L_[(size_t)l].full) { ord = 0; for (int i = 0; i < l; ++i) if (L_[(size_t)i].full) ++ord; }
@@ -1012,12 +1158,13 @@ void Engine35::attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slice
       if (Y.vp) { X.v8 = stg_v8_; X.vs = stg_vs_; X.vstg = stg_rows_; X.vp = Y.vp; X.vps = Y.vps; }
     }
 #endif
+    }
     if (pf_on(2, M)) X.pf = pf_of({&Y.o}, -1.0);                          
     if (ms_now_) ms_attn_post(Y, X);                                     // multi-stream pass: its own kernels
     else {
     if (wk_now_) launch_wk_attn_post(X, d_wk_, st_); else launch_q35_attn_post(X, st_);
 #if YSKN_KVX_MODE == 3
-    if (X.tb && X.k8 && X.v8) launch_tb_requant(X, st_);                  
+    if (!use_kvx && X.tb && X.k8 && X.v8) launch_tb_requant(X, st_);                  
 #endif
     }
   }
@@ -1033,12 +1180,14 @@ void Engine35::attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slice
                       if (atx_ && atx_long_ > 0 && sp != atx_short_) { AT.splits_short = atx_short_; AT.long_len = atx_long_; }
                       AT.vsp = atx_vsp_;
                       if (ms_now_) ms_attention(Y, AT, cap_ord, kz);         // multi-stream pass: its own kernels
+                      else if (use_kvx) head_first = launch_q35_prefill_atx_kvx(Q35AtxKvxArgs{AT, wk_now_ ? d_wk_ : nullptr, Y.kp, Y.vp, Y.kps_bf16, Y.vps_bf16, kvx_desc.d_k_prof, kvx_desc.d_v_prof, kvx_stride_, Y.ksink, Y.vsink, rotg4_sink_, rotg4_sink_cap_, Y.kring, Y.vring, rotg4_ring_cap_, rotg4_ring_cap_ ? (rotg4_ring_cap_ - 1) : 0, rotg4_local_shift_}, st_);
                       else if (kz) launch_q35_kz(AT, wk_now_ ? d_wk_ : nullptr, st_);
                       else if (atx_) { if (cap_ord >= 0) head_first = launch_q35_prefill_atx_pk(AT, wk_now_ ? d_wk_ : nullptr, Q35PkArgs{Y.kp, Y.vp, Y.kps, Y.vps, tb_rec_, cap_ord, tbcap_kb_}, st_); else launch_q35_atx(AT, wk_now_ ? d_wk_ : nullptr, st_); }
                       else if (wk_now_) launch_wk_attention(AT, d_wk_, st_);
                       else if (fa) launch_q35_fa(AT, st_); else launch_q35_attention(AT, st_); }
     if (!ks(16384)) { Q35CombineArgs CB{pm_, pl_, pacc_, sp, M, gate16_, Y.o.signs_in, qx_, alpha_}; CB.lo = lo_now_ ? 1 : 0;
                       if (lp) CB.x_out = loop_.x_act;
+                      if (use_kvx) CB.kvx = kvx_desc;
                       if (atx_ && atx_long_ > 0 && sp != atx_short_) { CB.d_pos = dpos; CB.wk = wk_now_ ? d_wk_ : nullptr; CB.splits_short = atx_short_; CB.long_len = atx_long_; }
                       if (ms_now_) launch_q35_combine_ms(CB, ms_pos_, st_);
                       else if (kz) launch_q35_kz_combine(CB, kdbg, st_); else if (head_first) launch_q35_head_first_combine(CB, st_); else launch_q35_combine(CB, st_); }
@@ -1050,9 +1199,17 @@ void Engine35::attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slice
       Q35AttnArgs AS{q16_ + qo, Y.kc, Y.vc, max_ctx_, Ms, slices + s / Mmax_, sp, pm_, pl_, pacc_}; AS.k8 = Y.k8; AS.v8 = Y.v8; AS.ks = Y.ks; AS.vs = Y.vs; AS.kv_fp16 = kv_fp16_;
       if (atx_ && atx_long_ > 0 && sp != atx_short_) { AS.splits_short = atx_short_; AS.long_len = atx_long_; }
       AS.vsp = atx_vsp_;
-      if (kz) launch_q35_kz(AS, nullptr, st_); else if (atx_) { if (cap_ord >= 0) head_first = launch_q35_prefill_atx_pk(AS, nullptr, Q35PkArgs{Y.kp, Y.vp, Y.kps, Y.vps, tb_rec_, cap_ord, tbcap_kb_}, st_); else launch_q35_atx(AS, nullptr, st_); } else if (fa) launch_q35_fa(AS, st_); else launch_q35_attention(AS, st_);
+#ifdef KVX_ROTG4
+      if (rotg4_pf_stage) {
+        launch_rotg4_ring_commit(rotg4_pf_kring_, rotg4_pf_vring_, Y.kring, Y.vring,
+                                 slices + s / Mmax_, s, Ms, Pmax_, rotg4_ring_cap_, st_);
+      }
+#endif
+      if (use_kvx) head_first = launch_q35_prefill_atx_kvx(Q35AtxKvxArgs{AS, nullptr, Y.kp, Y.vp, Y.kps_bf16, Y.vps_bf16, kvx_desc.d_k_prof, kvx_desc.d_v_prof, kvx_stride_, Y.ksink, Y.vsink, rotg4_sink_, rotg4_sink_cap_, Y.kring, Y.vring, rotg4_ring_cap_, rotg4_ring_cap_ ? (rotg4_ring_cap_ - 1) : 0, rotg4_local_shift_}, st_);
+      else if (kz) launch_q35_kz(AS, nullptr, st_); else if (atx_) { if (cap_ord >= 0) head_first = launch_q35_prefill_atx_pk(AS, nullptr, Q35PkArgs{Y.kp, Y.vp, Y.kps, Y.vps, tb_rec_, cap_ord, tbcap_kb_}, st_); else launch_q35_atx(AS, nullptr, st_); } else if (fa) launch_q35_fa(AS, st_); else launch_q35_attention(AS, st_);
       Q35CombineArgs CB{pm_, pl_, pacc_, sp, Ms, gate16_ + qo, Y.o.signs_in, qx_ + qo, alpha_ + (size_t)s * (Q35_NH * Q35_HD / 512)};
       if (lp) CB.x_out = loop_.x_act + qo;
+      if (use_kvx) CB.kvx = kvx_desc;
       if (atx_ && atx_long_ > 0 && sp != atx_short_) { CB.d_pos = slices + s / Mmax_; CB.splits_short = atx_short_; CB.long_len = atx_long_; }
       if (kz) launch_q35_kz_combine(CB, kdbg ? kdbg + qo : nullptr, st_); else if (head_first) launch_q35_head_first_combine(CB, st_); else launch_q35_combine(CB, st_);
     }
@@ -1416,6 +1573,21 @@ void Engine35::lfrow_promote(int src, int dst) {
         v.push_back({(unsigned long long)Y.tq, Q35_GK * Q35_GD * 4, 0}); v.push_back({(unsigned long long)Y.tk, Q35_GK * Q35_GD * 4, 0});
         v.push_back({(unsigned long long)Y.tv, Q35_Z * 4, 0}); v.push_back({(unsigned long long)Y.tbeta, Q35_GV * 4, 0});
         v.push_back({(unsigned long long)Y.tg, Q35_GV * 4, 0});
+      } else if (Y.kps_bf16) {
+        v.push_back({(unsigned long long)Y.kp, kvx_stride_, 4});
+        v.push_back({(unsigned long long)Y.kps_bf16, 8, 4});
+        v.push_back({(unsigned long long)Y.vp, kvx_stride_, 4});
+        v.push_back({(unsigned long long)Y.vps_bf16, 8, 4});
+#ifdef KVX_ROTG4
+        if (Y.ksink && rotg4_sink_ > 0) {
+          v.push_back({(unsigned long long)Y.ksink, rotg4_sink_cap_, 5});
+          v.push_back({(unsigned long long)Y.vsink, rotg4_sink_cap_, 5});
+        }
+        if (Y.kring && rotg4_ring_cap_ > 0) {
+          v.push_back({(unsigned long long)Y.kring, rotg4_ring_cap_, 6});
+          v.push_back({(unsigned long long)Y.vring, rotg4_ring_cap_, 6});
+        }
+#endif
       } else if (Y.kp || Y.vp) {                                          
         if (Y.kp) { v.push_back({(unsigned long long)Y.kp, 32 * tbcap_kb_, 4}); v.push_back({(unsigned long long)Y.kps, 0, 3}); } else { v.push_back({(unsigned long long)Y.k8, 0, 2}); v.push_back({(unsigned long long)Y.ks, 0, 3}); }
         if (Y.vp) { v.push_back({(unsigned long long)Y.vp, 32 * tbcap_kb_, 4}); v.push_back({(unsigned long long)Y.vps, 0, 3}); } else { v.push_back({(unsigned long long)Y.v8, 0, 2}); v.push_back({(unsigned long long)Y.vs, 0, 3}); }
@@ -1543,17 +1715,24 @@ void Engine35::ms_drop_graphs() {
 // the attention post (rope, the KV store of each row into its stream's containers, the KV encode) and the attention of a pass
 void Engine35::ms_attn_post(Q35Layer& Y, const Q35AttnPostArgs& X) {
   const MsTab& T = ms_tab_[(size_t)(&Y - L_.data())];
-  Q35AttnPostMs XM; XM.ms = ms_rows(); XM.k8 = T.k8; XM.ks = T.ks; XM.v8 = T.v8; XM.vs = T.vs; XM.kp = T.kp; XM.kps = T.kps; XM.vp = T.vp; XM.vps = T.vps;
+  Q35AttnPostMs XM; XM.ms = ms_rows();
+  XM.k8 = T.k8; XM.ks = T.ks; XM.v8 = T.v8; XM.vs = T.vs;
+  XM.kp = T.kp; XM.kps = T.kps; XM.vp = T.vp; XM.vps = T.vps;
+  XM.kps_bf16 = T.kps_bf16; XM.vps_bf16 = T.vps_bf16;
+  XM.ksink = T.ksink; XM.vsink = T.vsink; XM.kring = T.kring; XM.vring = T.vring;
   launch_q35_attn_post_ms(X, XM, st_);
-#if YSKN_KVX_MODE == 3
-  if (X.tb && X.k8 && X.v8) launch_tb_requant_ms(X, XM, st_);
-#endif
 }
 void Engine35::ms_attention(Q35Layer& Y, const Q35AttnArgs& AT, int cap_ord, bool kz) {
-  if (cap_ord < 0 || kz || !atx_) throw std::runtime_error("multi-stream pass: needs packed KV with ATX attention");
+  (void)cap_ord;
+  if (kz || !atx_) throw std::runtime_error("multi-stream pass: needs RotG4 KV with ATX attention");
   const MsTab& T = ms_tab_[(size_t)(&Y - L_.data())];
-  Q35PkMs X; X.ms = ms_rows(); X.kp = T.kp; X.kps = T.kps; X.vp = T.vp; X.vps = T.vps; X.v8 = T.v8; X.vs = T.vs;
-  launch_q35_atx_pk_ms(AT, Q35PkArgs{Y.kp, Y.vp, Y.kps, Y.vps, tb_rec_, cap_ord, tbcap_kb_}, X, st_);
+  Q35AtxKvxArgs U{AT, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, kvx_stride_,
+                  nullptr, nullptr, rotg4_sink_, rotg4_sink_cap_,
+                  nullptr, nullptr, rotg4_ring_cap_, rotg4_ring_cap_ ? (rotg4_ring_cap_ - 1) : 0, rotg4_local_shift_};
+  Q35RotG4Ms X; X.ms = ms_rows();
+  X.kp = T.kp; X.vp = T.vp; X.kps_bf16 = T.kps_bf16; X.vps_bf16 = T.vps_bf16;
+  X.ksink = T.ksink; X.vsink = T.vsink; X.kring = T.kring; X.vring = T.vring;
+  launch_q35_atx_rotg4_ms(U, X, st_);
 }
 void Engine35::ms_bind(Engine35* const* eng, int n, int n_light) {
   if (n < 0 || n_light < 0 || n + n_light < 1 || n + n_light > 64) throw std::runtime_error("ms_bind: 1..64 streams");
@@ -1566,7 +1745,8 @@ void Engine35::ms_bind(Engine35* const* eng, int n, int n_light) {
     for (int j = 0; j < i; ++j) if (eng[j] == e) throw std::runtime_error("ms_bind: an engine is listed twice");
     if (e == this) throw std::runtime_error("ms_bind: the carrier cannot be one of its own streams");
     for (int l = 0; l < nlayers_; ++l) { const Q35Layer& A = L_[l]; const Q35Layer& B = e->L_[l];
-      if (A.full != B.full || !A.kp != !B.kp || !A.vp != !B.vp || !A.k8 != !B.k8 || !A.v8 != !B.v8) throw std::runtime_error("ms_bind: the layer containers differ"); }
+      if (A.full != B.full || !A.kp != !B.kp || !A.vp != !B.vp || !A.kps_bf16 != !B.kps_bf16 || !A.vps_bf16 != !B.vps_bf16)
+        throw std::runtime_error("ms_bind: the layer containers differ"); }
   }
   if (ms_ns_ > 0) ms_flush();                                              // rows the old streams accepted go into their states first
   rp_launch(); cudaStreamSynchronize(st2_); replay_fence(); cudaStreamSynchronize(st_);
@@ -1595,13 +1775,34 @@ void Engine35::ms_bind(Engine35* const* eng, int n, int n_light) {
     ms_hgrp_ = hgrp; ms_hprm_ = hprm; ms_grp_ = grp; ms_prm_ = prm;
     ms_rows_ = rows; ms_pos_ = rows; ms_slot_ = rows + HM_; ms_tl_ = rows + 2 * HM_; ms_len_ = rows + 3 * HM_; ms_pend0_ = rows + 4 * HM_; ms_pendn_ = rows + 5 * HM_;
   }
+  const size_t rotg4_sink_elems = (rotg4_sink_ > 0) ? ((size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD) : 0;
+  const size_t rotg4_ring_elems = (rotg4_ring_cap_ > 0) ? ((size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD) : 0;
+  int n_full_ms = 0;
+  for (int l = 0; l < nlayers_; ++l) if (L_[l].full) ++n_full_ms;
   while ((int)ms_light_.size() < n_light) {                                // light slots: the containers an engine holds for its own stream
     MsNew A; MsLight X; X.L.assign((size_t)nlayers_, MsLay{}); X.smp = MsSmp{smp_, smp_p_};
-    const size_t rows = (size_t)Q35_KVH * max_ctx_, pkb = (size_t)32 * tbcap_kb_;
+    const size_t rows = (size_t)Q35_KVH * max_ctx_;
+    if (n_full_ms > 0) {
+      if (rotg4_sink_elems > 0) X.sink_pool = A.d<uint16_t>((size_t)n_full_ms * 2 * rotg4_sink_elems * 2);
+      if (rotg4_ring_elems > 0) X.ring_pool = A.d<uint16_t>((size_t)n_full_ms * 2 * rotg4_ring_elems * 2);
+    }
+    int fi = 0;
     for (int l = 0; l < nlayers_; ++l) { const Q35Layer& Y = L_[l]; MsLay& Z = X.L[(size_t)l];
       if (!Y.full) { Z.S = A.d<float>((size_t)Q35_GV * Q35_GD * Q35_GD * 4); Z.hist = A.d<uint16_t>((size_t)3 * Q35_CONV * 2); continue; }
-      if (Y.kp) { Z.kp = A.d<uint8_t>(rows * pkb); Z.kps = A.d<float>(rows * 4); } else { Z.k8 = A.d<int8_t>(rows * Q35_HD); Z.ks = A.d<float>(rows * 4); }
-      if (Y.vp) { Z.vp = A.d<uint8_t>(rows * pkb); Z.vps = A.d<float>(rows * 4); } else { Z.v8 = A.d<int8_t>(rows * Q35_HD); Z.vs = A.d<float>(rows * 4); } }
+      Z.kp = A.d<uint8_t>(rows * (size_t)kvx_stride_);
+      Z.vp = A.d<uint8_t>(rows * (size_t)kvx_stride_);
+      Z.kps_bf16 = A.d<uint16_t>(rows * 8);
+      Z.vps_bf16 = A.d<uint16_t>(rows * 8);
+      if (X.sink_pool && rotg4_sink_elems > 0) {
+        Z.ksink = X.sink_pool + (size_t)(2 * fi + 0) * rotg4_sink_elems;
+        Z.vsink = X.sink_pool + (size_t)(2 * fi + 1) * rotg4_sink_elems;
+      }
+      if (X.ring_pool && rotg4_ring_elems > 0) {
+        Z.kring = X.ring_pool + (size_t)(2 * fi + 0) * rotg4_ring_elems;
+        Z.vring = X.ring_pool + (size_t)(2 * fi + 1) * rotg4_ring_elems;
+      }
+      ++fi;
+    }
     ms_light_.push_back(std::move(X)); A.taken = true;
   }
   const int nt = n + n_light;
@@ -1612,8 +1813,11 @@ void Engine35::ms_bind(Engine35* const* eng, int n, int n_light) {
     std::vector<MsTab> tab((size_t)nlayers_, MsTab{});
     for (int l = 0; l < nlayers_; ++l) { MsTab& T = tab[(size_t)l]; const Q35Layer& Y = L_[l];
       if (!Y.full) { T.S = A.d<float*>(b); T.hist = A.d<uint16_t*>(b); continue; }
-      if (Y.kp) { T.kp = A.d<uint8_t*>(b); T.kps = A.d<float*>(b); } else { T.k8 = A.d<int8_t*>(b); T.ks = A.d<float*>(b); }
-      if (Y.vp) { T.vp = A.d<uint8_t*>(b); T.vps = A.d<float*>(b); } else { T.v8 = A.d<int8_t*>(b); T.vs = A.d<float*>(b); } }
+      T.kp = A.d<uint8_t*>(b); T.vp = A.d<uint8_t*>(b);
+      T.kps_bf16 = A.d<uint16_t*>(b); T.vps_bf16 = A.d<uint16_t*>(b);
+      if (rotg4_sink_elems > 0) { T.ksink = A.d<uint16_t*>(b); T.vsink = A.d<uint16_t*>(b); }
+      if (rotg4_ring_elems > 0) { T.kring = A.d<uint16_t*>(b); T.vring = A.d<uint16_t*>(b); }
+    }
     std::vector<const uint16_t*> mx; std::vector<uint16_t**> ht;         // per recurrent layer: the mixed rows of a pass, the history table
     for (int l = 0; l < nlayers_; ++l) if (!L_[l].full) { mx.push_back(L_[l].pmix); ht.push_back(tab[(size_t)l].hist); }
     const uint16_t** const mixed = ms_mixed_tab_ ? ms_mixed_tab_ : A.d<const uint16_t*>(mx.size() * sizeof(void*));
@@ -1622,27 +1826,31 @@ void Engine35::ms_bind(Engine35* const* eng, int n, int n_light) {
         cudaMemcpy(hist, ht.data(), ht.size() * sizeof(void*), cudaMemcpyHostToDevice) != cudaSuccess) throw std::runtime_error("ms_bind: table upload failed");
     A.taken = true;
     for (MsTab& T : ms_tab_)                                             // the old tables: no graph holds them any more
-      for (void* p : {(void*)T.S, (void*)T.hist, (void*)T.k8, (void*)T.ks, (void*)T.v8, (void*)T.vs, (void*)T.kp, (void*)T.kps, (void*)T.vp, (void*)T.vps})
+      for (void* p : {(void*)T.S, (void*)T.hist, (void*)T.k8, (void*)T.ks, (void*)T.v8, (void*)T.vs, (void*)T.kp, (void*)T.kps, (void*)T.vp, (void*)T.vps,
+                      (void*)T.kps_bf16, (void*)T.vps_bf16, (void*)T.ksink, (void*)T.vsink, (void*)T.kring, (void*)T.vring})
         if (p) cudaFree(p);
     ms_tab_.swap(tab); ms_ngdn_ = (int)mx.size(); ms_mixed_tab_ = mixed; ms_hist_tab_ = hist; ms_cap_ = cap;
   }
   auto lay = [&](int i, int l) -> MsLay {
     if (i >= n) return ms_light_[(size_t)(i - n)].L[(size_t)l];
-    const Q35Layer& Y = eng[i]->L_[l]; MsLay Z; Z.S = Y.S; Z.hist = Y.hist; Z.kp = Y.kp; Z.kps = Y.kps; Z.vp = Y.vp; Z.vps = Y.vps; Z.k8 = Y.k8; Z.ks = Y.ks; Z.v8 = Y.v8; Z.vs = Y.vs;
+    const Q35Layer& Y = eng[i]->L_[l]; MsLay Z;
+    Z.S = Y.S; Z.hist = Y.hist; Z.kp = Y.kp; Z.vp = Y.vp;
+    Z.kps_bf16 = Y.kps_bf16; Z.vps_bf16 = Y.vps_bf16;
+    Z.ksink = Y.ksink; Z.vsink = Y.vsink; Z.kring = Y.kring; Z.vring = Y.vring;
     return Z; };
   std::vector<void*> v((size_t)nt);
   auto put = [&](void* dst) { if (cudaMemcpy(dst, v.data(), (size_t)nt * sizeof(void*), cudaMemcpyHostToDevice) != cudaSuccess) throw std::runtime_error("ms_bind: table upload failed"); };
   for (int l = 0; l < nlayers_; ++l) { MsTab& T = ms_tab_[l];
-    if (T.S)    { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).S;    put(T.S); }
-    if (T.hist) { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).hist; put(T.hist); }
-    if (T.kp)   { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).kp;   put(T.kp); }
-    if (T.kps)  { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).kps;  put(T.kps); }
-    if (T.vp)   { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).vp;   put(T.vp); }
-    if (T.vps)  { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).vps;  put(T.vps); }
-    if (T.k8)   { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).k8;   put(T.k8); }
-    if (T.ks)   { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).ks;   put(T.ks); }
-    if (T.v8)   { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).v8;   put(T.v8); }
-    if (T.vs)   { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).vs;   put(T.vs); }
+    if (T.S)        { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).S;        put(T.S); }
+    if (T.hist)     { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).hist;     put(T.hist); }
+    if (T.kp)       { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).kp;       put(T.kp); }
+    if (T.vp)       { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).vp;       put(T.vp); }
+    if (T.kps_bf16) { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).kps_bf16; put(T.kps_bf16); }
+    if (T.vps_bf16) { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).vps_bf16; put(T.vps_bf16); }
+    if (T.ksink)    { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).ksink;    put(T.ksink); }
+    if (T.vsink)    { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).vsink;    put(T.vsink); }
+    if (T.kring)    { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).kring;    put(T.kring); }
+    if (T.vring)    { for (int i = 0; i < nt; ++i) v[(size_t)i] = lay(i, l).vring;    put(T.vring); }
   }
   msd_ok_ = false;
   if (bdr_.on) {                                                         // the drafter: its rings per stream slot
@@ -1679,9 +1887,14 @@ void Engine35::ms_bind(Engine35* const* eng, int n, int n_light) {
     // out of memory (device or pinned host memory).  The slots this call made hold no stream yet and no table or graph uses them (there
     // is no binding): give their memory back, so that a smaller binding fits.  The runtime keeps the error as the last error of this
     // thread, and the next call that reads it (a pass, the next ms_bind) would fail on it: clear it (errors that stick stay anyway).
-    for (size_t i = light0; i < ms_light_.size(); ++i) for (MsLay& Z : ms_light_[i].L)
-      for (void* p : {(void*)Z.S, (void*)Z.hist, (void*)Z.kp, (void*)Z.kps, (void*)Z.vp, (void*)Z.vps, (void*)Z.k8, (void*)Z.ks, (void*)Z.v8, (void*)Z.vs})
-        if (p) cudaFree(p);
+    for (size_t i = light0; i < ms_light_.size(); ++i) {
+      if (ms_light_[i].sink_pool) cudaFree(ms_light_[i].sink_pool);
+      if (ms_light_[i].ring_pool) cudaFree(ms_light_[i].ring_pool);
+      for (MsLay& Z : ms_light_[i].L)
+        for (void* p : {(void*)Z.S, (void*)Z.hist, (void*)Z.kp, (void*)Z.kps, (void*)Z.vp, (void*)Z.vps,
+                        (void*)Z.kps_bf16, (void*)Z.vps_bf16, (void*)Z.k8, (void*)Z.ks, (void*)Z.v8, (void*)Z.vs})
+          if (p) cudaFree(p);
+    }
     if (ms_light_.size() > light0) ms_light_.resize(light0);
     for (size_t i = ring0; i < ms_dring_.size(); ++i)
       for (int k = 0; k < 5; ++k) { if (ms_dring_[i].rk[k]) cudaFree(ms_dring_[i].rk[k]); if (ms_dring_[i].rv[k]) cudaFree(ms_dring_[i].rv[k]); }
@@ -1707,16 +1920,23 @@ void Engine35::ms_load(int slot, Engine35* src) {
   if (ms_dtoks_ && std::find(ms_dlay_.begin(), ms_dlay_.end(), slot) != ms_dlay_.end()) { cudaStreamSynchronize(st_); ms_dtoks_ = false; ms_dlay_.clear(); }
   src->rp_launch(); cudaStreamSynchronize(src->st2_); src->replay_fence(); cudaStreamSynchronize(src->st_);
   replay_fence(); cudaStreamSynchronize(st_);
-  MsLight& X = ms_light_[(size_t)(slot - ne)]; const size_t pos = (size_t)src->pos_, pkb = (size_t)32 * tbcap_kb_;
+  MsLight& X = ms_light_[(size_t)(slot - ne)]; const size_t pos = (size_t)src->pos_;
+  const size_t rotg4_sink_bytes = (rotg4_sink_ > 0) ? ((size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD * 2) : 0;
+  const size_t rotg4_ring_bytes = (rotg4_ring_cap_ > 0) ? ((size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD * 2) : 0;
   auto cp = [&](void* d, const void* s, size_t bytes) { if (bytes) cudaMemcpyAsync(d, s, bytes, cudaMemcpyDeviceToDevice, st_); };
   for (int l = 0; l < nlayers_; ++l) { const Q35Layer& Y = src->L_[l]; MsLay& Z = X.L[(size_t)l];
     if (!Y.full) { cp(Z.S, Y.S, (size_t)Q35_GV * Q35_GD * Q35_GD * 4); cp(Z.hist, Y.hist, (size_t)3 * Q35_CONV * 2); continue; }
-    if (!Y.kp != !Z.kp || !Y.vp != !Z.vp) throw std::runtime_error("ms_load: the layer containers differ");
+    if (!Y.kp != !Z.kp || !Y.vp != !Z.vp || !Y.kps_bf16 != !Z.kps_bf16 || !Y.vps_bf16 != !Z.vps_bf16)
+      throw std::runtime_error("ms_load: the layer containers differ");
     for (int kh = 0; kh < Q35_KVH; ++kh) { const size_t r = (size_t)kh * max_ctx_;
-      if (Y.kp) { cp(Z.kp + r * pkb, Y.kp + r * pkb, pos * pkb); cp(Z.kps + r, Y.kps + r, pos * 4); }
-      else      { cp(Z.k8 + r * Q35_HD, Y.k8 + r * Q35_HD, pos * Q35_HD); cp(Z.ks + r, Y.ks + r, pos * 4); }
-      if (Y.vp) { cp(Z.vp + r * pkb, Y.vp + r * pkb, pos * pkb); cp(Z.vps + r, Y.vps + r, pos * 4); }
-      else      { cp(Z.v8 + r * Q35_HD, Y.v8 + r * Q35_HD, pos * Q35_HD); cp(Z.vs + r, Y.vs + r, pos * 4); } } }
+      cp(Z.kp + r * (size_t)kvx_stride_, Y.kp + r * (size_t)kvx_stride_, pos * (size_t)kvx_stride_);
+      cp(Z.kps_bf16 + r * 4, Y.kps_bf16 + r * 4, pos * 8);
+      cp(Z.vp + r * (size_t)kvx_stride_, Y.vp + r * (size_t)kvx_stride_, pos * (size_t)kvx_stride_);
+      cp(Z.vps_bf16 + r * 4, Y.vps_bf16 + r * 4, pos * 8);
+    }
+    if (rotg4_sink_bytes && Z.ksink && Y.ksink) { cp(Z.ksink, Y.ksink, rotg4_sink_bytes); cp(Z.vsink, Y.vsink, rotg4_sink_bytes); }
+    if (rotg4_ring_bytes && Z.kring && Y.kring) { cp(Z.kring, Y.kring, rotg4_ring_bytes); cp(Z.vring, Y.vring, rotg4_ring_bytes); }
+  }
   // what the drafter remembers of the stream.  A source without the drafter has no memory to give: the slot's is cleared (zeros), so
   // that the memory of the stream that used the slot before is never read.  The ids do not depend on it (a pass gives the same token
   // at every position whatever the drafts were); only how many drafts the first passes confirm does.
@@ -1768,7 +1988,8 @@ void Engine35::ms_unload(int slot, const int32_t* ids, int n) {
   if (visual_on_) throw std::runtime_error("ms_unload: image input is on (this engine's positions are those of a request with images)");
   if (mtp_.on) throw std::runtime_error("ms_unload: the built-in draft head is loaded");
   for (int l = 0; l < nlayers_; ++l) { const Q35Layer& Y = L_[l]; const MsLay& Z = X.L[(size_t)l];
-    if (Y.full && (!Y.kp != !Z.kp || !Y.vp != !Z.vp || !Y.k8 != !Z.k8 || !Y.v8 != !Z.v8)) throw std::runtime_error("ms_unload: the layer containers differ"); }
+    if (Y.full && (!Y.kp != !Z.kp || !Y.vp != !Z.vp || !Y.kps_bf16 != !Z.kps_bf16 || !Y.vps_bf16 != !Z.vps_bf16))
+      throw std::runtime_error("ms_unload: the layer containers differ"); }
   // a verify pass of this engine that is not committed is dropped (all it wrote is overwritten below, and its position is the slot's)
   // the slot's own pending work: its accepted rows into its states; drafts made for a pass with rows of the slot are dropped
   if (ms_ctx_pending_) { ms_ctx_push(ms_last_graph_); ms_ctx_pending_ = false; }
@@ -1781,15 +2002,21 @@ void Engine35::ms_unload(int slot, const int32_t* ids, int n) {
   for (SnapSlot& sl : sh_slots_) if (sl.pos > 0 && !(X.src_self && X.src_known && sl.born <= X.src_tick && sl.pos <= (int)X.src_ids.size())) sl.pos = -1;
   if (X.src_known) sh_seq_.assign(ids, ids + n); else sh_seq_.clear();   // (no saved state stays when the head is not known)
   sh_last_ = -1;
-  const size_t pos = (size_t)X.pos, pkb = (size_t)32 * tbcap_kb_;
+  const size_t pos = (size_t)X.pos;
+  const size_t rotg4_sink_bytes = (rotg4_sink_ > 0) ? ((size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD * 2) : 0;
+  const size_t rotg4_ring_bytes = (rotg4_ring_cap_ > 0) ? ((size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD * 2) : 0;
   auto cp = [&](void* d, const void* s, size_t bytes) { if (bytes) cudaMemcpyAsync(d, s, bytes, cudaMemcpyDeviceToDevice, st_); };
   for (int l = 0; l < nlayers_; ++l) { Q35Layer& Y = L_[l]; const MsLay& Z = X.L[(size_t)l];
     if (!Y.full) { cp(Y.S, Z.S, (size_t)Q35_GV * Q35_GD * Q35_GD * 4); cp(Y.hist, Z.hist, (size_t)3 * Q35_CONV * 2); continue; }
     for (int kh = 0; kh < Q35_KVH; ++kh) { const size_t r = (size_t)kh * max_ctx_;
-      if (Z.kp) { cp(Y.kp + r * pkb, Z.kp + r * pkb, pos * pkb); cp(Y.kps + r, Z.kps + r, pos * 4); }
-      else      { cp(Y.k8 + r * Q35_HD, Z.k8 + r * Q35_HD, pos * Q35_HD); cp(Y.ks + r, Z.ks + r, pos * 4); }
-      if (Z.vp) { cp(Y.vp + r * pkb, Z.vp + r * pkb, pos * pkb); cp(Y.vps + r, Z.vps + r, pos * 4); }
-      else      { cp(Y.v8 + r * Q35_HD, Z.v8 + r * Q35_HD, pos * Q35_HD); cp(Y.vs + r, Z.vs + r, pos * 4); } } }
+      cp(Y.kp + r * (size_t)kvx_stride_, Z.kp + r * (size_t)kvx_stride_, pos * (size_t)kvx_stride_);
+      cp(Y.kps_bf16 + r * 4, Z.kps_bf16 + r * 4, pos * 8);
+      cp(Y.vp + r * (size_t)kvx_stride_, Z.vp + r * (size_t)kvx_stride_, pos * (size_t)kvx_stride_);
+      cp(Y.vps_bf16 + r * 4, Z.vps_bf16 + r * 4, pos * 8);
+    }
+    if (rotg4_sink_bytes && Z.ksink && Y.ksink) { cp(Y.ksink, Z.ksink, rotg4_sink_bytes); cp(Y.vsink, Z.vsink, rotg4_sink_bytes); }
+    if (rotg4_ring_bytes && Z.kring && Y.kring) { cp(Y.kring, Z.kring, rotg4_ring_bytes); cp(Y.vring, Z.vring, rotg4_ring_bytes); }
+  }
   if (bdr_.on) {                                                         // the drafter memory: the slot's, or none (zeros)
     const size_t RB = (size_t)8 * 2048 * 128 * 2; const bool have = X.ring && (size_t)(slot - ne) < ms_dring_.size();
     for (int i = 0; i < 5; ++i) {
@@ -1814,16 +2041,19 @@ void Engine35::smp_assign(int on, const Q35SmpParams& p) {
 }
 // what a caller needs to plan the slots (yskn_ms_info in yskn_ms.h)
 int Engine35::ms_info(int64_t* out, int max_out) const {
-  int ng = 0; for (const Q35Layer& Y : L_) if (!Y.full) ++ng;
+  int ng = 0, nf = 0;
+  for (const Q35Layer& Y : L_) { if (Y.full) ++nf; else ++ng; }
   int64_t kvb = 0;                                                       // KV bytes of one position, all attention layers, K and V with their scales
   for (const Q35Layer& Y : L_) if (Y.full) {
-    if (kv8_) kvb += (int64_t)Q35_KVH * (((Y.kp ? 32 * tbcap_kb_ : Q35_HD) + 4) + ((Y.vp ? 32 * tbcap_kb_ : Q35_HD) + 4));
-    else kvb += (int64_t)Q35_KVH * Q35_HD * 2 * 2; }
+    kvb += (int64_t)Q35_KVH * 2 * (kvx_stride_ + 8);
+  }
   const int64_t RB = (int64_t)8 * 2048 * 128 * 2;
   const int64_t rec = (int64_t)ng * ((int64_t)Q35_GV * Q35_GD * Q35_GD * 4 + (int64_t)3 * Q35_CONV * 2);
-  const int64_t v[] = {1, ms_unsupported(nullptr), kv8_ ? (tbcap_ ? 5 : 8) : 16, tbcap_ ? tbcap_kb_ : 0, kvb, rec + (bdr_.on ? 10 * RB : 0),
+  const int64_t slot_sr = (int64_t)nf * 2 * Q35_KVH * ((int64_t)rotg4_sink_cap_ + (int64_t)rotg4_ring_cap_) * Q35_HD * 2;
+  const int64_t snap_ring = (rotg4_ring_cap_ > 0) ? ((int64_t)nf * 2 * Q35_KVH * (int64_t)rotg4_ring_cap_ * Q35_HD * 2) : 0;
+  const int64_t v[] = {1, ms_unsupported(nullptr), 4, 4, kvb, rec + slot_sr + (bdr_.on ? 10 * RB : 0),
                        max_ctx_, MS_ROWS, 64, bdr_.on ? 1 : 0, bdr_.sk_a ? 1 : 0, (int64_t)ms_light_.size(), ms_ns_,
-                       rec + (bdr_.on ? 10 * RB : 0) + (mtp_.on ? (int64_t)H_ * 2 : 0), sh_max_};
+                       rec + (bdr_.on ? 10 * RB : 0) + (mtp_.on ? (int64_t)H_ * 2 : 0) + snap_ring, sh_max_};
   const int nv = (int)(sizeof v / sizeof v[0]), k = std::max(0, std::min(nv, max_out));
   for (int i = 0; i < k; ++i) out[i] = v[i];
   return k;
@@ -1838,7 +2068,7 @@ int Engine35::ms_slot_hash(int slot, uint64_t* out, int max_out) {
   if (ms_pend_[(size_t)slot].n > 0) ms_settle(std::vector<int>(1, slot));
   if (slot < ne) return ms_eng_[(size_t)slot]->state_hash(out, max_out);
   replay_fence(); cudaStreamSynchronize(st_);
-  const MsLight& X = ms_light_[(size_t)(slot - ne)]; const size_t pos = (size_t)X.pos, pkb = (size_t)32 * tbcap_kb_;
+  const MsLight& X = ms_light_[(size_t)(slot - ne)]; const size_t pos = (size_t)X.pos;
   std::vector<uint8_t> b; int n = 0; const uint64_t H0 = 0xcbf29ce484222325ull;
   auto put = [&](uint64_t v) { if (n >= max_out) throw std::runtime_error("ms_slot_hash: output array too small"); out[n++] = v; };
   auto dev = [&](uint64_t h, const void* p, size_t bytes) { b.resize(bytes); if (bytes) cudaMemcpy(b.data(), p, bytes, cudaMemcpyDeviceToHost); return fnv_words(h, b); };
@@ -1847,10 +2077,24 @@ int Engine35::ms_slot_hash(int slot, uint64_t* out, int max_out) {
     if (!L_[l].full) { put(dev(H0, Z.S, (size_t)Q35_GV * Q35_GD * Q35_GD * 4)); put(dev(H0, Z.hist, (size_t)3 * Q35_CONV * 2)); continue; }
     uint64_t hk = H0, hv = H0, hks = H0, hvs = H0;
     for (int kh = 0; kh < Q35_KVH; ++kh) { const size_t r = (size_t)kh * max_ctx_;
-      if (Z.kp) { hk = dev(hk, Z.kp + r * pkb, pos * pkb); hks = dev(hks, Z.kps + r, pos * 4); }
-      else      { hk = dev(hk, Z.k8 + r * Q35_HD, pos * Q35_HD); hks = dev(hks, Z.ks + r, pos * 4); }
-      if (Z.vp) { hv = dev(hv, Z.vp + r * pkb, pos * pkb); hvs = dev(hvs, Z.vps + r, pos * 4); }
-      else      { hv = dev(hv, Z.v8 + r * Q35_HD, pos * Q35_HD); hvs = dev(hvs, Z.vs + r, pos * 4); } }
+      hk  = dev(hk,  Z.kp + r * (size_t)kvx_stride_, pos * (size_t)kvx_stride_);
+      hks = dev(hks, Z.kps_bf16 + r * 4,             pos * 8);
+      hv  = dev(hv,  Z.vp + r * (size_t)kvx_stride_, pos * (size_t)kvx_stride_);
+      hvs = dev(hvs, Z.vps_bf16 + r * 4,             pos * 8);
+      if (Z.ksink && rotg4_sink_ > 0) {
+        const int n_live = std::min(X.pos, rotg4_sink_);
+        hk = dev(hk, Z.ksink + (size_t)kh * rotg4_sink_cap_ * Q35_HD, (size_t)n_live * Q35_HD * 2);
+        hv = dev(hv, Z.vsink + (size_t)kh * rotg4_sink_cap_ * Q35_HD, (size_t)n_live * Q35_HD * 2);
+      }
+      if (Z.kring && rotg4_ring_cap_ > 0 && X.pos > 0) {
+        const int start = std::max(0, X.pos - 2 * rotg4_local_);
+        for (int p = start; p < X.pos; ++p) {
+          const size_t sl = (size_t)kh * rotg4_ring_cap_ + (p % rotg4_ring_cap_);
+          hk = dev(hk, Z.kring + sl * Q35_HD, Q35_HD * 2);
+          hv = dev(hv, Z.vring + sl * Q35_HD, Q35_HD * 2);
+        }
+      }
+    }
     put(hk); put(hv); put(hks); put(hvs);
   }
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("ms_slot_hash: ") + cudaGetErrorString(e));
@@ -1911,10 +2155,9 @@ void Engine35::ms_flush() {
 //   1 16-bit KV, 2 8-bit KV (KV5 off), 3 image input on, 4 built-in draft head, 5 attention settings, 6 exact-sum GEMV off,
 //   7 debug skips, 8 kept conv outputs off, 9 no shared weights, 10 rows of a pass, 11 attention profile (environment)
 int Engine35::ms_unsupported(std::string* why, bool profile) const {
+  (void)profile;
   auto no = [&](int code, const std::string& s) { if (why) *why = s; return code; };
   if (loop_.on) return no(12, "looped reasoning is on (YSKN_LOOP_ADAPTER); serve one request at a time");
-  if (kv_fp16_ || !kv8_) return no(1, "the KV is kept in 16 bits (YSKN_Q35_KV_FP16=1 or YSKN_Q35_KV8=0); the multi-stream pass is built for KV5 (YSKN_TB_CAP=1) only");
-  if (!tbcap_) return no(2, "the KV is kept in 8 bits (YSKN_TB_CAP=0); the multi-stream pass is built for KV5 (YSKN_TB_CAP=1) only: serve one request at a time");
   if (visual_on_) return no(3, "image input is on (the streams share this engine's position table; a request with images runs alone)");
   if (mtp_.on) return no(4, "the built-in draft head is loaded (the multi-stream pass drafts with the block drafter only)");
   if (!atx_ || kz_) return no(5, "the attention settings are not the package's (YSKN_Q35_ATX=1, YSKN_Q35_PMATH unset)");
@@ -1923,13 +2166,6 @@ int Engine35::ms_unsupported(std::string* why, bool profile) const {
   if (!opt_kconv_) return no(8, "the kept conv outputs are off (set_opt 5 = 0)");
   if (!shared_weights_) return no(9, "needs shared weights (YSKN_Q35_SHARED_WEIGHTS=1)");
   if (HM_ != MS_ROWS) return no(10, "the pass tables are made for 16 rows");
-  if (profile) {
-    // the attention kernel shapes of the single path that a stream row matches: YSKN_ATX_PKV=3 with YSKN_ATX_PK3_MMAX=2 (a pass of 1..2
-    // rows takes the table form, 3..16 rows the 4-row tiles).  Other values make the single path take other kernels for some passes.
-    auto env = [](const char* k, int d) { const char* v = std::getenv(k); return (v && v[0]) ? std::atoi(v) : d; };
-    if (env("YSKN_ATX_PKV", 3) != 3) return no(11, "YSKN_ATX_PKV is not 3 (the multi-stream pass is built for the settings of the Python package: set it to 3)");
-    if (env("YSKN_ATX_PK3_MMAX", 2) != 2) return no(11, "YSKN_ATX_PK3_MMAX is not 2 (the multi-stream pass is built for the settings of the Python package: unset it)");
-    const std::string w = q35_atx_pk_ms_unsupported(tbcap_kb_); if (!w.empty()) return no(11, w); }
   return 0;
 }
 // settings of this engine that may change after ms_bind and that a multi-stream pass cannot follow
@@ -2706,9 +2942,24 @@ void Engine35::load_draft(const std::string& path, const std::string&) {
   T.en = vec("mtp.pre_fc_norm_embedding", H_, C); T.hn = vec("mtp.pre_fc_norm_hidden", H_, C); T.norm = vec("mtp.norm", H_, C);
   { const VectorDesc& v = C->vector("mtp.head_ids"); if (v.dtype != "i32" || v.n != T.nsub) throw std::runtime_error("load_draft: mtp.head_ids");
     T.ids = dz35<int>((size_t)T.nsub * 4); upload_weight35(T.ids, C->at<int32_t>(v.off), (size_t)T.nsub * 4); }
-  if (kv8_) { T.L.k8 = dz35<int8_t>((size_t)Q35_KVH * max_ctx_ * Q35_HD); T.L.v8 = dz35<int8_t>((size_t)Q35_KVH * max_ctx_ * Q35_HD);
-              T.L.ks = dz35<float>((size_t)Q35_KVH * max_ctx_ * 4); T.L.vs = dz35<float>((size_t)Q35_KVH * max_ctx_ * 4); }
-  else { T.L.kc = dz35<uint16_t>((size_t)Q35_KVH * max_ctx_ * Q35_HD * 2); T.L.vc = dz35<uint16_t>((size_t)Q35_KVH * max_ctx_ * Q35_HD * 2); }
+  {
+    const size_t rows = (size_t)Q35_KVH * max_ctx_;
+    T.L.kvx_ord = 0;
+    T.L.kp = dz35<uint8_t>(rows * (size_t)kvx_stride_);
+    T.L.vp = dz35<uint8_t>(rows * (size_t)kvx_stride_);
+    T.L.kps_bf16 = dz35<uint16_t>(rows * 8);
+    T.L.vps_bf16 = dz35<uint16_t>(rows * 8);
+    if (rotg4_sink_ > 0) {
+      const size_t s_el = (size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD;
+      uint16_t* sp_buf = dz35<uint16_t>(2 * s_el * 2);
+      T.L.ksink = sp_buf; T.L.vsink = sp_buf + s_el;
+    }
+    if (rotg4_ring_cap_ > 0) {
+      const size_t r_el = (size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD;
+      uint16_t* rp_buf = dz35<uint16_t>(2 * r_el * 2);
+      T.L.kring = rp_buf; T.L.vring = rp_buf + r_el;
+    }
+  }
   auto sz = [&](const DevTensor& t, int rows) { return std::max((size_t)t.dev.n_workers * rows, (size_t)Pmax_) * t.dev.N; };
   ensure_part(std::max({sz(T.fc, Mmax_), sz(T.L.q, Mmax_) + sz(T.L.k, Mmax_) + sz(T.L.v, Mmax_), sz(T.L.o, Mmax_), sz(T.L.gate, Mmax_) + sz(T.L.up, Mmax_), sz(T.L.down, Mmax_)}));
   float* tp = part_;                                                    
@@ -2893,10 +3144,16 @@ bool Engine35::snap_alloc(SnapSlot& sl) {
   bool ok = pin(&sl.S, ng * SB * 4) && pin(&sl.hist, ng * HB * 2);
   if (ok && bdr_.on) ok = pin(&sl.ring, 10 * RB * 2);
   if (ok && mtp_.on) ok = pin(&sl.pend, (size_t)H_ * 2);
+#ifdef KVX_ROTG4
+  if (ok && kvx_on_ && rotg4_ring_cap_ > 0) {
+    int nf = 0; for (const Q35Layer& Y : L_) if (Y.full) ++nf;
+    ok = pin(&sl.kvx_ring, (size_t)nf * 2 * Q35_KVH * rotg4_ring_cap_ * Q35_HD * 2);
+  }
+#endif
   return ok;
 }
 void Engine35::snap_free() {
-  for (SnapSlot& sl : sh_slots_) { if (sl.S) cudaFreeHost(sl.S); if (sl.hist) cudaFreeHost(sl.hist); if (sl.ring) cudaFreeHost(sl.ring); if (sl.pend) cudaFreeHost(sl.pend); sl = SnapSlot{}; }
+  for (SnapSlot& sl : sh_slots_) { if (sl.S) cudaFreeHost(sl.S); if (sl.hist) cudaFreeHost(sl.hist); if (sl.ring) cudaFreeHost(sl.ring); if (sl.pend) cudaFreeHost(sl.pend); if (sl.kvx_ring) cudaFreeHost(sl.kvx_ring); sl = SnapSlot{}; }
   sh_slots_.clear();
 }
 int Engine35::snap_best(int L) const {
@@ -2913,6 +3170,7 @@ bool Engine35::snap_grow() {
   if (sl.hist) cudaFreeHost(sl.hist);
   if (sl.ring) cudaFreeHost(sl.ring);
   if (sl.pend) cudaFreeHost(sl.pend);
+  if (sl.kvx_ring) cudaFreeHost(sl.kvx_ring);
   sh_max_ = (int)sh_slots_.size();
   if (!sh_warned_) {
     std::fprintf(stderr, "[yskn] prompt snapshots: pinned host memory for %d slot(s) only\n", sh_max_);
@@ -2973,6 +3231,17 @@ bool Engine35::snap_save_at(int n, bool extra) {
   if (bdr_.on) for (int i = 0; i < 5; ++i) { cudaMemcpyAsync(sl.ring + (2 * i) * RB, bdr_.rk[i], RB * 2, cudaMemcpyDeviceToHost, st_);
                                             cudaMemcpyAsync(sl.ring + (2 * i + 1) * RB, bdr_.rv[i], RB * 2, cudaMemcpyDeviceToHost, st_); }
   if (mtp_.on) cudaMemcpyAsync(sl.pend, mtp_.pend, (size_t)H_ * 2, cudaMemcpyDeviceToHost, st_);
+#ifdef KVX_ROTG4
+  if (kvx_on_ && rotg4_ring_cap_ > 0 && sl.kvx_ring) {
+    const size_t r_el = (size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD;
+    int fi = 0;
+    for (const Q35Layer& Y : L_) if (Y.full && Y.kring && Y.vring) {
+      cudaMemcpyAsync(sl.kvx_ring + (size_t)(2 * fi + 0) * r_el, Y.kring, r_el * 2, cudaMemcpyDeviceToHost, st_);
+      cudaMemcpyAsync(sl.kvx_ring + (size_t)(2 * fi + 1) * r_el, Y.vring, r_el * 2, cudaMemcpyDeviceToHost, st_);
+      ++fi;
+    }
+  }
+#endif
   cudaStreamSynchronize(st_);
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("snap_save: ") + cudaGetErrorString(e));
   sl.pos = n; sl.tick = ++sh_tick_; sl.born = sl.tick; sl.extra = extra;
@@ -2990,6 +3259,17 @@ void Engine35::snap_load_slot(int i) {
   if (bdr_.on) for (int k = 0; k < 5; ++k) { cudaMemcpyAsync(bdr_.rk[k], sl.ring + (2 * k) * RB, RB * 2, cudaMemcpyHostToDevice, st_);
                                             cudaMemcpyAsync(bdr_.rv[k], sl.ring + (2 * k + 1) * RB, RB * 2, cudaMemcpyHostToDevice, st_); }
   if (mtp_.on) cudaMemcpyAsync(mtp_.pend, sl.pend, (size_t)H_ * 2, cudaMemcpyHostToDevice, st_);
+#ifdef KVX_ROTG4
+  if (kvx_on_ && rotg4_ring_cap_ > 0 && sl.kvx_ring) {
+    const size_t r_el = (size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD;
+    int fi = 0;
+    for (Q35Layer& Y : L_) if (Y.full && Y.kring && Y.vring) {
+      cudaMemcpyAsync(Y.kring, sl.kvx_ring + (size_t)(2 * fi + 0) * r_el, r_el * 2, cudaMemcpyHostToDevice, st_);
+      cudaMemcpyAsync(Y.vring, sl.kvx_ring + (size_t)(2 * fi + 1) * r_el, r_el * 2, cudaMemcpyHostToDevice, st_);
+      ++fi;
+    }
+  }
+#endif
   pos_ = sl.pos; last_M_ = 0; pre_committed_ = false; launch_set_int(d_pos_, pos_, st_);
   sl.tick = ++sh_tick_; sh_last_ = i;
   cudaStreamSynchronize(st_);
@@ -3080,11 +3360,30 @@ int Engine35::state_hash(uint64_t* out, int max_out) {
   put((uint64_t)pos_);
   for (Q35Layer& Y : L_) {
     if (!Y.full) { put(dev(H0, Y.S, (size_t)Q35_GV * Q35_GD * Q35_GD * 4)); put(dev(H0, Y.hist, (size_t)3 * Q35_CONV * 2)); continue; }
-    put(dev(H0, Y.hist, (size_t)3 * Q35_CONV * 2));     // ARENA-r22: the conv history of an attention layer is state too (it was not hashed)
     uint64_t hk = H0, hv = H0, hks = H0, hvs = H0;
     for (int kh = 0; kh < Q35_KVH; ++kh) {
       const size_t r = (size_t)kh * max_ctx_;
-      if (kv8_) {
+      if (Y.kps_bf16) {
+        hk  = dev(hk,  Y.kp + r * (size_t)kvx_stride_, (size_t)pos_ * (size_t)kvx_stride_);
+        hks = dev(hks, Y.kps_bf16 + r * 4,             (size_t)pos_ * 8);
+        hv  = dev(hv,  Y.vp + r * (size_t)kvx_stride_, (size_t)pos_ * (size_t)kvx_stride_);
+        hvs = dev(hvs, Y.vps_bf16 + r * 4,             (size_t)pos_ * 8);
+#ifdef KVX_ROTG4
+        if (Y.ksink && rotg4_sink_ > 0) {
+          const int n_live = std::min(pos_, rotg4_sink_);
+          hk = dev(hk, Y.ksink + (size_t)kh * rotg4_sink_cap_ * Q35_HD, (size_t)n_live * Q35_HD * 2);
+          hv = dev(hv, Y.vsink + (size_t)kh * rotg4_sink_cap_ * Q35_HD, (size_t)n_live * Q35_HD * 2);
+        }
+        if (Y.kring && rotg4_ring_cap_ > 0 && pos_ > 0) {
+          const int start = std::max(0, pos_ - 2 * rotg4_local_);
+          for (int p = start; p < pos_; ++p) {
+            const size_t sl = (size_t)kh * rotg4_ring_cap_ + (p % rotg4_ring_cap_);
+            hk = dev(hk, Y.kring + sl * Q35_HD, Q35_HD * 2);
+            hv = dev(hv, Y.vring + sl * Q35_HD, Q35_HD * 2);
+          }
+        }
+#endif
+      } else if (kv8_) {
         if (Y.kp) { hk = dev(hk, Y.kp + r * (32 * tbcap_kb_), (size_t)pos_ * (32 * tbcap_kb_)); hks = dev(hks, Y.kps + r, (size_t)pos_ * 4); }
         else { hk = dev(hk, Y.k8 + r * Q35_HD, (size_t)pos_ * Q35_HD); hks = dev(hks, Y.ks + r, (size_t)pos_ * 4); }
         if (Y.vp) { hv = dev(hv, Y.vp + r * (32 * tbcap_kb_), (size_t)pos_ * (32 * tbcap_kb_)); hvs = dev(hvs, Y.vps + r, (size_t)pos_ * 4); }

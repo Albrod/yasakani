@@ -100,7 +100,6 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking);
 
   auto ienv = [](const char* k, int d) { const char* e = std::getenv(k); return (e && e[0]) ? std::atoi(e) : d; };
-  kv8_ = ienv("YSKN_G4_KV8", 0) != 0;
   edit_copy_ = ienv("YSKN_EDIT_COPY", 0) != 0;
 
   int dev = 0; cudaGetDevice(&dev);
@@ -134,7 +133,22 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   if ((int)types.size() != nlayers_) throw std::runtime_error("EngineGemma4: layer_types size mismatch");
   L_.resize(nlayers_);
 
+  int n_global = 0;
+  for (int l = 0; l < nlayers_; ++l) {
+    if (types[l].get<std::string>() == "full_attention") ++n_global;
+  }
+  const size_t sink_stride = (size_t)G4_GL_KVH * G4_ROTG4_SINK_CAP * G4_GL_HD;
+  const size_t ring_stride = (size_t)G4_GL_KVH * G4_ROTG4_RING_CAP * G4_GL_HD;
   size_t kv_bytes = 0;
+  if (n_global > 0) {
+    const size_t sink_bytes = (size_t)n_global * 2 * sink_stride * sizeof(uint16_t);
+    const size_t ring_bytes = (size_t)n_global * 2 * ring_stride * sizeof(uint16_t);
+    gl_sink_pool_ = dz_g4<uint16_t>(sink_bytes);
+    gl_ring_pool_ = dz_g4<uint16_t>(ring_bytes);
+    kv_bytes += sink_bytes + ring_bytes;
+  }
+
+  int gl_idx = 0;
   for (int l = 0; l < nlayers_; ++l) {
     G4Layer& Y = L_[l];
     const std::string p = "layers." + std::to_string(l) + ".";
@@ -161,16 +175,18 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
       Y.kc = dz_g4<uint16_t>(bytes);
       Y.vc = dz_g4<uint16_t>(bytes);
       kv_bytes += 2 * bytes;
-    } else if (!kv8_) {
-      const size_t bytes = (size_t)G4_GL_KVH * max_ctx_ * G4_GL_HD * 2;
-      Y.kc = dz_g4<uint16_t>(bytes);
-      Y.vc = dz_g4<uint16_t>(bytes);
-      kv_bytes += 2 * bytes;
     } else {
       const size_t rows = (size_t)G4_GL_KVH * max_ctx_;
-      Y.k8 = dz_g4<int8_t>(rows * G4_GL_HD); Y.ks = dz_g4<float>(rows * 4);
-      Y.v8 = dz_g4<int8_t>(rows * G4_GL_HD); Y.vs = dz_g4<float>(rows * 4);
-      kv_bytes += rows * (2 * G4_GL_HD + 8);
+      Y.kp = dz_g4<uint8_t>(rows * 256);
+      Y.kps = dz_g4<uint16_t>(rows * 8 * sizeof(uint16_t));
+      Y.vp = dz_g4<uint8_t>(rows * 256);
+      Y.vps = dz_g4<uint16_t>(rows * 8 * sizeof(uint16_t));
+      Y.ksink = gl_sink_pool_ + (size_t)(2 * gl_idx) * sink_stride;
+      Y.vsink = gl_sink_pool_ + (size_t)(2 * gl_idx + 1) * sink_stride;
+      Y.kring = gl_ring_pool_ + (size_t)(2 * gl_idx) * ring_stride;
+      Y.vring = gl_ring_pool_ + (size_t)(2 * gl_idx + 1) * ring_stride;
+      kv_bytes += rows * (2 * 256 + 2 * 16);
+      ++gl_idx;
     }
   }
 
@@ -269,11 +285,11 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
     ent.reserve(nlayers_);
     for (G4Layer& Y : L_) {
       if (!Y.global) {
-        ent.push_back(G4KvPromoteEntry{Y.kc, Y.vc, nullptr, nullptr, G4_SW_RING, G4_SL_KVH, G4_SL_HD, 1, 0});
-      } else if (!kv8_) {
-        ent.push_back(G4KvPromoteEntry{Y.kc, Y.vc, nullptr, nullptr, max_ctx_, G4_GL_KVH, G4_GL_HD, 0, 0});
+        ent.push_back(G4KvPromoteEntry{Y.kc, Y.vc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                       G4_SW_RING, G4_SL_KVH, G4_SL_HD, 1, 0});
       } else {
-        ent.push_back(G4KvPromoteEntry{Y.k8, Y.v8, Y.ks, Y.vs, max_ctx_, G4_GL_KVH, G4_GL_HD, 0, 1});
+        ent.push_back(G4KvPromoteEntry{Y.kp, Y.vp, Y.kps, Y.vps, Y.ksink, Y.vsink, Y.kring, Y.vring,
+                                       max_ctx_, G4_GL_KVH, G4_GL_HD, 0, 1});
       }
     }
     d_promote_ = dz_g4<G4KvPromoteEntry>(ent.size() * sizeof(G4KvPromoteEntry));
@@ -285,7 +301,7 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   if (e != cudaSuccess) throw std::runtime_error(std::string("EngineGemma4 load: ") + cudaGetErrorString(e));
   size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
   std::fprintf(stderr, "[gemma4] %d layers loaded (50 sliding + 10 global K=V), LNORD %.2f GB, KV %.2f GB (%s), free %.1f / %.1f GB\n",
-               nlayers_, lno_bytes_ / 1e9, kv_bytes / 1e9, kv8_ ? "gl-int8+sl-bf16" : "bf16", fr / 1e9, tot / 1e9);
+               nlayers_, lno_bytes_ / 1e9, kv_bytes / 1e9, "gl-rotg4+sl-bf16", fr / 1e9, tot / 1e9);
 }
 
 EngineGemma4::~EngineGemma4() {
@@ -455,8 +471,10 @@ void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool 
       gemv_xsm({&Y.q, &Y.k}, M);
       launch_g4_qkv_gl_post(reinterpret_cast<long long*>(Y.q.part), reinterpret_cast<long long*>(Y.k.part),
                             us_, Y.q.tau, Y.k.tau, Y.q.signs_out, Y.k.signs_out, Y.qn, Y.kn, eps_,
-                            inv_gl_, d_pos_, wk, M, max_ctx_, q16_, Y.kc, Y.vc, Y.k8, Y.ks, Y.v8, Y.vs, st_);
-      launch_g4_attn_gl(q16_, Y.kc, Y.vc, Y.k8, Y.ks, Y.v8, Y.vs, d_pos_, wk, M, max_ctx_, pm_, pl_, pacc_,
+                            inv_gl_, d_pos_, wk, M, max_ctx_, q16_,
+                            Y.kp, Y.kps, Y.vp, Y.vps, Y.ksink, Y.vsink, Y.kring, Y.vring, st_);
+      launch_g4_attn_gl(q16_, Y.kp, Y.kps, Y.vp, Y.vps, Y.ksink, Y.vsink, Y.kring, Y.vring,
+                        d_pos_, wk, M, max_ctx_, pm_, pl_, pacc_,
                         Y.o.signs_in, qx_, alpha_, lo, st_);
     }
     gemv_xsm({&Y.o}, M);

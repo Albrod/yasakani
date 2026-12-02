@@ -27,17 +27,26 @@ constexpr int G4_SW = 1024;
 constexpr int G4_SW_RING = 2048;    // power-of-2 ring >= SW + kVerifyMax (1024 + 64)
 constexpr int G4_SPLITS_SL = 16;
 constexpr int G4_SPLITS_GL = 32;
+constexpr int G4_ROTG4_SINK = 16;
+constexpr int G4_ROTG4_SINK_CAP = 32;
+constexpr int G4_ROTG4_LOCAL_SHIFT = 9;    // 512..1023 exact BF16 recent window
+constexpr int G4_ROTG4_RING_CAP = 1088;    // ceil32(Mmax=64 + 2*512) = 34 * 32
 
 struct G4Layer {
   bool global = false;              // false = sliding_attention (50), true = full_attention k_eq_v (10)
   DevTensor q, k, v, o, gate, up, down;
   uint16_t *ln1 = nullptr, *post_attn_ln = nullptr, *pre_ffn_ln = nullptr, *post_ffn_ln = nullptr;
   uint16_t *qn = nullptr, *kn = nullptr, *scalar = nullptr;
-  // KV cache: BF16 [kvh, slots, hd] (slots = G4_SW_RING for sliding, max_ctx for global)
+  // Sliding-window KV cache: BF16 [G4_SL_KVH, G4_SW_RING, G4_SL_HD]
   uint16_t *kc = nullptr, *vc = nullptr;
-  // Optional row-scaled INT8 global KV (YSKN_G4_KV8=1)
-  int8_t *k8 = nullptr, *v8 = nullptr;
-  float *ks = nullptr, *vs = nullptr;
+  // Global RotG4 4-bit KV cache (G4_GL_HD = 512 = 2x256):
+  //   kp/vp: [G4_GL_KVH * max_ctx * 256] B, kps/vps: [G4_GL_KVH * max_ctx * 8] uint16_t
+  //   ksink/vsink: [G4_GL_KVH * G4_ROTG4_SINK_CAP * 512] BF16 exact sink sidecar
+  //   kring/vring: [G4_GL_KVH * G4_ROTG4_RING_CAP * 512] BF16 exact recent-window ring
+  uint8_t *kp = nullptr, *vp = nullptr;
+  uint16_t *kps = nullptr, *vps = nullptr;
+  uint16_t *ksink = nullptr, *vsink = nullptr;
+  uint16_t *kring = nullptr, *vring = nullptr;
 };
 
 struct G4Bdraft {
@@ -202,7 +211,8 @@ private:
   float eps_ = 1e-6f, softcap_ = 30.f, sl_theta_ = 10000.f, gl_theta_ = 1000000.f;
   int max_ctx_ = 8192, pos_ = 0, last_M_ = 0, want_ = 0;
   int Mmax_ = 64, HM_ = 16, Pmax_ = 256;
-  bool kv8_ = false, specx_scope_ = false;
+  bool specx_scope_ = false;
+  uint16_t *gl_sink_pool_ = nullptr, *gl_ring_pool_ = nullptr;
   int cc_ = 0, code_arch_ = 0, sass_arch_ = 0, pci_[3] = {};
   uint8_t uuid_[16] = {};
   bool wide_ok_ = true, edit_copy_ = false;

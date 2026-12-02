@@ -39,27 +39,20 @@ PROTECTED_CONTROL_TOKENS = (       # special: false in Qwen3.8 tokenizer.json, b
 )
 
 # ---- environment: read by the engine library when the model is opened -------------------------------------------------------------
-# Value settings.  The two path settings (YSKN_BDR_SHEAD, YSKN_TB_PROFILE) come from the model package.
+# Value settings.  The path setting (YSKN_BDR_SHEAD) comes from the model package.
 DEFAULT_ENV: Dict[str, str] = {
     "YSKN_BDR_SHEAD_M": "512",
     "YSKN_Q35_G6": "1",
-    "YSKN_Q35_KV8": "1",
-    "YSKN_Q35_KV_FP16": "0",
     "YSKN_Q35_LAYER_OVERLAP": "1",
     "YSKN_Q35_LAYER_ROWS": "8192",
     "YSKN_Q35_PFALT": "1",
     "YSKN_Q35_PMAX": "2048",
     "YSKN_Q35_SHARED_WEIGHTS": "1",
     "YSKN_Q35_ATX": "1",
-    # 0: the 8-bit row-scaled KV.  The packed KV (k = 5) quantises a group of rows together, so a
-    # row's result depends on how many rows share the pass: reads of 2..64 rows then differ in the
-    # last bits from 16-row reads (see .\17-note).  Width invariance needs 0.
-    "YSKN_TB_CAP": "0",
-    "YSKN_TB_VIT2": "1",
     "YSKN_ATX_PK3_PLUT": "1",
     "YSKN_ATX_PKV": "3",
     "YSKN_ATX_VSP": "7",
-    # prompt snapshots (0.1.4): up to 8 saved states in pinned host memory (about 187 MiB each); for prompts of 8,192 ids or more
+    # prompt snapshots (0.1.4): up to 8 saved states in pinned host memory (about 255 MiB each); for prompts of 8,192 ids or more
     # also on the 1,024-id grid in the last 4,096 ids and every 65,536 ids. A cold read
     # can fill otherwise unused slots in long gaps for subsequent edits.
     "YSKN_SNAP_SLOTS": "8",
@@ -68,7 +61,7 @@ DEFAULT_ENV: Dict[str, str] = {
     "YSKN_SNAP_SPARSE": "65536",
     "YSKN_SNAP_MIN": "8192",
 }
-PATH_ENV = ("YSKN_BDR_SHEAD", "YSKN_TB_PROFILE")
+PATH_ENV = ("YSKN_BDR_SHEAD",)
 TEST_ENV_PREFIX = "YSKN_TEST_"     # read only by engine libraries built with the test exports; kept from the shell (RuntimeProfile.apply)
 
 # ---- speculation settings: the 49 integers of the generation call, in the order the engine reads them ----------------------------
@@ -133,9 +126,7 @@ class RuntimeProfile:
         env = dict(DEFAULT_ENV)
         if pack.draft_head is not None and pack.arch != GEMMA4_ARCH:
             env["YSKN_BDR_SHEAD"] = str(pack.draft_head)
-        if pack.kv_profile is not None:
-            env["YSKN_TB_PROFILE"] = str(pack.kv_profile)
-        for k in ("YSKN_OMEGA", "YSKN_OMEGA_T12", "YSKN_OMEGA_T16", "YSKN_HCAP", "YSKN_BLK16_LOG", "YSKN_G4_KV8", "YSKN_G4_WANT",
+        for k in ("YSKN_OMEGA", "YSKN_OMEGA_T12", "YSKN_OMEGA_T16", "YSKN_HCAP", "YSKN_BLK16_LOG", "YSKN_G4_WANT",
                   "YSKN_LOOP_ADAPTER", "YSKN_LOOP_PASSES", "YSKN_LOOP_OMEGA", "YSKN_LOOP_REF", "YSKN_LOOP_CD_RMS", "YSKN_LOOP_ZERO", "YSKN_LOOP_CLAMP_SLOT",
                   "YSKN_LOOP_THINK_ONLY", "YSKN_LOOP_THINK_START", "YSKN_LOOP_THINK_END"):
             if k in os.environ:      # experimental getenv() knobs of the engine library: the shell value passes through
@@ -288,15 +279,18 @@ class ModelPack:
         files = dict(cls.DEFAULT_FILES)
         if meta:
             files.update(meta.get("files") or {})
-        paths = {k: root / v for k, v in files.items() if k in cls.DEFAULT_FILES}
-        missing = [str(p.name) for p in paths.values() if not p.is_file()]
+        paths = {k: root / v for k, v in files.items() if k in cls.DEFAULT_FILES and v}
+        missing = [str(paths[k].name) for k in ("weights", "draft", "draft_head") if k not in paths or not paths[k].is_file()]
         if missing:
             raise YasakaniError("model folder %s is missing: %s%s" % (root, ", ".join(missing), _hf_inkling2_hint(root)))
         for need in ("tokenizer.json", "tokenizer_config.json"):
             if not (root / need).is_file():
                 raise YasakaniError("model folder %s is missing %s" % (root, need))
+        kv_prof = paths.get("kv_profile")
+        if kv_prof is not None and not kv_prof.is_file():
+            kv_prof = None
         return cls(root=root, weights=paths["weights"], draft=paths["draft"], draft_head=paths["draft_head"],
-                   kv_profile=paths["kv_profile"], max_ctx=int(meta.get("max_ctx", 262144)),
+                   kv_profile=kv_prof, max_ctx=int(meta.get("max_ctx", 262144)),
                    model_id=str(meta.get("model_id", "qwen3.8-27b")), sha256=dict(meta.get("sha256") or {}))
 
     def verify(self, progress=None) -> Dict[str, bool]:
@@ -390,7 +384,7 @@ def hf_inkling2_error(root) -> YasakaniError:
     """The error for a folder of the published Inkling-2 weights on an engine library without the engine of #28: the one of 0.3.0
     (the Qwen3.8 files are missing), with the hint."""
     root = Path(root)
-    missing = [n for n in ModelPack.DEFAULT_FILES.values() if not (root / n).is_file()]
+    missing = [ModelPack.DEFAULT_FILES[k] for k in ("weights", "draft", "draft_head") if not (root / ModelPack.DEFAULT_FILES[k]).is_file()]
     return YasakaniError("model folder %s is missing: %s%s" % (root, ", ".join(missing), _hf_inkling2_hint(root)))
 
 

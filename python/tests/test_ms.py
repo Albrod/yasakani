@@ -175,7 +175,7 @@ class MsTests(unittest.TestCase):
         self.assertTrue(self.e.supports_parallel)
         self.assertTrue(all(n in self.stub.lib.fn for n in MS_SIGNATURES))
         i = self.e.ms_info()
-        self.assertEqual((i.unsupported, i.reason, i.kv_format, i.kv5_bits), (0, "", 5, 5))
+        self.assertEqual((i.unsupported, i.reason, i.kv_format, i.kv5_bits), (0, "", 4, 4))
         self.assertEqual((i.max_ctx, i.max_rows, i.max_slots, i.slots_made, i.slots_bound), (4096, 16, 64, 0, 0))
         self.assertTrue(i.drafter and i.draft_head)
         self.assertGreater(i.kv_bytes_per_position, 0)
@@ -183,8 +183,8 @@ class MsTests(unittest.TestCase):
 
     def test_8bit_kv_is_refused(self):
         pack = support.make_pack(Path(self.tmp.name), "kv8")
-        with mock.patch.dict(os.environ):                          # the profile is applied to the process environment
-            e = Engine(pack, max_ctx=4096, lib=self.stub.lib, profile=RuntimeProfile.default(pack, {"YSKN_TB_CAP": "0"}))
+        with mock.patch.dict(os.environ, {"STUB_MS_UNSUPPORTED": "2"}):
+            e = Engine(pack, max_ctx=4096, lib=self.stub.lib, profile=RuntimeProfile.default(pack))
             try:
                 i = e.ms_info()
                 self.assertEqual((i.unsupported, i.kv_format, i.kv5_bits), (2, 8, 0))

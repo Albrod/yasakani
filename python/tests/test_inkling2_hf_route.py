@@ -18,7 +18,7 @@ from yasakani._native import YasakaniError
 from yasakani.engine import Sampling
 from yasakani.runtime import ModelPack
 
-QWEN_MISSING = "is missing: qwen38_27b_e3x.yskn, bdraft2_k8.yskn, bdraft2_k8.shead, kvq_u5.bin"
+QWEN_MISSING = "is missing: qwen38_27b_e3x.yskn, bdraft2_k8.yskn, bdraft2_k8.shead"
 
 
 def _hf_folder(root: Path, manifest: bool = False) -> Path:

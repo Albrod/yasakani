@@ -199,6 +199,15 @@ __global__ void __launch_bounds__(512) wk_attn_post_kernel(WkAttnPostArgs W) {
   const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
   if (blk >= Q35_NH + 2) {
     const int kvh = (blk - Q35_NH - 2) * 2 + (tid >> 8);
+    if (A.kvx.enabled && A.vp && A.vps_bf16) {
+      const int kvh0 = (blk - Q35_NH - 2) * 2;
+      const size_t row0 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 0, pos, tok);
+      const size_t row1 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 1, pos, tok);
+      const int stride = (A.kvx.flags & 4u) ? 96 : 128;
+      __syncthreads();
+      yskn_kvx::kvx_post_encode_store_v(y, kvh0, row0, row1, stride, A.kvx, buf, A.vp, A.vps_bf16, pos, rpos, tok);
+      return;
+    }
     if (A.v8) {
       float vy=y;
 #if YSKN_KVX_ROT
@@ -224,6 +233,22 @@ __global__ void __launch_bounds__(512) wk_attn_post_kernel(WkAttnPostArgs W) {
     out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(-buf[tid + Q35_RD / 2], cs.y)))); }
   else if (d < Q35_RD) { const float2 cs = A.rope[(size_t)rpos * (Q35_RD / 2) + d - Q35_RD / 2];                          
     out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(buf[tid - Q35_RD / 2], cs.y)))); }
+  if (A.kvx.enabled && A.kp && A.kps_bf16) {
+    __syncthreads();
+    if (blk < Q35_NH) {
+      const int head = blk;
+      const int kvh  = head / (Q35_NH / Q35_KVH);
+      out = yskn_kvx::kvx_post_transform_q(out, head, kvh, d, A.kvx, buf);
+      if (tid < Q35_HD) A.q16[((size_t)tok * Q35_NH + head) * Q35_HD + d] = f2bf(out);
+    } else {
+      const int kvh0 = (blk - Q35_NH) * 2;
+      const size_t row0 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 0, pos, tok);
+      const size_t row1 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 1, pos, tok);
+      const int stride = (A.kvx.flags & 4u) ? 96 : 128;
+      yskn_kvx::kvx_post_encode_store_k(out, kvh0, row0, row1, stride, A.kvx, buf, A.kp, A.kps_bf16, pos, rpos, tok);
+    }
+    return;
+  }
 #if YSKN_KVX_ROT
   __syncthreads();
   out=kvx_rotate(out,buf,false);
@@ -234,6 +259,12 @@ __global__ void __launch_bounds__(512) wk_attn_post_kernel(WkAttnPostArgs W) {
 }
 void launch_wk_attn_post(const Q35AttnPostArgs& A, const uint8_t* wk, cudaStream_t st) {
   if (wk && A.M > 16) throw std::runtime_error("launch_wk_attn_post: a row table needs M <= 16");
+  if (A.kvx.enabled && A.kvx.mode == yskn_kvx::KVX_MODE_B_SPECT && A.M >= 32 &&
+      A.kp && A.vp && A.kps_bf16 && A.vps_bf16 &&
+      (A.kvx.flags & yskn_kvx::KVX_FLAG_WV_PREFUSED) == 0u) {
+    launch_k(q35_attn_post_kvx_pf_kernel, dim3(Q35_NH + 4, (A.M + 15) / 16), dim3(512), 0, st, A, wk);
+    return;
+  }
   launch_k(wk_attn_post_kernel, dim3(Q35_NH + 4, A.M), dim3(512), 0, st, WkAttnPostArgs{A, wk}); }
 
 
@@ -381,6 +412,21 @@ __global__ void __launch_bounds__(256) wk_promote2_kernel(WkPromoteArgs2 A) {
     unsigned* const p = reinterpret_cast<unsigned*>(c.ptr); const int w = c.row_bytes / 4;
     for (int i = tid; i < Q35_KVH * w; i += nt) { const int kvh = i / w, j = i - kvh * w;
       p[((size_t)kvh * A.max_ctx + A.base + A.dst) * w + j] = p[((size_t)kvh * A.max_ctx + A.base + A.src) * w + j]; }
+  } else if (c.kind == 5) {
+    const int sink_cap = c.row_bytes;
+    const int sink_n = sink_cap - 16;
+    if (sink_n > 0 && A.base + A.dst < sink_n && A.base + A.src < sink_cap) {
+      uint16_t* const sk = reinterpret_cast<uint16_t*>(c.ptr);
+      for (int i = tid; i < Q35_KVH * Q35_HD; i += nt) { const int kvh = i / Q35_HD, d = i % Q35_HD;
+        sk[((size_t)kvh * sink_cap + A.base + A.dst) * Q35_HD + d] = sk[((size_t)kvh * sink_cap + A.base + A.src) * Q35_HD + d]; }
+    }
+  } else if (c.kind == 6) {
+    const int ring_cap = c.row_bytes;
+    const int sslot = (A.base + A.src) % ring_cap;
+    const int dslot = (A.base + A.dst) % ring_cap;
+    uint16_t* const sk = reinterpret_cast<uint16_t*>(c.ptr);
+    for (int i = tid; i < Q35_KVH * Q35_HD; i += nt) { const int kvh = i / Q35_HD, d = i % Q35_HD;
+      sk[((size_t)kvh * ring_cap + dslot) * Q35_HD + d] = sk[((size_t)kvh * ring_cap + sslot) * Q35_HD + d]; }
   } else {
     uint16_t* const kc = reinterpret_cast<uint16_t*>(c.ptr);
     for (int i = tid; i < Q35_KVH * Q35_HD; i += nt) { const int kvh = i / Q35_HD, d = i % Q35_HD;

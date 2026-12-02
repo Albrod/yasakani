@@ -1032,6 +1032,15 @@ __global__ void __launch_bounds__(512) q35_attn_post_kernel(Q35AttnPostArgs A) {
   const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
   if (blk >= Q35_NH + 2) {                                                  
     const int kvh = (blk - Q35_NH - 2) * 2 + (tid >> 8);
+    if (A.kvx.enabled && A.vp && A.vps_bf16) {
+      const int kvh0 = (blk - Q35_NH - 2) * 2;
+      const size_t row0 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 0, pos, tok);
+      const size_t row1 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 1, pos, tok);
+      const int stride = (A.kvx.flags & 4u) ? 96 : 128;
+      __syncthreads();
+      yskn_kvx::kvx_post_encode_store_v(y, kvh0, row0, row1, stride, A.kvx, buf, A.vp, A.vps_bf16, pos, pos, tok);
+      return;
+    }
     if (A.v8) {
       float vy=y;
 #if YSKN_KVX_ROT
@@ -1057,6 +1066,22 @@ __global__ void __launch_bounds__(512) q35_attn_post_kernel(Q35AttnPostArgs A) {
     out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(-buf[tid + Q35_RD / 2], cs.y)))); }
   else if (d < Q35_RD) { const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + d - Q35_RD / 2];
     out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(buf[tid - Q35_RD / 2], cs.y)))); }
+  if (A.kvx.enabled && A.kp && A.kps_bf16) {
+    __syncthreads();
+    if (blk < Q35_NH) {
+      const int head = blk;
+      const int kvh  = head / (Q35_NH / Q35_KVH);
+      out = yskn_kvx::kvx_post_transform_q(out, head, kvh, d, A.kvx, buf);
+      if (tid < Q35_HD) A.q16[((size_t)tok * Q35_NH + head) * Q35_HD + d] = f2bf(out);
+    } else {
+      const int kvh0 = (blk - Q35_NH) * 2;
+      const size_t row0 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 0, pos, tok);
+      const size_t row1 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 1, pos, tok);
+      const int stride = (A.kvx.flags & 4u) ? 96 : 128;
+      yskn_kvx::kvx_post_encode_store_k(out, kvh0, row0, row1, stride, A.kvx, buf, A.kp, A.kps_bf16, pos, pos, tok);
+    }
+    return;
+  }
 #if YSKN_KVX_ROT
   __syncthreads();
   out=kvx_rotate(out,buf,false);
@@ -1065,7 +1090,270 @@ __global__ void __launch_bounds__(512) q35_attn_post_kernel(Q35AttnPostArgs A) {
   else { const int kvh = (blk - Q35_NH) * 2 + (tid >> 8);
          if (A.k8) q35_kv8_store(out, A.k8, A.ks, q35_kvrow(A.kstg, A.max_ctx, kvh, pos, tok), d); else A.kc[((size_t)kvh * A.max_ctx + pos) * Q35_HD + d] = q35_f2kv16(out, A.kv_fp16); }
 }
+
+__global__ void __launch_bounds__(512) q35_kvx_extract_raw_kernel(
+    Q35AttnPostArgs A, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, uint16_t* d_g) {
+  __shared__ float buf[512], s_red[16];
+  const int blk = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const float* part; const float* tau; const int8_t* sg; int nw, N, n;
+  if (blk < Q35_NH) { part = A.part_q; tau = A.tau_q; nw = A.nw_q; N = 2 * Q35_NH * Q35_HD; n = blk * 512 + tid; sg = A.sg_q + blk * 512; }
+  else if (blk < Q35_NH + 2) { part = A.part_k; tau = A.tau_k; nw = A.nw_k; N = Q35_KVH * Q35_HD; n = (blk - Q35_NH) * 512 + tid; sg = A.sg_k + (blk - Q35_NH) * 512; }
+  else { part = A.part_v; tau = A.tau_v; nw = A.nw_v; N = Q35_KVH * Q35_HD; n = (blk - Q35_NH - 2) * 512 + tid; sg = A.sg_v + (blk - Q35_NH - 2) * 512; }
+  const int d = tid & (Q35_HD - 1);
+  const float c_tau = tau[n]; const int8_t c_sg = sg[tid]; const uint16_t c_nw = blk < Q35_NH + 2 ? (blk < Q35_NH ? A.qn_w : A.kn_w)[d] : 0;
+  const int pos = *A.d_pos + tok;
+  long long acc = 0; float2 nrs = make_float2(0.f, 0.f);
+  if (A.xsm.us) { acc = q35_xsm_ld(part, A.xsm.mode, nw, A.M, N, tok, n); if (A.xsm.mode != 3) nrs = q35_xsm_row(A.xsm.us, A.xsm.S, A.xsm.eps, tok); }
+  buf[tid] = A.xsm.us ? (A.xsm.mode == 3 ? __fmul_rn(__uint_as_float((unsigned)acc), c_tau) : __fmul_rn(__fmul_rn(q35_xsm_fin(acc, A.xsm.mode, nrs.x), nrs.y), c_tau))
+                      : __fmul_rn(c_tau, q35_combine(part, nw, A.M, N, tok, n));
+  __syncthreads();
+  q35_inv_h512s(buf, (float)c_sg);
+  const float* lptr = blk < Q35_NH ? A.lora_q : (blk < Q35_NH + 2 ? A.lora_k : A.lora_v);
+  const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
+  if (blk >= Q35_NH + 2) {
+    const int kvh = (blk - Q35_NH - 2) * 2 + (tid >> 8);
+    d_v[((size_t)tok * Q35_KVH + kvh) * Q35_HD + d] = f2bf(y);
+    return;
+  }
+  if (blk < Q35_NH && tid >= Q35_HD) {
+    const float gsig = 1.0f / (1.0f + expf(-bf2f(f2bf(y))));
+    d_g[((size_t)tok * Q35_NH + blk) * Q35_HD + d] = f2bf(gsig);
+  }
+  float ss = __fmul_rn(y, y);
+  for (int o = 16; o; o >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, o));
+  if (lane == 0) s_red[warp] = ss;
+  __syncthreads();
+  const int w0 = (tid >> 8) * 8; float tot = 0.f;
+  for (int w = 0; w < 8; ++w) tot = __fadd_rn(tot, s_red[w0 + w]);
+  const float r = q35_rsqrt(__fadd_rn(__fdiv_rn(tot, (float)Q35_HD), A.eps));
+  const float xn = rbf(__fmul_rn(__fmul_rn(y, r), __fadd_rn(1.f, bf2f(c_nw))));
+  buf[tid] = xn;
+  __syncthreads();
+  float out = xn;
+  if (d < Q35_RD / 2) { const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + d];
+    out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(-buf[tid + Q35_RD / 2], cs.y)))); }
+  else if (d < Q35_RD) { const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + d - Q35_RD / 2];
+    out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(buf[tid - Q35_RD / 2], cs.y)))); }
+  if (blk < Q35_NH) {
+    if (tid < Q35_HD) d_q[((size_t)tok * Q35_NH + blk) * Q35_HD + d] = f2bf(out);
+  } else {
+    const int kvh = (blk - Q35_NH) * 2 + (tid >> 8);
+    d_k[((size_t)tok * Q35_KVH + kvh) * Q35_HD + d] = f2bf(out);
+  }
+}
+void launch_q35_kvx_extract_raw(const Q35AttnPostArgs& A, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, uint16_t* d_g, cudaStream_t st) {
+  q35_kvx_extract_raw_kernel<<<dim3(Q35_NH + 4, A.M), dim3(512), 0, st>>>(A, d_q, d_k, d_v, d_g);
+}
+__global__ void __launch_bounds__(512) q35_attn_post_kvx_pf_kernel(Q35AttnPostArgs A, const uint8_t* wk) {
+  __shared__ float s_x[16][512];
+  __shared__ float buf[512], s_red[16];
+  const int blk  = blockIdx.x;
+  const int t0   = blockIdx.y * 16;
+  const int nt   = min(16, A.M - t0);
+  const int tid  = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int half = tid & ~255;
+  const int h_loc = tid >> 8;
+  const int d    = tid & (Q35_HD - 1);
+
+  const float* part; const float* tau; const int8_t* sg; int nw, N, n;
+  if (blk < Q35_NH) { part = A.part_q; tau = A.tau_q; nw = A.nw_q; N = 2 * Q35_NH * Q35_HD; n = blk * 512 + tid; sg = A.sg_q + blk * 512; }
+  else if (blk < Q35_NH + 2) { part = A.part_k; tau = A.tau_k; nw = A.nw_k; N = Q35_KVH * Q35_HD; n = (blk - Q35_NH) * 512 + tid; sg = A.sg_k + (blk - Q35_NH) * 512; }
+  else { part = A.part_v; tau = A.tau_v; nw = A.nw_v; N = Q35_KVH * Q35_HD; n = (blk - Q35_NH - 2) * 512 + tid; sg = A.sg_v + (blk - Q35_NH - 2) * 512; }
+  const float c_tau = tau[n];
+  const int8_t c_sg = sg[tid];
+  const uint16_t c_nw = blk < Q35_NH + 2 ? (blk < Q35_NH ? A.qn_w : A.kn_w)[d] : 0;
+
+  pdl_wait(); pdl_trigger();
+  if (tid == 0 && A.pf.p[0]) q35_l2pf(A.pf, blk + blockIdx.y * gridDim.x, gridDim.x * gridDim.y);
+  const int base_pos = *A.d_pos;
+  const float* lptr = blk < Q35_NH ? A.lora_q : (blk < Q35_NH + 2 ? A.lora_k : A.lora_v);
+
+  const int kvh = (blk < Q35_NH)
+                ? (blk / (Q35_NH / Q35_KVH))
+                : (((blk < Q35_NH + 2) ? (blk - Q35_NH) : (blk - Q35_NH - 2)) * 2 + h_loc);
+
+  // Phase 1: Per-token projections, RMSNorm, RoPE, mean subtraction & pre-KLT gain
+  for (int u = 0; u < nt; ++u) {
+    const int tok = t0 + u;
+    const int pos = base_pos + tok;
+    const int rpos = base_pos + (wk ? (int)wk[tok] : tok);
+    long long acc_ld = 0;
+    float2 nrs = make_float2(0.f, 0.f);
+    if (A.xsm.us) {
+      acc_ld = q35_xsm_ld(part, A.xsm.mode, nw, A.M, N, tok, n);
+      if (A.xsm.mode != 3) nrs = q35_xsm_row(A.xsm.us, A.xsm.S, A.xsm.eps, tok);
+    }
+    buf[tid] = A.xsm.us
+        ? (A.xsm.mode == 3 ? __fmul_rn(__uint_as_float((unsigned)acc_ld), c_tau)
+                           : __fmul_rn(__fmul_rn(q35_xsm_fin(acc_ld, A.xsm.mode, nrs.x), nrs.y), c_tau))
+        : __fmul_rn(c_tau, q35_combine(part, nw, A.M, N, tok, n));
+    __syncthreads();
+    q35_inv_h512s(buf, (float)c_sg);
+    const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
+
+    if (blk >= Q35_NH + 2) {
+      float xv = __fadd_rn(y, -__ldg(A.kvx.d_mu_v + kvh * 256 + d));
+      xv = __fmul_rn(xv, __ldg(A.kvx.d_wv_gain + kvh * 256 + d));
+      s_x[u][tid] = xv;
+    } else {
+      if (blk < Q35_NH && tid >= Q35_HD) {
+        A.gate16[((size_t)tok * Q35_NH + blk) * Q35_HD + d] = f2bf(y);
+      }
+      float ss = __fmul_rn(y, y);
+      for (int o = 16; o; o >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, o));
+      if (lane == 0) s_red[warp] = ss;
+      __syncthreads();
+      const int w0 = h_loc * 8;
+      float tot = 0.f;
+      for (int w = 0; w < 8; ++w) tot = __fadd_rn(tot, s_red[w0 + w]);
+      const float r = q35_rsqrt(__fadd_rn(__fdiv_rn(tot, (float)Q35_HD), A.eps));
+      const float xn = rbf(__fmul_rn(__fmul_rn(y, r), __fadd_rn(1.f, bf2f(c_nw))));
+      buf[tid] = xn;
+      __syncthreads();
+      float out = xn;
+      if (d < Q35_RD / 2) {
+        const float2 cs = A.rope[(size_t)rpos * (Q35_RD / 2) + d];
+        out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(-buf[tid + Q35_RD / 2], cs.y))));
+      } else if (d < Q35_RD) {
+        const float2 cs = A.rope[(size_t)rpos * (Q35_RD / 2) + d - Q35_RD / 2];
+        out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(buf[tid - Q35_RD / 2], cs.y))));
+      }
+      if (blk < Q35_NH) {
+        s_x[u][tid] = (tid < Q35_HD) ? __fmul_rn(out, __ldg(A.kvx.d_wq_gain + kvh * 256 + d)) : 0.f;
+      } else {
+        float xk = out;
+        if (d >= Q35_RD) xk = __fadd_rn(xk, -__ldg(A.kvx.d_mu_k_nope + kvh * 192 + (d - Q35_RD)));
+        s_x[u][tid] = __fmul_rn(xk, __ldg(A.kvx.d_wk_gain + kvh * 256 + d));
+      }
+    }
+    __syncthreads();
+  }
+
+  // Phase 2: 16-Token Register-Tiled KLT Matmul (16x L2/DRAM reuse, bit-exact k = 0..255!)
+  float acc[16];
+  #pragma unroll
+  for (int u = 0; u < 16; ++u) acc[u] = 0.f;
+  if (blk >= Q35_NH || tid < Q35_HD) {
+    const uint16_t* U_ptr = ((blk >= Q35_NH + 2) ? A.kvx.d_uv_bf16 : A.kvx.d_uk_bf16) + (size_t)kvh * 65536;
+    if ((A.kvx.flags & yskn_kvx::KVX_FLAG_BASIS_Q14) != 0u) {
+      const int16_t* U_q14 = reinterpret_cast<const int16_t*>(U_ptr);
+      for (int k = 0; k < 256; ++k) {
+        const float ukd = (float)__ldg(U_q14 + k * 256 + d) * (1.0f / 16384.0f);
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+          if (u < nt) acc[u] = __fmaf_rn(s_x[u][half + k], ukd, acc[u]);
+        }
+      }
+    } else {
+      for (int k = 0; k < 256; ++k) {
+        const float ukd = yskn_kvx::kvx_bf16_bits_to_f32(__ldg(U_ptr + k * 256 + d));
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+          if (u < nt) acc[u] = __fmaf_rn(s_x[u][half + k], ukd, acc[u]);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  // Phase 3: Post-KLT Companding + Adaptive FWHT + Store (Q -> bf16, K/V -> E8 Gosset)
+  const bool has_post = (A.kvx.flags & yskn_kvx::KVX_FLAG_POST_COMPAND) != 0u;
+  const int stride = (A.kvx.flags & yskn_kvx::KVX_FLAG_ULTRA_96B) ? 96 : 128;
+
+  if (blk < Q35_NH) {
+    const float gpost = (has_post && A.kvx.d_gq_post) ? __ldg(A.kvx.d_gq_post + kvh * 256 + d) : 1.0f;
+    const yskn_kvx::KvxProfile kp = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_k_prof + kvh);
+    for (int u = 0; u < nt; ++u) {
+      float x = acc[u];
+      if (has_post && A.kvx.d_gq_post) {
+        x = __fmul_rn(x, gpost);
+        x = yskn_kvx::kvx_fwht_adaptive_halfblk(x, kp == yskn_kvx::KVX_PROF_4444, buf);
+      } else {
+        x = yskn_kvx::kvx_fwht64_halfblk(x, buf);
+      }
+      if (tid < Q35_HD) A.q16[((size_t)(t0 + u) * Q35_NH + blk) * Q35_HD + d] = f2bf(x);
+      __syncthreads();
+    }
+  } else if (blk < Q35_NH + 2) {
+    const int kvh0 = (blk - Q35_NH) * 2;
+    const yskn_kvx::KvxProfile p0 = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_k_prof + kvh0 + 0);
+    const yskn_kvx::KvxProfile p1 = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_k_prof + kvh0 + 1);
+    const yskn_kvx::KvxProfile mp = h_loc ? p1 : p0;
+    const float gpost = (has_post && A.kvx.d_gk_post) ? __ldg(A.kvx.d_gk_post + kvh * 256 + d) : 1.0f;
+    for (int u = 0; u < nt; ++u) {
+      const int tok = t0 + u;
+      const int pos = base_pos + tok;
+      float x = acc[u];
+      if (has_post && A.kvx.d_gk_post) {
+        x = __fmul_rn(x, gpost);
+        x = yskn_kvx::kvx_fwht_adaptive_halfblk(x, mp == yskn_kvx::KVX_PROF_4444, buf);
+      } else {
+        x = yskn_kvx::kvx_fwht64_halfblk(x, buf);
+      }
+      const size_t row0 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 0, pos, tok);
+      const size_t row1 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 1, pos, tok);
+#ifdef KVX_ROTG4
+      const int rpos = base_pos + (wk ? (int)wk[tok] : tok);
+      const uint16_t x_bf16 = yskn_kvx::kvx_f32_to_bf16_bits(x);
+      if (A.kvx.sink_n > 0 && A.kvx.d_ksink && rpos < A.kvx.sink_n && pos < A.kvx.sink_cap) {
+        A.kvx.d_ksink[((size_t)kvh * A.kvx.sink_cap + pos) * 256 + d] = x_bf16;
+      }
+      if (A.kvx.ring_cap > 0 && A.kvx.d_kring) {
+        const int rslot = (A.kvx.ring_mask < 0) ? tok : (pos % A.kvx.ring_cap);
+        A.kvx.d_kring[((size_t)kvh * A.kvx.ring_cap + rslot) * 256 + d] = x_bf16;
+      }
+      yskn_kvx::rotg4_store_two_heads_512(x, true, A.kvx.rotg4_opts, row0, row1, stride, A.kp, A.kps_bf16);
+#else
+      yskn_kvx::kvx_store_two_heads_512(x, p0, p1, row0, row1, stride, A.kp, A.kps_bf16);
+#endif
+      __syncthreads();
+    }
+  } else {
+    const int kvh0 = (blk - Q35_NH - 2) * 2;
+    const yskn_kvx::KvxProfile p0 = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_v_prof + kvh0 + 0);
+    const yskn_kvx::KvxProfile p1 = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_v_prof + kvh0 + 1);
+    const yskn_kvx::KvxProfile mp = h_loc ? p1 : p0;
+    const float gpost = (has_post && A.kvx.d_gv_post) ? __ldg(A.kvx.d_gv_post + kvh * 256 + d) : 1.0f;
+    for (int u = 0; u < nt; ++u) {
+      const int tok = t0 + u;
+      const int pos = base_pos + tok;
+      float x = acc[u];
+      if (has_post && A.kvx.d_gv_post) {
+        x = __fmul_rn(x, gpost);
+        x = yskn_kvx::kvx_fwht_adaptive_halfblk(x, mp == yskn_kvx::KVX_PROF_4444, buf);
+      } else {
+        x = yskn_kvx::kvx_fwht64_halfblk(x, buf);
+      }
+      const size_t row0 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 0, pos, tok);
+      const size_t row1 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 1, pos, tok);
+#ifdef KVX_ROTG4
+      const int rpos = base_pos + (wk ? (int)wk[tok] : tok);
+      const uint16_t x_bf16 = yskn_kvx::kvx_f32_to_bf16_bits(x);
+      if (A.kvx.sink_n > 0 && A.kvx.d_vsink && rpos < A.kvx.sink_n && pos < A.kvx.sink_cap) {
+        A.kvx.d_vsink[((size_t)kvh * A.kvx.sink_cap + pos) * 256 + d] = x_bf16;
+      }
+      if (A.kvx.ring_cap > 0 && A.kvx.d_vring) {
+        const int rslot = (A.kvx.ring_mask < 0) ? tok : (pos % A.kvx.ring_cap);
+        A.kvx.d_vring[((size_t)kvh * A.kvx.ring_cap + rslot) * 256 + d] = x_bf16;
+      }
+      yskn_kvx::rotg4_store_two_heads_512(x, false, A.kvx.rotg4_opts, row0, row1, stride, A.vp, A.vps_bf16);
+#else
+      yskn_kvx::kvx_store_two_heads_512(x, p0, p1, row0, row1, stride, A.vp, A.vps_bf16);
+#endif
+      __syncthreads();
+    }
+  }
+}
+
 void launch_q35_attn_post(const Q35AttnPostArgs& A, cudaStream_t st) {
+  if (A.kvx.enabled && A.kvx.mode == yskn_kvx::KVX_MODE_B_SPECT && A.M >= 16 &&
+      A.kp && A.vp && A.kps_bf16 && A.vps_bf16 &&
+      (A.kvx.flags & yskn_kvx::KVX_FLAG_WV_PREFUSED) == 0u) {
+    launch_k(q35_attn_post_kvx_pf_kernel, dim3(Q35_NH + 4, (A.M + 15) / 16), dim3(512), 0, st, A, (const uint8_t*)nullptr);
+    return;
+  }
   if (q35_pf_launch(A.M) && A.xsm.us && A.xsm.mode == 3 && ((A.k8 && A.v8) || (A.kc && A.vc)) && !A.pf.p[0] && !A.lora_q && !A.lora_k && !A.lora_v) {   
     const int tasks = (Q35_NH + 4) * ((A.M + Q35_PF_TPW - 1) / Q35_PF_TPW); launch_k(q35_attn_post_pf_kernel, dim3((tasks + 7) / 8), dim3(256), 0, st, A); return; } launch_k(q35_attn_post_kernel, dim3(Q35_NH + 4, A.M), dim3(512), 0, st, A); }
 
@@ -1372,7 +1660,7 @@ __global__ void __launch_bounds__(512) q35_combine_kernel(Q35CombineArgs A) {
     y = S == 31 ? q35_prefill_combine_fixed<31, HeadFirst>(A, tok, blk, tid, head, d)
                 : q35_prefill_combine_fixed<42, HeadFirst>(A, tok, blk, tid, head, d);
     #if !YSKN_KVX_ROT
-    y = rbf(y);
+    if (!A.kvx.enabled) y = rbf(y);
     #endif
   } else if (S <= 32) {                                                    
     
@@ -1399,7 +1687,7 @@ __global__ void __launch_bounds__(512) q35_combine_kernel(Q35CombineArgs A) {
     #if YSKN_KVX_ROT
     y = __fdiv_rn(o, s_L[hh]);
 #else
-    y = rbf(__fdiv_rn(o, s_L[hh]));
+    y = A.kvx.enabled ? __fdiv_rn(o, s_L[hh]) : rbf(__fdiv_rn(o, s_L[hh]));
 #endif
   } else if (S <= 64) {                                           
     __shared__ float s_sc2[2][64], s_L2[2];
@@ -1428,7 +1716,7 @@ __global__ void __launch_bounds__(512) q35_combine_kernel(Q35CombineArgs A) {
     #if YSKN_KVX_ROT
     y = __fdiv_rn(o, s_L2[hh]);
 #else
-    y = rbf(__fdiv_rn(o, s_L2[hh]));
+    y = A.kvx.enabled ? __fdiv_rn(o, s_L2[hh]) : rbf(__fdiv_rn(o, s_L2[hh]));
 #endif
   } else {
     float M2 = -1e30f; for (int s = 0; s < A.splits; ++s) M2 = fmaxf(M2, A.pm[((size_t)tok * A.splits + s) * Q35_NH + head]);
@@ -1438,12 +1726,17 @@ __global__ void __launch_bounds__(512) q35_combine_kernel(Q35CombineArgs A) {
     #if YSKN_KVX_ROT
     y = __fdiv_rn(o, L2);
 #else
-    y = rbf(__fdiv_rn(o, L2));
+    y = A.kvx.enabled ? __fdiv_rn(o, L2) : rbf(__fdiv_rn(o, L2));
 #endif
   }
+  if (A.kvx.enabled) {
+    const int kvh = head / (Q35_NH / Q35_KVH);
+    y = rbf(yskn_kvx::kvx_combine_restore_v(y, head, kvh, d, A.kvx, buf));
+  } else {
 #if YSKN_KVX_ROT
-  y=rbf(kvx_rotate(y,buf,true));
+    y=rbf(kvx_rotate(y,buf,true));
 #endif
+  }
   const float sg = rbf(q35_sigmoid(bf2f(A.gate16[((size_t)tok * Q35_NH + head) * Q35_HD + d])));
   const float y2 = rbf(__fmul_rn(y, sg));
   if (A.x_out) A.x_out[(size_t)tok * (Q35_NH * Q35_HD) + e] = f2bf(y2);
@@ -1492,7 +1785,164 @@ void launch_q35_head_first_combine(const Q35CombineArgs& A, cudaStream_t st) {
   const dim3 blocks(Q35_NH * Q35_HD / 512, A.M);
   launch_k(q35_combine_kernel<true,true>, blocks, dim3(512), 0, st, A);
 }
+__global__ void __launch_bounds__(512) q35_combine_kvx_pf_kernel(Q35CombineArgs A) {
+  __shared__ float s_x[16][512];
+  __shared__ float buf[512];
+  __shared__ float s_sc2[2][64], s_L2[2];
+  __shared__ unsigned s_amax;
+
+  const int blk  = blockIdx.x;
+  const int t0   = blockIdx.y * 16;
+  const int nt   = min(16, A.M - t0);
+  const int tid  = threadIdx.x;
+  const int half = tid & ~255;
+  const int e    = blk * 512 + tid;
+  const int head = e / Q35_HD;
+  const int d    = e % Q35_HD;
+  const int kvh  = head / (Q35_NH / Q35_KVH);
+  const int8_t c_si = A.sg_in[e];
+
+  pdl_wait(); pdl_trigger();
+  const int base_pos = *A.d_pos;
+  const bool has_post = (A.kvx.flags & yskn_kvx::KVX_FLAG_POST_COMPAND) != 0u && A.kvx.d_go_post != nullptr;
+  const yskn_kvx::KvxProfile vp = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_v_prof + kvh);
+  const float gop = has_post ? __ldg(A.kvx.d_go_post + kvh * 256 + d) : 1.0f;
+
+  // Phase 1: Split-K Softmax reduction + Inverse FWHT + Inverse Post-Companding
+  for (int u = 0; u < nt; ++u) {
+    const int tok = t0 + u;
+    int S = A.splits;
+    if (A.splits_short > 0) {
+      const int dp = A.wk ? (int)A.wk[tok] : tok;
+      if (base_pos + dp + 1 < A.long_len) S = A.splits_short;
+    }
+    float y;
+    if (S <= 32) {
+      float pa[32];
+      #pragma unroll
+      for (int s = 0; s < 32; ++s) pa[s] = s < S ? A.pacc[(((size_t)tok * A.splits + s) * Q35_NH + head) * Q35_HD + d] : 0.f;
+      if (tid < 64) {
+        const int hh = tid >> 5, sp = tid & 31;
+        const size_t p = ((size_t)tok * A.splits + sp) * Q35_NH + blk * 2 + hh;
+        const float pmv = sp < S ? A.pm[p] : -1e30f, plv = sp < S ? A.pl[p] : 0.f;
+        float M2 = pmv;
+        for (int o2 = 16; o2; o2 >>= 1) M2 = fmaxf(M2, __shfl_xor_sync(0xffffffffu, M2, o2));
+        M2 = fmaxf(-1e30f, M2);
+        const float sc = (pmv > -1e29f) ? expf(pmv - M2) : 0.f;
+        s_sc2[hh][sp] = sc;
+        float L2 = 0.f;
+        for (int k = 0; k < 32; ++k) L2 += __shfl_sync(0xffffffffu, sc, k) * __shfl_sync(0xffffffffu, plv, k);
+        if (sp == 0) s_L2[hh] = L2;
+      }
+      __syncthreads();
+      const int hh = head - blk * 2;
+      float o = 0.f;
+      #pragma unroll
+      for (int s = 0; s < 32; ++s) o += s_sc2[hh][s] * pa[s];
+      y = __fdiv_rn(o, s_L2[hh]);
+    } else if (S <= 64) {
+      float pa[64];
+      #pragma unroll
+      for (int s = 0; s < 64; ++s) pa[s] = s < S ? A.pacc[(((size_t)tok * A.splits + s) * Q35_NH + head) * Q35_HD + d] : 0.f;
+      if (tid < 64) {
+        const int hh = tid >> 5, sp = tid & 31;
+        const size_t p0 = ((size_t)tok * A.splits + sp) * Q35_NH + blk * 2 + hh;
+        const size_t p1 = ((size_t)tok * A.splits + sp + 32) * Q35_NH + blk * 2 + hh;
+        const float pm0 = A.pm[p0], pl0 = A.pl[p0];
+        const float pm1 = sp + 32 < S ? A.pm[p1] : -1e30f, pl1 = sp + 32 < S ? A.pl[p1] : 0.f;
+        float M2 = fmaxf(pm0, pm1);
+        for (int o2 = 16; o2; o2 >>= 1) M2 = fmaxf(M2, __shfl_xor_sync(0xffffffffu, M2, o2));
+        M2 = fmaxf(-1e30f, M2);
+        const float sc0 = (pm0 > -1e29f) ? expf(pm0 - M2) : 0.f;
+        const float sc1 = (pm1 > -1e29f) ? expf(pm1 - M2) : 0.f;
+        s_sc2[hh][sp] = sc0;
+        s_sc2[hh][sp + 32] = sc1;
+        float L2 = 0.f;
+        for (int k = 0; k < 32; ++k) L2 += __shfl_sync(0xffffffffu, sc0, k) * __shfl_sync(0xffffffffu, pl0, k);
+        for (int k = 0; k < 32; ++k) L2 += __shfl_sync(0xffffffffu, sc1, k) * __shfl_sync(0xffffffffu, pl1, k);
+        if (sp == 0) s_L2[hh] = L2;
+      }
+      __syncthreads();
+      const int hh = head - blk * 2;
+      float o = 0.f;
+      #pragma unroll
+      for (int s = 0; s < 64; ++s) o += s_sc2[hh][s] * pa[s];
+      y = __fdiv_rn(o, s_L2[hh]);
+    } else {
+      float M2 = -1e30f;
+      for (int s = 0; s < A.splits; ++s) M2 = fmaxf(M2, A.pm[((size_t)tok * A.splits + s) * Q35_NH + head]);
+      float L2 = 0.f, o = 0.f;
+      for (int s = 0; s < A.splits; ++s) {
+        const size_t p = ((size_t)tok * A.splits + s) * Q35_NH + head;
+        const float sc = (A.pm[p] > -1e29f) ? expf(A.pm[p] - M2) : 0.f;
+        L2 += sc * A.pl[p];
+        o  += sc * A.pacc[p * Q35_HD + d];
+      }
+      y = __fdiv_rn(o, L2);
+    }
+    __syncthreads();
+    if (has_post) {
+      y = yskn_kvx::kvx_fwht_adaptive_halfblk(y, vp == yskn_kvx::KVX_PROF_4444, buf);
+      y = __fmul_rn(y, gop);
+    } else {
+      y = yskn_kvx::kvx_fwht64_halfblk(y, buf);
+    }
+    s_x[u][tid] = y;
+    __syncthreads();
+  }
+
+  // Phase 2: 16-Token Register-Tiled Inverse KLT Matmul (16x L2/DRAM reuse, bit-exact k = 0..255!)
+  float acc[16];
+  #pragma unroll
+  for (int u = 0; u < 16; ++u) acc[u] = 0.f;
+  const uint16_t* U_ptr = A.kvx.d_uv_inv + (size_t)kvh * 65536;
+  if ((A.kvx.flags & yskn_kvx::KVX_FLAG_BASIS_Q14) != 0u) {
+    const int16_t* U_q14 = reinterpret_cast<const int16_t*>(U_ptr);
+    for (int k = 0; k < 256; ++k) {
+      const float ukd = (float)__ldg(U_q14 + k * 256 + d) * (1.0f / 16384.0f);
+      #pragma unroll
+      for (int u = 0; u < 16; ++u) {
+        if (u < nt) acc[u] = __fmaf_rn(s_x[u][half + k], ukd, acc[u]);
+      }
+    }
+  } else {
+    for (int k = 0; k < 256; ++k) {
+      const float ukd = yskn_kvx::kvx_bf16_bits_to_f32(__ldg(U_ptr + k * 256 + d));
+      #pragma unroll
+      for (int u = 0; u < 16; ++u) {
+        if (u < nt) acc[u] = __fmaf_rn(s_x[u][half + k], ukd, acc[u]);
+      }
+    }
+  }
+  __syncthreads();
+
+  // Phase 3: Inverse Gain + Simplex Mean Restore + Output Gate + INT8 Activation Quantization
+  const float wo  = __ldg(A.kvx.d_wo_gain  + kvh * 256 + d);
+  const float mvr = __ldg(A.kvx.d_mu_v_raw + kvh * 256 + d);
+  for (int u = 0; u < nt; ++u) {
+    const int tok = t0 + u;
+    const float y  = rbf(__fadd_rn(__fmul_rn(acc[u], wo), mvr));
+    const float sg = rbf(q35_sigmoid(bf2f(A.gate16[((size_t)tok * Q35_NH + head) * Q35_HD + d])));
+    const float y2 = rbf(__fmul_rn(y, sg));
+    if (A.x_out) A.x_out[(size_t)tok * (Q35_NH * Q35_HD) + e] = f2bf(y2);
+    if (tid == 0) s_amax = 0u;
+    buf[tid] = __fmul_rn(y2, (float)c_si);
+    __syncthreads();
+    a8_group512_tail(
+        buf, &s_amax,
+        A.lo ? A.qx + (size_t)blk * 4096 : A.qx + (size_t)tok * (Q35_NH * Q35_HD) + blk * 512,
+        A.alpha + (size_t)tok * (Q35_NH * Q35_HD / 512) + blk,
+        A.lo ? tok : -1);
+    __syncthreads();
+  }
+}
+
 void launch_q35_combine(const Q35CombineArgs& A, cudaStream_t st) {
+  if (A.kvx.enabled && A.kvx.mode == yskn_kvx::KVX_MODE_B_SPECT &&
+      (A.kvx.flags & yskn_kvx::KVX_FLAG_UV_FUSED_WO) == 0u && !A.wk && A.M >= 16) {
+    launch_k(q35_combine_kvx_pf_kernel, dim3(Q35_NH * Q35_HD / 512, (A.M + 15) / 16), dim3(512), 0, st, A);
+    return;
+  }
   const dim3 blocks(Q35_NH * Q35_HD / 512, A.M);
   if (A.M == 64 && !A.wk && A.splits == 42 && (!A.splits_short || A.splits_short == 31) && q35_prefill_v2()) {
     launch_k(q35_combine_kernel<true>, blocks, dim3(512), 0, st, A);
@@ -1849,6 +2299,19 @@ __global__ void __launch_bounds__(512) q35_attn_post_ms_kernel(Q35AttnPostArgs A
   const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
   if (blk >= Q35_NH + 2) {
     const int kvh = (blk - Q35_NH - 2) * 2 + (tid >> 8);
+    if (A.kvx.enabled && X.vp && X.vps_bf16) {
+      const int sl = X.ms.slot[tok];
+      const int kvh0 = (blk - Q35_NH - 2) * 2;
+      const size_t row0 = (size_t)(kvh0 + 0) * A.max_ctx + pos;
+      const size_t row1 = (size_t)(kvh0 + 1) * A.max_ctx + pos;
+      yskn_kvx::KvxLayerDesc L = A.kvx;
+      L.d_vsink = X.vsink ? X.vsink[sl] : nullptr;
+      L.d_vring = X.vring ? X.vring[sl] : nullptr;
+      L.ring_mask = 0;
+      __syncthreads();
+      yskn_kvx::kvx_post_encode_store_v(y, kvh0, row0, row1, 128, L, buf, X.vp[sl], X.vps_bf16[sl], pos, pos, tok);
+      return;
+    }
     if (A.v8) {
       float vy=y;
 #if YSKN_KVX_ROT
@@ -1875,6 +2338,26 @@ __global__ void __launch_bounds__(512) q35_attn_post_ms_kernel(Q35AttnPostArgs A
     out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(-buf[tid + Q35_RD / 2], cs.y)))); }
   else if (d < Q35_RD) { const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + d - Q35_RD / 2];
     out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(buf[tid - Q35_RD / 2], cs.y)))); }
+  if (A.kvx.enabled && X.kp && X.kps_bf16) {
+    __syncthreads();
+    if (blk < Q35_NH) {
+      const int head = blk;
+      const int kvh  = head / (Q35_NH / Q35_KVH);
+      out = yskn_kvx::kvx_post_transform_q(out, head, kvh, d, A.kvx, buf);
+      if (tid < Q35_HD) A.q16[((size_t)tok * Q35_NH + head) * Q35_HD + d] = f2bf(out);
+    } else {
+      const int sl = X.ms.slot[tok];
+      const int kvh0 = (blk - Q35_NH) * 2;
+      const size_t row0 = (size_t)(kvh0 + 0) * A.max_ctx + pos;
+      const size_t row1 = (size_t)(kvh0 + 1) * A.max_ctx + pos;
+      yskn_kvx::KvxLayerDesc L = A.kvx;
+      L.d_ksink = X.ksink ? X.ksink[sl] : nullptr;
+      L.d_kring = X.kring ? X.kring[sl] : nullptr;
+      L.ring_mask = 0;
+      yskn_kvx::kvx_post_encode_store_k(out, kvh0, row0, row1, 128, L, buf, X.kp[sl], X.kps_bf16[sl], pos, pos, tok);
+    }
+    return;
+  }
 #if YSKN_KVX_ROT
   __syncthreads();
   out=kvx_rotate(out,buf,false);
@@ -1886,8 +2369,12 @@ __global__ void __launch_bounds__(512) q35_attn_post_ms_kernel(Q35AttnPostArgs A
 }
 void launch_q35_attn_post_ms(const Q35AttnPostArgs& A, const Q35AttnPostMs& X, cudaStream_t st) {
   if (A.M < 1 || A.M > 16 || !X.ms.pos || !X.ms.slot) throw std::runtime_error("launch_q35_attn_post_ms: 1..16 rows and the stream tables");
-  if ((A.k8 && !A.kstg && (!X.k8 || !X.ks)) || (A.v8 && !A.vstg && (!X.v8 || !X.vs)) || (!A.k8 || !A.v8))
+  if (A.kvx.enabled) {
+    if (!X.kp || !X.vp || !X.kps_bf16 || !X.vps_bf16)
+      throw std::runtime_error("launch_q35_attn_post_ms: RotG4 multi-stream pass needs the stream KV containers");
+  } else if ((A.k8 && !A.kstg && (!X.k8 || !X.ks)) || (A.v8 && !A.vstg && (!X.v8 || !X.vs)) || (!A.k8 || !A.v8)) {
     throw std::runtime_error("launch_q35_attn_post_ms: needs INT8 KV and the containers of the streams");
+  }
   launch_k(q35_attn_post_ms_kernel, dim3(Q35_NH + 4, A.M), dim3(512), 0, st, A, X); }
 #if YSKN_KVX_MODE == 3
 void launch_tb_requant_ms(const Q35AttnPostArgs& A, const Q35AttnPostMs& X, cudaStream_t st) {
@@ -1936,7 +2423,7 @@ __global__ void __launch_bounds__(512) q35_combine_ms_kernel(Q35CombineArgs A, c
     #if YSKN_KVX_ROT
     y = __fdiv_rn(o, s_L[hh]);
 #else
-    y = rbf(__fdiv_rn(o, s_L[hh]));
+    y = A.kvx.enabled ? __fdiv_rn(o, s_L[hh]) : rbf(__fdiv_rn(o, s_L[hh]));
 #endif
   } else if (S <= 64) {
     __shared__ float s_sc2[2][64], s_L2[2];
@@ -1965,7 +2452,7 @@ __global__ void __launch_bounds__(512) q35_combine_ms_kernel(Q35CombineArgs A, c
     #if YSKN_KVX_ROT
     y = __fdiv_rn(o, s_L2[hh]);
 #else
-    y = rbf(__fdiv_rn(o, s_L2[hh]));
+    y = A.kvx.enabled ? __fdiv_rn(o, s_L2[hh]) : rbf(__fdiv_rn(o, s_L2[hh]));
 #endif
   } else {
     float M2 = -1e30f; for (int s = 0; s < A.splits; ++s) M2 = fmaxf(M2, A.pm[((size_t)tok * A.splits + s) * Q35_NH + head]);
@@ -1975,12 +2462,17 @@ __global__ void __launch_bounds__(512) q35_combine_ms_kernel(Q35CombineArgs A, c
     #if YSKN_KVX_ROT
     y = __fdiv_rn(o, L2);
 #else
-    y = rbf(__fdiv_rn(o, L2));
+    y = A.kvx.enabled ? __fdiv_rn(o, L2) : rbf(__fdiv_rn(o, L2));
 #endif
   }
+  if (A.kvx.enabled) {
+    const int kvh = head / (Q35_NH / Q35_KVH);
+    y = rbf(yskn_kvx::kvx_combine_restore_v(y, head, kvh, d, A.kvx, buf));
+  } else {
 #if YSKN_KVX_ROT
-  y=rbf(kvx_rotate(y,buf,true));
+    y=rbf(kvx_rotate(y,buf,true));
 #endif
+  }
   const float sg = rbf(q35_sigmoid(bf2f(A.gate16[((size_t)tok * Q35_NH + head) * Q35_HD + d])));
   const float y2 = rbf(__fmul_rn(y, sg));
   if (A.x_out) A.x_out[(size_t)tok * (Q35_NH * Q35_HD) + e] = f2bf(y2);

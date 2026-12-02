@@ -6,11 +6,11 @@
 
 YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップの後はネット接続なしでブラウザー上のチャット・ファイル添付編集・コード生成が使え、Cursor や Cline、Continue などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
 
-* **v0.4.4 の主な更新**：**Looped Qwen3.8-27B（熟考モード `T=2 / T=3`）** を `yskn.dll` とブラウザー画面へ統合しました。チャット画面や「モデル・状態」タブから **1 クリック** で `T=2`（熟考）／`T=3`（深考）へ切り替えでき、初回だけ MIT アダプター（約 251 MB）を自動取得・SHA-256 検証します。あわせて全 3 モデル系統の量子化方式・変換ツール導線（`tools/convert/`）を整理しました（[詳細](#044-で変わったこと)）。
-* **v0.4.3 の主な更新**：**Gemma 4 31B Dense（3-bit＋補助ドラフター）** の推論エンジンを `yskn.dll` に統合し、`START.cmd`（選択肢 6）とブラウザー画面・公開用エージェント（`yasakani-harness-0.4.3.zip`）を全6モデル対応に拡張しました（[詳細](#043-で変わったこと)）。
-* **v0.4.2 / v0.4.1 / v0.4.0 の主な更新**：16 GB・24 GB カードの自動文脈修正とブラウザー UI 強化（[0.4.2](#042-で変わったこと)）、VRAM 12 GB 帯向け軽量モデル（8.42 GB）（[0.4.1](#041-で変わったこと)）、多段ブランチ先読みツリー・2〜64行ビット完全一致・パターン置換再利用（[0.4.0](#040-で変わったこと)）を備えています。
+* **v0.5.0 の主な更新**：全 3 モデル系統（**Qwen3.8-27B**・**Gemma 4 31B**・**Inkling-2 Mini**、`--loop`・`--parallel N`・Linux `-DYSKN_WITH_INK2=ON` を含む）の KV キャッシュを、キャリブレーション不要の 4-bit **RotG4**（Rotated Gaussian 4-Bit）へ一本化しました（KV8・KV5・Inkling-2 MXFP8・Linux の global BF16 を廃止）。8-bit 比で KV の VRAM を約半分（Qwen3.8 の 262K 文脈で `8,320 MiB → 4,430 MiB`、Gemma 4 の 65K で `3.20 GB`）へ削減し、全 GPU 帯で自動文脈長が広がります（24 GB：Qwen3.8 品質のフル `262K` と Gemma 4 フル `65K`、16 GB：`65K〜98K`、12 GB：最大 `49K`、32 GB `--yarn2`：フル `524K`）。**取得済みのモデルフォルダーはそのまま使えます**（[詳細](#050-で変わったこと)）。
+* **v0.4.4 の主な更新**：**Looped Qwen3.8-27B（熟考モード `T=2 / T=3`）** を `yskn.dll` とブラウザー画面へ統合し、1 クリックで `T=2`（熟考）／`T=3`（深考）へ切り替え可能にしました（初回のみ MIT アダプター自動取得・SHA-256 検証、[詳細](#044-で変わったこと)）。
+* **v0.4.0〜v0.4.3 の主な更新**：**Gemma 4 31B Dense** 試験対応（[0.4.3](#043-で変わったこと)）やブラウザー UI 強化（[0.4.2](#042-で変わったこと)）、12 GB 帯向け軽量モデル 8.42 GB（[0.4.1](#041-で変わったこと)）のほか、多段ブランチ先読みツリー・2〜64行ビット完全一致・パターン置換再利用（[0.4.0](#040-で変わったこと)）を備えています。
 
-**[Windows 版をダウンロード（v0.4.4）](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/yasakani-quickstart-0.4.4.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.4) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/fast_live_uncut.mp4)
+**[Windows 版をダウンロード（v0.5.0）](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/yasakani-quickstart-0.5.0.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.5.0) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/fast_live_uncut.mp4)
 
 <a name="2-つのモデル"></a>
 <a name="必要なもの"></a>
@@ -38,9 +38,9 @@ YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験
 | お使いの GPU | 選べるモデル | Windows での動作確認 |
 |---|---|---|
 | RTX 5090（32 GB） | 全6モデル（品質・最速・最高品質・軽量・Inkling-2 Mini・Gemma 4 31B） | 開発者が実機で検証済み |
-| RTX 3090・3090 Ti・4090（24 GB） | 全6モデル（最高品質・Gemma 4 は文脈を自動短縮。利用者報告は [#24](https://github.com/yasakani-dev/yasakani/issues/24)・[#29](https://github.com/yasakani-dev/yasakani/issues/29)） | 対応ビルドあり。開発者は未検証・最適化なし |
-| 対象の RTX 40・50 シリーズ（16 GB） | 最速・軽量（空き VRAM から文脈長を自動設定。RTX 5080 で約 65K） | 対応ビルドあり。開発者は未検証・最適化なし |
-| 対象の RTX 30・40・50 シリーズ（12 GB） | 軽量（8.42 GB。省 VRAM プロファイルを自動適用・空き 11.7 GiB 以上推奨） | 対応ビルドあり。12 GB 実機は未検証（RTX 5090 での制限検証のみ） |
+| RTX 3090・3090 Ti・4090（24 GB） | 全6モデル（0.5.0 の RotG4 で Qwen3.8 品質はフル `262K`・Gemma 4 はフル `65K`・最高品質は最大 `212K`。利用者報告は [#24](https://github.com/yasakani-dev/yasakani/issues/24)・[#29](https://github.com/yasakani-dev/yasakani/issues/29)） | 対応ビルドあり。開発者は未検証・最適化なし |
+| 対象の RTX 40・50 シリーズ（16 GB） | 最速・軽量（0.5.0 の RotG4 で自動文脈は最大 `65K`〔`shead` 有〕〜`98K`〔`shead` 無〕） | 対応ビルドあり。開発者は未検証・最適化なし |
+| 対象の RTX 30・40・50 シリーズ（12 GB） | 軽量（8.42 GB。0.5.0 の RotG4 で自動文脈は最大 `49K`・空き 11.7 GiB 以上推奨） | 対応ビルドあり。12 GB 実機は未検証（RTX 5090 での制限検証のみ） |
 
 * **広い写しの自動確認（0.1.7〜）**：RTX 30・40・50 シリーズでは初回起動時にカード上で 16 トークン計算とのビット完全一致と速度を確認し、速くなる幅だけを有効化します（利用者報告：RTX 4090 で編集 1.85〜1.99 倍・RTX 3090 / 3090 Ti で 1.52〜1.61 倍・RTX 5060 Ti で 64 幅有効。[#24](https://github.com/yasakani-dev/yasakani/issues/24) · [仕組み](docs/FAQ.ja.md#wide-copy-passes-per-gpu)）。
 * **入力の高速読み込み（0.2.0 / 0.3.4〜）**：VRAM 30,000 MiB 以上のカードでは新しい入力読込を既定で使います。22,000〜30,000 MiB のカードでも `--max-ctx` 指定時に 1,800 MiB 以上の空きが残れば自動で有効になります（[#24](https://github.com/yasakani-dev/yasakani/issues/24)・[#34](https://github.com/yasakani-dev/yasakani/pull/34) · [小さいカードでの設定](docs/FAQ.ja.md#prompt-reading-smaller-cards)）。
@@ -52,7 +52,7 @@ YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験
 
 Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 以上・Visual C++ 2015–2022 ランタイム（x64）・ディスク空き容量約 20 GB を用意します。
 
-1. `yasakani-quickstart-0.4.4.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します。
+1. `yasakani-quickstart-0.5.0.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します。
 2. **`START.cmd`** をダブルクリックし、番号でモデルを選びます（12 GB カードでは軽量モデルが自動で選ばれます）。初回はエンジンとモデルを取得し、`info`・`verify`・`selfcheck` まで自動で実行します。
 3. メニューで Enter を押すとブラウザー画面（`127.0.0.1` のみで動作）が開きます。2回目以降は `START.cmd` を開くだけでブラウザー画面が直接立ち上がります（メニューを出す時は `START.cmd --menu`）。
 
@@ -70,6 +70,16 @@ Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 �
 <a name="速さ"></a>
 
 ## 速度と品質
+
+<a name="050-で変わったこと"></a>
+
+**0.5.0 で変わったこと**（全 3 モデル系統を 4-bit **RotG4** KV キャッシュへ一本化・モデル再取得不要）
+
+* **全モデルの KV キャッシュを 4-bit `RotG4` に統一**：Qwen3.8 の KV8／KV5・Gemma 4 の global BF16・Windows 版 Inkling-2 の 8-bit MXFP8・Linux 版 Inkling-2 の global BF16 を廃止し、キャリブレーション不要の 4-bit **RotG4**（Rotated Gaussian 4-Bit：Walsh-Hadamard 直交回転＋固定 4-bit Lloyd-Max 表＋ヘッド単位 FP16 スケール。先頭シンクと直近局所窓は高精度のまま保持）へ一本化しました。取得済みの `.yskn` モデルフォルダーは一切変更せずそのまま動きます（旧 `kvq_u5.bin` は不要となり無視されます）。
+* **大幅な VRAM 削減と全 GPU 帯の自動文脈拡張**：
+  * **Qwen3.8-27B（エンジン `17,408 B/tok`・自動見積 `18,000 B/tok`、旧 KV8 は `36,000 B/tok`）**：フル 262,144 トークンの KV 使用量が **`8,320 MiB → 4,430 MiB`**（`-46.8%`）へ半減しました。24 GB カード（画面 1 GB 使用時）では品質モデルが `180K → フル 262,144`、最高品質モデルが `98K → 212,992` へ拡大します。16 GB カードの最速モデルは `65,536`（`shead` あり）〜`98,304`（なし）、12 GB カードの軽量モデルは最大 `49,152` です。32 GB カードでは `--yarn2` が品質・最高品質ともフル **`524,288`** に広がり、`--parallel 4` も `131K〜147K`（`--parallel 2` はフル `262,144`）へ伸びます。RTX 5090（Windows 11）で品質・軽量 `selfcheck`（3 課題＋2,206 位置 64 対 16 ビット一致）・`--parallel 4` `selfcheck`・`--loop 3` 7 項目一致と SSE（`316.0 tok/s`）を全て確認しました。品質モデルの `16K / 64K / 128K` VRAM は `19,824 / 20,672 / 21,779 MiB`、長文先読みは `440.1 / 440.9 / 439.7 tok/s`（`plain == spec` 100% 一致）です。
+  * **Gemma 4 31B（`22,016 B/tok`、旧 global BF16 は `81,920 B/tok`）**：フル 65,536 トークンの KV 容量が **`3.20 GB`** へ縮小し、32 GB に加えて 24 GB カードでもフル **`65,536`** トークンが自動で選べます。RTX 5090 で `selfcheck`（3 課題＋2,207 位置ビット一致）・1,400 トークン超の `RotG4` 区間 `f16 == f64` ビット一致（BF16 比 Top-1 `100.0%`・平均 `|dNLL| 0.00085`）・`16K / 64K` VRAM `19,642 / 20,666 MiB`（`+48K` 増分 `+1,024 MiB`・`415.2 / 424.9 tok/s`）を確認しました。
+  * **Inkling-2 Mini（`RotG4-128`、KV `9,216 B/pos`・ドラフター込み `19,456 B/pos`）**：Windows 版 `yskn_inkling2.dll` の 8-bit MXFP8 と Linux 版 `libyskn.so`（`-DYSKN_WITH_INK2=ON`）の global BF16 を置き換えました。RTX 5090 で `ink2_selftest` 0/42 件失敗、`--fast off` 標準道 `selfcheck` 3/3 合格、`16K / 32K` VRAM `20,144 / 20,440 MiB`（`+16K` 増分 `+296 MiB`・入力読込 `1,511.9 tok/s`・生成 `328.5 / 324.5 tok/s`）・静止画入力の維持を確認しました。
 
 <a name="044-で変わったこと"></a>
 
@@ -183,13 +193,13 @@ RTX 5090 1枚での全4モデルおよび同サイズ 8.42 GB 外部 GGUF の同
 
 <a name="長い文脈"></a>
 
-* **長い文脈とプレフィックス再利用**：文脈上限は 262,144 トークンです（同じ長い資料に続けて質問する時は資料部分を読み直さず、229,376 トークンの資料後の初回応答待ちが `116 秒 → 0.37 秒` に短縮）。KV キャッシュは 1 件処理では行単位 8 ビット（約 `36,000 B/tok`）、12 GB プロファイルおよび `--parallel 2` 以上では KV5（約 `22,400 B/tok`）を使います。[長文測定](docs/MEASUREMENTS.ja.md#最速モデルのkv5独自圧縮のキーバリューキャッシュ)
+* **長い文脈とプレフィックス再利用**：文脈上限は 262,144 トークン（`--yarn2` で 524,288 トークン）です（同じ長い資料に続けて質問する時は資料部分を読み直さず、229,376 トークンの資料後の初回応答待ちが `116 秒 → 0.37 秒` に短縮）。0.5.0 からは 1 件処理・12 GB プロファイル・`--loop`・`--parallel N` の全てで共通の 4-bit **RotG4** KV キャッシュ（エンジン `17,408 B/tok`・自動見積 `18,000 B/tok`・フル 262,144 で `4,430 MiB`）を使います。[長文測定](docs/MEASUREMENTS.ja.md#最速モデルのkv5独自圧縮のキーバリューキャッシュ)
 
 <a name="複数の依頼を同時に"></a>
 
 ## 複数の依頼を同時に処理する（試験的）
 
-`yasakani serve --parallel N` を付けると、GPU 1枚で最大 N 件の依頼を同時に生成します（既定は `--parallel 1`）。0.4.2 からは `--parallel 2` 以上で KV5 パック（`YSKN_TB_CAP=1`）を自動設定します。
+`yasakani serve --parallel N` を付けると、GPU 1枚で最大 N 件の依頼を同時に生成します（既定は `--parallel 1`）。0.5.0 からは `--parallel N` も共通の 4-bit **RotG4** KV キャッシュ（`18,000 B/tok`・枠あたり `336 MiB`）を使います。
 
 ```bat
 yasakani serve --model-dir D:\models\qwen38-quality --parallel 4
@@ -208,7 +218,7 @@ Thinking Machines Lab が公開した MoE 言語モデル [thinkingmachines/Inkl
 
 <a name="inkling-2-mini-033"></a>
 
-* **速い道（0.3.3 / 0.3.4〜、既定 `--fast auto`）**：RTX 30・40・50 カードで 8 ビット MXFP8 キャッシュと高速アテンション（RTX 50 では 4 ビット NVFP4 Tensor Core も使用）を有効化します。RTX 5090（`--scheme quality`・貪欲法）では 4K / 32K / 128K トークンの入力読込が `1,826 / 1,755 / 1,377 tok/s`（0.3.2 は `900 / 633 / 314`）、256 / 4K / 32K / 128K 後の生成（`--draft auto`）が `268 / 351 / 183 / 132 tok/s`（0.3.2 は `230 / 257 / 88 / 58`）、32K / 128K での GPU メモリーが `18.5 / 20.9 GiB` でした（`--fast off` で 0.3.2 とビット完全一致に戻せます。`--copy auto` で試験的な編集コピーも有効化可能）。RTX 3090 Ti での利用者報告は [#29](https://github.com/yasakani-dev/yasakani/issues/29) にあります。
+* **速い道（0.3.3 / 0.3.4〜、0.5.0 で 4-bit RotG4-128 へ刷新・既定 `--fast auto`）**：RTX 30・40・50 カードでキャリブレーション不要の 4-bit **RotG4-128** キャッシュ（`9,216 B/pos`、旧 8-bit MXFP8 を置換）と高速アテンション（RTX 50 では 4-bit NVFP4 Tensor Core も使用）を有効化します。RTX 5090（0.5.0・`--scheme quality`・貪欲法）では `16K / 32K` の GPU メモリーが `20,144 / 20,440 MiB`（`+296 MiB` 増分）、32K 入力読込 `1,511.9 tok/s`・生成 `324.5 tok/s` でした（旧 0.3.3〜0.4.4 MXFP8 時の参考値：4K / 32K / 128K 読込 `1,826 / 1,755 / 1,377 tok/s`、`--fast off` で 0.3.2 とビット完全一致に戻せます。`--copy auto` で試験的な編集コピーも有効化可能）。RTX 3090 Ti での利用者報告は [#29](https://github.com/yasakani-dev/yasakani/issues/29) にあります。
 
 <details>
 <summary>Inkling-2 Mini の手動取得・変換コマンドを開く</summary>
@@ -244,7 +254,7 @@ Linux でのソースビルド手順（`libyskn.so` 内蔵版 [#28](https://gith
 Google が公開した Dense 言語モデル [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it)（31B・Apache-2.0）と補助ドラフター由来の重みを、`yskn.dll`（Linux は `libyskn.so`）に統合した試験対応モデルです。
 
 * **一番簡単な使い方**：`START.cmd` のモデル選択で **6** を選ぶか（`START.cmd --model gemma4`）、ブラウザー画面の「モデル・状態」タブで **「取得して切り替える」** を押します。変換済みモデル一式（[Gemma-4-31B-YASAKANI-3bit](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit)・合計約 14.3 GB）を自動取得して点検します。
-* **対応機能と制限**：思考生成（`reasoning_content` 分離）、最大 64 行の広い写し確認（`widecheck`）、`yasakani selfcheck`、`yasakani serve` ストリーミングに対応しています。文章のみ・**1件ずつ**（`--parallel` と `--yarn2` は非対応）・**24 GB 以上の RTX カード**（自動文脈は 24 GB で最大 49,152、32 GB で 65,536 トークン）が対象です。実機検証は RTX 5090 のみです。
+* **対応機能と制限**：思考生成（`reasoning_content` 分離）・最大 64 行の広い写し確認（`widecheck`）・`yasakani selfcheck`・`yasakani serve` ストリーミングに対応しています。文章のみ・**1件ずつ**（`--parallel` と `--yarn2` は非対応）・**24 GB 以上の RTX カード**（0.5.0 の RotG4 により `22,016 B/tok`・65K 時 KV `3.20 GB`、24 GB・32 GB とも自動文脈は最大 `65,536` トークン）が対象です。実機検証は RTX 5090 のみです。
 * **量子化方式と自前変換**：方式・ファイル形式・変換コードは全て Apache-2.0 で公開しています（[`tools/convert/gemma4_convert.py`](tools/convert/gemma4_convert.py) · [変換ガイド](tools/convert/README.md#gemma-4-31b) · [ファイル形式](docs/FORMAT.ja.md)）。FP8 重みそのままには非対応で、2〜5 bit の独自トレリス量子化専用です。配布中の 3-bit（`--bits 6`）以外に 4-bit（`--bits 8`）や 5-bit（`--bits 10`）も指定できます（4・5-bit 版の変換と動作は未確認）。
 
 <details>

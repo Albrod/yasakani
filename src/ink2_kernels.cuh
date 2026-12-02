@@ -11,6 +11,22 @@
 
 namespace yskn::ink2 {
 
+// Zero-calibration RotG4-128 4-bit KV cache descriptor for one global full-attention visit
+// (head_dim = 128, 4 groups of 32: 64 B/head payload + 8 B/head u64 scale = 72 B/head,
+// plus BF16 rotated near ring: sinks=16 + local=256 with hot_slots >= 256 + margin).
+struct Ink2RotG4Visit {
+  uint8_t* k_pay = nullptr;    // [max_ctx, Hkv, 64]
+  uint8_t* v_pay = nullptr;    // [max_ctx, Hkv, 64]
+  uint64_t* k_scl = nullptr;   // [max_ctx, Hkv] (15b positive BF16 s_vec | 1b mode | 4 x 6b r_g)
+  uint64_t* v_scl = nullptr;   // [max_ctx, Hkv]
+  uint16_t* k_near = nullptr;  // [sinks + hot_slots, Hkv, 128] rotated BF16
+  uint16_t* v_near = nullptr;  // [sinks + hot_slots, Hkv, 128] rotated BF16
+  int32_t* tags = nullptr;     // [hot_slots] logical pos + 1 (0 = invalid)
+  int32_t sinks = 0;           // min(16, max_ctx)
+  int32_t hot = 0;             // 256
+  int32_t hot_slots = 0;       // ring capacity for recent BF16 rows
+};
+
 void launch_embed_norm(const int32_t* tokens, int tok_off, const __nv_bfloat16* embed,
                        const __nv_bfloat16* norm_w, float* out, int T, int H, float eps, cudaStream_t s,
                        const __nv_bfloat16* vis_feats = nullptr, const int32_t* vis_idx = nullptr,
@@ -83,7 +99,8 @@ void launch_qkvr_prep(float* q, const float* k, const float* v, float* r,
                       void* kc, void* vc, int T, int Hq, int Hkv, int D, int d_rel,
                       int pos0, int kv_cap, bool is_swa, float qk_clip, float r_clip,
                       float v_eps, float log_floor, float log_alpha,
-                      const int32_t* d_pos_ptr, bool kv_bf16, cudaStream_t s);
+                      const int32_t* d_pos_ptr, bool kv_bf16, cudaStream_t s,
+                      const Ink2RotG4Visit* rotg4 = nullptr);
 
 void launch_rel_bias(cublasHandle_t cublas, const float* r, const void* rel_proj, bool proj_f32,
                      __nv_bfloat16* r_bf16_scratch, float* rb, int T, int Hq, int d_rel, int extent, cudaStream_t s);
@@ -91,16 +108,19 @@ void launch_rel_bias(cublasHandle_t cublas, const float* r, const void* rel_proj
 void launch_attn_decode(const float* q, const void* kc, const void* vc, const float* rb,
                         const float* sinks, const float* gate, float* part_m, float* part_l, float* part_o,
                         float* out, int pos, int kv_cap, int Hq, int Hkv, int D, int rel_extent,
-                        bool is_swa, int swa, const int32_t* d_pos_ptr, bool kv_bf16, cudaStream_t s);
+                        bool is_swa, int swa, const int32_t* d_pos_ptr, bool kv_bf16, cudaStream_t s,
+                        const Ink2RotG4Visit* rotg4 = nullptr);
 
 void launch_attn_verify(const float* q, const void* kc, const void* vc, const float* rb,
                         const float* sinks, const float* gate, float* part_m, float* part_l, float* part_o,
                         float* out, int T, int pos0, int kv_cap, int Hq, int Hkv, int D, int rel_extent,
-                        bool is_swa, int swa, const int32_t* d_pos_ptr, bool kv_bf16, cudaStream_t s);
+                        bool is_swa, int swa, const int32_t* d_pos_ptr, bool kv_bf16, cudaStream_t s,
+                        const Ink2RotG4Visit* rotg4 = nullptr);
 
 void launch_attn_prefill(const float* q, const void* kc, const void* vc, const float* rb,
                          const float* sinks, const float* gate, float* out, int T, int pos0, int kv_cap,
-                         int Hq, int Hkv, int D, int rel_extent, bool is_swa, int swa, bool kv_bf16, cudaStream_t s);
+                         int Hq, int Hkv, int D, int rel_extent, bool is_swa, int swa, bool kv_bf16, cudaStream_t s,
+                         const Ink2RotG4Visit* rotg4 = nullptr);
 
 void launch_moe_route(const float* logits, const void* bias, bool bias_f32, uint32_t* eid, float* ew,
                       int T, int E, int K, float route_scale, cudaStream_t s);
@@ -213,10 +233,11 @@ void launch_attn_tree(const float* q, const void* kc, const void* vc, const floa
                       const float* rb, const float* sinks, const float* gate, float* part_m, float* part_l,
                       float* part_o, float* out, int M, int pos0, const int32_t* d_pos_ptr, const uint8_t* d_depth,
                       const uint32_t* d_anc_mask, int kv_cap, int Hq, int Hkv, int D, int rel_extent, bool is_swa,
-                      int swa, bool kv_bf16, cudaStream_t s);
+                      int swa, bool kv_bf16, cudaStream_t s, const Ink2RotG4Visit* rotg4 = nullptr);
 
 void launch_commit_kv_all48(void* const* d_kc_ptrs, void* const* d_vc_ptrs, const int32_t* d_kv_cap,
-                            const uint8_t* d_kv_is_swa, const float* d_stage_k, const float* d_stage_v,
+                            const uint8_t* d_kv_is_swa, const Ink2RotG4Visit* d_rotg4_visits,
+                            const float* d_stage_k, const float* d_stage_v,
                             const int32_t* d_path, int p0, int n_acc, int nv, int tree_cap, int Hkv, int D,
                             bool kv_bf16, cudaStream_t s);
 

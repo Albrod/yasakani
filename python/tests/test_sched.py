@@ -1213,8 +1213,8 @@ class SchedTests(unittest.TestCase):
         import os
         from yasakani.engine import Engine
         from yasakani.runtime import RuntimeProfile
-        with mock.patch.dict(os.environ):
-            e = Engine(pack, max_ctx=4096, lib=self.stub.lib, profile=RuntimeProfile.default(pack, {"YSKN_TB_CAP": "0"}))
+        with mock.patch.dict(os.environ, {"STUB_MS_UNSUPPORTED": "2"}):
+            e = Engine(pack, max_ctx=4096, lib=self.stub.lib, profile=RuntimeProfile.default(pack))
             try:
                 with self.assertRaisesRegex(YasakaniError, "8 bits"):
                     Scheduler(e, 2)

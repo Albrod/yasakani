@@ -45,10 +45,10 @@ KINL void flash_range(const AttnArgs& a, int r0, int rows, int sp, int* pmin_out
   *end = e;
 }
 
-// the MXFP8 cache: the BF16 copies of the sinks and of the hot window, chosen for the last
+// the RotG4-128 cache: the BF16 copies of the sinks and of the hot window, chosen for the last
 // (largest) position of the tile; the FP32 cache reads no copy (-1).
 KINL int flash_pnear(const AttnArgs& a, int r0, int rows) {
-  if (a.kv.mode != INK2_KV_MXFP8) return -1;
+  if (a.kv.mode != INK2_KV_ROTG4) return -1;
   int p = a.st[r0].pos;
   for (int i = 1; i < rows; ++i) p = a.st[r0 + i].pos > p ? a.st[r0 + i].pos : p;
   return p;
@@ -185,12 +185,16 @@ KERNELB(attn_flash, AttnArgs, 256, 2) {
     if (q >= nq) continue;
     size_t idx = (size_t)(r0 + q / G) * a.nh + kh * G + q % G;
     if (a.splits == 1) {
+      KF4 ov;
+      ov.x = o[u].x / l[u]; ov.y = o[u].y / l[u];
+      ov.z = o[u].z / l[u]; ov.w = o[u].w / l[u];
+      if (a.kv.mode == INK2_KV_ROTG4) rotg4_inv_rht128_w32(KCTXA ov);
       KF4 g = KLOADF4(a.gate + idx * 128 + lane * 4);
       float* out = a.out + idx * 128 + lane * 4;
-      out[0] = (o[u].x / l[u]) * g.x;
-      out[1] = (o[u].y / l[u]) * g.y;
-      out[2] = (o[u].z / l[u]) * g.z;
-      out[3] = (o[u].w / l[u]) * g.w;
+      out[0] = ov.x * g.x;
+      out[1] = ov.y * g.y;
+      out[2] = ov.z * g.z;
+      out[3] = ov.w * g.w;
     } else {
       float* p = a.partial + (idx * a.splits + sp) * 130;
       kv_put4(p + lane * 4, o[u]);

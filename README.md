@@ -6,11 +6,11 @@ English · [日本語](README.ja.md)
 
 YASAKANI is a fast local inference engine that runs **Qwen3.8-27B** (and experimentally **Inkling-2 Mini** and **Gemma 4 31B**) on a Windows PC with a single NVIDIA RTX GPU (tested by the developer on the RTX 5090 only). After setup, you can chat, attach source files, and edit code completely offline in your browser, or connect tools like Cursor, Cline, Roo Code, and Continue through its OpenAI-compatible API (`http://127.0.0.1:8765/v1`).
 
-* **New in v0.4.4**: Integrates **Looped Qwen3.8-27B (`T=2 / T=3` looped reasoning)** into `yskn.dll` and the browser UI. Switch between Standard (`T=1`), Deep (`T=2`), and Max (`T=3`) in **one click** from the Chat or Model tab—the optional MIT adapter (~251 MB) downloads and verifies automatically on first use. Also clarifies quantization methods and converter links (`tools/convert/`) across all three model families ([details](#what-044-changed)).
-* **New in v0.4.3**: Integrates **Gemma 4 31B Dense (3-bit + helper draft model)** into `yskn.dll`, adds choice 6 in `START.cmd` and the browser UI, and updates the optional browser agent (`yasakani-harness-0.4.3.zip`) to support all 6 models ([details](#what-043-changed)).
-* **New in v0.4.2, v0.4.1 & v0.4.0**: 16 GB / 24 GB auto-context fix and browser UI upgrade ([0.4.2](#what-042-changed)), 8.42 GB lightweight model & automatic 12 GB VRAM profile ([0.4.1](#what-041-changed)), and multi-branch look-ahead tree, 2-to-64-row bit-exact width invariance, and pattern edit copy ([0.4.0](#what-040-changed)).
+* **New in v0.5.0**: Unifies all three model families (**Qwen3.8-27B**, **Gemma 4 31B**, **Inkling-2 Mini**, including `--loop`, `--parallel N`, and Linux `-DYSKN_WITH_INK2=ON`) onto a zero-calibration 4-bit **RotG4** (Rotated Gaussian 4-Bit) KV cache—retiring KV8, KV5, Inkling-2 MXFP8, and Linux global BF16 KV. Halves KV VRAM vs 8-bit (`4,430` vs `8,320 MiB` at 262K Qwen3.8; `3.20 GB` at 65K Gemma 4), expands auto-context across every GPU tier (24 GB: full `262K` Qwen3.8 quality & full `65K` Gemma 4; 16 GB: `65K–98K`; 12 GB: up to `49K`; 32 GB `--yarn2`: full `524K`), and works **100% unchanged with all existing downloaded model folders** ([details](#what-050-changed)).
+* **New in v0.4.4**: Integrates **Looped Qwen3.8-27B (`T=2 / T=3` looped reasoning)** into `yskn.dll` and the browser UI—one-click switching from Standard (`T=1`) to Deep (`T=2`) and Max (`T=3`) with automatic MIT adapter download and SHA-256 verification ([details](#what-044-changed)).
+* **New in v0.4.0–v0.4.3**: Experimental **Gemma 4 31B Dense** ([0.4.3](#what-043-changed)), 16 GB / 24 GB auto-context & browser UI upgrade ([0.4.2](#what-042-changed)), 8.42 GB lightweight model for 12 GB cards ([0.4.1](#what-041-changed)), and multi-branch look-ahead tree, 2-to-64-row bit-exact width invariance, and pattern edit copy ([0.4.0](#what-040-changed)).
 
-**[Download for Windows (v0.4.4)](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/yasakani-quickstart-0.4.4.zip)** · [Release files & SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.4.4) · [Compare eight engines](docs/MEASUREMENTS.md#thinking-off-the-table-of-the-readme-average-without-repetition-loops-etc-toks) · [Quantization & converters (Apache-2.0)](tools/convert/README.md) · [Watch an uncut code edit](https://github.com/yasakani-dev/yasakani/releases/download/v0.4.4/fast_live_uncut.mp4)
+**[Download for Windows (v0.5.0)](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/yasakani-quickstart-0.5.0.zip)** · [Release files & SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.5.0) · [Compare eight engines](docs/MEASUREMENTS.md#thinking-off-the-table-of-the-readme-average-without-repetition-loops-etc-toks) · [Quantization & converters (Apache-2.0)](tools/convert/README.md) · [Watch an uncut code edit](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/fast_live_uncut.mp4)
 
 <a name="two-models"></a>
 <a name="what-you-need"></a>
@@ -38,9 +38,9 @@ All speed figures above were measured on one RTX 5090, one request at a time, th
 | Your GPU | Supported models | Windows testing |
 |---|---|---|
 | RTX 5090 (32 GB) | All 6 models (quality, fastest, max-quality, lightweight, Inkling-2 Mini, Gemma 4 31B) | Tested by the developer |
-| RTX 3090, 3090 Ti, or 4090 (24 GB) | All 6 models (shorter context on max-quality and Gemma 4; user reports in [#24](https://github.com/yasakani-dev/yasakani/issues/24), [#29](https://github.com/yasakani-dev/yasakani/issues/29)) | Built for these cards; not tested or tuned by the developer |
-| Listed RTX 40 and 50 series (16 GB) | Fastest or lightweight (context sized automatically to free VRAM; ~65K on RTX 5080) | Built for these cards; not tested or tuned by the developer |
-| Listed RTX 30, 40 and 50 series (12 GB) | Lightweight (8.42 GB; automatic tight VRAM profile, ~11.7 GiB free recommended) | Built for these cards; simulated on RTX 5090 only |
+| RTX 3090, 3090 Ti, or 4090 (24 GB) | All 6 models (since 0.5.0 RotG4: full `262K` Qwen3.8 quality & full `65K` Gemma 4; up to `212K` max-quality; user reports in [#24](https://github.com/yasakani-dev/yasakani/issues/24), [#29](https://github.com/yasakani-dev/yasakani/issues/29)) | Built for these cards; not tested or tuned by the developer |
+| Listed RTX 40 and 50 series (16 GB) | Fastest or lightweight (since 0.5.0 RotG4: auto-context up to `65K` with draft head or `98K` without) | Built for these cards; not tested or tuned by the developer |
+| Listed RTX 30, 40 and 50 series (12 GB) | Lightweight (8.42 GB; since 0.5.0 RotG4: up to `49K` auto-context on ~11.7 GiB free) | Built for these cards; simulated on RTX 5090 only |
 
 * **Per-GPU wide copy check (0.1.7+)**: On RTX 30, 40 and 50 cards, the first start verifies bit-exact agreement with 16-token passes and enables only the widths that speed up your card (user reports: 1.85–1.99× edit speedup on RTX 4090, 1.52–1.61× on RTX 3090 / 3090 Ti, 64-token width enabled on RTX 5060 Ti; [#24](https://github.com/yasakani-dev/yasakani/issues/24) · [how it works](docs/FAQ.md#wide-copy-passes-per-gpu)).
 * **Fast prompt reading (0.2.0 / 0.3.4+)**: On by default on cards with 30,000 MiB+ VRAM, and also enabled on 22,000–30,000 MiB cards when `--max-ctx` leaves at least 1,800 MiB free ([#24](https://github.com/yasakani-dev/yasakani/issues/24), [#34](https://github.com/yasakani-dev/yasakani/pull/34) · [smaller cards](docs/FAQ.md#prompt-reading-smaller-cards)).
@@ -52,7 +52,7 @@ All speed figures above were measured on one RTX 5090, one request at a time, th
 
 You need 64-bit Windows 11, Python 3.10+, NVIDIA driver 580+, the Visual C++ 2015–2022 x64 runtime, and about 20 GB of free disk space.
 
-1. Extract `yasakani-quickstart-0.4.4.zip` to a plain ASCII path such as `C:\yasakani`.
+1. Extract `yasakani-quickstart-0.5.0.zip` to a plain ASCII path such as `C:\yasakani`.
 2. Double-click **`START.cmd`** and pick a model (12 GB cards select the lightweight model automatically). On the first run it downloads the engine and model, verifies SHA-256 checksums, and runs `selfcheck`.
 3. Press Enter at the menu to open the local browser page (`127.0.0.1` only). From the second run on, double-clicking `START.cmd` opens the browser page directly (run `START.cmd --menu` for the terminal menu).
 
@@ -70,6 +70,16 @@ In terminal chat, type `/effort medium` for shorter thinking or `/think off` to 
 <a name="speed"></a>
 
 ## Speed and quality
+
+<a name="what-050-changed"></a>
+
+**What 0.5.0 changed** (unified 4-bit **RotG4** KV cache across all 3 model families—no model re-download)
+
+* **One 4-bit KV cache (`RotG4`) everywhere**: Replaces Qwen3.8 KV8 / KV5, Gemma 4 global BF16 KV, Windows Inkling-2 MXFP8 KV, and Linux Inkling-2 global BF16 KV with **RotG4** (Rotated Gaussian 4-Bit: orthogonal Walsh-Hadamard rotation + zero-calibration 4-bit Lloyd-Max table + FP16 per-head scales, keeping the first sink tokens and recent local window in full precision). All existing downloaded `.yskn` model folders work unchanged (`kvq_u5.bin` is no longer needed and is safely ignored).
+* **Major VRAM savings & auto-context expansion across every GPU tier**:
+  * **Qwen3.8-27B (`17,408 B/tok` engine / `18,000 B/tok` auto-budget vs `36,000 B/tok` KV8)**: Full 262,144-token KV cache drops from **`8,320 MiB` → `4,430 MiB`** (`-46.8%`). On 24 GB cards (1 GB desktop), auto-context rises from `180K → full 262,144` (quality) and `98K → 212,992` (max-quality); on 16 GB cards, fastest rises to `65,536` with draft head or `98,304` without; on 12 GB cards, lightweight reaches up to `49,152`; on 32 GB cards, `--yarn2` fits the full **`524,288`** tokens for quality & max-quality, and `--parallel 4` auto-context reaches `131K–147K` (`--parallel 2`: full `262,144`). Verified on one RTX 5090 (Windows 11): `quality` & `light` `selfcheck` PASS (`3/3` + `2,206` positions bit-exact 64-vs-16), `--parallel 4` `selfcheck` PASS, `--loop 3` 7-point parity & SSE streaming PASS (`316.0 tok/s`), and `16K / 64K / 128K` quality VRAM `19,824 / 20,672 / 21,779 MiB` (`440.1 / 440.9 / 439.7 tok/s` long-prompt spec, `plain == spec` 100%).
+  * **Gemma 4 31B (`22,016 B/tok` vs `81,920 B/tok` global BF16)**: Full 65,536-token KV cache drops to **`3.20 GB`**, unlocking full **`65,536`** auto-context on 24 GB cards as well as 32 GB cards. Verified on one RTX 5090: `selfcheck` PASS (`3/3` + `2,207` positions bit-exact), long >1.4K `RotG4` `f16 == f64` bit-exact (`100.0%` Top-1, `0.00085` mean `|dNLL|` vs BF16), `16K / 64K` VRAM `19,642 / 20,666 MiB` (`+1,024 MiB` for `+48K` ctx; `415.2 / 424.9 tok/s`).
+  * **Inkling-2 Mini (`RotG4-128`, `9,216 B/pos` KV / `19,456 B/pos` with draft)**: Replaces 8-bit MXFP8 on Windows (`yskn_inkling2.dll`) and global BF16 on Linux (`libyskn.so` `-DYSKN_WITH_INK2=ON`). Verified on one RTX 5090: `ink2_selftest` 0/42 failures, `--fast off` exact `selfcheck` 3/3 PASS, `16K / 32K` VRAM `20,144 / 20,440 MiB` (`+296 MiB` for `+16K` ctx; `328.5 / 324.5 tok/s` spec, `1,511.9 tok/s` prefill), and Vision intact.
 
 <a name="what-044-changed"></a>
 
@@ -183,13 +193,13 @@ The fastest model led all eight engines across all seven categories (three of th
 
 <a name="long-contexts"></a>
 
-* **Long contexts & prefix reuse**: Contexts scale up to 262,144 tokens, and follow-up questions on the same long document reuse the cached prefix (cutting time-to-first-token after a 229,376-token document from `116 s` to `0.37 s`). Single-stream runs use row-scaled 8-bit KV (~`36,000 B/tok`), while the 12 GB profile and `--parallel 2+` use KV5 (~`22,400 B/tok`). [Long-context measurements](docs/MEASUREMENTS.md#kv5-the-compressed-key-value-cache-with-the-fastest-model)
+* **Long contexts & prefix reuse**: Contexts scale up to 262,144 tokens (524,288 with `--yarn2`), and follow-up questions on the same long document reuse the cached prefix (cutting time-to-first-token after a 229,376-token document from `116 s` to `0.37 s`). Since 0.5.0, all Qwen3.8 runs (single-stream, 12 GB profile, `--loop`, and `--parallel N`) use the unified zero-calibration 4-bit **RotG4** KV cache (`17,408 B/tok` engine / `18,000 B/tok` auto-budget; `4,430 MiB` at full 262,144 tokens). [Long-context measurements](docs/MEASUREMENTS.md#kv5-the-compressed-key-value-cache-with-the-fastest-model)
 
 <a name="several-requests-at-once"></a>
 
 ## Several requests at once (experimental)
 
-`yasakani serve --parallel N` serves up to `N` concurrent requests on one GPU (default `--parallel 1`). Since 0.4.2, `--parallel 2+` automatically enables packed KV5 (`YSKN_TB_CAP=1`).
+`yasakani serve --parallel N` serves up to `N` concurrent requests on one GPU (default `--parallel 1`). Since 0.5.0, `--parallel N` shares the same unified 4-bit **RotG4** KV cache (`18,000 B/tok`, `336 MiB`/slot).
 
 ```bat
 yasakani serve --model-dir D:\models\qwen38-quality --parallel 4
@@ -208,7 +218,7 @@ YASAKANI runs [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingm
 
 <a name="inkling-2-mini-033"></a>
 
-* **Fast path (0.3.3 / 0.3.4+, default `--fast auto`)**: Uses an 8-bit MXFP8 full-attention KV cache and tiled Flash-GQA / Split-K kernels on RTX 30, 40 and 50 cards (plus 4-bit NVFP4 Tensor Core expert prompt passes on RTX 50). On one RTX 5090 (`--scheme quality`, greedy), 4K / 32K / 128K prompt reading ran at `1,826 / 1,755 / 1,377 tok/s` (vs `900 / 633 / 314` in 0.3.2), generation (`--draft auto`) after 256 / 4K / 32K / 128K tokens ran at `268 / 351 / 183 / 132 tok/s` (vs `230 / 257 / 88 / 58`), and GPU memory use was `18.5 / 20.9 GiB` at 32K / 128K (`--fast off` restores bit-identical 0.3.2 execution; `--copy auto` enables experimental edit copy). User report on RTX 3090 Ti: [#29](https://github.com/yasakani-dev/yasakani/issues/29).
+* **Fast path (0.3.3 / 0.3.4+, upgraded to 4-bit RotG4-128 in 0.5.0, default `--fast auto`)**: Uses a zero-calibration 4-bit **RotG4-128** full-attention KV cache (`9,216 B/pos`, replacing 8-bit MXFP8) and tiled Flash-GQA / Split-K kernels on RTX 30, 40 and 50 cards (plus 4-bit NVFP4 Tensor Core expert prompt passes on RTX 50). On one RTX 5090 (0.5.0 `--scheme quality`, greedy), `16K / 32K` VRAM was `20,144 / 20,440 MiB` (`+296 MiB` delta, `1,511.9 tok/s` prefill, `324.5 tok/s` spec at 32K); earlier 0.3.3–0.4.4 MXFP8 reference numbers were `1,826 / 1,755 / 1,377 tok/s` (4K / 32K / 128K prefill) and `268 / 351 / 183 / 132 tok/s` (`--fast off` still restores bit-identical 0.3.2 execution; `--copy auto` enables experimental edit copy). User report on RTX 3090 Ti: [#29](https://github.com/yasakani-dev/yasakani/issues/29).
 
 <details>
 <summary>Manual download & conversion commands for Inkling-2 Mini</summary>
@@ -244,7 +254,7 @@ For Linux source builds (both `-DYSKN_WITH_INK2=ON` in [#28](https://github.com/
 YASAKANI runs [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it) (31B Dense, Apache-2.0) paired with a quantized helper draft model directly inside `yskn.dll` (and `libyskn.so` on Linux).
 
 * **Quickest setup**: Pick **6** in `START.cmd` (`START.cmd --model gemma4`), or click **Download & switch** on the Model tab of the browser UI. It downloads and verifies our converted folder ([Gemma-4-31B-YASAKANI-3bit](https://huggingface.co/yasakani-dev/Gemma-4-31B-YASAKANI-3bit), ~14.3 GB total).
-* **Capabilities & limits**: Supports thinking generation (`reasoning_content` separation), wide copy passes up to 64 rows (`widecheck`), `yasakani selfcheck`, and `yasakani serve` streaming. Text only, **one request at a time** (no `--parallel` or `--yarn2`), targeting **24 GB+ RTX cards** (auto-context up to 49,152 on 24 GB and 65,536 on 32 GB; tested on RTX 5090 only).
+* **Capabilities & limits**: Supports thinking generation (`reasoning_content` separation), wide copy passes up to 64 rows (`widecheck`), `yasakani selfcheck`, and `yasakani serve` streaming. Text only, **one request at a time** (no `--parallel` or `--yarn2`), targeting **24 GB+ RTX cards** (since 0.5.0 RotG4 global KV: `22,016 B/tok`, `3.20 GB` KV at 65K, auto-context up to full `65,536` on both 24 GB and 32 GB cards; tested on RTX 5090 only).
 * **Quantization & self-conversion**: The format, CUDA search kernels, and converter are all open source under Apache-2.0 ([`tools/convert/gemma4_convert.py`](tools/convert/gemma4_convert.py) · [Converter guide](tools/convert/README.md#gemma-4-31b) · [File format](docs/FORMAT.md)). The Gemma 4 engine runs YASAKANI's 2–5 bit trellis format (not FP8 weights); besides the released 3-bit (`--bits 6`), `gemma4_convert.py` accepts `--bits 8` (4-bit) and `--bits 10` (5-bit) (4/5-bit conversion and runtime are untested).
 
 <details>

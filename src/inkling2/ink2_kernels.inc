@@ -524,6 +524,30 @@ KERNEL(prep, PrepArgs) {
     const u16* scl = (isr ? a.r_scale : a.q_scale) + (size_t)h * n;
     float thr = isr ? a.rel_thr : a.qk_thr;
     float tau = a.st[row].tau;
+    if (!isr && a.kv.mode == INK2_KV_ROTG4) {
+      float xv[4];
+      float ss = 0.0f;
+      KUNROLL
+      for (int g = 0; g < 4; ++g) {
+        int j = g * 32 + lane;
+        float x = v[j] * k_bf(scl[j]);
+        xv[g] = x;
+        ss += x * x;
+      }
+      float tot = k_warp_sum(KCTXA ss);
+      float f = thr / (sqrtf(tot) + 1.0e-6f);
+      if (f > 1.0f) f = 1.0f;
+      KUNROLL
+      for (int g = 0; g < 4; ++g) {
+        float x = xv[g] * f;
+        if (!a.sliding) x = x * tau;
+        xv[g] = x;
+      }
+      rotg4_rht128_fwd_strided(KCTXA xv);
+      KUNROLL
+      for (int g = 0; g < 4; ++g) v[g * 32 + lane] = xv[g];
+      return;
+    }
     float ss = 0.0f;
     for (int j = lane; j < n; j += 32) {
       float x = v[j] * k_bf(scl[j]);
@@ -585,11 +609,17 @@ KERNEL(prep, PrepArgs) {
     f = a.qk_thr / (sqrtf(tot) + 1.0e-6f);
     if (f > 1.0f) f = 1.0f;
   }
-  for (int j = lane; j < hd; j += 32) {
-    int c = hk * hd + j;
-    float x = values[j >> 5] * f;
-    if (dst) dst[c] = x;
-    else kv_store(KCTXA a.kv, isv, pos, cslot, C, c, x);
+  if (dst) {
+    for (int j = lane; j < hd; j += 32) {
+      int c = hk * hd + j;
+      dst[c] = values[j >> 5] * f;
+    }
+  } else {
+    float xv[4];
+    KUNROLL
+    for (int g = 0; g < 4; ++g) xv[g] = values[g] * f;
+    rotg4_rht128_fwd_strided(KCTXA xv);
+    kv_store_rotg4(KCTXA a.kv, isv, pos, cslot, nkv, hk, xv);
   }
 }
 

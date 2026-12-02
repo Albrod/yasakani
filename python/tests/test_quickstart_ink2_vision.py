@@ -94,7 +94,7 @@ class SwitchTests(unittest.TestCase):
     def test_on_is_0_3_5(self):
         """As shipped since 0.3.5: the published commit with the image file and an engine zip with image input."""
         self.assertTrue(QS.ENGINE_IMAGE)                                           # the engine zip of 0.3.5 reads images
-        self.assertEqual((QS.QS_VERSION, QS.ENGINE_ZIP), ("0.4.4", "yasakani-0.4.4-win-x64.zip"))
+        self.assertEqual((QS.QS_VERSION, QS.ENGINE_ZIP), ("0.5.0", "yasakani-0.5.0-win-x64.zip"))
         self.assertRegex(QS.ENGINE_SHA256, r"^[0-9a-f]{64}$")                     # written by the release step with the zip
         self.assertEqual(QS.INK2_IMAGE, {
             "revision": "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8",
@@ -509,7 +509,7 @@ class OfferTests(W.LauncherTests):
             self.assertEqual(self.run_on(h), 0)
         out = self.out.getvalue()
         done = out.index("The file for image input was checked and put in place.")
-        note = "(12,288 tokens with what is free now; at most 32,768)"
+        note = "(20,480 tokens with what is free now; at most 32,768)"
         self.assertEqual(out.count(note), 1)
         self.assertGreater(out.index(note), done)                                  # after the install, not in step 2
         shutil.rmtree(str(h))                                                      # a card with room for both: no note at all
@@ -885,12 +885,14 @@ class OfferTests(W.LauncherTests):
         out = self.out.getvalue()
         self.assertTrue(QS.ink2_has_image(str(m)))
         self.assertEqual(self.prompts, [])
-        note = "(12,288 tokens with what is free now; at most 32,768)"
+        note = "(20,480 tokens with what is free now; at most 32,768)"
         self.assertEqual(out.count(note), 1)
         self.assertGreater(out.index(note), out.index("Test only: the model files come from"))
         shutil.rmtree(str(h))                                                       # a new home: counted in step 2, said once
         h = self.home(checked=("inkling2",), downloaded=(), model="inkling2")
+        Usage = namedtuple("Usage", "total used free")
         with mock.patch.object(QS, "query_gpus", lambda run=None: [dict(card)]), \
+                mock.patch.object(QS.shutil, "disk_usage", lambda p: Usage(100 << 30, 20 << 30, 80 << 30)), \
                 mock.patch.dict(os.environ, {"YASAKANI_INK2_FAST": ""}):
             self.assertEqual(self.run_on(h), 0)
         self.assertEqual(self.out.getvalue().count(note), 1)
@@ -970,7 +972,7 @@ class OfferTests(W.LauncherTests):
         used = 24564 - 19300
         card = dict(index=0, uuid="GPU-b", name="NVIDIA GeForce RTX 4090", cc=(8, 9), total=24564, used=used, driver="616.92")
         without, with_img = (QS.estimate_ink2_context(19300, fast=True, vision=v) for v in (False, True))
-        self.assertEqual((without, with_img), (32768, 12288))
+        self.assertEqual((without, with_img), (32768, 20480))
         h, m = self.ink_home()
         with mock.patch.object(QS, "query_gpus", lambda run=None: [dict(card)]), \
                 mock.patch.dict(os.environ, {"YASAKANI_INK2_FAST": ""}):
@@ -995,7 +997,7 @@ class OfferTests(W.LauncherTests):
     def test_switch_off_note_is_0_3_4(self):
         """INK2_IMAGE None, a folder without the image file: the note is the one of 0.3.4 (999b5e2), on every engine."""
         h, m = self.ink_home()
-        for used, want in ((5000, None), (5264, None), (6000, "12,288"), (9000, 0)):
+        for used, want in ((5000, None), (5264, None), (6000, "20,480"), (9000, 0)):
             card = dict(index=0, uuid="GPU-b", name="NVIDIA GeForce RTX 4090", cc=(8, 9), total=24564, used=used, driver="616.92")
             for engine in (False, True):
                 self.out.truncate(0)

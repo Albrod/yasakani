@@ -141,8 +141,8 @@ struct Engine {
   int max_rows = 128;  // largest R of a multi-row pass
   int rollback = 64;   // positions ink2_truncate can always drop
   int margin = 0;      // max(max_rows, rollback): extra slots of the rings
-  // KV cache: INK2_KV_FP32 (default) or INK2_KV_MXFP8 (option kv_mxfp8; full-attention visits only, see ink2_kv_mxfp8.inc)
-  int kv_mode = INK2_KV_FP32, kv_hot = 128, kv_split = 0, global_splits = 1;
+  // KV cache: INK2_KV_ROTG4 on CUDA (full-attention visits; ink2_kv_rotg4.inc), INK2_KV_FP32 on host emulator
+  int kv_mode = INK2_KV_FP32, kv_hot = 256, kv_split = 0, global_splits = 1;
   // Tiled Flash-GQA attention of prompt passes: 0 off (default), 1 FP32 (8 rows x 3 heads per block),
   // 2 BF16 tensor cores (16 rows x 3 heads), 3 BF16 tensor cores (32 rows x 3 heads)
   int flash_attn = 0, flash_rel_cap = 0, flash_sms = 0;
@@ -164,7 +164,7 @@ struct Engine {
     a.partial = flash_partial;
     a.flash_tc = flash_attn == 3 ? 6 : flash_attn == 2 ? 3 : 0;
     run(KID_attn_flash, &a, blocks * a.splits, a.flash_tc ? 32 * a.flash_tc : 256, INK2_PROF_ATTENTION);
-    if (a.splits > 1) run(KID_kv_merge, &a, R * L.nh, 128, INK2_PROF_ATTENTION);
+    if (a.splits > 1) run(KID_kv_merge, &a, R * L.nh, 32, INK2_PROF_ATTENTION);
     return true;
   }
   bool rel_t = false;  // attention reads the transposed rel_proj (same bits)
@@ -580,16 +580,16 @@ struct Engine {
       size_t start = be->bytes_allocated(), count = (size_t)V.cap * C;
       KvStorage& k = V.kv;
       k.mode = kv_mode;
-      if (kv_mode != INK2_KV_MXFP8 || L.sliding) {  // FP32 (the sliding visits stay FP32 with MXFP8)
+      if (kv_mode != INK2_KV_ROTG4 || L.sliding) {  // FP32 (the sliding visits stay FP32 with RotG4-128)
         k.mode = INK2_KV_FP32;
         V.kc = alloc<float>(count);
         V.vc = alloc<float>(count);
-      } else {  // MXFP8: E4M3 codes, one E8M0 byte per 32, BF16 copies of the sinks and the recent window
-        k.key = alloc<u8>(count);
-        k.value = alloc<u8>(count);
-        k.ks = alloc<u8>(count / 32);
-        k.vs = alloc<u8>(count / 32);
-        k.sinks = V.cap < 8 ? V.cap : 8;
+      } else {  // RotG4-128: 64 B/head payload + 8 B/head u64 scale, BF16 rotated copies of sinks(16) and hot(256)
+        k.key = alloc<u8>((size_t)V.cap * L.nkv * 64);
+        k.value = alloc<u8>((size_t)V.cap * L.nkv * 64);
+        k.ks = alloc<u64>((size_t)V.cap * L.nkv);
+        k.vs = alloc<u64>((size_t)V.cap * L.nkv);
+        k.sinks = V.cap < 16 ? V.cap : 16;
         k.hot = kv_hot;
         if (k.hot && V.cap > k.sinks) {
           k.hot_slots = k.hot + margin;
@@ -656,7 +656,7 @@ struct Engine {
       scratch_stride = max_cap;
       scratch = alloc<float>(MR * max_nh * scratch_stride);
     } else {
-      if (kv_mode == INK2_KV_MXFP8 && !kv_split) {  // the FP32 sliding visits keep the original attention kernel
+      if (kv_mode == INK2_KV_ROTG4 && !kv_split) {  // the FP32 sliding visits keep the original attention kernel
         scratch_stride = 0;
         for (const Visit& v : visits)
           if (layers[v.layer].sliding && v.cap > scratch_stride) scratch_stride = v.cap;
@@ -1056,7 +1056,7 @@ struct Engine {
       const int slot = ring ? pos % ring : pos;
       capture(vi, "q", qv, A);
       capture(vi, "rel", rv, L.nh * c.d_rel);
-      if (V.kv.mode) {  // per visit (MXFP8 keeps FP32 on the sliding visits)
+      if (V.kv.mode) {  // per visit (RotG4-128 keeps FP32 on the sliding visits)
         KvCaptureArgs ca{V.kv, st, capture_k, capture_v, ring, (int)C};
         run(KID_kv_capture, &ca, ((int)C + 511) / 512, 128, INK2_PROF_ATTENTION);
         capture(vi, "k_new", capture_k, C);
@@ -1092,7 +1092,7 @@ struct Engine {
       a.scratch_stride = scratch_stride;
       a.scale = (float)pow((double)L.hd, -0.5);
       if (flash_hook(a, L, V, R)) {
-      } else if (splitk_use(L, R)) {  // FP32 or MXFP8 (kv_read4 / kv_near)
+      } else if (splitk_use(L, R)) {  // FP32 or RotG4-128 (kv_read4 / kv_near)
         a.kv = V.kv;
         a.partial = splitk_partial;
         a.rel_t = splitk_rel ? L.rel_t : nullptr;
@@ -1100,7 +1100,7 @@ struct Engine {
         a.sk_chunk = splitk_chunk;
         run(KID_attn_gqa_splitk, &a, R * L.nkv * a.splits, 256, INK2_PROF_ATTENTION);
         if (a.splits > 1) run(KID_attn_splitk_reduce, &a, R * L.nh, 32, INK2_PROF_ATTENTION);
-      } else if ((kv_mode == INK2_KV_FP32 || L.sliding) && !kv_split) {  // MXFP8: the sliding visits are FP32
+      } else if ((kv_mode == INK2_KV_FP32 || L.sliding) && !kv_split) {  // RotG4-128: the sliding visits are FP32
         if (!f2_attn_run(a, R)) run(KID_attn, &a, L.nh * R, 1024, INK2_PROF_ATTENTION);  // fast kernels: split attention
       } else {
         a.kv = V.kv;
@@ -1113,7 +1113,7 @@ struct Engine {
           run(KID_kv_stripes, &a, R * a.splits * L.nkv, 256, INK2_PROF_ATTENTION);
         else
           run(KID_kv_attention, &a, grid, 256, INK2_PROF_ATTENTION);
-        if (a.splits > 1) run(KID_kv_merge, &a, R * L.nh, 128, INK2_PROF_ATTENTION);
+        if (a.splits > 1) run(KID_kv_merge, &a, R * L.nh, 32, INK2_PROF_ATTENTION);
       }
     }
     capture(vi, "attn", att, A);
@@ -1686,6 +1686,7 @@ INK2_API void* ink2_create(const Ink2Config* cfg, const char* backend) {
     e = new Engine();
     e->c = *cfg;
     e->be = make_backend(backend);
+    if (std::string(e->be->name()) == "cuda") e->kv_mode = INK2_KV_ROTG4;
     return e;
   } catch (const std::exception& ex) {
     g_last_error = ex.what();
@@ -1825,11 +1826,14 @@ INK2_API int ink2_set_option(void* h, const char* name, int value) {
     if (e->splitk_attn && e->finalized) e->splitk_prepare();
     if (e->finalized) e->free_graphs();
   }
-  else if (n == "kv_mxfp8" || n == "kv_hot") {
+  else if (n == "kv_rotg4" || n == "kv_mxfp8" || n == "kv_hot") {
     if (e->finalized) fail("option " + n + " must be set before finalize");
-    if (n == "kv_mxfp8" && (value == 0 || value == 1)) e->kv_mode = value ? INK2_KV_MXFP8 : INK2_KV_FP32;
-    else if (n == "kv_hot" && (value == 0 || (value >= 16 && value <= 256 && !(value & (value - 1))))) e->kv_hot = value;
-    else fail("option " + n + " out of range");
+    if ((n == "kv_rotg4" || n == "kv_mxfp8") && (value == 0 || value == 1)) {
+      if (std::string(e->be->name()) == "cuda") e->kv_mode = INK2_KV_ROTG4;
+      else e->kv_mode = value ? INK2_KV_ROTG4 : INK2_KV_FP32;
+    } else if (n == "kv_hot" && (value == 0 || (value >= 16 && value <= 512 && !(value & (value - 1))))) {
+      e->kv_hot = value;
+    } else fail("option " + n + " out of range");
   }
   else if (n == "rel_t" && (value == 0 || value == 1)) {
     if (value && e->finalized) e->upload_rel_t();

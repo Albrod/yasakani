@@ -323,7 +323,7 @@ class Ink2Native:
     # -- loading -----------------------------------------------------------
     def load(self, model_dir, backend="host", max_positions=4096, dll=None, weights=None, log=None, max_rows=None,
              rollback=None, chunk=None, dense_dir=None, dense_mode="packed", dense_only=None, checkpoint=None,
-             kv_mxfp8=None, kv_hot=None, kv_split=None):
+             kv_rotg4=None, kv_mxfp8=None, kv_hot=None, kv_split=None):
         """max_rows / rollback / chunk (DLL version 2): largest pass, positions truncate() can always drop,
         rows per pass of feed_many(); None = the defaults of the DLL.
         dense_dir: folder of packed dense matrices (ink2_pack_dense.py); every matrix listed in its
@@ -376,7 +376,8 @@ class Ink2Native:
         self.abi = self.lib.abi
         try:
             for name, value in (("max_rows", max_rows), ("rollback", rollback), ("chunk", chunk),
-                                ("kv_mxfp8", kv_mxfp8), ("kv_hot", kv_hot), ("kv_split", kv_split)):
+                                ("kv_rotg4", kv_rotg4 if kv_rotg4 is not None else kv_mxfp8),
+                                ("kv_hot", kv_hot), ("kv_split", kv_split)):
                 if value is not None:
                     if self.abi < 2:
                         raise RuntimeError("option %s needs a DLL of version 2" % name)

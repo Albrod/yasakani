@@ -16,8 +16,8 @@ from yasakani._native import YasakaniError
 from tests.test_inkling2_context import CONFIG, DRAFTER, WEIGHTS
 
 # GPU memory taken by the engine on the RTX 5090 in one measurement (MiB above the use before the start; the converted quality folder
-# with its drafter, rollback 512): context -> (0.3.2 path, fast path).  The rule must not save more than the fast path did.
-MEASURED = {33024: (20393, 18971), 131072: (29139, 21393)}
+# with its drafter, rollback 512): context -> (0.3.2 path, 0.5.0 RotG4-128 fast path).  The rule must not save more than the fast path did.
+MEASURED = {33024: (20393, 18733), 131072: (29139, 20433)}
 
 
 class ModeTests(unittest.TestCase):
@@ -37,7 +37,7 @@ class ModeTests(unittest.TestCase):
         self.assertFalse(ink.fast_expected("off", (12, 0)))
 
     def test_the_options_of_the_fast_path(self):
-        self.assertEqual(dict(ink.FAST_LOAD_OPTIONS), {"max_rows": 256, "chunk": 256, "kv_mxfp8": 1, "kv_hot": 128})
+        self.assertEqual(dict(ink.FAST_LOAD_OPTIONS), {"max_rows": 256, "chunk": 256, "kv_rotg4": 1, "kv_hot": 256})
         opts = dict(ink.FAST_ENGINE_OPTIONS)
         self.assertEqual(opts["flash_attn"], 3)
         self.assertEqual(opts["nvfp4_prefill"], 4)
@@ -54,8 +54,9 @@ class ModeTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     def test_the_8bit_cache(self):
         fp32 = ink.bytes_per_position(CONFIG)
-        self.assertEqual(ink.bytes_per_position(CONFIG, mxfp8=True), fp32 // 4 + fp32 // 128)    # 16,896 B: codes + scales
-        self.assertEqual(G.ink2_bytes_per_position(16896, True, fast=True), 16896 + G.INK2_DRAFT_BYTES_PER_POSITION)
+        self.assertEqual(ink.bytes_per_position(CONFIG, rotg4=True), (fp32 // 4) * 9 // 16)       # 9,216 B: RotG4-128
+        self.assertEqual(ink.bytes_per_position(CONFIG, mxfp8=True), (fp32 // 4) * 9 // 16)       # alias
+        self.assertEqual(G.ink2_bytes_per_position(9216, True, fast=True), 9216 + G.INK2_DRAFT_BYTES_PER_POSITION)
 
     def test_saves_no_more_than_measured(self):
         files = WEIGHTS + DRAFTER

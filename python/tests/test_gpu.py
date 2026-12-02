@@ -194,7 +194,7 @@ class SelectTests(unittest.TestCase):
         w = det.worst()
         self.assertEqual((w.total_mib, w.free_mib, w.compute_cap), (24576, 24276, (8, 6)))
         plan = G.plan_context(FakePack(QUALITY), det)
-        self.assertEqual(plan.max_ctx, 196608)                                   # 0.4.2: 8-bit KV (36 KB/tok) on 24,276 MiB free
+        self.assertIsNone(plan.max_ctx)                                          # 0.5.0: RotG4 4-bit KV (18 KB/tok) fits full 262,144 on 24,276 MiB free
         self.assertTrue(any("2 GPUs" in n for n in plan.notes))
         det = G.detect(0, environ={"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, gpus=self.gpus())
         self.assertEqual(det.gpu.index, 0)
@@ -228,12 +228,12 @@ class DeviceOrderTests(unittest.TestCase):
 
     def test_plan_for_the_chosen_gpu(self):
         plan = G.plan_context(FakePack(FASTEST), G.detect(1, environ=PCI, gpus=self.gpus()))
-        self.assertEqual((plan.max_ctx, plan.env, plan.free_mib), (65536, dict(G.SMALL_CARD_ENV, YSKN_BDR_SHEAD="0"), 15911))
+        self.assertEqual((plan.max_ctx, plan.env, plan.free_mib), (131072, dict(G.SMALL_CARD_ENV, YSKN_BDR_SHEAD="0"), 15911))
         self.assertFalse(any("GPUs" in n for n in plan.notes))
         with self.assertRaises(YasakaniError) as cm:                           # GPU 0 is the A2000: it says so, and which GPU has room
             G.plan_context(FakePack(FASTEST), G.detect(0, environ=PCI, gpus=self.gpus()))
         msg = str(cm.exception)
-        self.assertIn("(11456 of 12282 MiB free; it needs about 14119 MiB with a context of 16384 tokens)", msg)
+        self.assertIn("(11456 of 12282 MiB free; it needs about 13917 MiB with a context of 16384 tokens)", msg)
         self.assertIn("That is nvidia-smi's GPU 0 (NVIDIA RTX A2000 12GB); GPU 1 (NVIDIA GeForce RTX 5060 Ti, 15911 MiB free) has room "
                       "for it: add --device 1.", msg)
         with self.assertRaises(YasakaniError) as cm:                           # CUDA_DEVICE_ORDER set to something else: why the numbers
@@ -248,7 +248,7 @@ class DeviceOrderTests(unittest.TestCase):
         for env in ({}, PCI):
             with self.assertRaises(YasakaniError) as cm:
                 G.plan_context(FakePack(FASTEST), det_of(smi_line(0, "NVIDIA GeForce RTX 4080", "8.9", 16376, 14000), environ=env))
-            self.assertEqual(str(cm.exception), "the model does not fit in the free GPU memory (2376 of 16376 MiB free; it needs about 14119 "
+            self.assertEqual(str(cm.exception), "the model does not fit in the free GPU memory (2376 of 16376 MiB free; it needs about 13917 "
                              "MiB with a context of 16384 tokens).  Close other programs that use the GPU, or give --max-ctx to try anyway.")
 
     def test_numbering_line(self):
@@ -305,7 +305,7 @@ class VisibleOnlyTests(unittest.TestCase):
         self.assertNotIn("GPU-50600000", said)                                              # the UUID is not printed
         self.assertEqual(det.gpu.index, 1)                                                  # the plan still looks at GPU 1
         plan = G.plan_context(FakePack(FASTEST), det)
-        self.assertEqual((plan.max_ctx, plan.free_mib), (65536, 15911))
+        self.assertEqual((plan.max_ctx, plan.free_mib), (131072, 15911))
         env = dict(PCI)
         opened, said, _ = self.visible(0, env)                                               # --device 0 (the default) too
         self.assertEqual((opened, env.get("CUDA_VISIBLE_DEVICES")), (0, "GPU-a2000000-0000"))
@@ -342,20 +342,20 @@ class ContextRuleTests(unittest.TestCase):
     """The rule, with the numbers of the published files (yasakani/gpu.py: choose, plan_context)."""
 
     def test_choose(self):
-        self.assertEqual(G.choose(16300 - 1000, *FASTEST, 262144), (49152, True))      # 16 GB that also drives the display
-        self.assertEqual(G.choose(16311 - 0, *FASTEST, 262144), (65536, True))         # 16 GB without a display (8-bit KV since 0.4.0)
-        self.assertEqual(G.choose(16303 - 1500, *FASTEST, 262144), (32768, True))
+        self.assertEqual(G.choose(16300 - 1000, *FASTEST, 262144), (81920, True))      # 16 GB that also drives the display
+        self.assertEqual(G.choose(16311 - 0, *FASTEST, 262144), (65536, False))        # 16 GB without a display (RotG4 fits 65K with draft head!)
+        self.assertEqual(G.choose(16303 - 1500, *FASTEST, 262144), (65536, True))
         self.assertEqual(G.choose(16303 - 3000, *FASTEST, 262144)[0], 0)               # does not fit
-        self.assertEqual(G.choose(24564 - 1000, *QUALITY, 262144), (180224, False))    # 24 GB: quality model with 8-bit KV
-        self.assertEqual(G.choose(24564 - 4000, *QUALITY, 262144), (98304, False))
-        self.assertEqual(G.choose(24564 - 1000, *FASTEST, 262144), (245760, False))
+        self.assertEqual(G.choose(24564 - 1000, *QUALITY, 262144), (262144, False))    # 24 GB: quality model fits full 262,144 with RotG4
+        self.assertEqual(G.choose(24564 - 4000, *QUALITY, 262144), (196608, False))
+        self.assertEqual(G.choose(24564 - 1000, *FASTEST, 262144), (262144, False))
         self.assertEqual(G.choose(16376 - 800, *QUALITY, 262144)[0], 0)                # 16 GB: the quality model does not fit
         self.assertEqual(G.choose(12288 - 300, *FASTEST, 262144)[0], 0)                # 12 GB: nothing fits
         self.assertEqual(G.choose(20000, *FASTEST, 4096), (4096, False))               # a model whose own context is small
 
     def test_rule_is_safe_against_the_measured_overhead(self):
-        """The chosen context must fit with the overhead measured on the RTX 5090 (2,090 / 2,291 MiB above the files)."""
-        for sizes, measured in ((FASTEST, 2090), (QUALITY, 2291)):
+        """The chosen context must fit with the overhead measured on the RTX 5090 (2,161 / 2,362 MiB above the files with 0.5.0 RotG4)."""
+        for sizes, measured in ((FASTEST, 2161), (QUALITY, 2362)):
             for total in (16303, 16376, 20470, 24564, 24576):
                 for used in range(0, 6001, 250):
                     n, head_off = G.choose(total - used, *sizes, 262144)
@@ -375,18 +375,18 @@ class ContextRuleTests(unittest.TestCase):
 
     def test_plan_16gb(self):
         plan = G.plan_context(FakePack(FASTEST), det_of(smi_line(0, "NVIDIA GeForce RTX 4080", "8.9", 16376, 1000)))
-        self.assertEqual(plan.max_ctx, 49152)
+        self.assertEqual(plan.max_ctx, 98304)
         self.assertEqual(plan.env, dict(G.SMALL_CARD_ENV, YSKN_BDR_SHEAD="0"))
         self.assertTrue(any("bdraft2_k8.shead" in n and "3%" in n for n in plan.notes))
-        self.assertTrue(any(n.startswith("context: 49152 tokens") for n in plan.notes))
+        self.assertTrue(any(n.startswith("context: 98304 tokens") for n in plan.notes))
         plan = G.plan_context(FakePack(FASTEST), det_of(smi_line(0, "NVIDIA GeForce RTX 5060 Ti", "12.0", 16311, 0)))
-        self.assertEqual((plan.max_ctx, plan.env), (65536, dict(G.SMALL_CARD_ENV, YSKN_BDR_SHEAD="0")))
+        self.assertEqual((plan.max_ctx, plan.env), (65536, G.SMALL_CARD_ENV))
 
     def test_plan_24gb(self):
         plan = G.plan_context(FakePack(QUALITY), det_of(smi_line(0, "NVIDIA GeForce RTX 3090", "8.6", 24576, 1000)))
-        self.assertEqual((plan.max_ctx, plan.env), (180224, G.SMALL_CARD_ENV))
+        self.assertEqual((plan.max_ctx, plan.env), (None, G.SMALL_CARD_ENV))
         plan = G.plan_context(FakePack(QUALITY), det_of(smi_line(0, "NVIDIA GeForce RTX 4090", "8.9", 24564, 4000)))
-        self.assertEqual((plan.max_ctx, plan.env), (98304, G.SMALL_CARD_ENV))
+        self.assertEqual((plan.max_ctx, plan.env), (196608, G.SMALL_CARD_ENV))
 
     def test_plan_does_not_fit(self):
         with self.assertRaises(YasakaniError) as cm:
@@ -621,8 +621,8 @@ class PrefillReserveTests(unittest.TestCase):
         self.assertEqual((plan.max_ctx, plan.notes, plan.reserve_mib), (None, [], 0))
 
     def test_24_gb(self):
-        for sizes, used, ctx_old, ctx_new in ((QUALITY, 500, 196608, 147456), (QUALITY, 1000, 180224, 131072), (FASTEST, 500, None, 212992),
-                                              (FASTEST, 4000, 163840, 98304)):
+        for sizes, used, ctx_old, ctx_new in ((QUALITY, 500, None, None), (QUALITY, 1000, None, None), (FASTEST, 500, None, None),
+                                              (FASTEST, 4000, None, 212992)):
             det = det_of(smi_line(0, "NVIDIA GeForce RTX 4090", "8.9", 24564, used))
             old, new = G.plan_context(FakePack(sizes), det), G.plan_context(FakePack(sizes), det, self.R)
             self.assertEqual((old.max_ctx, new.max_ctx, old.reserve_mib, new.reserve_mib), (ctx_old, ctx_new, 0, self.R), used)
@@ -634,10 +634,10 @@ class PrefillReserveTests(unittest.TestCase):
                                     G.NEW_PREFILL_AREA_MIB + 34 + G.NEW_PREFILL_SPARE_MIB + G.NEW_PREFILL_CUDA_GAP_MIB, used)
 
     def test_not_for_more_than_half_of_the_context(self):
-        for name, total, used, sizes, ctx in (("NVIDIA GeForce RTX 4080", 16384, 500, FASTEST, 65536),
-                                              ("NVIDIA GeForce RTX 5060 Ti", 16311, 900, FASTEST, 49152),
-                                              ("NVIDIA GeForce RTX 4080", 16384, 1800, FASTEST, 16384),
-                                              ("NVIDIA GeForce RTX 4090", 24564, 6500, QUALITY, 65536)):
+        for name, total, used, sizes, ctx in (("NVIDIA GeForce RTX 4080", 16384, 500, FASTEST, 114688),
+                                              ("NVIDIA GeForce RTX 5060 Ti", 16311, 900, FASTEST, 98304),
+                                              ("NVIDIA GeForce RTX 4080", 16384, 1800, FASTEST, 49152),
+                                              ("NVIDIA GeForce RTX 4090", 24564, 6500, QUALITY, 131072)):
             det = det_of(smi_line(0, name, "8.9", total, used))
             old, new = G.plan_context(FakePack(sizes), det), G.plan_context(FakePack(sizes), det, self.R)
             self.assertEqual((old.max_ctx, new.max_ctx, new.reserve_mib, new.env), (ctx, ctx, 0, old.env), (name, used))
@@ -664,7 +664,7 @@ class PrefillReserveTests(unittest.TestCase):
 
     def test_parallel(self):
         det = det_of(smi_line(0, "NVIDIA GeForce RTX 4090", "8.9", 24564, 500))
-        for n, ctx_old, ctx_new, head_off in ((2, 131072, 98304, False), (4, 65536, 65536, True)):
+        for n, ctx_old, ctx_new, head_off in ((2, 147456, 114688, False), (4, 81920, 65536, False)):
             a, b = G.plan_parallel(FakePack(FASTEST), det, n), G.plan_parallel(FakePack(FASTEST), det, n, self.R)
             self.assertEqual((a.max_ctx, b.max_ctx, a.reserve_mib, b.reserve_mib), (ctx_old, ctx_new, 0, self.R), n)
             self.assertEqual(("YSKN_BDR_SHEAD" in a.env, "YSKN_BDR_SHEAD" in b.env), (False, head_off), n)
@@ -743,8 +743,8 @@ class QuickstartTests(unittest.TestCase):
             raise unittest.SkipTest("quickstart/quickstart.py not found (set YASAKANI_QUICKSTART)")
 
     def test_version(self):
-        self.assertEqual(self.qs.QS_VERSION, "0.4.4")
-        self.assertIn("/v0.4.4/", self.qs.ENGINE_URL)
+        self.assertEqual(self.qs.QS_VERSION, "0.5.0")
+        self.assertIn("/v0.5.0/", self.qs.ENGINE_URL)
 
     def test_decision_table(self):
         for name, cc, total, qs, quality in CARDS:
@@ -775,11 +775,11 @@ class QuickstartTests(unittest.TestCase):
 
     def test_max_model(self):
         """The max-quality model: the full context on the RTX 5090, a shorter one on a 24 GB card, none on a 16 GB card."""
-        for free, want in ((32107, (262144, False)), (24064, (98304, False)), (24564, (114688, False)), (15884, (0, False)),
+        for free, want in ((32107, (262144, False)), (24064, (212992, False)), (24564, (245760, False)), (15884, (0, False)),
                            (16384, (0, False))):
             self.assertEqual(G.choose(free, *MAXQ, 262144), want, free)
             self.assertEqual(self.qs.estimate_context(free, "max"), want, free)
-        self.assertEqual(G.overhead_mib(MAXQ[0]), 2300)
+        self.assertEqual(G.overhead_mib(MAXQ[0]), 2380)
         self.assertEqual(self.qs.MODELS["max"]["repo"], "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality")
         self.assertEqual(set(self.qs.MODELS) - {"inkling2", "gemma4"}, set(self.qs.MODEL_BYTES))       # the Qwen3.8 rule's models
         self.assertEqual(set(self.qs.MODELS) - {"inkling2", "gemma4"}, set(self.qs.OVERHEAD_MIB))
@@ -794,8 +794,8 @@ class QuickstartTests(unittest.TestCase):
             want = G.gemma4_context(free, sum(qs.GEMMA4_FILES_BYTES), 65536)
             self.assertEqual(qs.estimate_gemma4_context(free), want, free)
         self.assertEqual(qs.estimate_gemma4_context(30000), 65536)
-        self.assertEqual(qs.estimate_gemma4_context(23000), 49152)
-        self.assertEqual(qs.estimate_gemma4_context(21000), 32768)
+        self.assertEqual(qs.estimate_gemma4_context(23000), 65536)
+        self.assertEqual(qs.estimate_gemma4_context(19500), 49152)
         self.assertEqual(qs.estimate_gemma4_context(16000), 0)
 
     def test_inkling2_rule_same_as_package(self):
@@ -939,14 +939,14 @@ class CompareScriptTests(unittest.TestCase):
         det = det_of(self.CARDS["24 GB"])
         auto = G.plan_context(FakePack(FASTEST), det)
         want = G.plan_context(FakePack(FASTEST), det, G.prefill_reserve_mib("new", det))
-        self.assertEqual((auto.max_ctx, want.max_ctx, want.reserve_mib), (163840, 98304, G.NEW_PREFILL_RESERVE_MIB))
+        self.assertEqual((auto.max_ctx, want.max_ctx, want.reserve_mib), (None, 212992, G.NEW_PREFILL_RESERVE_MIB))
         max_ctx, env, said = self.plan("24 GB", environ={"YASAKANI_PREFILL": "new"})
-        self.assertEqual(max_ctx, 98304)
+        self.assertEqual(max_ctx, 212992)
         self.assertNotIn("YSKN_Q35_PF_V2", env)
         self.assertTrue(any(line.startswith("note: --prefill new: the context is chosen with 1800 MiB more left free") for line in said))
-        self.assertEqual(self.plan("24 GB")[0], 163840)                                   # auto: as before
+        self.assertIsNone(self.plan("24 GB")[0])                                          # auto: fits full 262,144 with RotG4
         max_ctx, env, said = self.plan("16 GB", environ={"YASAKANI_PREFILL": "new"})      # not for more than half of the context
-        self.assertEqual(max_ctx, 49152)
+        self.assertEqual(max_ctx, 98304)
         self.assertTrue(any(line.startswith("note: --prefill new: keeping 1800 MiB free") for line in said))
 
     def test_older_package(self):
@@ -1012,8 +1012,8 @@ class CliGpuTests(unittest.TestCase):
         self.assertIn("NVIDIA GeForce RTX 4080 (compute capability 8.9)", r.stderr)
         self.assertIn("not optimized or tested", r.stderr)
         self.assertIn("bdraft2_k8.shead", r.stderr)
-        self.assertIn("context: 65536 tokens", r.stderr)
-        self.assertIn("(context 65536 tokens)", r.stderr)
+        self.assertIn("context: 131072 tokens", r.stderr)
+        self.assertIn("(context 131072 tokens)", r.stderr)
         r = self.run_cli(gpus, "chat", *self.common(), "--no-think", "--max-ctx", "8192")       # given: no rule
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("(context 8192 tokens)", r.stderr)
@@ -1058,7 +1058,7 @@ class CliGpuTests(unittest.TestCase):
         r = self.run_cli(gpus, "chat", *self.common(), "--no-think", "--device", "1", stub=dict(STUB_OPEN_LOG=str(log)))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("NVIDIA GeForce RTX 5060 Ti (compute capability 12.0)", r.stderr)
-        self.assertIn("context: 65536 tokens, chosen from the free GPU memory (4958 of 16311 MiB free)", r.stderr)
+        self.assertIn("context: 131072 tokens, chosen from the free GPU memory (4958 of 16311 MiB free)", r.stderr)
         self.assertIn("gpu: GPU 1 of nvidia-smi (NVIDIA GeForce RTX 5060 Ti); the engine sees only this GPU", r.stderr)
         self.assertNotIn("GPU-1", r.stderr)
         self.assertEqual(log.read_text().splitlines(), ["device=0 order=PCI_BUS_ID visible=GPU-1"])      # 0.1.6 (0.1.5: device=1, both visible)
@@ -1292,7 +1292,7 @@ class OpenStackTests(unittest.TestCase):
         with mock.patch.object(G, "query", return_value=gpus):
             pack, eng, fmt, runner = cli._open_stack(args, warm=False)
         try:
-            self.assertEqual(eng.max_ctx, 65536)
+            self.assertEqual(eng.max_ctx, 131072)
             self.assertEqual(eng.profile.env["YSKN_BDR_SHEAD"], "0")
             self.assertEqual(os.environ["YSKN_BDR_SHEAD"], "0")
             self.assertTrue(args.gpu_detected.untested)
@@ -1485,7 +1485,7 @@ class Compact12GbTests(unittest.TestCase):
         cards = [
             ("NVIDIA RTX A2000 12GB", "8.6", 12282, 826, 16384),
             ("NVIDIA GeForce RTX 5070", "12.0", 12227, 800, 16384),
-            ("NVIDIA GeForce RTX 3060", "8.6", 12288, 200, 32768),
+            ("NVIDIA GeForce RTX 3060", "8.6", 12288, 200, 49152),
         ]
         for name, cc, total, used, want_ctx in cards:
             det = det_of(smi_line(0, name, cc, total, used))
@@ -1503,28 +1503,28 @@ class Compact12GbTests(unittest.TestCase):
             self.assertEqual(plan.env["YSKN_EDIT_COPY"], "1", name)
 
     def test_12gb_safety_margin_and_busy_desktop_rejection(self):
-        # Measured on RTX 5090 with TIGHT_CARD_ENV: 1,633 MiB overhead above compact weights + draft + KV5
+        # Measured on RTX 5090 with TIGHT_CARD_ENV + 0.5.0 RotG4: ~1,704 MiB overhead above compact weights + draft + RotG4 KV
         for total in (12227, 12282, 12288):
             for used in range(0, 2001, 200):
                 n, head_off = G.choose(total - used, *COMPACT, 262144, tight=True)
                 if not n:
                     continue
                 files = COMPACT[0] + COMPACT[1] + (0 if head_off else COMPACT[2])
-                need = files / G.MIB + 1633 + n * G.KV5_BYTES_PER_TOKEN / G.MIB
+                need = files / G.MIB + 1704 + n * G.KV_BYTES_PER_TOKEN / G.MIB
                 self.assertLessEqual(need + 500, total - used, (total, used, n, head_off))
         # Busy desktop (1,500 MiB used -> 10,782 MiB free): cleanly rejected before silent shared-memory spill
         det_busy = det_of(smi_line(0, "NVIDIA GeForce RTX 4070", "8.9", 12282, 1500))
         with self.assertRaises(YasakaniError) as cm:
             G.plan_context(FakePack(COMPACT), det_busy)
         self.assertIn("10782 of 12282 MiB free", str(cm.exception))
-        self.assertIn("11414 MiB", str(cm.exception))
+        self.assertIn("11425 MiB", str(cm.exception))
 
     def test_12gb_given_context_and_16gb_unchanged(self):
         det12 = det_of(smi_line(0, "NVIDIA GeForce RTX 4070", "8.9", 12282, 800))
         p = G.plan_given_context(FakePack(COMPACT), det12, 16384)
         self.assertTrue(p.tight)
         self.assertEqual(p.env, dict(G.TIGHT_CARD_ENV, YSKN_BDR_SHEAD="0"))
-        # On 16 GB cards, compact model keeps normal SMALL_CARD_ENV (not tight) and 8-bit KV
+        # On 16 GB cards, compact model keeps normal SMALL_CARD_ENV (not tight)
         det16 = det_of(smi_line(0, "NVIDIA GeForce RTX 4080", "8.9", 16376, 1000))
         p16 = G.plan_context(FakePack(COMPACT), det16)
         self.assertFalse(p16.tight)
@@ -1536,15 +1536,15 @@ class Compact12GbTests(unittest.TestCase):
 
 
 class Issue37Rtx5080Tests(unittest.TestCase):
-    """0.4.2 (issue #37): single-stream 8-bit KV (36 KB/tok) on RTX 5080 (16,303 MiB) and OS-aware overflow warnings."""
+    """0.4.2 (issue #37): single-stream KV on RTX 5080 (16,303 MiB) and OS-aware overflow warnings."""
 
     def test_rtx_5080_fastest_model_fits_without_overflow(self):
         det = det_of(smi_line(0, "NVIDIA GeForce RTX 5080", "12.0", 16303, 34))
         plan = G.plan_context(FakePack(FASTEST), det)
         self.assertEqual(plan.max_ctx, 65536)
-        self.assertEqual(plan.env, dict(G.SMALL_CARD_ENV, YSKN_BDR_SHEAD="0"))
-        self.assertEqual(G.plan_given_context(FakePack(FASTEST), det, 49152).env.get("YSKN_BDR_SHEAD"), "0")
-        self.assertNotIn("YSKN_BDR_SHEAD", G.plan_given_context(FakePack(FASTEST), det, 32768).env)
+        self.assertEqual(plan.env, G.SMALL_CARD_ENV)
+        self.assertEqual(G.plan_given_context(FakePack(FASTEST), det, 98304).env.get("YSKN_BDR_SHEAD"), "0")
+        self.assertNotIn("YSKN_BDR_SHEAD", G.plan_given_context(FakePack(FASTEST), det, 65536).env)
 
     def test_overflow_warning_is_os_aware(self):
         self.assertIn("Windows keeps part of it in ordinary memory", G._overflow_sentence("nt"))

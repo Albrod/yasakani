@@ -2,6 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 #pragma once
 
+#include "ink2_kernels.cuh"
 #include "ink2_prefix_cache.hpp"
 
 #include <cublas_v2.h>
@@ -257,11 +258,18 @@ class EngineInk2 {
   float* d_msg_queries_ = nullptr;
   std::vector<Ink2Layer> layers_;
 
-  // KV caches (BF16 default, the 16-bit KV memory of earlier releases; FP32 opt-in via YSKN_INK2_KV=fp32) & short-conv history across 48 visits
+  // KV caches: SWA visits use fixed BF16/FP32 ring (YSKN_INK2_KV=fp32 opt-in);
+  // global full-attention visits use RotG4-128 + Sink16 + Local256 BF16 ring.
   bool kv_bf16_ = true;
   bool tree_commit_ready_ = false;  // ink2::tree_commit_ready(): no tree is verified while the tree commit is missing
   bool use_suffix_draft_ = false;   // repeat trees: on by default once the tree commit is ready
   std::vector<void*> d_kc_, d_vc_;
+  std::vector<ink2::Ink2RotG4Visit> rotg4_visits_;
+  std::vector<Ink2GlobalNearRef> glob_near_refs_;
+  ink2::Ink2RotG4Visit* d_rotg4_visits_ = nullptr;
+  int rotg4_sinks_ = 16;
+  int rotg4_hot_ = 256;
+  int rotg4_hot_slots_ = 0;
   float* d_conv_base_ = nullptr;
   std::vector<float*> d_conv_;
   float* d_verify_conv_ = nullptr;

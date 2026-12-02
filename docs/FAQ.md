@@ -470,9 +470,9 @@ Yes, under two conditions. The request has its own `seed`, and its prompt is rea
 
 ### How much GPU memory does it need, and how long can the context be?
 
-All requests get the same context length. Without `--max-ctx` the server picks it from the free GPU memory and prints it at start. It reserves N + 1 contexts of 22,400 bytes per token and about 256 MiB per request. For example, one 65,536-token context with its request is about 1,656 MiB. If not even 16,384 tokens fit, the server stops and names the largest N that fits.
+All requests get the same context length. Without `--max-ctx` the server picks it from the free GPU memory and prints it at start. Since 0.5.0 (unified 4-bit RotG4 KV cache), it reserves N + 1 contexts of 18,000 bytes per token and about 336 MiB per request (previously 22,400 bytes per token and 256 MiB with KV5 in 0.1.7–0.4.4). If not even 16,384 tokens fit, the server stops and names the largest N that fits.
 
-Measured on the 32 GB RTX 5090, with the desktop using about 1.8 to 1.9 GB:
+Historical measurements on the 32 GB RTX 5090 (0.1.7 KV5 build, with the desktop using about 1.8 to 1.9 GB; 0.5.0 RotG4 expands these further, e.g. up to 262,144 at N = 2 and 147,456 at N = 4 on quality):
 
 | N | Quality model | Fastest model |
 |---|---|---|
@@ -615,15 +615,7 @@ with the published model, not accuracy on tasks; we have not measured task accur
 
 ### What does the fast path of 0.3.3 change?
 
-The way the engine computes, not the model files. It keeps the key/value cache of the 8 layer visits that attend to the whole context in
-8 bits (MXFP8), splits long attention into parts, reads prompts with a new attention and, on RTX 50 cards, computes the experts of a
-prompt on the 4-bit (NVFP4) tensor cores. Since 0.3.4 the default `--fast auto` turns it on for RTX 30, 40 and 50 cards (compute
-capability 8.6, 8.9 and 12.0; 0.3.3: RTX 50 only) and off on other GPUs; on an RTX 30 or 40 card it runs without the 4-bit part. We made
-this change after a user ran 0.3.3 on an RTX 3090 Ti ([#29](https://github.com/yasakani-dev/yasakani/issues/29)): `selfcheck` passed
-with the fast path on and off, and generation and prompt reading were faster with it on (the reporter's numbers are in the
-[README](../README.md#inkling-2-mini-033)). We have run it on the RTX 5090 only, and no RTX 40 card has been reported. On RTX 30 and 40
-cards the default output therefore changes with 0.3.4 (below); `--fast off` (or `YASAKANI_INK2_FAST=off`) computes as before, that is
-as 0.3.2 did. `selfcheck` compares the standard path unless `--fast` is given.
+The way the engine computes, not the model files. Since 0.5.0 it keeps the key/value cache of the 8 layer visits that attend to the whole context in zero-calibration 4-bit **RotG4-128** (`9,216 B/pos`, replacing 8-bit MXFP8 used in 0.3.3–0.4.4), splits long attention into parts, reads prompts with a new attention and, on RTX 50 cards, computes the experts of a prompt on the 4-bit (NVFP4) tensor cores. Since 0.3.4 the default `--fast auto` turns it on for RTX 30, 40 and 50 cards (compute capability 8.6, 8.9 and 12.0; 0.3.3: RTX 50 only) and off on other GPUs; on an RTX 30 or 40 card it runs without the 4-bit part. We made this change after a user ran 0.3.3 on an RTX 3090 Ti ([#29](https://github.com/yasakani-dev/yasakani/issues/29)): `selfcheck` passed with the fast path on and off, and generation and prompt reading were faster with it on (the reporter's numbers are in the [README](../README.md#inkling-2-mini-033)). We have run it on the RTX 5090 only, and no RTX 40 card has been reported. On RTX 30 and 40 cards the default output therefore changes with 0.3.4 (below); `--fast off` (or `YASAKANI_INK2_FAST=off`) computes as before, that is as 0.3.2 did. `selfcheck` compares the standard path unless `--fast` is given.
 
 The output is close to that of the standard path, but not the same. At 128 positions after 4,096 and 32,768 tokens of one text, the most
 likely next token was the same at 126 and 123 positions (mean KL 0.0035 and 0.0059); on another text at 128 of 128 after 32,768 tokens.

@@ -25,13 +25,13 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from ._native import YasakaniError
 
 MIB = 1 << 20
-KV_BYTES_PER_TOKEN = 36000            # 8-bit KV cache (YSKN_TB_CAP=0, default since 0.4.0) 33,280 B + rope/position tables & rounding per token
-KV5_BYTES_PER_TOKEN = 22400           # KV5 cache (YSKN_TB_CAP=1: 12 GB tight profile and --parallel N) 22,144 B + position table 256 B per token
+KV_BYTES_PER_TOKEN = 18000            # 4-bit RotG4 KV cache (default since 0.5.0): 17,408 B + 256 B position table & rounding per token
+KV5_BYTES_PER_TOKEN = 18000           # alias of KV_BYTES_PER_TOKEN kept for compatibility (RotG4 replaced KV8 and KV5 in 0.5.0)
 CONTEXT_STEP = 16384                  # a chosen context is a multiple of this
 MIN_CONTEXT = 16384                   # below this the model is not opened
 HEAD_OFF_BELOW = 65536                # under this, the draft model's output head is left out to make room
 MARGIN_MIB = 512                      # the desktop's drift, CUDA graphs, Qwen3.8 image input (at most about 84 MiB), rounding
-OVERHEAD_MIB = {"fastest": 2100, "quality": 2300}    # GPU memory above the three model files (measured 2,090 and 2,291 MiB)
+OVERHEAD_MIB = {"fastest": 2180, "quality": 2380}    # GPU memory above the three model files (0.5.0 RotG4 sink/local ring included)
 QUALITY_WEIGHTS_MIB = 11000           # weights larger than this are counted with the overhead of the quality model (also the
                                       # max-quality model: after load it used 3,182 MiB more than the quality model on the
                                       # RTX 5090, and its weights file is 3,203 MiB larger)
@@ -43,9 +43,9 @@ BIG_CARD_LOAD_EXTRA_MIB = 700         # extra load memory of runtime.py's 2048/8
 SMALL_CARD_ENV = {"YSKN_Q35_PMAX": "1024", "YSKN_Q35_LAYER_ROWS": "4096"}
 COMPACT_WEIGHTS_MIB = 8400            # 12 GB-class compact weights (<= 8,400 MiB, e.g. qwen38_27b_12gb.yskn = 7,791 MiB)
 COMPACT_MIN_TOTAL_MIB = 11500         # "12 GB": RTX 3060 / 4070 / 4070 SUPER / 4070 Ti / 5070 / A2000 12 GB (compact model only)
-TIGHT_OVERHEAD_MIB = 1650             # GPU memory above weights + draft with TIGHT_CARD_ENV and head off (measured 1,623-1,633 MiB on RTX 5090)
+TIGHT_OVERHEAD_MIB = 1730             # GPU memory above weights + draft with TIGHT_CARD_ENV and head off (0.5.0 RotG4 sidecars included)
 # On a 12 GB-class card (< MIN_TOTAL_MIB) running a compact model (<= COMPACT_WEIGHTS_MIB), the engine drops its larger prefill/head
-# scratch areas so 16K-32K KV5 fits alongside the drafter without spilling into Windows shared memory.
+# scratch areas so 16K-32K RotG4 KV fits alongside the drafter without spilling into Windows shared memory.
 TIGHT_CARD_ENV = {
     "YSKN_Q35_PMAX": "512",
     "YSKN_Q35_LAYER_ROWS": "0",
@@ -55,7 +55,6 @@ TIGHT_CARD_ENV = {
     "YSKN_Q35_WANT": "256",
     "YSKN_ATX_SPLITS": "16",
     "YSKN_BDR_SHEAD_M": "0",
-    "YSKN_TB_CAP": "1",
 }
 # --prefill (or YASAKANI_PREFILL): auto (the default) = the new, faster prompt reading on a card whose memory is known and at least
 # FULL_CONTEXT_MIN_TOTAL_MIB (the card it is tested on); since 0.3.4 also on a card of AUTO_NEW_MIN_TOTAL_MIB or more when a context
@@ -83,15 +82,14 @@ EDIT_COPY_ENV = "YASAKANI_EDIT_COPY"
 EDIT_COPY_DEFAULT = "on"
 MIN_TOTAL_MIB = 15000                 # "16 GB": the smallest cards the released models fit on (fastest model only)
 QUALITY_MIN_TOTAL_MIB = 23000         # "24 GB": the quality and the max-quality model need this much
-GEMMA4_KV_BYTES_PER_TOKEN = 81920     # Gemma 4 31B global BF16 KV: 10 full-attention layers x 2 (K,V) x 4 heads x 512 dim x 2 B
-GEMMA4_OVERHEAD_MIB = 4200            # 50 sliding-window layers (1,600 MiB fixed) + scratch/graphs/drafter KV (~2,600 MiB)
+GEMMA4_KV_BYTES_PER_TOKEN = 22016     # Gemma 4 31B global RotG4 4-bit KV (0.5.0): 10 layers x 2 (K,V) x 4 heads x 272 B + 256 B pos table
+GEMMA4_OVERHEAD_MIB = 4300            # 50 sliding-window layers (1,600 MiB fixed) + RotG4 sink/local ring (88 MiB) + scratch/graphs/drafter (~2,600 MiB)
 HEAD_SLOWER = "about 3%"              # each pass without the output head, measured on the RTX 5090
 # serve --parallel N (experimental): the carrier and every one of the N stream slots hold the KV of a whole context
 POSITION_TABLE_BYTES = 256            # the carrier's position table per token of context (the rest of KV_BYTES_PER_TOKEN is its KV)
 SLOT_ALLOC_MIB = 64                   # one slot takes this much more than the engine counts (yskn_ms_info): the driver rounds the
                                       # slot's many buffers up (measured 32 to 48 MiB per slot on the RTX 5090)
-SLOT_MIB = 256                        # one slot besides its KV (recurrent states, histories, drafter memory): the engine reports
-                                      # 187 MiB for the released models (yskn_ms_info), + SLOT_ALLOC_MIB, rounded up here
+SLOT_MIB = 336                        # one slot besides its KV (recurrent states, histories, RotG4 sink/ring, drafter memory): 256.8 MiB + SLOT_ALLOC_MIB, rounded up
 PARALLEL_MAX = 64                     # stream slots at most (the engine's limit)
 
 QUERY_FIELDS = ("index", "uuid", "name", "compute_cap", "memory.total", "memory.used", "driver_version")

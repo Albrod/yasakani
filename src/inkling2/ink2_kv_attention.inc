@@ -113,6 +113,7 @@ KERNEL(kv_attention, AttnArgs) {
       float z = mass[j] * f + expf(sink - m);
       o.x = o.x * f / z; o.y = o.y * f / z;
       o.z = o.z * f / z; o.w = o.w * f / z;
+      if (a.kv.mode == INK2_KV_ROTG4) rotg4_inv_rht128_w32(KCTXA o);
       if (a.gate) {
         KF4 g = KLOADF4(a.gate + idx * 128 + lane * 4);
         o.x *= g.x; o.y *= g.y; o.z *= g.z; o.w *= g.w;
@@ -186,23 +187,32 @@ KERNELB(kv_stripes, AttnArgs, 256, 1) {
     kv_put4(vectors + warp * 128 + lane * 4, o[h]);
     if (!lane) { maxima[warp] = mx[h]; masses[warp] = mass[h]; }
     KSYNC();
-    if (KTID < 128) {
+    if (warp == 0) {
+      const int d0 = lane * 4;
       float sink = a.sink[base + h];
       float m = a.splits == 1 ? sink : -3.402823466e38f;
       for (int i = 0; i < 8; ++i) m = fmaxf(m, maxima[i]);
-      float l = a.splits == 1 ? expf(sink - m) : 0, val = 0;
+      float l = a.splits == 1 ? expf(sink - m) : 0.0f;
+      KF4 val = KF4ZERO;
       for (int i = 0; i < 8; ++i) {
         float w = expf(maxima[i] - m);
         l = KFMA(w, masses[i], l);
-        val = KFMA(w, vectors[i * 128 + KTID], val);
+        KF4 vi = KLOADF4(vectors + i * 128 + d0);
+        val.x = KFMA(w, vi.x, val.x); val.y = KFMA(w, vi.y, val.y);
+        val.z = KFMA(w, vi.z, val.z); val.w = KFMA(w, vi.w, val.w);
       }
       if (a.splits == 1) {
-        size_t idx = (base + h) * 128 + KTID;
-        a.out[idx] = val / l * (a.gate ? a.gate[idx] : 1.0f);
+        val.x /= l; val.y /= l; val.z /= l; val.w /= l;
+        if (a.kv.mode == INK2_KV_ROTG4) rotg4_inv_rht128_w32(KCTXA val);
+        if (a.gate) {
+          KF4 g = KLOADF4(a.gate + (base + h) * 128 + d0);
+          val.x *= g.x; val.y *= g.y; val.z *= g.z; val.w *= g.w;
+        }
+        kv_put4(a.out + (base + h) * 128 + d0, val);
       } else {
         float* p = a.partial + ((base + h) * a.splits + s) * 130;
-        p[KTID] = val;
-        if (!KTID) { p[128] = m; p[129] = l; }
+        kv_put4(p + d0, val);
+        if (!lane) { p[128] = m; p[129] = l; }
       }
     }
     KSYNC();
@@ -210,24 +220,39 @@ KERNELB(kv_stripes, AttnArgs, 256, 1) {
 }
 
 KERNEL(kv_merge, AttnArgs) {
-  size_t idx = KBID;
-  int d = KTID;
+  const size_t idx = KBID;
+  const int lane = KTID & 31, d0 = lane * 4;
   const float* p = a.partial + idx * a.splits * 130;
   float sink = a.sink[idx], m = sink;
   for (int s = 0; s < a.splits; ++s) m = fmaxf(m, p[s * 130 + 128]);
-  float den = expf(sink - m), o = 0;
+  float den = expf(sink - m);
+  KF4 o = KF4ZERO;
   for (int s = 0; s < a.splits; ++s) {
     float w = expf(p[s * 130 + 128] - m);
     den = KFMA(w, p[s * 130 + 129], den);
-    o = KFMA(w, p[s * 130 + d], o);
+    const float* ps = p + s * 130 + d0;
+    o.x = KFMA(w, ps[0], o.x); o.y = KFMA(w, ps[1], o.y);
+    o.z = KFMA(w, ps[2], o.z); o.w = KFMA(w, ps[3], o.w);
   }
-  a.out[idx * 128 + d] = (o / den) * (a.gate ? a.gate[idx * 128 + d] : 1.0f);
+  o.x /= den; o.y /= den; o.z /= den; o.w /= den;
+  if (a.kv.mode == INK2_KV_ROTG4) rotg4_inv_rht128_w32(KCTXA o);
+  if (a.gate) {
+    KF4 g = KLOADF4(a.gate + idx * 128 + d0);
+    o.x *= g.x; o.y *= g.y; o.z *= g.z; o.w *= g.w;
+  }
+  kv_put4(a.out + idx * 128 + d0, o);
 }
 
 KERNEL(kv_capture, KvCaptureArgs) {
   int col = (KBID * KNT + KTID) * 4;
   if (col >= a.channels) return;
   int t = a.st[0].pos, slot = a.ring ? t % a.ring : t, near_slot = kv_near(a.kv, t, t);
-  kv_put4(a.k + col, kv_read4(a.kv, nullptr, 0, slot, near_slot, a.channels, col));
-  kv_put4(a.v + col, kv_read4(a.kv, nullptr, 1, slot, near_slot, a.channels, col));
+  KF4 kv = kv_read4(a.kv, nullptr, 0, slot, near_slot, a.channels, col);
+  KF4 vv = kv_read4(a.kv, nullptr, 1, slot, near_slot, a.channels, col);
+  if (a.kv.mode == INK2_KV_ROTG4) {
+    rotg4_inv_rht128_w32(KCTXA kv);
+    rotg4_inv_rht128_w32(KCTXA vv);
+  }
+  kv_put4(a.k + col, kv);
+  kv_put4(a.v + col, vv);
 }

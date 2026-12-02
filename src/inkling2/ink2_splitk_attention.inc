@@ -11,7 +11,7 @@
 // With one active split the block finishes the row itself (sink + gate);
 // otherwise it writes (vector, max, mass) and attn_splitk_reduce merges the
 // splits with the accumulator seeded by the sink: m = sink, l = 1, o = 0.
-// The keys are read through kv_read4, so the FP32 and the MXFP8 caches
+// The keys are read through kv_read4, so the FP32 and the RotG4-128 caches
 // both work. rel_t, when set, is rel_proj transposed to
 // [rel_extent, drel] so that the 16 lanes read one 32-byte row.
 #define SK_MAXG 4
@@ -122,23 +122,33 @@ KERNELB(attn_gqa_splitk, AttnArgs, 256, 2) {
     }
   }
   KSYNC();
-  for (int i = KTID; i < G * 128; i += KNT) {
-    const int g = i >> 7, d = i & 127;
+  if (warp < G) {
+    const int g = warp, d0 = lane * 4;
     const size_t idx = base + g;
     float m = active == 1 ? a.sink[idx] : -3.402823466e38f;
     for (int w = 0; w < 8; ++w) m = fmaxf(m, wmax[w * SK_MAXG + g]);
-    float l = active == 1 ? expf(a.sink[idx] - m) : 0.0f, val = 0.0f;
+    float l = active == 1 ? expf(a.sink[idx] - m) : 0.0f;
+    KF4 val = KF4ZERO;
     for (int w = 0; w < 8; ++w) {
       const float e = expf(wmax[w * SK_MAXG + g] - m);
       l = KFMA(e, wmass[w * SK_MAXG + g], l);
-      val = KFMA(e, vec[(w * SK_MAXG + g) * 128 + d], val);
+      const KF4 vw = KLOADF4(vec + (w * SK_MAXG + g) * 128 + d0);
+      val.x = KFMA(e, vw.x, val.x); val.y = KFMA(e, vw.y, val.y);
+      val.z = KFMA(e, vw.z, val.z); val.w = KFMA(e, vw.w, val.w);
     }
     if (active == 1) {
-      a.out[idx * 128 + d] = val / l * (a.gate ? a.gate[idx * 128 + d] : 1.0f);
+      const float inv = 1.0f / l;
+      val.x *= inv; val.y *= inv; val.z *= inv; val.w *= inv;
+      if (a.kv.mode == INK2_KV_ROTG4) rotg4_inv_rht128_w32(KCTXA val);
+      if (a.gate) {
+        const KF4 gg = KLOADF4(a.gate + idx * 128 + d0);
+        val.x *= gg.x; val.y *= gg.y; val.z *= gg.z; val.w *= gg.w;
+      }
+      kv_put4(a.out + idx * 128 + d0, val);
     } else {
       float* p = a.partial + (idx * a.splits + sp) * SK_STRIDE;
-      p[d] = val;
-      if (!d) { p[128] = m; p[129] = l; }
+      kv_put4(p + d0, val);
+      if (!lane) { p[128] = m; p[129] = l; }
     }
   }
 }
@@ -169,7 +179,9 @@ KERNEL(attn_splitk_reduce, AttnArgs) {
     m = nm;
   }
   const float inv = 1.0f / l;
+  o.x *= inv; o.y *= inv; o.z *= inv; o.w *= inv;
+  if (a.kv.mode == INK2_KV_ROTG4) rotg4_inv_rht128_w32(KCTXA o);
   KF4 g = a.gate ? KLOADF4(a.gate + idx * 128 + d0) : KF4{1.0f, 1.0f, 1.0f, 1.0f};
-  o.x = o.x * inv * g.x; o.y = o.y * inv * g.y; o.z = o.z * inv * g.z; o.w = o.w * inv * g.w;
+  o.x *= g.x; o.y *= g.y; o.z *= g.z; o.w *= g.w;
   kv_put4(a.out + idx * 128 + d0, o);
 }

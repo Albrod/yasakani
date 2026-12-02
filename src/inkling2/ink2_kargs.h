@@ -149,13 +149,13 @@ struct GmixArgs {
 
 // Query / relative state scaling and clipping, key / value convolution,
 // clipping / normalisation and the write into the cache slot.
-// KV cache of a visit: FP32 (kc / vc of the visit) or MXFP8 (ink2_kv_mxfp8.inc).
-enum { INK2_KV_FP32 = 0, INK2_KV_MXFP8 = 8 };
+// KV cache of a visit: FP32 (kc / vc of the visit) or RotG4-128 (ink2_kv_rotg4.inc).
+enum { INK2_KV_FP32 = 0, INK2_KV_ROTG4 = 4 };
 struct KvStorage {
   int mode, sinks, hot, hot_slots;
-  u8 *key, *value;           // E4M3 codes [cap, nkv * hd] (MXFP8)
-  u8 *ks, *vs;               // E8M0 exponents, one per group of 32 codes
-  u16 *near_k, *near_v;      // BF16 copies [sinks + hot_slots, nkv, hd]
+  u8 *key, *value;           // RotG4-128 4-bit payload [cap, nkv * 64]
+  u64 *ks, *vs;              // RotG4-128 packed scales [cap, nkv] (15b BF16 s_vec | 1b mode | 4 x 6b r_g)
+  u16 *near_k, *near_v;      // BF16 rotated copies [sinks + hot_slots, nkv, hd]
   int* tags;                 // logical position + 1 of a recent slot; zero is invalid
 };
 

@@ -10,7 +10,7 @@ rem The build folder is build\inkling2 in the source folder (the one with CMakeL
 rem generations, for example  set INK2_ARCHS=-gencode arch=compute_120,code=sm_120   for the RTX 50 series only.
 setlocal
 set SRC=%~dp0
-set OUT=%~dp0..\..\build\inkling2
+if "%INK2_OUT%"=="" (set OUT=%~dp0..\..\build\inkling2) else (set OUT=%INK2_OUT%)
 where cl >nul 2>nul
 if errorlevel 1 (
   echo build.cmd: cl.exe is not on the path. Open the "x64 Native Tools Command Prompt for VS 2022" and run it again.

@@ -35,7 +35,7 @@ IS_POSIX = os.name == "posix"
 FASTEST = (10311344128, 1164969472, 1411010584)       # the published files: weights, draft model, its output head
 QUALITY = (12365242368, 1164969472, 1411010584)
 MIB = 1 << 20
-ENGINE_SLOT_BYTES = 195887104                         # what yskn_ms_info says of one slot of the published models (besides its KV)
+ENGINE_SLOT_BYTES = 269287424                         # what yskn_ms_info says of one slot of the published models (besides its KV, 0.5.0 RotG4)
 NO_WAIT_BOUND = 600.0                                 # max_wait in the tests of the keep itself: a waiting request never takes it
 
 
@@ -1099,8 +1099,8 @@ class ParallelPlanTests(unittest.TestCase):
         return det_of(smi_line(0, name, cc, total, used))
 
     def test_rtx_5090(self):
-        for sizes, n, ctx, head_off in ((FASTEST, 2, 245760, False), (FASTEST, 4, 131072, False), (FASTEST, 8, 65536, False),
-                                        (QUALITY, 2, 212992, False), (QUALITY, 4, 114688, False), (QUALITY, 8, 65536, True)):
+        for sizes, n, ctx, head_off in ((FASTEST, 2, 262144, False), (FASTEST, 4, 163840, False), (FASTEST, 8, 81920, False),
+                                        (QUALITY, 2, 262144, False), (QUALITY, 4, 147456, False), (QUALITY, 8, 65536, False)):
             with self.subTest(sizes=sizes[0], n=n):
                 plan = G.plan_parallel(self.pack(sizes), self.det(32607, 1107), n)          # 31,500 MiB free
                 self.assertEqual((plan.max_ctx, plan.parallel, plan.env.get("YSKN_BDR_SHEAD") == "0"), (ctx, n, head_off))
@@ -1108,8 +1108,11 @@ class ParallelPlanTests(unittest.TestCase):
                 self.assertIn("context: %d tokens for each of %d requests at once" % (ctx, n), plan.notes[-1])
                 files = sum(sizes) - (sizes[2] if head_off else 0)
                 fit = G.parallel_fit(31500, files, G.overhead_mib(sizes[0]), n)
-                self.assertTrue(ctx <= fit < ctx + G.CONTEXT_STEP, fit)                 # the longest multiple of 16,384 that fits
-                need = G.parallel_need_mib(files, sizes[0], ctx, n, G.KV5_BYTES_PER_TOKEN - G.POSITION_TABLE_BYTES, ENGINE_SLOT_BYTES)
+                if ctx < 262144:
+                    self.assertTrue(ctx <= fit < ctx + G.CONTEXT_STEP, fit)             # the longest multiple of 16,384 that fits
+                else:
+                    self.assertGreaterEqual(fit, ctx)
+                need = G.parallel_need_mib(files, sizes[0], ctx, n, G.KV_BYTES_PER_TOKEN - G.POSITION_TABLE_BYTES, ENGINE_SLOT_BYTES)
                 self.assertLessEqual(need, 31500)                                      # also by the engine's own way of counting
                 self.assertLessEqual(ENGINE_SLOT_BYTES / MIB + G.SLOT_ALLOC_MIB, G.SLOT_MIB)  # the plan counts what the engine adds
 
@@ -1148,7 +1151,7 @@ class ParallelPlanTests(unittest.TestCase):
         det = self.det(32607, 1107)
         plan = G.plan_given_parallel(self.pack(FASTEST), det, 65536, 4)
         self.assertEqual((plan.max_ctx, plan.env, plan.notes), (65536, {}, []))
-        plan = G.plan_given_parallel(self.pack(FASTEST), det, 155648, 4)               # fits only without the head
+        plan = G.plan_given_parallel(self.pack(FASTEST), det, 180224, 4)               # fits only without the head
         self.assertEqual(plan.env, {"YSKN_BDR_SHEAD": "0"})
         self.assertIn("is not loaded", plan.notes[0])
         plan = G.plan_given_parallel(self.pack(FASTEST), det, 262144, 4)
@@ -1156,8 +1159,8 @@ class ParallelPlanTests(unittest.TestCase):
         self.assertIn("trying anyway", plan.notes[0])
 
     def info(self, **kw):
-        v = dict(unsupported=0, kv_format=5, kv5_bits=5, kv_bytes_per_position=22144, slot_bytes=195887104, max_ctx=131072, max_rows=16,
-                 max_slots=64, drafter=True, draft_head=True, slots_made=0, slots_bound=0, snapshot_bytes=0, snapshot_slots=8)
+        v = dict(unsupported=0, kv_format=4, kv5_bits=4, kv_bytes_per_position=17408, slot_bytes=269287424, max_ctx=163840, max_rows=16,
+                 max_slots=64, drafter=True, draft_head=True, slots_made=0, slots_bound=0, snapshot_bytes=267190272, snapshot_slots=8)
         v.update(kw)
         return MsInfo(**v)
 
@@ -1175,15 +1178,15 @@ class ParallelPlanTests(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertIn("not even 2 fit", note)
         self.assertEqual(G.check_parallel(pack, G.ContextPlan(max_ctx=8192, parallel=4), self.info(), 4), (4, None))   # unknown memory
-        no_head = self.info(max_ctx=plan.max_ctx, draft_head=False, kv_bytes_per_position=25500)
+        no_head = self.info(max_ctx=plan.max_ctx, draft_head=False, kv_bytes_per_position=21000)
         self.assertEqual(G.check_parallel(pack, plan, no_head, 4), (4, None))          # the head left out leaves room
-        self.assertEqual(G.check_parallel(pack, plan, self.info(max_ctx=plan.max_ctx, kv_bytes_per_position=25500), 4)[0], 3)
+        self.assertEqual(G.check_parallel(pack, plan, self.info(max_ctx=plan.max_ctx, kv_bytes_per_position=21000), 4)[0], 3)
         # --prefill new on a card under 30,000 MiB: the reserve of the plan is not given to the slots
         det = self.det(24564, 500)
         plain, kept = G.plan_parallel(pack, det, 2), G.plan_parallel(pack, det, 2, G.NEW_PREFILL_RESERVE_MIB)
         self.assertEqual((plain.reserve_mib, kept.reserve_mib), (0, G.NEW_PREFILL_RESERVE_MIB))
-        big = self.info(max_ctx=kept.max_ctx, kv_bytes_per_position=26000)       # the engine's KV a little larger than the planner's
-        self.assertEqual(G.check_parallel(pack, plain, self.info(max_ctx=kept.max_ctx, kv_bytes_per_position=26000), 2), (2, None))
+        big = self.info(max_ctx=kept.max_ctx, kv_bytes_per_position=22000)       # the engine's KV a little larger than the planner's
+        self.assertEqual(G.check_parallel(pack, plain, self.info(max_ctx=kept.max_ctx, kv_bytes_per_position=22000), 2), (2, None))
         n, note = G.check_parallel(pack, kept, big, 2)
         self.assertEqual(n, 1)
         self.assertIn("(besides 1800 MiB kept for the new prompt reading)", note)

@@ -113,8 +113,8 @@ class Forced:
 class MsInfo:
     """What the engine library says about the multi-stream pass of an engine (yskn_ms_info; works before :meth:`Engine.ms_open`)."""
     unsupported: int                    # 0 = the pass takes this engine's settings; else a key of MS_UNSUPPORTED
-    kv_format: int                      # 5 = KV5, 8 = 8-bit, 16 = 16-bit
-    kv5_bits: int                       # bits of a packed KV5 code (0 when not KV5)
+    kv_format: int                      # 4 = RotG4 (0.5.0), 5 = KV5, 8 = 8-bit, 16 = 16-bit
+    kv5_bits: int                       # bits of a packed KV code (4 for RotG4, 5 for KV5, 0 otherwise)
     kv_bytes_per_position: int          # KV of one position of one sequence; the carrier and every slot take max_ctx positions of it
     slot_bytes: int                     # one slot besides its KV (recurrent states and histories, the drafter memory)
     max_ctx: int                        # positions of the carrier and of every slot
@@ -248,7 +248,7 @@ class Engine:
         self.utf8_paths = _narrow_paths_as_utf8([p for p in (pack.weights, pack.draft, pack.draft_head, pack.kv_profile) if p is not None])
         self.removed_env = self.profile.apply()
         if self.utf8_paths:
-            _put_narrow_env_utf8({k: v for k, v in self.profile.env.items() if k in ("YSKN_BDR_SHEAD", "YSKN_TB_PROFILE")})
+            _put_narrow_env_utf8({k: v for k, v in self.profile.env.items() if k == "YSKN_BDR_SHEAD"})
         self.lib = lib or NativeLib(dll)
         self._f = self.lib.fn
         self._lock = threading.RLock()

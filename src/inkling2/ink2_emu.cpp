@@ -58,6 +58,14 @@ struct EmuT {
     memcpy(&v, &b, 4);
     return v;
   }
+  float shfl_xor(float v, int mask) {
+    unsigned b;
+    memcpy(&b, &v, 4);
+    b = yield_shfl(b, (tid & 31) ^ mask);
+    memcpy(&v, &b, 4);
+    return v;
+  }
+  unsigned shfl_xor_u(unsigned v, int mask) { return yield_shfl(v, (tid & 31) ^ mask); }
 };
 
 typedef void (*Thunk)(EmuT&, const void*);
@@ -211,6 +219,11 @@ void run_block(EmuPool* pool, Thunk thunk, const void* args, int bid, int nthr, 
   }
 }
 
+inline unsigned short emu_load16(const void* p) {
+  unsigned short v;
+  memcpy(&v, p, 2);
+  return v;
+}
 inline unsigned emu_load32(const void* p) {
   unsigned v;
   memcpy(&v, p, 4);
@@ -249,9 +262,12 @@ inline float emu_bits2f(unsigned u) {
 #define KSYNC() _t.sync()
 #define KSHFL_DOWN(v, d) _t.shfl_down((v), (d))
 #define KSHFL(v, src) _t.shfl((v), (src))
+#define KSHFL_XOR(v, m) _t.shfl_xor((v), (m))
+#define KSHFL_XOR_U(v, m) _t.shfl_xor_u((v), (m))
 #define KSHARED(T, name, n) T* name = (T*)_t.shared(sizeof(T) * (n))
 #define KLOAD64(p) emu_load64(p)
 #define KLOAD32(p) emu_load32(p)
+#define KLOAD16(p) emu_load16(p)
 #define KF4 EmuF4
 #define KLOADF4(p) emu_loadf4(p)
 #define KF4ZERO (EmuF4{0.0f, 0.0f, 0.0f, 0.0f})

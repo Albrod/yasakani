@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tensor-core form of attn_flash (flash_attn = 2 or 3): BF16 mma.sync m16n8k16 with FP32 sums.
 // One block of W warps shares one key/value head across 16 W queries (16 W / 3 rows x 3 heads); warp w owns the
-// queries 16 w .. 16 w + 15 (an m16 tile). Keys stream in tiles of 64: K and V are read once per tile (FP32 or MXFP8
+// queries 16 w .. 16 w + 15 (an m16 tile). Keys stream in tiles of 64: K and V are read once per tile (FP32 or RotG4-128
 // cache), rounded to BF16 into shared memory; S = Q K^T and O += P V run on the tensor cores (Q and P rounded to
 // BF16), softmax in FP32 registers. Same grid, range and split outputs as attn_flash (ink2_flash_attn.inc).
 // Needs sm_80 or newer (mma.sync bf16, ldmatrix); every architecture of the build is (8.6, 8.9, 12.0).
@@ -28,6 +28,50 @@ __device__ __forceinline__ void ftc_ldsm4t(unsigned* r, const void* p) {
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr));
 #endif
+}
+
+// Inverse RHT-128 in place on the m16n8k16 accumulator layout: 4 lanes (tig = 0..3) hold
+// dims d = 8*dn + 2*tig + {0, 1} for dn = 0..15. Executes unconditionally across all 32 warp lanes.
+__device__ __forceinline__ void rotg4_inv_rht128_tc4(float o[16][4], int r, float inv_l, int tig) {
+  const int c0 = 2 * r, c1 = 2 * r + 1;
+#pragma unroll
+  for (int dn = 0; dn < 16; ++dn) {
+    const float a = o[dn][c0], b = o[dn][c1];
+    o[dn][c0] = a + b;
+    o[dn][c1] = a - b;
+  }
+#pragma unroll
+  for (int st = 1; st <= 8; st <<= 1) {
+#pragma unroll
+    for (int base = 0; base < 16; base += 2 * st) {
+#pragma unroll
+      for (int j = 0; j < st; ++j) {
+        const int i0 = base + j, i1 = i0 + st;
+        const float a0 = o[i0][c0], b0 = o[i1][c0];
+        o[i0][c0] = a0 + b0;
+        o[i1][c0] = a0 - b0;
+        const float a1 = o[i0][c1], b1 = o[i1][c1];
+        o[i0][c1] = a1 + b1;
+        o[i1][c1] = a1 - b1;
+      }
+    }
+  }
+  const float sc = inv_l * ROTG4_INV_SQRT128;
+#pragma unroll
+  for (int dn = 0; dn < 16; ++dn) {
+    float v0 = o[dn][c0], v1 = o[dn][c1];
+    float t0 = __shfl_xor_sync(0xffffffffu, v0, 1);
+    v0 = (tig & 1) ? (t0 - v0) : (v0 + t0);
+    t0 = __shfl_xor_sync(0xffffffffu, v0, 2);
+    v0 = (tig & 2) ? (t0 - v0) : (v0 + t0);
+    float t1 = __shfl_xor_sync(0xffffffffu, v1, 1);
+    v1 = (tig & 1) ? (t1 - v1) : (v1 + t1);
+    t1 = __shfl_xor_sync(0xffffffffu, v1, 2);
+    v1 = (tig & 2) ? (t1 - v1) : (v1 + t1);
+    const int d = dn * 8 + tig * 2;
+    o[dn][c0] = v0 * (sc * rotg4_sign128(d));
+    o[dn][c1] = v1 * (sc * rotg4_sign128(d + 1));
+  }
 }
 
 template <int W>
@@ -88,15 +132,23 @@ __global__ void __launch_bounds__(32 * W) kk_attn_flash_tc(AttnArgs a) {
 #pragma unroll 4
     for (int i = tid; i < 64 * 32; i += 32 * W) {
       int kk = i >> 5, d4 = (i & 31) * 4;
-      float4 kx = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vx = kx;
+      uint2 ku = make_uint2(0u, 0u), vu = make_uint2(0u, 0u);
       if (kk < n) {
         int t = t0 + kk, slot = a.ring ? t % a.ring : t;
         const int ns = flash_ns(a, t, pn);
-        kx = kv_read4(a.kv, a.kc, 0, slot, ns, C, kh * 128 + d4);
-        vx = kv_read4(a.kv, a.vc, 1, slot, ns, C, kh * 128 + d4);
+        const int col = kh * 128 + d4;
+        if (a.kv.mode == INK2_KV_ROTG4 && ns >= 0) {
+          ku = *(const uint2*)(a.kv.near_k + (size_t)ns * C + col);
+          vu = *(const uint2*)(a.kv.near_v + (size_t)ns * C + col);
+        } else {
+          float4 kx = kv_read4(a.kv, a.kc, 0, slot, ns, C, col);
+          float4 vx = kv_read4(a.kv, a.vc, 1, slot, ns, C, col);
+          ku = make_uint2(ftc_pack(kx.x, kx.y), ftc_pack(kx.z, kx.w));
+          vu = make_uint2(ftc_pack(vx.x, vx.y), ftc_pack(vx.z, vx.w));
+        }
       }
-      *(uint2*)(ks + kk * KST + d4) = make_uint2(ftc_pack(kx.x, kx.y), ftc_pack(kx.z, kx.w));
-      *(uint2*)(vs + kk * KST + d4) = make_uint2(ftc_pack(vx.x, vx.y), ftc_pack(vx.z, vx.w));
+      *(uint2*)(ks + kk * KST + d4) = ku;
+      *(uint2*)(vs + kk * KST + d4) = vu;
     }
     __syncthreads();
     float s[8][4];
@@ -166,16 +218,22 @@ __global__ void __launch_bounds__(32 * W) kk_attn_flash_tc(AttnArgs a) {
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
   }
+  if (a.splits == 1 && a.kv.mode == INK2_KV_ROTG4) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+      rotg4_inv_rht128_tc4(o, r, qv[r] ? (1.0f / l[r]) : 0.0f, tig);
+  }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     if (!qv[r]) continue;
     if (a.splits == 1) {
+      const float sc = (a.kv.mode == INK2_KV_ROTG4) ? 1.0f : (1.0f / l[r]);
 #pragma unroll
       for (int dn = 0; dn < 16; ++dn) {
         int d = dn * 8 + tig * 2;
         float2 gg = *(const float2*)(a.gate + qi[r] * 128 + d);
         *(float2*)(a.out + qi[r] * 128 + d) =
-            make_float2((o[dn][2 * r] / l[r]) * gg.x, (o[dn][2 * r + 1] / l[r]) * gg.y);
+            make_float2((o[dn][2 * r] * sc) * gg.x, (o[dn][2 * r + 1] * sc) * gg.y);
       }
     } else {
       float* p = a.partial + (qi[r] * a.splits + sp) * 130;

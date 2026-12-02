@@ -543,7 +543,7 @@ def key_fields(engine, st: WideState, smi: Mapping[str, Optional[str]], version:
     pack = engine.pack
     wname = pack.weights.name
     wsha = (pack.sha256 or {}).get(wname) or ("size:%d" % pack.weights.stat().st_size)
-    env = {k: v for k, v in sorted(engine.profile.env.items()) if k not in ("YSKN_BDR_SHEAD", "YSKN_TB_PROFILE")}
+    env = {k: v for k, v in sorted(engine.profile.env.items()) if k != "YSKN_BDR_SHEAD"}
     return dict(check=CHECK_VERSION, margin=MARGIN, native_margin=NATIVE_MARGIN, context=CONTEXT, package=version, library=file_sha256(engine.lib.path),
                 build_info=engine.lib.build_info(), model=pack.model_id, weights=wname, weights_sha256=str(wsha)[:16],
                 gpu=smi.get("name"), cc=st.cc, code=st.code_arch, sms=st.sms, total_mib=st.total_mib,
