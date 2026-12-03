@@ -808,7 +808,7 @@ def setup(engine, ids: Optional[Sequence[int]], *, check: bool = True, cache: Op
                     w.used = False
             if bad:
                 res.mask &= ~sum(BIT[w] for w in bad)                  # only these widths are dropped; the others stay open
-            res.status = "measured" if res.mask else "mismatch"
+            res.status = "mismatch" if (not res.mask and gate.bad) else "measured"
             if gate.bad:
                 narrow_bad = sorted(w for w in gate.bad if w not in BIT)
                 how = "; ".join("%d rows: most likely id differs at %d, NLL at %d" % (w, gate.bad[w][0], gate.bad[w][1])
