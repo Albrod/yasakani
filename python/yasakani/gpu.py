@@ -302,7 +302,13 @@ def tp_multi_gpu(environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[
 def tp_worst(det: Detected, pair: Tuple[int, int], environ: Optional[Mapping[str, str]] = None) -> Optional[GpuInfo]:
     """Conservative GPU memory summary across the two distinct GPUs of ``pair`` (falls back to ``det.worst()``)."""
     env = os.environ if environ is None else environ
-    cands = select(det.gpus, pair[0], env) + select(det.gpus, pair[1], env)
+    seen = set()
+    cands: List[GpuInfo] = []
+    for dev in pair:
+        for g in select(det.gpus, dev, env):
+            if g.index not in seen:
+                seen.add(g.index)
+                cands.append(g)
     if not cands:
         return det.worst()
     return Detected(gpus=det.gpus, candidates=cands, device=det.device, numbered=det.numbered).worst()
@@ -420,10 +426,10 @@ def _is_tight_12gb(g, weights_bytes: int) -> bool:
             and weights_bytes / MIB <= COMPACT_WEIGHTS_MIB)
 
 
-def _small_card_env(plan: "ContextPlan", g, weights_bytes: Optional[int] = None) -> None:
+def _small_card_env(plan: "ContextPlan", g, weights_bytes: Optional[int] = None, tp: int = 1) -> None:
     """On a card with less than FULL_CONTEXT_MIN_TOTAL_MIB: the prompt-reading sizes of 0.1.7 (SMALL_CARD_ENV), or TIGHT_CARD_ENV
-    on a 12 GB-class card with a compact model, so that the overhead the context is chosen with stays true."""
-    if weights_bytes is not None and _is_tight_12gb(g, weights_bytes):
+    on a single 12 GB-class card with a compact model, so that the overhead the context is chosen with stays true."""
+    if tp == 1 and weights_bytes is not None and _is_tight_12gb(g, weights_bytes):
         plan.tight = True
         plan.env.update(TIGHT_CARD_ENV)
     elif g is not None and g.total_mib is not None and g.total_mib < FULL_CONTEXT_MIN_TOTAL_MIB:
@@ -679,7 +685,7 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
     extended = limit > pack.max_ctx
     g = tp_worst(det, tp_pair, env) if tp_pair is not None else det.worst()
     sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
-    _small_card_env(plan, g, sizes[0])
+    _small_card_env(plan, g, sizes[0], tp=tp)
     if g is None or g.total_mib is None or g.free_mib is None:
         if extended:
             plan.notes.append("note: GPU free memory could not be read, so --yarn2 keeps the model's native %d-token context; "
@@ -757,7 +763,7 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
     extended = plan.max_ctx > pack.max_ctx
     g = tp_worst(det, tp_pair, env) if tp_pair is not None else det.worst()
     sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
-    _small_card_env(plan, g, sizes[0])
+    _small_card_env(plan, g, sizes[0], tp=tp)
     if g is None or g.total_mib is None or g.free_mib is None or (not extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB):
         return plan
     plan.free_mib = g.free_mib
@@ -997,12 +1003,12 @@ def ink2_overhead_mib(fast: bool = False) -> int:
     return INK2_OVERHEAD_MIB + (INK2_FAST_OVERHEAD_MIB if fast else 0)
 
 
-def ink2_bytes_per_position(cache_bytes: int, drafter: bool, fast: bool = False) -> int:
+def ink2_bytes_per_position(cache_bytes: int, drafter: bool, fast: bool = False, *, tp: int = 1) -> int:
     """What the engine takes per position of context: the cache of config.json (``cache_bytes``) and the measured rest.  With the
     fast path the attention scores of the full-attention visits need no buffer per position (their cache is 8-bit: give
     ``cache_bytes`` of inkling2.bytes_per_position(config, mxfp8=True))."""
     extra = 0 if fast else INK2_EXTRA_BYTES_PER_POSITION
-    return int(cache_bytes) + extra + (INK2_DRAFT_BYTES_PER_POSITION if drafter else 0)
+    return (int(cache_bytes) + extra) // tp + (INK2_DRAFT_BYTES_PER_POSITION if drafter else 0)
 
 
 def ink2_need_mib(ctx: int, files_bytes: int, bytes_per_position: int, rollback: int, fast: bool = False,

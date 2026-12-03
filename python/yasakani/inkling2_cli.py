@@ -100,7 +100,7 @@ def auto_context(args, pack: ink.Ink2Pack, det=None, say=None) -> int:
     args.ink2_compute_cap = g.compute_cap
     fast = ink.fast_expected(ink.fast_mode_of(getattr(args, "fast", None)), g.compute_cap)
     files = pack.weights.stat().st_size // tp + (pack.drafter.stat().st_size if drafter else 0)
-    per = gpus.ink2_bytes_per_position(ink.bytes_per_position(ink.read_config(pack.root), rotg4=fast), drafter, fast=fast) // tp
+    per = gpus.ink2_bytes_per_position(ink.bytes_per_position(ink.read_config(pack.root), rotg4=fast), drafter, fast=fast, tp=tp)
     rollback = ink.rollback_positions()
     vmib = vision_mib(args, pack)
     n = gpus.ink2_context(g.free_mib, files, per, default, rollback, fast=fast, vision_mib=vmib)
