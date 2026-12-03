@@ -1508,17 +1508,17 @@ void Engine35::tp2_copy_to_peer(void* dst_peer, const void* src_self, size_t byt
     cudaEventRecord(ev_tp0_, st_);
     cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
     cudaMemcpyAsync(dst_peer, src_self, bytes, cudaMemcpyDeviceToDevice, peer_->st_);
-    cudaEventRecord(ev_tp1_, peer_->st_);
-    cudaStreamWaitEvent(st_, ev_tp1_, 0);
+    cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
   } else if (!tp_same_gpu_ && tp_p2p_) {
     cudaEventRecord(ev_tp0_, st_);
     {
       DevGuard g(peer_->dev_id_);
       cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
       cudaMemcpyPeerAsync(dst_peer, peer_->dev_id_, src_self, dev_id_, bytes, peer_->st_);
-      cudaEventRecord(ev_tp1_, peer_->st_);
+      cudaEventRecord(peer_->ev_tp1_, peer_->st_);
     }
-    cudaStreamWaitEvent(st_, ev_tp1_, 0);
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
   } else {
     cudaMemcpyAsync(h_tp_tmp_, src_self, bytes, cudaMemcpyDeviceToHost, st_);
     cudaStreamSynchronize(st_);
@@ -1531,14 +1531,14 @@ void Engine35::tp2_copy_to_peer(void* dst_peer, const void* src_self, size_t byt
 void Engine35::tp2_copy_from_peer(void* dst_self, const void* src_peer, size_t bytes) {
   if (!peer_ || bytes == 0) return;
   if (tp_same_gpu_ && tp_p2p_opt_) {
-    cudaEventRecord(ev_tp1_, peer_->st_);
-    cudaStreamWaitEvent(st_, ev_tp1_, 0);
+    cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
     cudaMemcpyAsync(dst_self, src_peer, bytes, cudaMemcpyDeviceToDevice, st_);
     cudaEventRecord(ev_tp0_, st_);
     cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
   } else if (!tp_same_gpu_ && tp_p2p_) {
-    { DevGuard g(peer_->dev_id_); cudaEventRecord(ev_tp1_, peer_->st_); }
-    cudaStreamWaitEvent(st_, ev_tp1_, 0);
+    { DevGuard g(peer_->dev_id_); cudaEventRecord(peer_->ev_tp1_, peer_->st_); }
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
     cudaMemcpyPeerAsync(dst_self, dev_id_, src_peer, peer_->dev_id_, bytes, st_);
     cudaEventRecord(ev_tp0_, st_);
     { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0); }
@@ -1554,8 +1554,8 @@ void Engine35::tp2_copy_from_peer(void* dst_self, const void* src_peer, size_t b
 void Engine35::tp2_sync_amax(int M, int G) {
   if (!peer_ || M > xw_rows_ || (kskip_ & 16)) return;
   if (tp_same_gpu_ && tp_p2p_opt_) {
-    cudaEventRecord(ev_tp1_, peer_->st_);
-    cudaStreamWaitEvent(st_, ev_tp1_, 0);
+    cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
     launch_tp2_amax_same_gpu(alpha_, peer_->alpha_, amax_buf_, peer_->amax_buf_, M, G, st_);
     cudaEventRecord(ev_tp0_, st_);
     cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
@@ -1565,15 +1565,15 @@ void Engine35::tp2_sync_amax(int M, int G) {
     {
       DevGuard g(peer_->dev_id_);
       launch_tp2_amax_local(peer_->alpha_, peer_->amax_tmp_, M, G, peer_->st_);
-      cudaEventRecord(ev_tp1_, peer_->st_);
+      cudaEventRecord(peer_->ev_tp1_, peer_->st_);
       cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
       launch_tp2_amax_merge(peer_->amax_tmp_, amax_tmp_, peer_->amax_buf_, M, peer_->st_);
-      cudaEventRecord(ev_ar_done1_, peer_->st_);
+      cudaEventRecord(peer_->ev_ar_done1_, peer_->st_);
     }
-    cudaStreamWaitEvent(st_, ev_tp1_, 0);
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
     launch_tp2_amax_merge(amax_tmp_, peer_->amax_tmp_, amax_buf_, M, st_);
     cudaEventRecord(ev_ar_done0_, st_);
-    cudaStreamWaitEvent(st_, ev_ar_done1_, 0);
+    cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
     { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
   } else {
     const size_t ab = (size_t)M * sizeof(float);
@@ -1607,8 +1607,8 @@ void Engine35::tp2_allreduce_res(DevTensor& s0, DevTensor& s1, int M,
   const size_t bytes = total * (is_i64 ? sizeof(long long) : sizeof(float));
 
   if (tp_same_gpu_ && tp_p2p_opt_) {
-    cudaEventRecord(ev_tp1_, peer_->st_);
-    cudaStreamWaitEvent(st_, ev_tp1_, 0);
+    cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
     if (is_i64) {
       launch_tp2_allreduce_same_gpu_i64_exact(s0.part, s1.part, ar_buf_, peer_->ar_buf_, M, H_, st_);
     } else {
@@ -1623,15 +1623,15 @@ void Engine35::tp2_allreduce_res(DevTensor& s0, DevTensor& s1, int M,
       {
         DevGuard g(peer_->dev_id_);
         launch_tp2_copy_zero_i64(s1.part, peer_->ar_tmp_, M, H_, peer_->st_);
-        cudaEventRecord(ev_tp1_, peer_->st_);
+        cudaEventRecord(peer_->ev_tp1_, peer_->st_);
         cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
         launch_tp2_allreduce_p2p_pull_i64(peer_->ar_tmp_, ar_tmp_, reinterpret_cast<long long*>(peer_->ar_buf_), (int)total, peer_->st_);
-        cudaEventRecord(ev_ar_done1_, peer_->st_);
+        cudaEventRecord(peer_->ev_ar_done1_, peer_->st_);
       }
-      cudaStreamWaitEvent(st_, ev_tp1_, 0);
+      cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
       launch_tp2_allreduce_p2p_pull_i64(ar_tmp_, peer_->ar_tmp_, reinterpret_cast<long long*>(ar_buf_), (int)total, st_);
       cudaEventRecord(ev_ar_done0_, st_);
-      cudaStreamWaitEvent(st_, ev_ar_done1_, 0);
+      cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
       { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
     } else {
       const float* src0 = pt(s0, M);
@@ -1639,15 +1639,15 @@ void Engine35::tp2_allreduce_res(DevTensor& s0, DevTensor& s1, int M,
       cudaEventRecord(ev_tp0_, st_);
       {
         DevGuard g(peer_->dev_id_);
-        cudaEventRecord(ev_tp1_, peer_->st_);
+        cudaEventRecord(peer_->ev_tp1_, peer_->st_);
         cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
         launch_tp2_allreduce_p2p_pull(src1, src0, peer_->ar_buf_, (int)total, peer_->st_);
-        cudaEventRecord(ev_ar_done1_, peer_->st_);
+        cudaEventRecord(peer_->ev_ar_done1_, peer_->st_);
       }
-      cudaStreamWaitEvent(st_, ev_tp1_, 0);
+      cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
       launch_tp2_allreduce_p2p_pull(src0, src1, ar_buf_, (int)total, st_);
       cudaEventRecord(ev_ar_done0_, st_);
-      cudaStreamWaitEvent(st_, ev_ar_done1_, 0);
+      cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
       { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
     }
   } else {
