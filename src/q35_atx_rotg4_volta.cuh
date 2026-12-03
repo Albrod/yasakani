@@ -1314,7 +1314,10 @@ static bool launch_q35_atx_rotg4_volta(const Q35AtxKvxArgs& U, cudaStream_t st) 
   const int sp    = U.a.splits;
   const int kvh_n = (U.a.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
   const bool with_wk = (U.wk != nullptr);
-  if (M <= 2) {
+  // Use the WMMA path for all M = 1..64 when dynamic SMEM is available so M <= 2 matches
+  // M = 3..64 bit-for-bit (decode_kernel uses FP16 __hmul2 QK and FP32 PV, which diverges on
+  // widecheck M = 2 and the 2-row tails of M = 17 / 33). Keep decode_kernel as fallback.
+  if (M <= 2 && g_volta_rotg4_ready[dev] != 1) {
     const dim3 grid(M, sp, kvh_n);
     if (with_wk) launch_k(q35_atx_rotg4_volta_decode_kernel<true>,  grid, dim3(192), 0, st, U);
     else         launch_k(q35_atx_rotg4_volta_decode_kernel<false>, grid, dim3(192), 0, st, U);
