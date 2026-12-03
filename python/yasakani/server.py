@@ -27,6 +27,8 @@
 """
 from __future__ import annotations
 
+import collections
+import hashlib
 import hmac
 import json
 import os
@@ -37,22 +39,208 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional
+from typing import Dict, Optional, Sequence
 
+import numpy as np
+
+from . import grammar
 from ._native import YasakaniError
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
                    clean_tools, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P)
 
 MAX_BODY = 32 * 1024 * 1024
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
+DEFAULT_PREFIX_CACHE_MB = 512
+
+
+class PrefixCacheIndex:
+    """Bounded host-RAM LRU index tracking multi-turn conversation token prefixes across interleaved sessions."""
+
+    _SCAN_LIMIT = 128
+
+    def __init__(self, max_mb: int = DEFAULT_PREFIX_CACHE_MB):
+        self.max_bytes = max(0, int(max_mb)) * 1024 * 1024
+        self._lock = threading.Lock()
+        self._entries: "collections.OrderedDict[bytes, tuple[np.ndarray, int]]" = collections.OrderedDict()
+        self._bytes_used = 0
+        self._hits_total = 0
+
+    def record(self, prompt_ids: Sequence[int]) -> int:
+        """Record ``prompt_ids`` in the LRU index and return the longest common prefix length matched."""
+        if self.max_bytes <= 0:
+            return 0
+        arr = np.ascontiguousarray(np.asarray(prompt_ids, dtype=np.int32).ravel())
+        if arr.size == 0:
+            return 0
+        raw = arr.tobytes()
+        nbytes = len(raw)
+        key = hashlib.sha256(raw).digest()
+        with self._lock:
+            best_lcp = 0
+            best_key: Optional[bytes] = None
+            best_len = 0
+            checked = 0
+            for ek, (earr, _) in reversed(self._entries.items()):
+                k = min(int(arr.size), int(earr.size))
+                if k > best_lcp:
+                    diff = np.flatnonzero(arr[:k] != earr[:k])
+                    lcp = int(diff[0]) if diff.size else k
+                    if lcp > best_lcp:
+                        best_lcp = lcp
+                        best_key = ek
+                        best_len = int(earr.size)
+                checked += 1
+                if checked >= self._SCAN_LIMIT:
+                    break
+            if best_lcp > 0:
+                self._hits_total += 1
+                if best_key is not None and best_key != key and best_lcp == best_len:
+                    _, old_b = self._entries.pop(best_key)
+                    self._bytes_used -= old_b
+                elif best_key is not None and best_key in self._entries:
+                    self._entries.move_to_end(best_key)
+            if nbytes <= self.max_bytes:
+                if key in self._entries:
+                    self._entries.move_to_end(key)
+                else:
+                    self._entries[key] = (arr, nbytes)
+                    self._bytes_used += nbytes
+                while self._bytes_used > self.max_bytes and self._entries:
+                    _, (_, ev_b) = self._entries.popitem(last=False)
+                    self._bytes_used -= ev_b
+            return best_lcp
+
+    def snapshot(self) -> Dict[str, int]:
+        with self._lock:
+            return dict(
+                prefix_cache_entries=len(self._entries),
+                prefix_cache_hits_total=self._hits_total,
+                prefix_cache_bytes=self._bytes_used,
+                prefix_cache_capacity_bytes=self.max_bytes,
+            )
+
+
+class ServerMetrics:
+    """Thread-safe server telemetry counters exposed via ``GET /metrics`` and ``GET /health``."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.requests_total = 0
+        self.requests_error_total = 0
+        self.requests_inflight = 0
+        self.prompt_tokens_total = 0
+        self.cached_tokens_total = 0
+        self.completion_tokens_total = 0
+        self.reasoning_tokens_total = 0
+        self.draft_proposed_total = 0
+        self.draft_accepted_total = 0
+        self.prefill_seconds_total = 0.0
+        self.generation_seconds_total = 0.0
+
+    def on_request_start(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.requests_inflight += 1
+
+    def on_request_end(self, *, errored: bool = False) -> None:
+        with self._lock:
+            self.requests_inflight = max(0, self.requests_inflight - 1)
+            if errored:
+                self.requests_error_total += 1
+
+    def record_usage(self, u: Usage) -> None:
+        with self._lock:
+            self.prompt_tokens_total += max(0, int(u.prompt_tokens))
+            self.cached_tokens_total += max(0, int(u.cached_tokens))
+            self.completion_tokens_total += max(0, int(u.completion_tokens))
+            self.reasoning_tokens_total += max(0, int(u.reasoning_tokens))
+            self.draft_proposed_total += max(0, int(u.draft_n))
+            self.draft_accepted_total += max(0, int(u.draft_n_accepted))
+            self.prefill_seconds_total += max(0.0, float(u.prefill_ms)) / 1000.0
+            self.generation_seconds_total += max(0.0, float(u.gen_ms)) / 1000.0
+
+    def snapshot(self) -> Dict[str, object]:
+        with self._lock:
+            draft_rate = (round(self.draft_accepted_total / self.draft_proposed_total, 4)
+                          if self.draft_proposed_total > 0 else 0.0)
+            return dict(
+                requests_total=self.requests_total,
+                requests_error_total=self.requests_error_total,
+                requests_inflight=self.requests_inflight,
+                prompt_tokens_total=self.prompt_tokens_total,
+                cached_tokens_total=self.cached_tokens_total,
+                completion_tokens_total=self.completion_tokens_total,
+                reasoning_tokens_total=self.reasoning_tokens_total,
+                draft_proposed_total=self.draft_proposed_total,
+                draft_accepted_total=self.draft_accepted_total,
+                prefill_seconds_total=self.prefill_seconds_total,
+                generation_seconds_total=self.generation_seconds_total,
+                draft_accept_rate=draft_rate,
+            )
+
+    def render_prometheus(self, prefix_cache: Optional[PrefixCacheIndex] = None) -> str:
+        """Render standard Prometheus 0.0.4 text exposition lines."""
+        s = self.snapshot()
+        pc = prefix_cache.snapshot() if prefix_cache is not None else dict(
+            prefix_cache_entries=0, prefix_cache_hits_total=0, prefix_cache_bytes=0, prefix_cache_capacity_bytes=0
+        )
+        lines = [
+            "# HELP yasakani_requests_total Total chat completion requests received.",
+            "# TYPE yasakani_requests_total counter",
+            "yasakani_requests_total %d" % s["requests_total"],
+            "# HELP yasakani_requests_error_total Total chat completion requests that ended with an error.",
+            "# TYPE yasakani_requests_error_total counter",
+            "yasakani_requests_error_total %d" % s["requests_error_total"],
+            "# HELP yasakani_requests_inflight Chat completion requests currently in flight.",
+            "# TYPE yasakani_requests_inflight untyped",
+            "yasakani_requests_inflight %d" % s["requests_inflight"],
+            "# HELP yasakani_prompt_tokens_total Total prompt tokens processed.",
+            "# TYPE yasakani_prompt_tokens_total counter",
+            "yasakani_prompt_tokens_total %d" % s["prompt_tokens_total"],
+            "# HELP yasakani_cached_tokens_total Total prompt tokens served from prefix cache.",
+            "# TYPE yasakani_cached_tokens_total counter",
+            "yasakani_cached_tokens_total %d" % s["cached_tokens_total"],
+            "# HELP yasakani_completion_tokens_total Total completion tokens generated.",
+            "# TYPE yasakani_completion_tokens_total counter",
+            "yasakani_completion_tokens_total %d" % s["completion_tokens_total"],
+            "# HELP yasakani_reasoning_tokens_total Total reasoning tokens generated.",
+            "# TYPE yasakani_reasoning_tokens_total counter",
+            "yasakani_reasoning_tokens_total %d" % s["reasoning_tokens_total"],
+            "# HELP yasakani_draft_proposed_total Total speculative draft tokens proposed.",
+            "# TYPE yasakani_draft_proposed_total counter",
+            "yasakani_draft_proposed_total %d" % s["draft_proposed_total"],
+            "# HELP yasakani_draft_accepted_total Total speculative draft tokens accepted.",
+            "# TYPE yasakani_draft_accepted_total counter",
+            "yasakani_draft_accepted_total %d" % s["draft_accepted_total"],
+            "# HELP yasakani_prefill_seconds_total Total prompt prefill duration in seconds.",
+            "# TYPE yasakani_prefill_seconds_total counter",
+            "yasakani_prefill_seconds_total %.6f" % s["prefill_seconds_total"],
+            "# HELP yasakani_generation_seconds_total Total token generation duration in seconds.",
+            "# TYPE yasakani_generation_seconds_total counter",
+            "yasakani_generation_seconds_total %.6f" % s["generation_seconds_total"],
+            "# HELP yasakani_prefix_cache_entries Active conversation prefixes tracked in host RAM.",
+            "# TYPE yasakani_prefix_cache_entries untyped",
+            "yasakani_prefix_cache_entries %d" % pc["prefix_cache_entries"],
+            "# HELP yasakani_prefix_cache_hits_total Total host-RAM conversation prefix cache hits.",
+            "# TYPE yasakani_prefix_cache_hits_total counter",
+            "yasakani_prefix_cache_hits_total %d" % pc["prefix_cache_hits_total"],
+            "# HELP yasakani_prefix_cache_bytes Current host-RAM bytes used by the conversation prefix index.",
+            "# TYPE yasakani_prefix_cache_bytes untyped",
+            "yasakani_prefix_cache_bytes %d" % pc["prefix_cache_bytes"],
+            "# HELP yasakani_prefix_cache_capacity_bytes Configured host-RAM byte limit for the conversation prefix index.",
+            "# TYPE yasakani_prefix_cache_capacity_bytes untyped",
+            "yasakani_prefix_cache_capacity_bytes %d" % pc["prefix_cache_capacity_bytes"],
+        ]
+        return "\n".join(lines) + "\n"
 
 
 class ServerConfig:
     def __init__(self, host="127.0.0.1", port=8765, api_key=None, model_id="qwen3.8-27b", default_max_tokens=32768,
-                 max_tokens_cap=None, default_thinking_budget=None, hf_inkling2=False):
+                 max_tokens_cap=None, default_thinking_budget=None, hf_inkling2=False, prefix_cache_mb=DEFAULT_PREFIX_CACHE_MB):
         self.host, self.port, self.api_key, self.model_id = host, int(port), api_key, model_id
         self.default_max_tokens, self.max_tokens_cap = int(default_max_tokens), max_tokens_cap
         self.hf_inkling2 = bool(hf_inkling2)               # the Inkling-2 engine of #28 (a folder without yasakani.json)
+        self.prefix_cache_mb = max(0, int(prefix_cache_mb))
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
                 default_thinking_budget = int(os.environ.get("YASAKANI_THINKING_BUDGET") or 0)
@@ -64,7 +252,7 @@ class ServerConfig:
         self.keep_tool_ids = False                        # keep tool_call ids / tool_call_id / name of tool messages (Inkling-2)
         self.vision_parts = False                         # image parts are checked by the model's runner (Inkling-2 model folders)
         self.vision_problem = ""                          # why that model reads no images (the message of a refused image)
-        self.loop_passes = 1                              # Looped Qwen3.8 passes (1 = off, 2..8 = active)
+        self.loop_passes = 1                              # Looped Qwen3.8 passes (1 = off, 2..3 = active)
         self.loop_omega = 0.0                             # LoopCD-Hidden weight
         self.loop_think_only = True                       # LoopCD gated to <think>...</think> only
 
@@ -77,6 +265,8 @@ class ApiState:
         self.version = ""
         self.sched = None                                   # serve --parallel N (N >= 2): the scheduler (yasakani.sched); None: gen_lock
         self.image_lock = threading.Lock()                  # with the scheduler: images are read and encoded one request at a time
+        self.metrics = ServerMetrics()
+        self.prefix_cache = PrefixCacheIndex(getattr(cfg, "prefix_cache_mb", DEFAULT_PREFIX_CACHE_MB))
 
 
 class SingleServer(ThreadingHTTPServer):
@@ -132,9 +322,13 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
         raise RequestError("logprobs is not supported")
     if body.get("n") not in (None, 1):
         raise RequestError("n must be 1 (one answer per request)")
-    rf = body.get("response_format")
-    if isinstance(rf, dict) and rf.get("type") not in (None, "text"):
-        raise RequestError("response_format %r is not supported" % rf.get("type"))
+    rf_raw = body.get("response_format")
+    try:
+        response_format = grammar.validate_response_format(rf_raw)
+    except ValueError as ex:
+        raise RequestError(str(ex)) from ex
+    if response_format is not None and getattr(cfg, "hf_inkling2", False):
+        raise RequestError("response_format %r is not supported for Inkling-2" % response_format.get("type"))
     messages = clean_messages(body.get("messages"), images=images, tool_ids=bool(getattr(cfg, "keep_tool_ids", False)),
                               vision_parts=bool(getattr(cfg, "vision_parts", False)), vision_problem=getattr(cfg, "vision_problem", ""))
     mt = body.get("max_completion_tokens", body.get("max_tokens"))
@@ -184,7 +378,8 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
         seed=None if seed is None else _num(body, "seed", 0, None, None, int),
         stop=list(stop), ignore_eos=bool(body.get("ignore_eos", False)), loop_guard=body.get("loop_guard", True) is not False,
         thinking_budget=thinking_budget, template_kwargs=kw, tools=tools,
-        tool_choice="required" if tools and (choice == "required" or forced) else None)
+        tool_choice="required" if tools and (choice == "required" or forced) else None,
+        response_format=response_format)
 
 
 def tool_call_json(call: dict, index: Optional[int] = None) -> dict:
@@ -311,6 +506,14 @@ def make_handler(state: ApiState):
             self.end_headers()
             self.wfile.write(b)
 
+        def _text(self, code, text: str, content_type="text/plain; charset=utf-8"):
+            b = text.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
         def _error(self, code, message, kind="invalid_request_error", close=False, err_code=None, headers=None):
             self._json(code, dict(error=dict(message=message, type=kind, code=err_code or code)), close, headers)
 
@@ -361,7 +564,10 @@ def make_handler(state: ApiState):
             path = self.path.split("?", 1)[0]
             if path == "/health":
                 code = 200 if state.runner else 503
-                body = dict(status="ok" if state.runner else "loading", version=state.version, model=cfg.model_id)
+                ms = state.metrics.snapshot()
+                body = dict(status="ok" if state.runner else "loading", version=state.version, model=cfg.model_id,
+                            requests_total=ms["requests_total"], cached_tokens_total=ms["cached_tokens_total"],
+                            draft_accept_rate=ms["draft_accept_rate"])
                 if state.runner:
                     body["max_context_tokens"] = state.runner.engine.max_ctx
                     body["thinking_budget"] = cfg.default_thinking_budget
@@ -380,6 +586,9 @@ def make_handler(state: ApiState):
                 return self._json(code, body)
             if self._unauthorized():
                 return
+            if path == "/metrics":
+                return self._text(200, state.metrics.render_prometheus(state.prefix_cache),
+                                  content_type="text/plain; version=0.0.4; charset=utf-8")
             if path in ("/v1/models", "/v1/models/"):
                 return self._json(200, dict(object="list", data=[model_json(state)]))
             if path == "/v1/models/" + cfg.model_id:
@@ -400,23 +609,32 @@ def make_handler(state: ApiState):
             runner = state.runner
             if runner is None:
                 self._drain()
+                state.metrics.on_request_start()
+                state.metrics.on_request_end(errored=True)
                 return self._error(503, "the model is still loading", "unavailable")
             try:
                 n = int(self.headers.get("Content-Length", "0") or 0)
             except ValueError:
                 n = -1
             if n < 0 or n > MAX_BODY:
+                state.metrics.on_request_start()
+                state.metrics.on_request_end(errored=True)
                 return self._error(413, "request body too large or length missing", "invalid_request_error", close=True)
+            state.metrics.on_request_start()
+            errored = True
             try:
-                body = json.loads(self.rfile.read(n) or b"{}")
-                params = parse_chat_request(body, cfg, images=getattr(runner, "vision", None) is not None)
-            except json.JSONDecodeError:
-                return self._error(400, "the request body is not valid JSON")
-            except RequestError as ex:
-                return self._error(400, str(ex))
-            self._chat(runner, body, params)
+                try:
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    params = parse_chat_request(body, cfg, images=getattr(runner, "vision", None) is not None)
+                except json.JSONDecodeError:
+                    return self._error(400, "the request body is not valid JSON")
+                except RequestError as ex:
+                    return self._error(400, str(ex))
+                errored = not self._chat(runner, body, params)
+            finally:
+                state.metrics.on_request_end(errored=errored)
 
-        def _chat(self, runner: ChatRunner, body: dict, params: ChatParams):
+        def _chat(self, runner: ChatRunner, body: dict, params: ChatParams) -> bool:
             if state.sched is not None:
                 return self._chat_parallel(runner, body, params)
             # One request at a time.  With image input, prepare_checked also reads and encodes the images on the CPU, inside this
@@ -426,12 +644,14 @@ def make_handler(state: ApiState):
                 try:
                     prepared = runner.prepare_checked(params)        # before any header: a request that cannot be served gets a plain 400
                 except RequestError as ex:
-                    return self._error(400, str(ex), err_code=getattr(ex, "code", None))
+                    self._error(400, str(ex), err_code=getattr(ex, "code", None))
+                    return False
                 except Exception as ex:                          # noqa: BLE001 - e.g. the image encoder failed: answer, do not drop
-                    return self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
-                self._reply(runner, body, params, prepared)
+                    self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
+                    return False
+                return self._reply(runner, body, params, prepared)
 
-        def _chat_parallel(self, runner: ChatRunner, body: dict, params: ChatParams):
+        def _chat_parallel(self, runner: ChatRunner, body: dict, params: ChatParams) -> bool:
             """--parallel N: the scheduler generates; the template, the tokens and the length check are made here, outside any lock
             (only the images are read and encoded one request at a time).  A request that waits or runs without a stream is cancelled
             when its client goes away (the socket is looked at once a second)."""
@@ -442,12 +662,14 @@ def make_handler(state: ApiState):
                 else:
                     prepared = runner.prepare_checked(params)
             except RequestError as ex:
-                return self._error(400, str(ex), err_code=getattr(ex, "code", None))
+                self._error(400, str(ex), err_code=getattr(ex, "code", None))
+                return False
             except Exception as ex:                              # noqa: BLE001
-                return self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
-            self._reply(runner, body, params, prepared, sched=state.sched)
+                self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
+                return False
+            return self._reply(runner, body, params, prepared, sched=state.sched)
 
-        def _reply(self, runner: ChatRunner, body: dict, params: ChatParams, prepared, sched=None):
+        def _reply(self, runner: ChatRunner, body: dict, params: ChatParams, prepared, sched=None) -> bool:
             """Generate and answer.  ``sched`` (several requests at once): a stream's headers go out with its first piece of text (or
             at its end), so that a request that cannot be queued still gets a plain error status (503 when the queue is full)."""
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -507,6 +729,10 @@ def make_handler(state: ApiState):
 
                     u = runner.run(params, emit, prepared) if eng is None else runner.run(params, emit, prepared, eng=eng)
                     generated(u)
+                    if prepared is not None:
+                        prompt_ids, _ = prepared
+                        state.prefix_cache.record(prompt_ids)
+                    state.metrics.record_usage(u)
                     start()
                     # the timings go with the last chunk, as with the llama.cpp server: the usage chunk when it is asked for,
                     # else the chunk with the finish reason
@@ -518,6 +744,7 @@ def make_handler(state: ApiState):
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                     self.close_connection = True
+                    return True
                 else:
                     parts = {"reasoning": [], "content": [], "tool_call": []}
 
@@ -525,6 +752,10 @@ def make_handler(state: ApiState):
                         parts[kind].append(item)
                     u = runner.run(params, collect, prepared) if eng is None else runner.run(params, collect, prepared, eng=eng)
                     generated(u)
+                    if prepared is not None:
+                        prompt_ids, _ = prepared
+                        state.prefix_cache.record(prompt_ids)
+                    state.metrics.record_usage(u)
                     msg = dict(role="assistant", content="".join(parts["content"]))
                     if parts["reasoning"]:
                         msg["reasoning_content"] = "".join(parts["reasoning"])
@@ -535,8 +766,10 @@ def make_handler(state: ApiState):
                     self._json(200, dict(id=cid, object="chat.completion", created=created, model=cfg.model_id,
                                          choices=[dict(index=0, message=msg, finish_reason=u.finish)], usage=usage_json(u),
                                          timings=timings_json(u)))
+                    return True
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True                   # the client went away: the engine was already stopped
+                return False
             except Exception as ex:                              # noqa: BLE001
                 full = getattr(ex, "retry_after", None) is not None          # the scheduler's queue is full (QueueFull)
                 code = 400 if isinstance(ex, RequestError) else (503 if full else 500)
@@ -553,6 +786,7 @@ def make_handler(state: ApiState):
                         self._error(code, msg, "server_error" if code == 500 else "invalid_request_error")
                 except Exception:                                # noqa: BLE001
                     self.close_connection = True
+                return False
             finally:
                 if eng is not None and not closed[0]:              # an error: nothing kept
                     closed[0] = True

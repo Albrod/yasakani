@@ -404,8 +404,10 @@ class Inkling2OutputStream:
 #
 # ToolCallFilter takes the answer text as it is streamed and splits it into plain text and complete tool calls.
 TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
+GEMMA4_TOOL_OPEN, GEMMA4_TOOL_CLOSE = "<|call>", "<call|>"
 _FUNCTION = re.compile(r"<function=([^>\n]+)>")
 _PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+_GEMMA4_CALL = re.compile(r"^\s*call:([^\s{]+)\s*(\{.*\})\s*$", re.S)
 
 
 def tool_schemas(tools: Optional[Sequence[dict]]) -> Dict[str, dict]:
@@ -487,13 +489,33 @@ def parse_tool_call(block: str, schemas: Dict[str, dict]) -> Optional[dict]:
     return None
 
 
+def parse_gemma4_tool_call(block: str) -> Optional[dict]:
+    """Parse the inside of a Gemma 4 ``<|call>call:<name>{...}<call|>`` block."""
+    m = _GEMMA4_CALL.match(block)
+    if not m:
+        return None
+    name = m.group(1).strip()
+    if not name:
+        return None
+    try:
+        args = json.loads(m.group(2))
+    except ValueError:
+        return None
+    if not isinstance(args, dict):
+        return None
+    return {"name": name, "arguments": args}
+
+
 class ToolCallFilter:
     """``push(text)`` returns a list of ``("content", text)`` and ``("tool_call", {"name", "arguments"})`` items.  Text that might be
     the start of a tool call (and white space that might only separate the text from a call) is held back until it is decided.
     ``flush()`` returns what is left: an unfinished or unreadable call comes back as text, so nothing the model wrote is lost."""
 
-    def __init__(self, tools: Optional[Sequence[dict]]):
+    def __init__(self, tools: Optional[Sequence[dict]], *, is_gemma4: bool = False):
         self.schemas = tool_schemas(tools)
+        self.is_gemma4 = bool(is_gemma4)
+        self.open_tag = GEMMA4_TOOL_OPEN if self.is_gemma4 else TOOL_OPEN
+        self.close_tag = GEMMA4_TOOL_CLOSE if self.is_gemma4 else TOOL_CLOSE
         self.buf = ""
         self.inside = False
         self.gap = ""                    # white space that stood between the text and the <tool_call> being read
@@ -506,30 +528,31 @@ class ToolCallFilter:
     def push(self, text: str) -> list:
         out: list = []
         self.buf += text
+        open_tag, close_tag = self.open_tag, self.close_tag
         while True:
             if self.inside:
-                j = self.buf.find(TOOL_CLOSE)
+                j = self.buf.find(close_tag)
                 if j < 0:
                     return out
-                block, self.buf, self.inside = self.buf[:j], self.buf[j + len(TOOL_CLOSE):], False
-                call = parse_tool_call(block, self.schemas)
+                block, self.buf, self.inside = self.buf[:j], self.buf[j + len(close_tag):], False
+                call = parse_gemma4_tool_call(block) if self.is_gemma4 else parse_tool_call(block, self.schemas)
                 if call is None:
-                    out.append(("content", self.gap + TOOL_OPEN + block + TOOL_CLOSE))
+                    out.append(("content", self.gap + open_tag + block + close_tag))
                 else:
                     self.calls += 1
                     out.append(("tool_call", call))
                 self.gap = ""
                 continue
-            i = self.buf.find(TOOL_OPEN)
+            i = self.buf.find(open_tag)
             if i >= 0:
                 before = self.buf[:i]
                 self._text(before.rstrip(), out)
                 self.gap = before[len(before.rstrip()):]
-                self.buf, self.inside = self.buf[i + len(TOOL_OPEN):], True
+                self.buf, self.inside = self.buf[i + len(open_tag):], True
                 continue
             keep = 0                                       # a tail that may be the start of <tool_call> ...
-            for k in range(min(len(TOOL_OPEN) - 1, len(self.buf)), 0, -1):
-                if self.buf.endswith(TOOL_OPEN[:k]):
+            for k in range(min(len(open_tag) - 1, len(self.buf)), 0, -1):
+                if self.buf.endswith(open_tag[:k]):
                     keep = k
                     break
             head = self.buf[:len(self.buf) - keep]
@@ -544,7 +567,7 @@ class ToolCallFilter:
         rest, self.buf = self.buf, ""
         if self.inside:
             self.inside = False
-            out.append(("content", self.gap + TOOL_OPEN + rest))
+            out.append(("content", self.gap + self.open_tag + rest))
             self.gap = ""
         elif rest.strip() or (rest and not self.calls):
             out.append(("content", rest))

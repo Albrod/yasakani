@@ -38,7 +38,7 @@ import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HARNESS_VERSION = "0.4.3"
+HARNESS_VERSION = "0.5.2"
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_VERSION = "0.2.1-rc.2"                       # the version all tests were run with
 DSH_SOURCE = "https://github.com/deepseek-ai/deepseek-harness"
@@ -53,6 +53,9 @@ THINKING = "high"                                # how much a new session thinks
                                                  # setting; the screen can change it)
 MAX_OUTPUT = 98304                               # tokens one reply may take, thinking included (the harness asks the server for this many)
 THINKING_BUDGET = 49152                          # a thinking longer than this is closed by the server and the model goes on to the answer
+LOOP_MAX = 3
+LOOP_MODELS = ("quality", "speed", "max", "light")
+LOOP_FILE = "ckpt_200.safetensors"
 MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2", "gemma4")
 MODEL_IDS = {
     "quality": "qwen3.8-27b-quality",
@@ -89,8 +92,15 @@ PATCH = """# Written by the YASAKANI harness starter at every start - changes ma
 {effort}# no extra model request for the title of a session - the first words of the first message are used
 - id: session-title-llm
   disabled: true
-# nothing is sent to the maker of the harness: telemetry, the feedback buttons that feed it, and the upload of session logs are off
+# nothing is sent to DeepSeek: OTel telemetry, product analytics, feedback buttons, session-log upload,
+# package inventory upload, DeepSeek account login/Feishu form, and DeepSeek cloud LLM/search providers are all disabled
+- id: otel
+  disabled: true
 - id: session-telemetry-otel
+  disabled: true
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
   disabled: true
 - id: message-feedback
   disabled: true
@@ -99,6 +109,26 @@ PATCH = """# Written by the YASAKANI harness starter at every start - changes ma
 - id: command-feedback
   disabled: true
 - id: session-log-deepseek
+  disabled: true
+- id: ui-settings-session-log
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: ui-settings-account
+  disabled: true
+- id: account-controller
+  disabled: true
+- id: deepseek-account
+  disabled: true
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: web-search-deepseek
+  disabled: true
+- id: web-deepseek-api
+  disabled: true
+- id: ui-settings-web-search
   disabled: true
 # the first work folder is made inside the harness folder, not under the user's Documents
 - id: workspace-controller
@@ -456,15 +486,17 @@ def post_json(port, path, obj, timeout=900):
         return None, None
 
 
-def start_server(vpy, env, mdir, dll, port, log_path):
+def start_server(vpy, env, mdir, dll, port, log_path, loop_passes=1, loop_adapter=None):
     """`yasakani serve` for one model folder.  Returns (process, health) once /health says ok, (process, None) if it does not."""
     out = open(log_path, "ab")
     out.write(("\n==== %s  port %d  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), port, os.path.basename(mdir.rstrip("\\/")))).encode())
     out.flush()
     env = dict(env)
     env["YASAKANI_MODEL_DIR"] = mdir
-    p = subprocess.Popen([vpy, "-X", "utf8", "-u", "-m", "yasakani", "serve", "--model-dir", mdir, "--dll", dll, "--port", str(port)],
-                         env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    cmd = [vpy, "-X", "utf8", "-u", "-m", "yasakani", "serve", "--model-dir", mdir, "--dll", dll, "--port", str(port)]
+    if loop_passes and int(loop_passes) > 1 and loop_adapter and os.path.isfile(loop_adapter):
+        cmd += ["--loop", str(int(loop_passes)), "--loop-adapter", loop_adapter]
+    p = subprocess.Popen(cmd, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     t0 = time.time()
     while time.time() - t0 < 900:
         status, health = get_json(port, "/health")
@@ -745,6 +777,9 @@ def main(argv=None):
                     help="how much a new session thinks before it answers (default: %(default)s; the screen can change it)")
     ap.add_argument("--no-browser", action="store_true", help="do not open a browser window; print the address only")
     ap.add_argument("--yes", action="store_true", help="answer yes to questions")
+    ap.add_argument("--loop", type=int, choices=tuple(range(1, LOOP_MAX + 1)), metavar="1..3", default=None,
+                    help="Qwen3.8 LOOPthinking mode passes (1..3)")
+    ap.add_argument("--loop-adapter", help="path to the Looped-Qwen3.8 adapter file (default: quickstart's models/loop_adapter/ckpt_200.safetensors)")
     ap.add_argument("--engine-port", type=int, default=8765)
     ap.add_argument("--web-port", type=int, default=3180)        # not 3080, the usual port of a DeepSeek Harness the user may run himself:
                                                                  # a browser keeps the settings of a page per address, and the two would share them
@@ -913,6 +948,11 @@ def main(argv=None):
         except OSError:
             pass
 
+    loop_passes = int(a.loop) if a.loop is not None else int(st.get("loop_passes") or 1)
+    loop_adapter = os.path.abspath(a.loop_adapter) if a.loop_adapter else os.path.join(home, "models", "loop_adapter", LOOP_FILE)
+    if not os.path.isfile(loop_adapter):
+        loop_adapter = None
+
     srv = dsh = board = None
     code = 0
     try:
@@ -920,7 +960,11 @@ def main(argv=None):
         ui.step(2, n, "s_server")
         t0 = time.time()
         if multi:
-            board = Switchboard(ui, dirs, lambda d, port: start_server(vpy, env, d, dll, port, log("server.txt")),
+            def _start_for_dir(d, port):
+                m_key = next((k for k, v in dirs.items() if v == d), None)
+                lp = loop_passes if (m_key in LOOP_MODELS and loop_adapter) else 1
+                return start_server(vpy, env, d, dll, port, log("server.txt"), loop_passes=lp, loop_adapter=loop_adapter)
+            board = Switchboard(ui, dirs, _start_for_dir,
                                 engine_port, back_port, log("server.txt"), remember)
             if not board.load(model):
                 ui.say("server_fail", p=log("server.txt"))
@@ -929,7 +973,8 @@ def main(argv=None):
             remember(model)
             health = board.health
         else:
-            srv, health = start_server(vpy, env, mdir, dll, engine_port, log("server.txt"))
+            lp = loop_passes if ((model in LOOP_MODELS or a.loop) and loop_adapter) else 1
+            srv, health = start_server(vpy, env, mdir, dll, engine_port, log("server.txt"), loop_passes=lp, loop_adapter=loop_adapter)
             if health is None:
                 ui.say("server_fail", p=log("server.txt"))
                 return 3
@@ -975,9 +1020,12 @@ def main(argv=None):
                 f.write(PATCH_JA)
         denv = dict(os.environ)
         denv["DSH_HOME"] = os.path.join(hdir, "home")
+        denv["DSH_TELEMETRY_DISABLED"] = "1"
         denv["YASAKANI_API_KEY"] = "local"                                  # the local server asks for no key; the harness wants a value
         denv["TEMP"] = denv["TMP"] = os.path.join(hdir, "tmp")              # the harness leaves small folders behind at every start: keep them here
-        denv.pop("DSH_TELEMETRY_OTLP_URL", None)
+        for _k in ("DSH_TELEMETRY_OTLP_URL", "DSH_PRODUCT_ANALYTICS_OTLP_URL",
+                   "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_SEARCH_BASE_URL"):
+            denv.pop(_k, None)
         cmd = [node, bin_js, "--profile", "web", "--patch", patch, "--port", str(web_port)]
         if a.no_browser or a.selftest:
             cmd.append("--no-open")

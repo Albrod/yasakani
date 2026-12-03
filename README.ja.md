@@ -4,13 +4,17 @@
 
 <a name="これは何か"></a>
 
-YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップの後はネット接続なしでブラウザー上のチャット・ファイル添付編集・コード生成が使え、Cursor や Cline、Continue などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
+YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップからブラウザーだけで完結でき、チャット・会話分岐・診断テレメトリ・ファイル添付編集をネット接続なしで使えます。Cursor・Cline・Continue・Claude Code などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
 
-* **v0.5.0 の主な更新**：全 3 モデル系統（**Qwen3.8-27B**・**Gemma 4 31B**・**Inkling-2 Mini**、`--loop`・`--parallel N`・Linux `-DYSKN_WITH_INK2=ON` を含む）の KV キャッシュを、キャリブレーション不要の 4-bit **RotG4**（Rotated Gaussian 4-Bit）へ一本化しました（KV8・KV5・Inkling-2 MXFP8・Linux の global BF16 を廃止）。8-bit 比で KV の VRAM を約半分（Qwen3.8 の 262K 文脈で `8,320 MiB → 4,430 MiB`、Gemma 4 の 65K で `3.20 GB`）へ削減し、全 GPU 帯で自動文脈長が広がります（24 GB：Qwen3.8 品質のフル `262K` と Gemma 4 フル `65K`、16 GB：`65K〜98K`、12 GB：最大 `49K`、32 GB `--yarn2`：フル `524K`）。**取得済みのモデルフォルダーはそのまま使えます**（[詳細](#050-で変わったこと)）。
-* **v0.4.4 の主な更新**：**Looped Qwen3.8-27B（熟考モード `T=2 / T=3`）** を `yskn.dll` とブラウザー画面へ統合し、1 クリックで `T=2`（熟考）／`T=3`（深考）へ切り替え可能にしました（初回のみ MIT アダプター自動取得・SHA-256 検証、[詳細](#044-で変わったこと)）。
+* **v0.5.2 の主な更新**：
+  * **脱・黒画面の完全ブラウザー GUI＆ゼロテレメトリ DeepSeek Harness 統合（`START.cmd` / `./START.sh`）**：初回起動から黒いコマンド画面で番号入力を待たず、そのままブラウザーのセットアップウィザードが開きます（GPU／ドライバー／空き容量診断カード、VRAM 適合バッジ付き 6 モデル視覚選択、速度・残り時間・一時停止再開つきのダウンロード進捗、点検バッジ）。チャット画面も全面刷新し、左サイドバー（検索・ピン留め・リネーム・フォルダ／タグ・JSON/JSONL/Markdown 入出力）、**会話ブランチ分岐（`< 1/2 >`）**、外部通信ゼロのコードハイライト、Dark/Light/High-Contrast 手動テーマ切替、プロンプトプリセット、JSON Schema 設定 UI、**診断・ライブテレメトリ（`#diag`）**、**エージェント＆DeepSeek Harness 1 クリック起動（`#agent`・追加 VRAM ゼロ・テレメトリ／クラウド連携 18 プラグイン完全停止）** を完備しました（[詳細](#052-で変わったこと)）。
+  * **構造化出力（`response_format`）・`tool_choice: "required"`・ストップ厳密打ち切り**：Qwen3.8・Gemma 4 の両方で `json_object` / `json_schema` および必須ツール呼び出しをトークンレベルで厳密強制し（通常チャット時はオーバーヘッドゼロ）、ストップ文字列の厳密打ち切り（`completion_tokens` 整合）に対応しました。
+  * **Linux `./START.sh`・16 GB 安全マージン・Prometheus `/metrics`・CI・Prefill 実測表**：リポジトリルートに `./START.sh` を追加して `quickstart.py` を Linux 対応化し、Linux 16 GB GPU 向けの安全マージン（`LINUX_EXTRA_MARGIN_MIB = 512`・[#37](https://github.com/yasakani-dev/yasakani/issues/37)）、Prometheus 形式の `GET /metrics`、会話プレフィックスキャッシュ統計、GitHub Actions CI、および正直な [入力読込（Prefill / TTFT）実測表](docs/MEASUREMENTS.ja.md#入力読込prefill速度と初回応答時間ttft) を追加しました（`yskn.dll` は v0.5.0 と同一です）。
+* **v0.5.0 の主な更新**：全 3 モデル系統（**Qwen3.8-27B**・**Gemma 4 31B**・**Inkling-2 Mini**）の KV キャッシュを、キャリブレーション不要の 4-bit **RotG4** へ一本化しました（[詳細](#050-で変わったこと)）。
+* **v0.4.4 の主な更新**：**Looped Qwen3.8-27B（LOOPthinkingモード `T=2 / T=3`）** を `yskn.dll` とブラウザー画面へ統合しました（[詳細](#044-で変わったこと)）。
 * **v0.4.0〜v0.4.3 の主な更新**：**Gemma 4 31B Dense** 試験対応（[0.4.3](#043-で変わったこと)）やブラウザー UI 強化（[0.4.2](#042-で変わったこと)）、12 GB 帯向け軽量モデル 8.42 GB（[0.4.1](#041-で変わったこと)）のほか、多段ブランチ先読みツリー・2〜64行ビット完全一致・パターン置換再利用（[0.4.0](#040-で変わったこと)）を備えています。
 
-**[Windows 版をダウンロード（v0.5.0）](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/yasakani-quickstart-0.5.0.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.5.0) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/fast_live_uncut.mp4)
+**[Windows 版をダウンロード（v0.5.2）](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/yasakani-quickstart-0.5.2.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.5.2) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/fast_live_uncut.mp4)
 
 <a name="2-つのモデル"></a>
 <a name="必要なもの"></a>
@@ -52,16 +56,16 @@ YASAKANI は Windows PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験
 
 Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 以上・Visual C++ 2015–2022 ランタイム（x64）・ディスク空き容量約 20 GB を用意します。
 
-1. `yasakani-quickstart-0.5.0.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します。
-2. **`START.cmd`** をダブルクリックし、番号でモデルを選びます（12 GB カードでは軽量モデルが自動で選ばれます）。初回はエンジンとモデルを取得し、`info`・`verify`・`selfcheck` まで自動で実行します。
-3. メニューで Enter を押すとブラウザー画面（`127.0.0.1` のみで動作）が開きます。2回目以降は `START.cmd` を開くだけでブラウザー画面が直接立ち上がります（メニューを出す時は `START.cmd --menu`）。
+1. `yasakani-quickstart-0.5.2.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
+2. **`START.cmd`** をダブルクリックします（Linux は `./START.sh`）。すぐにブラウザーのセットアップ画面が開き、GPU の自動診断・6 モデルの視覚選択・ダウンロード進捗・点検バッジまでコマンド入力なしで完結します（従来のコンソールメニューを出す時は `START.cmd --menu`）。
+3. 2 回目以降は `START.cmd` を開くだけでブラウザー画面（`127.0.0.1` のみで動作）が直接立ち上がります。
 
-### ブラウザー画面の4つのタブ（0.4.4 で熟考モードを追加）
+### ブラウザー画面の4つのタブ（0.5.2 で全面刷新・DeepSeek Harness 統合）
 
-* **チャット**：全モデルでコード・テキストファイルの添付とドラッグ＆ドロップ（最大6ファイル）に対応しています。会話はブラウザー内（`localStorage`）に自動保存され、履歴切替・Markdown 書き出し・返答ごとのコピー／再生成／編集再送・思考量や温度・システムプロンプトの調整が使えます。Qwen3.8 系モデルでは **「熟考：標準 (T=1) / 熟考 (T=2) / 深考 (T=3)」** をチャット画面から 1 クリックで切り替えられ、初回のみ MIT アダプター（約 251 MB）を自動取得・検証します。Inkling-2 Mini では静止画の添付もできます。
-* **スピード測定**：通常の文章生成に加えて、YASAKANI が得意とする編集コピー（JSONL 書き換え）の速度もワンクリックで実測できます（公式ベンチマークは `yasakani bench` / `yasakani bench --edit`）。
-* **API 接続**：Cursor / Cline / Roo Code・VS Code Continue・Python・`curl` からローカルサーバーにつなぐ設定をそのままコピーできます（既定でサーバーを起動する時はメニューから選びます。通常は `http://127.0.0.1:8765/v1`）。
-* **モデル・状態**：GPU メモリーの使用量確認、ダウンロード済みモデルの切り替えに加え、対応する未取得モデルも **「取得して切り替える」** ボタン1つで自動ダウンロード・点検・切り替えできます。
+* **チャット（`#chat`）**：開閉式サイドバー（全文検索・ピン留め・名前変更・フォルダ／タグ・JSON/JSONL/Markdown 入出力）、編集・再生成時の**会話ブランチ分岐（`< 1/2 >`）**、外部 CDN ゼロのコードハイライト、Dark/Light/High-Contrast テーマ切替、JSON Schema 設定 UI、コード・テキスト・静止画添付に対応しています。Qwen3.8 系モデルでは **LOOPthinkingモード（`T=1` 標準 64L / `T=2` 80L / `T=3` 96L）** を上部バーから 1 クリックで切り替えられ、初回のみ MIT アダプター（約 251 MB）を自動取得・検証します。
+* **診断・計測（`#diag`）**：ライブ VRAM メーター＆推移スパークライン、先読み受容率リング、平均 τ、キャッシュヒット率、ワンクリック環境診断、通常生成＆編集コピー（JSONL 書き換え）スピード測定、ライブ `/metrics` ビューアを備えています。
+* **エージェント & API（`#agent`）**：稼働中のローカルサーバーをそのまま使う **DeepSeek Harness 1 クリック起動**（追加 VRAM ゼロ、テレメトリ・フィードバック・ログ送信・アカウント連携など 18 個の外部送信プラグインを起動時に完全停止）、ツール呼び出しプレイグラウンド、Cursor / Cline / Roo Code・VS Code Continue・Claude Code・Python・`curl` 設定スニペットをまとめて使えます。
+* **セットアップ（`#setup`）＆モデルドロワー**：GPU・ドライバー・空き容量診断、ダウンロード済みモデルの切り替え、対応する未取得モデルの **「取得して切り替える」**、更新確認をブラウザー内で完結できます。
 
 ターミナルのチャットでは `/effort medium` で思考量を抑え、`/think off` で思考を切れます。[手動インストール](python/README.md#install) · [API の詳細](python/README.md#the-server)
 
@@ -71,6 +75,14 @@ Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 �
 
 ## 速度と品質
 
+<a name="052-で変わったこと"></a>
+
+**0.5.2 で変わったこと**（脱・黒画面の完全ブラウザー GUI、ゼロテレメトリ DeepSeek Harness 統合、構造化出力、Linux 起動対応）
+
+* **完全ブラウザー GUI＆ゼロテレメトリ DeepSeek Harness 統合（`quickstart/chat.html`・`quickstart/quickstart.py`）**：初回起動から黒いコンソールでの手入力をなくし、ブラウザーのセットアップウィザード（`#setup`）で GPU／ドライバー／空き容量診断、VRAM 適合バッジ付き 6 モデル視覚選択、中断再開つきのリアルタイムダウンロード進捗、点検バッジまで完結できます。チャット画面も全面強化し、左サイドバー（全文検索・ピン留め・リネーム・フォルダ／タグ・JSON/JSONL/Markdown 入出力）、**会話ブランチ分岐（`< 1/2 >`）**、外部 CDN ゼロのコードハイライト、Dark / Light / High-Contrast 手動テーマ切替、プロンプトプリセット、JSON Schema 設定 UI、**診断・ライブテレメトリ（`#diag`）**、**エージェント＆API（`#agent`）** を統合しました。さらにエージェントタブから **DeepSeek Harness** を 1 クリック起動でき、OTel テレメトリ・利用状況解析・評価ボタン・セッションログ送信・アカウント連携・DeepSeek クラウド検索／API を含む **18 プラグインの無効化＋環境変数レベルのテレメトリ無効化** により外部送信を完全に遮断します（稼働中サーバー共有で追加 VRAM ゼロ、YASAKANI 終了時に自動停止）。Qwen3.8 の反復推論は **LOOPthinkingモード（`T=1〜3`）** へ表記を統一しました。`START_FILES` 互換を維持しているため v0.5.0 からのブラウザー 1 クリック自動更新もそのまま動きます。
+* **構造化出力（`response_format`）＆ `tool_choice: "required"` の厳密強制**：Qwen3.8・Gemma 4 の両方で `response_format`（`json_object` / `json_schema`）と必須ツール呼び出しをトークンレベルで強制します（通常チャット時は従来通りオーバーヘッドゼロ）。あわせてストップ文字列の厳密早期打ち切り（`completion_tokens` 整合）に対応しました。
+* **Linux 起動スクリプト・16 GB 安全マージン・Prometheus `/metrics`・CI**：リポジトリルートに `./START.sh` を追加し `quickstart.py` を Linux 対応化、Linux 16 GB GPU 向けの安全マージン（`LINUX_EXTRA_MARGIN_MIB = 512`・[#37](https://github.com/yasakani-dev/yasakani/issues/37)）、`GET /metrics`（Prometheus 形式）と会話プレフィックスキャッシュ統計、GitHub Actions CI（`tools/ci/github-actions-ci.yml`）、および [Prefill / TTFT 実測表](docs/MEASUREMENTS.ja.md#入力読込prefill速度と初回応答時間ttft) を追加しました（`yskn.dll` は v0.5.0 と同一です）。
+
 <a name="050-で変わったこと"></a>
 
 **0.5.0 で変わったこと**（全 3 モデル系統を 4-bit **RotG4** KV キャッシュへ一本化・モデル再取得不要）
@@ -79,13 +91,13 @@ Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 �
 * **大幅な VRAM 削減と全 GPU 帯の自動文脈拡張**：
   * **Qwen3.8-27B（エンジン `17,408 B/tok`・自動見積 `18,000 B/tok`、旧 KV8 は `36,000 B/tok`）**：フル 262,144 トークンの KV 使用量が **`8,320 MiB → 4,430 MiB`**（`-46.8%`）へ半減しました。24 GB カード（画面 1 GB 使用時）では品質モデルが `180K → フル 262,144`、最高品質モデルが `98K → 212,992` へ拡大します。16 GB カードの最速モデルは `65,536`（`shead` あり）〜`98,304`（なし）、12 GB カードの軽量モデルは最大 `49,152` です。32 GB カードでは `--yarn2` が品質・最高品質ともフル **`524,288`** に広がり、`--parallel 4` も `131K〜147K`（`--parallel 2` はフル `262,144`）へ伸びます。RTX 5090（Windows 11）で品質・軽量 `selfcheck`（3 課題＋2,206 位置 64 対 16 ビット一致）・`--parallel 4` `selfcheck`・`--loop 3` 7 項目一致と SSE（`316.0 tok/s`）を全て確認しました。品質モデルの `16K / 64K / 128K` VRAM は `19,824 / 20,672 / 21,779 MiB`、長文先読みは `440.1 / 440.9 / 439.7 tok/s`（`plain == spec` 100% 一致）です。
   * **Gemma 4 31B（`22,016 B/tok`、旧 global BF16 は `81,920 B/tok`）**：フル 65,536 トークンの KV 容量が **`3.20 GB`** へ縮小し、32 GB に加えて 24 GB カードでもフル **`65,536`** トークンが自動で選べます。RTX 5090 で `selfcheck`（3 課題＋2,207 位置ビット一致）・1,400 トークン超の `RotG4` 区間 `f16 == f64` ビット一致（BF16 比 Top-1 `100.0%`・平均 `|dNLL| 0.00085`）・`16K / 64K` VRAM `19,642 / 20,666 MiB`（`+48K` 増分 `+1,024 MiB`・`415.2 / 424.9 tok/s`）を確認しました。
-  * **Inkling-2 Mini（`RotG4-128`、KV `9,216 B/pos`・ドラフター込み `19,456 B/pos`）**：Windows 版 `yskn_inkling2.dll` の 8-bit MXFP8 と Linux 版 `libyskn.so`（`-DYSKN_WITH_INK2=ON`）の global BF16 を置き換えました。RTX 5090 で `ink2_selftest` 0/42 件失敗、`--fast off` 標準道 `selfcheck` 3/3 合格、`16K / 32K` VRAM `20,144 / 20,440 MiB`（`+16K` 増分 `+296 MiB`・入力読込 `1,511.9 tok/s`・生成 `328.5 / 324.5 tok/s`）・静止画入力の維持を確認しました。
+  * **Inkling-2 Mini（`RotG4-128`, `9,216 B/pos` KV・ドラフター込み `19,456 B/pos`）**：Windows 版 `yskn_inkling2.dll` の 8-bit MXFP8 と Linux 版 `libyskn.so`（`-DYSKN_WITH_INK2=ON`）の global BF16 を置き換えました。RTX 5090 で `ink2_selftest` 0/42 件失敗、`--fast off` 標準道 `selfcheck` 3/3 合格、`16K / 32K` VRAM `20,144 / 20,440 MiB`（`+16K` 増分 `+296 MiB`・入力読込 `1,511.9 tok/s`・生成 `328.5 / 324.5 tok/s`）・静止画入力の維持を確認しました。
 
 <a name="044-で変わったこと"></a>
 
-**0.4.4 で変わったこと**（Looped Qwen3.8-27B 熟考モード 1 クリック対応・量子化と変換導線の整理）
+**0.4.4 で変わったこと**（Looped Qwen3.8-27B LOOPthinkingモード 1 クリック対応・量子化と変換導線の整理）
 
-* **Looped Qwen3.8-27B（熟考モード `T=2 / T=3`）を `yskn.dll` とブラウザー画面へ統合**：[jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen)（MIT ライセンス・アダプター約 251 MB）の反復中間層と `</think>` 連動の思考区間限定 LoopCD-Hidden（既定 `T=3` で `ω=0.15`）を CUDA エンジンへ組み込みました。Qwen3.8 全 4 モデル（品質・最速・最高品質・軽量）で、ブラウザー画面から **1 クリック**（初回自動ダウンロード・SHA-256 検証・設定保存）、または `START.cmd --loop 2|3`／`yasakani serve --loop 3` で利用できます（既定 `T=1` の動作と出力は従来と完全一致、`--parallel 2` 以上とは併用不可）。
+* **Looped Qwen3.8-27B（LOOPthinkingモード `T=2 / T=3`）を `yskn.dll` とブラウザー画面へ統合**：[jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen)（MIT ライセンス・アダプター約 251 MB）の反復中間層と `</think>` 連動の思考区間限定 LoopCD-Hidden（既定 `T=3` で `ω=0.15`）を CUDA エンジンへ組み込みました。Qwen3.8 全 4 モデル（品質・最速・最高品質・軽量）で、ブラウザー画面から **1 クリック**（初回自動ダウンロード・SHA-256 検証・設定保存）、または `START.cmd --loop 2|3`／`yasakani serve --loop 3` で利用できます（既定 `T=1` の動作と出力は従来と完全一致、`--parallel 2` 以上とは併用不可）。
 * **AIME 2025 全 30 問での実測（RTX 5090 1 枚・`temperature=1.0, top_p=0.95, top_k=20, max_new=16384`・問題ごと同一乱数条件 1 回・補助ドラフター有効）**：
   * **品質モデル（12.37 GB）**：標準 `T=1` の **20/30（66.7%、702.8 秒）** から、`T=2` で **21/30（70.0%、651.9 秒・思考トークン `-19.1%`）** へ伸びました。`T=3`（LoopCD `ω=0.15`）では **23/30（76.7%、+10.0 pt、上限内で完了した 23 問は全て正解）** となり、標準 `T=1` の最高品質モデル（21/30）を上回りました。共通正解 19 問の思考量は `-33.3%` で、先読み受理数も `4.96 → 6.13 tok/pass` へ上がり、共通正解の経過時間は `T=1` と同等（`1.01×`）でした。
   * **最高品質モデル（15.72 GB）**：標準 `T=1` の **21/30（70.0%）** から、`T=2`・`T=3` とも **22/30（73.3%、思考トークン `-13.1%` / `-11.6%`）** へ向上しました。

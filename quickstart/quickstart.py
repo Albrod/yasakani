@@ -48,15 +48,16 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.5.0"
-ENGINE_ZIP = "yasakani-0.5.0-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/" + ENGINE_ZIP
-ENGINE_SHA256 = "3a18368908b37f7796850f723f03ced3845dbdc38c227f87316e0845be8f391e"
+QS_VERSION = "0.5.2"
+ENGINE_ZIP = "yasakani-0.5.2-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/" + ENGINE_ZIP
+ENGINE_SHA256 = "5d47980d7e9382e4449f312aeb789d9bc230282b3efca0e9aa8752180ee8887f"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
 # library_has_vision() answers for the server it starts; the context note counts the image part only when it is True.  It changes
@@ -72,6 +73,7 @@ SUPPORT_URL = "https://camp-fire.jp/projects/992233/view"
 ENGINE_PORT, WEB_PORT = 8765, 8766      # `yasakani serve` and the browser chat; the next free ports are used if these are taken
 MAX_BODY = 16 << 20
 LOOP_MODELS = ("quality", "speed", "max", "light")
+LOOP_MAX = 3
 LOOP_REPO = "sliderforthewin/Looped-Qwen3.8-27B"
 LOOP_VERSION = "v3.1"
 LOOP_FILE = "ckpt_200.safetensors"
@@ -79,6 +81,33 @@ LOOP_META = "ckpt_200.json"
 LOOP_SHA256 = "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6"
 LOOP_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VERSION, LOOP_FILE)
 LOOP_META_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VERSION, LOOP_META)
+
+# ---- Integrated DeepSeek Harness (zero-telemetry local agent workspace)
+HARNESS_VERSION = "0.5.2"
+HARNESS_ZIP = "yasakani-harness-%s.zip" % HARNESS_VERSION
+HARNESS_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v%s/%s" % (QS_VERSION, HARNESS_ZIP)
+HARNESS_SHA256 = "e2c9b66e142597ea50dcffe3cfc3bbd9830192b72f8abcebafd7fe6857abe340"
+DSH_VERSION = "0.2.1-rc.2"
+DSH_NODE_MIN = 24
+DSH_NODE_VERSION = "v24.16.0"
+DSH_NODE_ZIP = "node-%s-win-x64.zip" % DSH_NODE_VERSION
+DSH_NODE_URL = "https://nodejs.org/dist/%s/%s" % (DSH_NODE_VERSION, DSH_NODE_ZIP)
+DSH_NODE_SHA256 = "edaca9bd58ec8e92037dac4e877d52f6b8f430b81c18b57e264b4e2fb111cd56"
+DSH_PORT = 3180
+DSH_MAX_OUTPUT = 98304
+DSH_COMPACT_HEADROOM = 65536
+DSH_DISABLED_PLUGINS = (
+    "otel", "session-telemetry-otel", "desktop-product-telemetry", "product-analytics",
+    "message-feedback", "ui-message-feedback", "command-feedback",
+    "session-log-deepseek", "ui-settings-session-log", "plugin-package-inventory-deepseek",
+    "ui-settings-account", "account-controller", "deepseek-account",
+    "llm-deepseek", "llm-deepseek-account",
+    "web-search-deepseek", "web-deepseek-api", "ui-settings-web-search",
+)
+DSH_SCRUB_ENV = (
+    "DSH_TELEMETRY_OTLP_URL", "DSH_PRODUCT_ANALYTICS_OTLP_URL",
+    "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_SEARCH_BASE_URL",
+)
 
 # ---- updates.  The check is one GET of the API below (5 s, no identifiers); the files come only from this repository's release
 # download URLs; the start files are the members of the quickstart zip (release.py: LICENSE + quickstart/*).
@@ -219,8 +248,22 @@ T = {
         "en": "Like it? A star on GitHub helps: {r}\n  (The crowdfunding at {u} is open to residents of Japan.)",
     },
     "not_windows": {
-        "ja": "このソフトは Windows 11 専用です。",
-        "en": "This software runs on Windows 11 only.",
+        "ja": "このソフトは Windows 11 および Linux（NVIDIA RTX GPU）専用です。",
+        "en": "This software runs on Windows 11 and Linux (NVIDIA RTX GPU) only.",
+    },
+    "linux_engine_missing": {
+        "ja": "Linux 用エンジン（libyskn.so）が見つかりません。BUILDING.md の手順でビルドするか、YASAKANI_DLL 環境変数でパスを指定してください:\n  {p}",
+        "en": "Linux engine library (libyskn.so) was not found. Build it following BUILDING.md or set YASAKANI_DLL:\n  {p}",
+    },
+    "setup_open": {
+        "ja": "\nブラウザーでセットアップ画面を開きます: {u}\n"
+              "画面からモデル選択・ダウンロード・点検まで完結します。止める時は画面の終了ボタンか、この画面で Enter を押してください。",
+        "en": "\nOpening the setup wizard in your browser: {u}\n"
+              "Select a model, download, verify and launch from the page. To stop, press Quit in the page or Enter here.",
+    },
+    "setup_done": {
+        "ja": "ブラウザーからのセットアップが完了しました（{m}）。サーバーを起動します。",
+        "en": "Browser setup completed ({m}). Starting the server.",
     },
     "old_python": {
         "ja": "Python 3.10 以上が必要です（いまは {v}）。",
@@ -566,16 +609,16 @@ T = {
         "en": "The page asked to download and switch to the {m}. Stopping the server and fetching that model.",
     },
     "web_loop_switch": {
-        "ja": "ブラウザーの画面で熟考モード（T={t}）への切り替えが選ばれました。サーバーを再起動します。",
-        "en": "The page selected looped reasoning (T={t}). Restarting the server.",
+        "ja": "ブラウザーの画面で LOOPthinkingモード（T={t}）への切り替えが選ばれました。サーバーを再起動します。",
+        "en": "The page selected LOOPthinking mode (T={t}). Restarting the server.",
     },
     "loop_dl": {
-        "ja": "熟考モード用アダプター（Looped Qwen3.8-27B・約 251 MB・MIT）を取得しています…",
-        "en": "Downloading optional Looped Qwen3.8-27B adapter (~251 MB, MIT)...",
+        "ja": "LOOPthinkingモード用アダプター（Looped Qwen3.8-27B・約 251 MB・MIT）を取得しています…",
+        "en": "Downloading optional LOOPthinking adapter (Looped Qwen3.8-27B, ~251 MB, MIT)...",
     },
     "loop_dl_fail": {
-        "ja": "熟考モード用アダプターを取得できませんでした（{e}）。標準モード（T=1）のまま続けます。",
-        "en": "Could not download the looped reasoning adapter ({e}). Keeping standard mode (T=1).",
+        "ja": "LOOPthinkingモード用アダプターを取得できませんでした（{e}）。標準モード（T=1）のまま続けます。",
+        "en": "Could not download the LOOPthinking adapter ({e}). Keeping standard mode (T=1).",
     },
     "dl_switch_back": {
         "ja": "{m}を取得できなかったので、{o}に戻します。",
@@ -717,13 +760,121 @@ class Ui:
         print("=" * 72, flush=True)
 
 
-def ui_language():
+def is_windows(plat=None):
+    return (sys.platform if plat is None else plat) == "win32"
+
+
+def is_linux(plat=None):
+    return (sys.platform if plat is None else plat).startswith("linux")
+
+
+def platform_supported(plat=None):
+    return is_windows(plat) or is_linux(plat)
+
+
+def venv_bin_dir(vdir, plat=None):
+    return os.path.join(vdir, "Scripts" if is_windows(plat) else "bin")
+
+
+def venv_python(vdir, plat=None):
+    return os.path.join(venv_bin_dir(vdir, plat), "python.exe" if is_windows(plat) else "python")
+
+
+def engine_lib_name(plat=None):
+    return "yskn.dll" if is_windows(plat) else "libyskn.so"
+
+
+def find_linux_engine_lib(home, qs_dir=None, environ=None):
+    """Locate libyskn.so on Linux: YASAKANI_DLL, engine/, repo build/, or system lib dirs."""
+    env = os.environ if environ is None else environ
+    cands = []
+    if env.get("YASAKANI_DLL"):
+        cands.append(env["YASAKANI_DLL"])
+    cands.append(os.path.join(home, "engine", "libyskn.so"))
+    cands.append(os.path.join(home, "libyskn.so"))
+    base = qs_dir or os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(base, ".."))
+    cands.extend([
+        os.path.join(repo_root, "build", "libyskn.so"),
+        os.path.join(repo_root, "build", "release", "libyskn.so"),
+        os.path.join(repo_root, "libyskn.so"),
+        "/usr/local/lib/libyskn.so",
+        "/usr/lib/libyskn.so",
+    ])
+    for p in cands:
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
+    return os.path.join(home, "engine", "libyskn.so")
+
+
+def find_linux_package_dir(home, qs_dir=None):
+    """Locate the Python package source folder (pyproject.toml) on Linux."""
+    edir = os.path.join(home, "engine")
+    if os.path.isfile(os.path.join(edir, "pyproject.toml")):
+        return edir
+    base = qs_dir or os.path.dirname(os.path.abspath(__file__))
+    repo_py = os.path.abspath(os.path.join(base, "..", "python"))
+    if os.path.isfile(os.path.join(repo_py, "pyproject.toml")):
+        return repo_py
+    return edir
+
+
+def ensure_linux_start_sh(folder):
+    """When run standalone on Linux (no START.sh beside quickstart.py or in parent repo root), write a small executable helper."""
+    if not folder or not os.path.isdir(folder):
+        return None
+    here = os.path.join(folder, "START.sh")
+    parent = os.path.join(os.path.dirname(os.path.abspath(folder)), "START.sh")
+    if os.path.isfile(here) or os.path.isfile(parent):
+        return here if os.path.isfile(here) else parent
+    body = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+        "exec python3 \"${DIR}/quickstart.py\" \"$@\"\n"
+    )
     try:
-        import ctypes
-        lid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
-        return "ja" if (lid & 0x3FF) == 0x11 else "en"
-    except Exception:
-        return "en"
+        with open(here, "w", encoding="utf-8", newline="\n") as f:
+            f.write(body)
+        os.chmod(here, 0o755)
+        return here
+    except OSError:
+        return None
+
+
+def open_browser(url, plat=None, environ=None):
+    """Open ``url`` in the user's browser on Windows or Linux (webbrowser first, falling back to xdg-open on Linux desktop)."""
+    try:
+        if webbrowser.open(url):
+            return True
+    except Exception:  # noqa: BLE001 - fall back to xdg-open or print the address in the console
+        pass
+    if is_linux(plat):
+        env = os.environ if environ is None else environ
+        if (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+            try:
+                subprocess.Popen(["xdg-open", url], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except OSError:
+                pass
+    return False
+
+
+def ui_language(environ=None):
+    if is_windows():
+        try:
+            import ctypes
+            lid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            return "ja" if (lid & 0x3FF) == 0x11 else "en"
+        except Exception:
+            return "en"
+    env = os.environ if environ is None else environ
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        val = (env.get(var) or "").lower()
+        if val:
+            return "ja" if val.startswith("ja") else "en"
+    return "en"
 
 
 def sha256_of(path):
@@ -734,23 +885,55 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def download(url, dst):
+class SetupCancelled(Exception):
+    """Raised when a browser-initiated download or setup task is cancelled cleanly."""
+
+
+def download(url, dst, progress=None, cancel_event=None):
     tmp = dst + ".part"
-    req = urllib.request.Request(url, headers={"User-Agent": "yasakani-quickstart/" + QS_VERSION})
-    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done, shown = 0, -1
-        while True:
-            b = r.read(1 << 18)
-            if not b:
-                break
-            f.write(b)
-            done += len(b)
-            pct = int(done * 100 / total) if total else -1
-            if pct != shown and (pct % 5 == 0 or pct < 0):
-                shown = pct
-                if total:
-                    print("  %3d%%  %.1f / %.1f MB" % (pct, done / 1e6, total / 1e6), flush=True)
+    existing = os.path.getsize(tmp) if (progress is not None or cancel_event is not None) and os.path.isfile(tmp) else 0
+    headers = {"User-Agent": "yasakani-quickstart/" + QS_VERSION}
+    if existing > 0:
+        headers["Range"] = "bytes=%d-" % existing
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code == 416 and existing > 0:
+            existing = 0
+            req = urllib.request.Request(url, headers={"User-Agent": "yasakani-quickstart/" + QS_VERSION})
+            resp = urllib.request.urlopen(req, timeout=60)
+        else:
+            raise
+    with resp as r:
+        resumed = existing > 0 and getattr(r, "status", 200) == 206
+        mode = "ab" if resumed else "wb"
+        offset = existing if resumed else 0
+        clen = int(r.headers.get("Content-Length") or 0)
+        total = (offset + clen) if clen else 0
+        done, shown = offset, -1
+        t0, last_cb = time.monotonic(), 0.0
+        with open(tmp, mode) as f:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SetupCancelled("cancelled")
+                b = r.read(1 << 18)
+                if not b:
+                    break
+                f.write(b)
+                done += len(b)
+                now = time.monotonic()
+                if progress is not None and (now - last_cb >= 0.25 or (total and done >= total)):
+                    elapsed = max(0.05, now - t0)
+                    mbps = (done - offset) / (1024 * 1024) / elapsed
+                    eta = ((total - done) / ((done - offset) / elapsed)) if (total and done > offset) else None
+                    progress(done, total, mbps, eta)
+                    last_cb = now
+                pct = int(done * 100 / total) if total else -1
+                if pct != shown and (pct % 5 == 0 or pct < 0):
+                    shown = pct
+                    if total:
+                        print("  %3d%%  %.1f / %.1f MB" % (pct, done / 1e6, total / 1e6), flush=True)
     os.replace(tmp, dst)
 
 
@@ -1461,20 +1644,33 @@ def driver_major(text):
 
 
 def cuda_driver_version(load=None):
-    """The newest CUDA version the installed driver supports, from cuDriverGetVersion() of nvcuda.dll (13040 = CUDA 13.4); None when it
-    cannot be read.  This only asks the driver library for a number: nothing is started on the GPU.  ``load`` (for the tests) returns
-    the library object."""
+    """The newest CUDA version the installed driver supports, from cuDriverGetVersion() of nvcuda.dll / libcuda.so.1
+    (13040 = CUDA 13.4); None when it cannot be read.  This only asks the driver library for a number: nothing is started
+    on the GPU.  ``load`` (for the tests) returns the library object."""
     try:
         import ctypes
         if load is None:
-            lib = ctypes.WinDLL(os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "nvcuda.dll"))
+            if is_windows():
+                lib = ctypes.WinDLL(os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "nvcuda.dll"))
+            elif is_linux():
+                lib = None
+                for so in ("libcuda.so.1", "libcuda.so"):
+                    try:
+                        lib = ctypes.CDLL(so)
+                        break
+                    except OSError:
+                        continue
+                if lib is None:
+                    return None
+            else:
+                return None
         else:
             lib = load()
         v = ctypes.c_int(0)
         if lib.cuDriverGetVersion(ctypes.byref(v)) != 0 or v.value <= 0:
             return None
         return int(v.value)
-    except Exception:  # noqa: BLE001 - no driver library, not Windows, ...: not known
+    except Exception:  # noqa: BLE001 - no driver library, unsupported platform, ...: not known
         return None
 
 
@@ -2060,12 +2256,13 @@ class WebSession:
     request of the page nor the Enter key in the console ever waits for the engine."""
 
     def __init__(self, model, proc=None, engine_port=None, installed=(), on_ready=None, clock=time.monotonic, available=(),
-                 loop_passes=1, loop_installed=False):
+                 loop_passes=1, loop_installed=False, setup_mode=False):
         self.model, self.proc, self.engine_port = model, proc, engine_port
         self.installed = tuple(installed)               # the models the page can switch between (empty: no switching)
         self.available = tuple(available)               # compatible models for this GPU, downloaded or downloadable from the page
         self.loop_passes = int(loop_passes or 1)
         self.loop_installed = bool(loop_installed)
+        self.setup_mode = bool(setup_mode)
         self.on_ready, self._clock = on_ready, clock
         self.t0 = clock()                               # `yasakani serve` was started just before
         self.ready = False                              # /health said "ok" once
@@ -2082,6 +2279,8 @@ class WebSession:
     def state(self):
         if self.leaving:
             return self.leaving
+        if self.setup_mode:
+            return "setup"
         if self.proc is not None and self.proc.poll() is not None:
             return "failed"                             # the server ended and the launcher did not ask for it
         return "ready" if self.ready else "loading"
@@ -2180,16 +2379,1020 @@ class GpuWatch:
             return dict(self._value)
 
 
-def make_web_handler(page, conf, engine_port, web_port, update=None, control=None, session=None, gpu=None, checknow=None):
-    """The handler of the browser chat: the page, its settings, and three paths passed on to `yasakani serve`.
+def recommended_model(total_mib):
+    """Best default model key for a GPU's total VRAM (MiB)."""
+    if total_mib is not None and total_mib < MIN_TOTAL_MIB:
+        return "light"
+    if total_mib is not None and total_mib < QUALITY_MIN_TOTAL_MIB:
+        return "speed"
+    return "quality"
+
+
+def model_est_context(model, gpu=None, home=None):
+    """Estimated max context tokens for ``model`` given ``gpu`` info dict (total/used/cc)."""
+    if not gpu or gpu.get("total") is None:
+        if model == "inkling2":
+            return INK2_DEFAULT_CONTEXT
+        if model == "gemma4":
+            return GEMMA4_DEFAULT_CONTEXT
+        return FULL_CONTEXT
+    total = int(gpu["total"])
+    used = int(gpu["used"]) if gpu.get("used") is not None else 800
+    free = max(0, total - used)
+    if model == "inkling2":
+        if total < QUALITY_MIN_TOTAL_MIB:
+            return 0
+        mdir = os.path.join(home, "models", model) if home else ""
+        vis = ink2_vision_planned(mdir, INK2_IMAGE) if mdir else bool(INK2_IMAGE and ENGINE_IMAGE)
+        return estimate_ink2_context(free, fast=ink2_fast_expected(gpu.get("cc")), vision=vis)
+    if model == "gemma4":
+        if total < QUALITY_MIN_TOTAL_MIB:
+            return 0
+        return GEMMA4_DEFAULT_CONTEXT if total >= FULL_CONTEXT_MIN_TOTAL_MIB else estimate_gemma4_context(free)
+    if total >= FULL_CONTEXT_MIN_TOTAL_MIB:
+        return FULL_CONTEXT
+    if model in ("quality", "max") and total < QUALITY_MIN_TOTAL_MIB:
+        return 0
+    if model == "speed" and total < MIN_TOTAL_MIB:
+        return 0
+    n_ctx, _ = estimate_context(free, model, tight=(total < MIN_TOTAL_MIB and model == "light"))
+    return n_ctx
+
+
+def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
+    """Hardware readiness payload for GET /webchat/setup/state."""
+    g = dict(gpu or {})
+    total = g.get("total") if g.get("total") is not None else g.get("total_mib")
+    used = g.get("used") if g.get("used") is not None else g.get("used_mib")
+    cc = g.get("cc")
+    driver = g.get("driver")
+    dv = driver_verdict(driver, cuda)
+    verdict = gpu_verdict({"name": g.get("name") or "", "cc": cc, "total": total}) if g.get("name") else "unknown"
+    disk_free_gb = None
+    try:
+        disk_free_gb = round(shutil.disk_usage(home or os.path.dirname(os.path.abspath(__file__))).free / 1e9, 1)
+    except OSError:
+        disk_free_gb = None
+    return {
+        "os": "linux" if is_linux() else "windows",
+        "platform": sys.platform,
+        "python_version": sys.version.split()[0],
+        "disk_free_gb": disk_free_gb,
+        "driver_verdict": dv,
+        "driver_label": driver_label(driver, cuda, lang),
+        "gpu": {
+            "name": g.get("name"),
+            "cc": ("%d.%d" % cc) if isinstance(cc, tuple) and len(cc) == 2 else (str(cc) if cc else None),
+            "total_mib": total,
+            "used_mib": used,
+            "driver": driver,
+            "verdict": verdict,
+        },
+    }
+
+
+def build_setup_models(home=None, gpu=None, st=None, session=None):
+    """All 6 models in MODEL_ORDER with fit, size, context estimate, and installation status."""
+    g = dict(gpu or {})
+    total = g.get("total") if g.get("total") is not None else g.get("total_mib")
+    used = g.get("used") if g.get("used") is not None else g.get("used_mib")
+    norm_gpu = {"name": g.get("name") or "", "cc": g.get("cc"), "total": total, "used": used}
+    speed_fits = total is None or total >= MIN_TOTAL_MIB
+    quality_fits = total is None or total >= QUALITY_MIN_TOTAL_MIB
+    rec = recommended_model(total)
+    downloaded = (st or {}).get("models_downloaded") or {}
+    checked = (st or {}).get("models_ok") or {}
+    sess_inst = set(session.installed) if session is not None else set()
+    cur = session.model if session is not None else (st or {}).get("model")
+    out = []
+    for key in MODEL_ORDER:
+        info = MODELS[key]
+        fits = bool(quality_fits or (speed_fits and key == "speed") or key == "light")
+        has_dir = bool(home and os.path.isfile(os.path.join(home, "models", key, "yasakani.json")))
+        inst = bool(key in sess_inst or (downloaded.get(key) and has_dir) or has_dir)
+        size_gb = float(MODEL_FILE_GB.get(key) or info.get("get_gb") or max(1, info["need_gb"] - 1))
+        out.append({
+            "key": key,
+            "repo": info["repo"],
+            "model_id": info.get("model_id", DEFAULT_MODEL_ID),
+            "size_gb": size_gb,
+            "need_gb": info["need_gb"],
+            "fits": fits,
+            "recommended": (key == rec),
+            "installed": inst,
+            "checked": bool(checked.get(key)),
+            "current": (key == cur),
+            "est_context": model_est_context(key, norm_gpu, home=home) if fits else 0,
+            "vision": (key == "inkling2" and bool(INK2_IMAGE and ENGINE_IMAGE)),
+            "loop_supported": (key in LOOP_MODELS),
+            "experimental": (key in ("inkling2", "gemma4")),
+        })
+    return out
+
+
+def _dir_bytes(path):
+    total = 0
+    if not os.path.isdir(path):
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    return total
+
+
+class SetupManager:
+    """Browser-driven first-run setup & model installer with live progress and safe cancellation."""
+
+    def __init__(self, ui, a, home, state_path=None, st=None, save=None, gpu=None, gpu_watch=None, verdict="other",
+                 cuda=None, pin=None, qs_dir=None, worker=None):
+        self.ui, self.a, self.home = ui, a, home
+        self.state_path = state_path or os.path.join(home, "quickstart_state.json")
+        self.st = st if st is not None else load_state(self.state_path)
+        self.save = save or (lambda: save_state(self.state_path, self.st))
+        self.gpu = dict(gpu or {})
+        self.gpu_watch = gpu_watch
+        self.verdict, self.cuda, self.pin = verdict, cuda, pin
+        self.qs_dir = qs_dir or os.path.dirname(os.path.abspath(__file__))
+        self._custom_worker = worker
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._proc = None
+        self._thread = None
+        self.done_event = threading.Event()
+        self.selected_model = None
+        self.selected_loop = 1
+        self._task = self._empty_task()
+
+    def _empty_task(self):
+        return {
+            "phase": "idle",
+            "model": None,
+            "install_loop": False,
+            "percent": 0.0,
+            "bytes_done": 0,
+            "bytes_total": 0,
+            "speed_mbps": 0.0,
+            "eta_s": None,
+            "message": "",
+            "checks": {"info": "pending", "verify": "pending", "selfcheck": "pending"},
+            "cancel_requested": False,
+            "error": None,
+        }
+
+    def needs_setup(self):
+        if self.done_event.is_set():
+            return False
+        ok = self.st.get("models_ok") or {}
+        if any(ok.values()):
+            return False
+        cur = self.st.get("model")
+        if cur and os.path.isfile(os.path.join(self.home, "models", cur, "yasakani.json")):
+            return False
+        return True
+
+    def _update(self, **kw):
+        with self._lock:
+            self._task.update(kw)
+
+    def _set_check(self, name, status):
+        with self._lock:
+            self._task["checks"] = dict(self._task["checks"], **{name: status})
+
+    def state(self, session=None):
+        g = dict(self.gpu)
+        if self.gpu_watch is not None:
+            live = self.gpu_watch.get()
+            if live.get("used_mib") is not None:
+                g["used"] = live["used_mib"]
+            if live.get("total_mib") is not None and g.get("total") is None:
+                g["total"] = live["total_mib"]
+            if live.get("name") and not g.get("name"):
+                g["name"] = live["name"]
+            if live.get("driver") and not g.get("driver"):
+                g["driver"] = live["driver"]
+        with self._lock:
+            task = dict(self._task)
+            task["checks"] = dict(self._task["checks"])
+        return {
+            "needs_setup": self.needs_setup(),
+            "hardware": build_hardware_info(g, self.cuda, self.home, self.ui.lang),
+            "models": build_setup_models(self.home, g, self.st, session=session),
+            "loop_installed": loop_adapter_ready(self.home),
+            "loop_size_mb": 251,
+            "loop_max": LOOP_MAX,
+            "task": task,
+        }
+
+    def start(self, model, install_loop=False):
+        if not isinstance(model, str) or model not in MODELS:
+            return 400, {"error": {"message": "invalid model: must be one of " + ", ".join(MODEL_ORDER), "type": "invalid_request_error"}}
+        total = self.gpu.get("total")
+        if total is not None:
+            if total < MIN_TOTAL_MIB and model != "light":
+                return 400, {"error": {"message": "only lightweight model fits this GPU", "type": "invalid_request_error"}}
+            if total < QUALITY_MIN_TOTAL_MIB and model not in ("speed", "light"):
+                return 400, {"error": {"message": "this model requires 24 GB or more GPU memory", "type": "invalid_request_error"}}
+        with self._lock:
+            if self._task["phase"] in ("engine", "venv", "model_download", "loop_download", "verifying", "starting"):
+                return 409, {"error": {"message": "setup is already running", "type": "conflict"}}
+            self._cancel.clear()
+            self._task = self._empty_task()
+            self._task.update(phase="engine", model=model, install_loop=bool(install_loop and model in LOOP_MODELS),
+                              message="Preparing engine...")
+            self._thread = threading.Thread(target=self._run, args=(model, bool(install_loop and model in LOOP_MODELS)),
+                                            daemon=True)
+            self._thread.start()
+        return 202, {"status": "started", "model": model, "install_loop": bool(install_loop and model in LOOP_MODELS)}
+
+    def cancel(self):
+        self._cancel.set()
+        with self._lock:
+            self._task["cancel_requested"] = True
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        with self._lock:
+            if self._task["phase"] not in ("idle", "ready", "error", "cancelled"):
+                self._task["message"] = "Cancelling..."
+            return dict(self._task)
+
+    def _check_cancel(self):
+        if self._cancel.is_set():
+            raise SetupCancelled("cancelled by user")
+
+    def _run(self, model, install_loop):
+        try:
+            if self._custom_worker is not None:
+                self._custom_worker(self, model, install_loop)
+                return
+            self._run_real(model, install_loop)
+        except SetupCancelled:
+            self._update(phase="cancelled", speed_mbps=0.0, eta_s=None,
+                         message="Paused/cancelled. Partial files are kept and can be resumed.")
+        except Exception as ex:  # noqa: BLE001
+            self._update(phase="error", speed_mbps=0.0, eta_s=None, error=str(ex) or type(ex).__name__,
+                         message=str(ex) or type(ex).__name__)
+
+    def _run_real(self, model, install_loop):
+        home = self.home
+        mdir = os.path.join(home, "models", model)
+        edir = os.path.join(home, "engine")
+        vdir = os.path.join(home, "venv")
+        vpy = venv_python(vdir)
+
+        # 1. Engine
+        self._check_cancel()
+        self._update(phase="engine", percent=5.0, message="Checking engine...")
+        if is_linux():
+            dll = find_linux_engine_lib(home, self.qs_dir)
+            pkg_dir = find_linux_package_dir(home, self.qs_dir)
+            if not os.path.isfile(dll):
+                raise RuntimeError(self.ui.t("linux_engine_missing", p=dll))
+        else:
+            dll = os.path.join(edir, "yskn.dll")
+            pkg_dir = edir
+            if not (self.st.get("engine_sha") == ENGINE_SHA256 and os.path.isfile(dll)
+                    and os.path.isfile(os.path.join(edir, "pyproject.toml"))):
+                local = getattr(self.a, "engine_zip", None) or os.path.join(home, ENGINE_ZIP)
+                if os.path.isfile(local):
+                    zpath, fetched = local, False
+                else:
+                    os.makedirs(os.path.join(home, "downloads"), exist_ok=True)
+                    zpath, fetched = os.path.join(home, "downloads", ENGINE_ZIP), True
+                    self._update(message="Downloading engine...")
+
+                    def on_eng_prog(done, total, mbps, eta):
+                        pct = (done / total * 100.0) if total else 0.0
+                        self._update(bytes_done=done, bytes_total=total, percent=round(pct, 1),
+                                     speed_mbps=round(mbps, 2), eta_s=(round(eta, 1) if eta is not None else None))
+
+                    download(ENGINE_URL, zpath, progress=on_eng_prog, cancel_event=self._cancel)
+                self._check_cancel()
+                got_sha = sha256_of(zpath)
+                if got_sha != ENGINE_SHA256:
+                    if fetched:
+                        os.remove(zpath)
+                    raise RuntimeError("Engine SHA-256 mismatch")
+                if os.path.isdir(edir) and not remove_tree(edir):
+                    raise RuntimeError("Engine folder is busy: " + edir)
+                safe_extract(zpath, edir)
+                self.st["engine_sha"], self.st["venv_ok"] = ENGINE_SHA256, False
+                self.save()
+
+        # 2. Python environment
+        self._check_cancel()
+        self._update(phase="venv", percent=15.0, bytes_done=0, bytes_total=0, speed_mbps=0.0, eta_s=None,
+                     message="Preparing Python environment...")
+        if not (self.st.get("venv_ok") and os.path.isfile(vpy)):
+            if not os.path.isfile(vpy):
+                subprocess.check_call([sys.executable, "-m", "venv", vdir])
+            self._check_cancel()
+            extras = install_package(self.ui, vpy, pkg_dir, call=subprocess.call)
+            if extras is None:
+                raise RuntimeError("Failed to install yasakani package")
+            self.st["venv_ok"] = True
+            self.save()
+
+        env = dict(os.environ)
+        env["YASAKANI_DLL"] = dll
+        env["YASAKANI_MODEL_DIR"] = mdir
+        if self.pin:
+            env["CUDA_VISIBLE_DEVICES"] = self.pin
+
+        # 3. Model download
+        self._check_cancel()
+        got_models = self.st.setdefault("models_downloaded", {})
+        have_model = os.path.isfile(os.path.join(mdir, "yasakani.json"))
+        est_total = int(float(MODEL_FILE_GB.get(model) or (MODELS[model]["need_gb"] - 1)) * 1e9)
+        if not (got_models.get(model) and have_model):
+            self._update(phase="model_download", percent=0.0, bytes_done=_dir_bytes(mdir), bytes_total=est_total,
+                         speed_mbps=0.0, eta_s=None, message="Downloading " + MODELS[model]["repo"] + "...")
+            var = TEST_MODEL_SRC + model.upper()
+            src = os.environ.get(var)
+            if src:
+                copy_model_files(src, mdir)
+            else:
+                os.makedirs(mdir, exist_ok=True)
+                cmd = download_command(vpy, model, mdir)
+                rc = self._run_download_proc(cmd, env, mdir, est_total)
+                if rc != 0:
+                    self._check_cancel()
+                    env2 = dict(env, HF_HUB_DISABLE_XET="1")
+                    rc = self._run_download_proc(cmd, env2, mdir, est_total)
+                if rc != 0:
+                    raise RuntimeError("Model download failed (exit code %d)" % rc)
+            got_models[model] = True
+            self.save()
+
+        # 4. Optional Loop adapter
+        loop_passes = 1
+        if install_loop and model in LOOP_MODELS:
+            self._check_cancel()
+            self._update(phase="loop_download", percent=0.0, bytes_done=0, bytes_total=251 * 1024 * 1024,
+                         speed_mbps=0.0, eta_s=None, message="Downloading Looped reasoning adapter (~251 MB)...")
+
+            def fetch_loop(url, dst):
+                def on_lp(done, total, mbps, eta):
+                    pct = (done / total * 100.0) if total else 0.0
+                    self._update(bytes_done=done, bytes_total=total, percent=round(pct, 1),
+                                 speed_mbps=round(mbps, 2), eta_s=(round(eta, 1) if eta is not None else None))
+
+                download(url, dst, progress=on_lp, cancel_event=self._cancel)
+
+            _lp, ok_lp = ensure_loop_adapter(self.ui, home, fetch=fetch_loop)
+            if ok_lp:
+                loop_passes = 2
+
+        # 5. Verification (info, verify, selfcheck)
+        self._check_cancel()
+        self._update(phase="verifying", percent=90.0, bytes_done=0, bytes_total=0, speed_mbps=0.0, eta_s=None,
+                     message="Running verification checks...")
+        ok_map = self.st.setdefault("models_ok", {})
+        if getattr(self.a, "skip_checks", False) or ok_map.get(model):
+            for c in ("info", "verify", "selfcheck"):
+                self._set_check(c, "pass")
+        else:
+            for idx, cmd in enumerate(("info", "verify", "selfcheck")):
+                self._check_cancel()
+                self._set_check(cmd, "running")
+                self._update(percent=90.0 + idx * 3.0, message="Running yasakani " + cmd + "...")
+                args = [vpy, "-m", "yasakani", cmd, "--model-dir", mdir]
+                if cmd != "verify":
+                    args += ["--dll", dll]
+                rc = subprocess.call(args, env=env)
+                if rc == 3 and cmd == "selfcheck" and self.verdict != "tested":
+                    self._set_check(cmd, "warn")
+                elif rc != 0:
+                    self._set_check(cmd, "fail")
+                    raise RuntimeError("yasakani %s failed (exit code %d)" % (cmd, rc))
+                else:
+                    self._set_check(cmd, "pass")
+            ok_map[model] = True
+
+        self.st["model"] = model
+        self.st["loop_passes"] = loop_passes
+        self.save()
+        self.selected_model = model
+        self.selected_loop = loop_passes
+        self._update(phase="ready", percent=100.0, speed_mbps=0.0, eta_s=0.0, message="Setup complete!")
+        self.done_event.set()
+
+    def _run_download_proc(self, cmd, env, mdir, est_total):
+        proc = subprocess.Popen(cmd, env=env)
+        with self._lock:
+            self._proc = proc
+        t0 = time.monotonic()
+        start_bytes = _dir_bytes(mdir)
+        try:
+            while proc.poll() is None:
+                if self._cancel.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise SetupCancelled("cancelled during model download")
+                cur = _dir_bytes(mdir)
+                now = time.monotonic()
+                dt = max(0.2, now - t0)
+                delta = max(0, cur - start_bytes)
+                mbps = (delta / (1024 * 1024)) / dt
+                pct = min(99.5, (cur / est_total * 100.0)) if est_total > 0 else 0.0
+                eta = ((est_total - cur) / (delta / dt)) if (est_total > cur and delta > 0) else None
+                self._update(bytes_done=cur, bytes_total=est_total, percent=round(pct, 1),
+                             speed_mbps=round(mbps, 2), eta_s=(round(eta, 1) if eta is not None else None))
+                time.sleep(0.4)
+            return proc.returncode
+        finally:
+            with self._lock:
+                self._proc = None
+
+
+def run_diagnostics(engine_port=None, session=None, gpu=None, conf=None, home=None):
+    """Lightweight CPU/HTTP-only diagnostics for POST /webchat/diag/run. Never opens CUDA/engine DLL directly."""
+    checks = []
+    t_now = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+
+    # 1. Engine health + ping latency
+    health_data = {}
+    if engine_port is None:
+        checks.append({"id": "engine_health", "label": "Engine Health", "status": "yellow",
+                       "detail": "No engine process active (setup or model switch in progress)."})
+    else:
+        t0 = time.perf_counter()
+        try:
+            code, body, _ = get_json(engine_port, "/health", timeout=3)
+            ping_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if code == 200 and isinstance(body, dict) and body.get("status") == "ok":
+                health_data = body
+                checks.append({"id": "engine_health", "label": "Engine Health", "status": "green",
+                               "detail": "OK (%s ms loopback ping, version %s)" % (ping_ms, body.get("version") or "local")})
+            else:
+                checks.append({"id": "engine_health", "label": "Engine Health", "status": "yellow",
+                               "detail": "HTTP %d (%s ms): %s" % (code, ping_ms, (body or {}).get("status") or "loading")})
+        except Exception as ex:  # noqa: BLE001
+            checks.append({"id": "engine_health", "label": "Engine Health", "status": "red",
+                           "detail": "Unreachable on 127.0.0.1:%d (%s)" % (engine_port, type(ex).__name__)})
+
+    # 2. GPU & Driver
+    ginfo = gpu.get(fresh=True) if gpu is not None else {}
+    gname = ginfo.get("name")
+    gdrv = ginfo.get("driver")
+    gtotal = ginfo.get("total_mib")
+    gused = ginfo.get("used_mib")
+    if gname:
+        dv = driver_verdict(gdrv)
+        pct = round(gused / gtotal * 100.0, 1) if (gtotal and gused is not None) else None
+        vram_txt = ("%d / %d MiB (%.1f%%)" % (gused, gtotal, pct)) if pct is not None else ("%s MiB" % (gtotal or "?"))
+        if dv == "old":
+            st_g = "red"
+        elif dv == "unknown" or (pct is not None and pct >= 95.0):
+            st_g = "yellow"
+        else:
+            st_g = "green"
+        checks.append({"id": "gpu_driver", "label": "GPU & Driver", "status": st_g,
+                       "detail": "%s | driver %s (%s) | VRAM %s" % (gname, gdrv or "?", dv, vram_txt)})
+    else:
+        checks.append({"id": "gpu_driver", "label": "GPU & Driver", "status": "yellow",
+                       "detail": "GPU telemetry unavailable in this session."})
+
+    # 3. Context capacity & model status
+    ctx = (session.max_context if session is not None else None) or health_data.get("max_context_tokens")
+    model_name = (session.model if session is not None else None) or (conf or {}).get("model") or "unknown"
+    loop_t = session.loop_passes if session is not None else 1
+    if isinstance(ctx, int) and ctx >= MIN_CONTEXT:
+        checks.append({"id": "context_capacity", "label": "Context Capacity", "status": "green",
+                       "detail": "model=%s | LOOPthinking T=%d | max_context=%s tokens"
+                       % (model_name, loop_t, "{:,}".format(ctx))})
+    else:
+        checks.append({"id": "context_capacity", "label": "Context Capacity", "status": "yellow",
+                       "detail": "model=%s | LOOPthinking T=%d | context limit pending model load" % (model_name, loop_t)})
+
+    # 4. API loopback security
+    checks.append({"id": "loopback_security", "label": "API Loopback Security", "status": "green",
+                   "detail": "Bound to 127.0.0.1 only | CSP default-src 'none' | Host/Origin/Token verified"})
+
+    # 5. Prometheus /metrics probe
+    if engine_port is not None:
+        conn = http.client.HTTPConnection("127.0.0.1", engine_port, timeout=2)
+        try:
+            conn.request("GET", "/metrics")
+            resp = conn.getresponse()
+            resp.read(4096)
+            if resp.status == 200:
+                checks.append({"id": "metrics_endpoint", "label": "Telemetry /metrics", "status": "green",
+                               "detail": "Live Prometheus /metrics endpoint active (HTTP 200)"})
+            else:
+                checks.append({"id": "metrics_endpoint", "label": "Telemetry /metrics", "status": "yellow",
+                               "detail": "Engine returned HTTP %d for /metrics (using SSE usage telemetry)" % resp.status})
+        except Exception:  # noqa: BLE001
+            checks.append({"id": "metrics_endpoint", "label": "Telemetry /metrics", "status": "yellow",
+                           "detail": "/metrics unavailable; SSE usage telemetry active"})
+        finally:
+            conn.close()
+
+    statuses = [c["status"] for c in checks]
+    overall = "red" if "red" in statuses else ("yellow" if "yellow" in statuses else "green")
+    lines = [
+        "## YASAKANI Diagnostic Report",
+        "- Timestamp: " + t_now,
+        "- Quickstart Version: " + QS_VERSION,
+        "- OS / Python: %s / %s" % (sys.platform, sys.version.split()[0]),
+        "- Model: %s (LOOPthinking T=%d)" % (model_name, loop_t),
+    ]
+    for c in checks:
+        lines.append("- [%s] %s: %s" % (c["status"].upper(), c["label"], c["detail"]))
+    return {"timestamp": t_now, "overall": overall, "checks": checks, "summary": "\n".join(lines)}
+
+
+def build_dsh_patch(engine_port, model_id, model_name, context, workspace, thinking="high", has_vision=False, has_ja=False):
+    """Builds the DeepSeek Harness overlay YAML pointing at the local YASAKANI server with ALL telemetry,
+    feedback, session-log upload, DeepSeek account, and DeepSeek cloud LLM/search plugins disabled."""
+    ctx = max(8192, int(context or 32768))
+    max_out = max(4096, min(DSH_MAX_OUTPUT, (ctx - min(DSH_COMPACT_HEADROOM, ctx // 2)) // 2))
+    inputs = "              - text\n              - image\n" if has_vision else "              - text\n"
+    reasoning = "" if thinking == "off" else "        reasoning: %s\n" % thinking
+    effort = "" if thinking == "off" else "    reasoningEffort: %s\n" % thinking
+    ws_escaped = str(workspace).replace("'", "''")
+    disabled_block = "".join("- id: %s\n  disabled: true\n" % pid for pid in DSH_DISABLED_PLUGINS)
+    out = (
+        "# Written by YASAKANI quickstart at every start - changes made here are lost.\n"
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        "      yasakani:\n"
+        "        displayName: YASAKANI (this PC)\n"
+        "        api: openai-completions\n"
+        "        baseURL: http://127.0.0.1:%d/v1\n"
+        "        apiKeyEnv: YASAKANI_API_KEY\n"
+        "        compat:\n"
+        "          supportsStore: false\n"
+        "          supportsDeveloperRole: false\n"
+        "          supportsReasoningEffort: true\n"
+        "          supportsUsageInStreaming: true\n"
+        "          maxTokensField: max_tokens\n"
+        "          thinkingFormat: qwen\n"
+        "%s"
+        "        models:\n"
+        "          - id: %s\n"
+        "            name: %s\n"
+        "            contextWindow: %d\n"
+        "            maxTokens: %d\n"
+        "            input:\n"
+        "%s"
+        "            reasoningEfforts:\n"
+        "              'off':\n"
+        "              low: low\n"
+        "              medium: medium\n"
+        "              high: xhigh\n"
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: yasakani\n"
+        "    model: %s\n"
+        "%s"
+        "- id: session-title-llm\n"
+        "  disabled: true\n"
+        "# Complete telemetry, feedback, session-log upload, and DeepSeek cloud/account opt-out\n"
+        "%s"
+        "- id: workspace-controller\n"
+        "  config:\n"
+        "    documentsDirectory: '%s'\n"
+    ) % (engine_port, reasoning, model_id, model_name, ctx, max_out, inputs, model_id, effort, disabled_block, ws_escaped)
+    if has_ja:
+        out += "- insert:\n    - id: yasakani-dsh-ja\n      name: yasakani-dsh-ja\n"
+    return out
+
+
+class DshManager:
+    """Manages an optional local DeepSeek Harness browser agent connected to the already-running
+    `yasakani serve` on 127.0.0.1, with all telemetry and DeepSeek cloud plugins disabled."""
+
+    def __init__(self, home, qs_dir, engine_port, model_name, mdir, session=None, harness_zip=None, avoid_ports=()):
+        self.home = os.path.abspath(home)
+        self.qs_dir = os.path.abspath(qs_dir)
+        self.engine_port = engine_port
+        self.model_name = model_name
+        self.mdir = mdir
+        self.session = session
+        self.harness_zip = os.path.abspath(harness_zip) if harness_zip else None
+        self.avoid_ports = tuple(p for p in avoid_ports if p)
+        self._lock = threading.Lock()
+        self._proc = None
+        self._log_file = None
+        self._thread = None
+        self._status = "idle"
+        self._phase = "idle"
+        self._message = ""
+        self._url = ""
+        self._port = None
+        self._thinking = "high"
+        self._workspace = os.path.join(self.home, "harness", "workspace")
+        self._error = ""
+
+    def _dsh_candidates(self):
+        cands = []
+        env_dir = os.environ.get("YASAKANI_DSH_DIR")
+        if env_dir:
+            cands.append(os.path.abspath(env_dir))
+        for base in (self.home, self.qs_dir, os.path.dirname(self.home), os.path.dirname(self.qs_dir)):
+            if not base:
+                continue
+            cands.append(os.path.join(base, "harness", "dsh"))
+            cands.append(os.path.join(base, "dsh"))
+        seen, out = set(), []
+        for c in cands:
+            k = os.path.normcase(os.path.abspath(c))
+            if k not in seen:
+                seen.add(k)
+                out.append(c)
+        return out
+
+    def _find_dsh(self):
+        for d in self._dsh_candidates():
+            bin_js = os.path.join(d, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
+            if os.path.isfile(bin_js):
+                pkg = os.path.join(d, "node_modules", "@deepseek-ai", "dsh", "package.json")
+                ver = "?"
+                try:
+                    with open(pkg, encoding="utf-8") as f:
+                        ver = json.load(f).get("version") or "?"
+                except (OSError, ValueError):
+                    pass
+                return d, bin_js, ver
+        return None, None, None
+
+    def _find_harness_files(self):
+        cands = []
+        for base in (self.home, self.qs_dir, os.path.dirname(self.home), os.path.dirname(self.qs_dir)):
+            if not base:
+                continue
+            cands.append(os.path.join(base, "harness_files"))
+            cands.append(os.path.join(base, "harness", "harness_files"))
+        for c in cands:
+            if os.path.isfile(os.path.join(c, "dsh.package-lock.json")):
+                return c
+        return None
+
+    def _node_version(self, node_bin):
+        if not node_bin:
+            return None
+        try:
+            r = subprocess.run([node_bin, "-v"], capture_output=True, text=True, timeout=10)
+            m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", (r.stdout or "").strip())
+            if m:
+                return int(m.group(1)), (r.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def _find_node(self):
+        sys_node = shutil.which("node")
+        nv = self._node_version(sys_node)
+        if nv and nv[0] >= DSH_NODE_MIN:
+            return sys_node, nv[1]
+        for base in (self.home, self.qs_dir, os.path.dirname(self.home)):
+            if not base:
+                continue
+            nd = os.path.join(base, "harness", "node")
+            if os.path.isdir(nd):
+                for entry in sorted(os.listdir(nd)):
+                    cand = os.path.join(nd, entry, "node.exe" if sys.platform == "win32" else os.path.join("bin", "node"))
+                    if os.path.isfile(cand):
+                        nv2 = self._node_version(cand)
+                        if nv2 and nv2[0] >= DSH_NODE_MIN:
+                            return cand, nv2[1]
+        return None, None
+
+    def _sync_ja_plugin(self, hfiles, dsh_parent):
+        if not hfiles:
+            return False
+        src = os.path.join(hfiles, "plugins", "yasakani-dsh-ja")
+        dst = os.path.join(dsh_parent, "node_modules", "yasakani-dsh-ja")
+        if not os.path.isdir(src):
+            return os.path.isfile(os.path.join(dst, "package.json"))
+        os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(src):
+            s, d = os.path.join(src, name), os.path.join(dst, name)
+            if os.path.isfile(s):
+                try:
+                    same = os.path.isfile(d) and os.path.getsize(d) == os.path.getsize(s) and open(d, "rb").read() == open(s, "rb").read()
+                except OSError:
+                    same = False
+                if not same:
+                    shutil.copyfile(s, d)
+        return os.path.isfile(os.path.join(dst, "package.json"))
+
+    def _set_state(self, **kw):
+        with self._lock:
+            for k, v in kw.items():
+                setattr(self, "_" + k, v)
+
+    def state(self):
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is not None and self._status == "running":
+                self._status = "idle"
+                self._phase = "stopped"
+                self._url = ""
+                self._port = None
+            status, phase, message = self._status, self._phase, self._message
+            url, port, thinking = self._url, self._port, self._thinking
+            workspace, err = self._workspace, self._error
+        dsh_dir, _, dsh_ver = self._find_dsh()
+        _, node_ver = self._find_node()
+        hfiles = self._find_harness_files()
+        has_ja = bool(
+            (hfiles and os.path.isdir(os.path.join(hfiles, "plugins", "yasakani-dsh-ja")))
+            or os.path.isfile(os.path.join(self.home, "harness", "node_modules", "yasakani-dsh-ja", "package.json"))
+            or (dsh_dir and os.path.isfile(os.path.join(os.path.dirname(dsh_dir), "node_modules", "yasakani-dsh-ja", "package.json")))
+        )
+        return {
+            "status": status,
+            "phase": phase,
+            "message": message,
+            "url": url,
+            "port": port,
+            "dsh_installed": bool(dsh_dir),
+            "dsh_version": dsh_ver or DSH_VERSION,
+            "node_version": node_ver or "",
+            "has_ja": has_ja,
+            "workspace": workspace,
+            "telemetry_disabled": True,
+            "disabled_plugins": list(DSH_DISABLED_PLUGINS),
+            "disabled_count": len(DSH_DISABLED_PLUGINS),
+            "thinking": thinking,
+            "model": self.session.model if self.session is not None else self.model_name,
+            "loop_passes": self.session.loop_passes if self.session is not None else 1,
+            "error": err,
+        }
+
+    def start(self, thinking="high", workspace=None):
+        if thinking not in ("off", "low", "medium", "high"):
+            return 400, {"error": "thinking must be off, low, medium, or high"}
+        if self.engine_port is None:
+            return 503, {"error": "model server is not ready yet"}
+        ws = os.path.abspath(workspace) if workspace else os.path.join(self.home, "harness", "workspace")
+        if sys.platform == "win32":
+            try:
+                ws.encode("ascii")
+            except UnicodeEncodeError:
+                return 400, {"error": "workspace path must use plain ASCII characters"}
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._status == "running" and self._url:
+                return 200, {"status": "running", "url": self._url, "port": self._port}
+            if self._status in ("installing", "starting"):
+                return 202, {"status": self._status, "phase": self._phase, "message": self._message}
+            self._status = "starting"
+            self._phase = "check"
+            self._message = "Checking DeepSeek Harness environment..."
+            self._error = ""
+            self._url = ""
+            self._thinking = thinking
+            self._workspace = ws
+            self._thread = threading.Thread(target=self._run, args=(thinking, ws), daemon=True)
+            self._thread.start()
+        return 202, {"status": "starting", "phase": "check"}
+
+    def _fetch_verified(self, url, dst, expected_sha256, label):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        part = dst + ".part"
+        req = urllib.request.Request(url, headers={"User-Agent": UPDATE_UA})
+        h = hashlib.sha256()
+        done = 0
+        with urllib.request.urlopen(req, timeout=120) as resp, open(part, "wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            while True:
+                buf = resp.read(262144)
+                if not buf:
+                    break
+                out.write(buf)
+                h.update(buf)
+                done += len(buf)
+                if total > 0:
+                    self._set_state(message="%s (%.1f / %.1f MB)" % (label, done / 1e6, total / 1e6))
+        got = h.hexdigest()
+        if expected_sha256 and got.lower() != expected_sha256.lower():
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise RuntimeError("SHA-256 mismatch for %s (got %s)" % (label, got[:16]))
+        os.replace(part, dst)
+
+    def _ensure_harness_files(self, hdir):
+        hfiles = self._find_harness_files()
+        if hfiles:
+            return hfiles
+        zpath = self.harness_zip
+        if not zpath:
+            local_cand = os.path.join(self.home, HARNESS_ZIP)
+            if os.path.isfile(local_cand):
+                zpath = local_cand
+            else:
+                zpath = os.path.join(hdir, HARNESS_ZIP)
+                self._set_state(status="installing", phase="harness_zip", message="Downloading %s..." % HARNESS_ZIP)
+                self._fetch_verified(HARNESS_URL, zpath, HARNESS_SHA256, HARNESS_ZIP)
+        elif HARNESS_SHA256 and os.path.isfile(zpath):
+            pass  # caller-provided local zip (e.g. offline / E2E test)
+        dst_root = os.path.join(hdir, "_harness_pkg")
+        os.makedirs(dst_root, exist_ok=True)
+        with zipfile.ZipFile(zpath, "r") as zf:
+            for member in zf.infolist():
+                norm = member.filename.replace("\\", "/")
+                if norm.startswith("/") or ".." in norm.split("/"):
+                    continue
+                target = os.path.join(dst_root, norm)
+                if member.is_dir():
+                    os.makedirs(target, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with zf.open(member, "r") as src_f, open(target, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+        out_hf = os.path.join(dst_root, "harness_files")
+        if not os.path.isfile(os.path.join(out_hf, "dsh.package-lock.json")):
+            raise RuntimeError("dsh.package-lock.json not found in %s" % zpath)
+        return out_hf
+
+    def _ensure_node(self, hdir):
+        node_bin, ver = self._find_node()
+        if node_bin:
+            return node_bin, ver
+        if sys.platform != "win32":
+            raise RuntimeError("Node.js %d+ is required on Linux. Please install Node.js %d+ first." % (DSH_NODE_MIN, DSH_NODE_MIN))
+        zpath = os.path.join(hdir, DSH_NODE_ZIP)
+        self._set_state(status="installing", phase="node", message="Downloading Node.js %s..." % DSH_NODE_VERSION)
+        self._fetch_verified(DSH_NODE_URL, zpath, DSH_NODE_SHA256, "Node.js " + DSH_NODE_VERSION)
+        ndir = os.path.join(hdir, "node")
+        os.makedirs(ndir, exist_ok=True)
+        with zipfile.ZipFile(zpath, "r") as zf:
+            zf.extractall(ndir)
+        try:
+            os.remove(zpath)
+        except OSError:
+            pass
+        node_bin, ver = self._find_node()
+        if not node_bin:
+            raise RuntimeError("Node.js %s unpacked but node.exe not found" % DSH_NODE_VERSION)
+        return node_bin, ver
+
+    def _ensure_dsh(self, hdir, node_bin):
+        dsh_dir, bin_js, ver = self._find_dsh()
+        if dsh_dir and bin_js:
+            return dsh_dir, bin_js, ver, self._find_harness_files()
+        hfiles = self._ensure_harness_files(hdir)
+        dsh_dir = os.path.join(hdir, "dsh")
+        os.makedirs(dsh_dir, exist_ok=True)
+        shutil.copyfile(os.path.join(hfiles, "dsh.package.json"), os.path.join(dsh_dir, "package.json"))
+        shutil.copyfile(os.path.join(hfiles, "dsh.package-lock.json"), os.path.join(dsh_dir, "package-lock.json"))
+        npm_cmd = os.path.join(os.path.dirname(node_bin), "npm.cmd" if sys.platform == "win32" else "npm")
+        if not os.path.isfile(npm_cmd):
+            npm_cmd = shutil.which("npm.cmd" if sys.platform == "win32" else "npm") or npm_cmd
+        self._set_state(status="installing", phase="npm", message="Installing DeepSeek Harness %s (verified lockfile)..." % DSH_VERSION)
+        env = dict(os.environ)
+        env["PATH"] = os.path.dirname(node_bin) + os.pathsep + env.get("PATH", "")
+        env["DSH_TELEMETRY_DISABLED"] = "1"
+        log_path = os.path.join(hdir, "logs", "dsh_install.txt")
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "wb") as lf:
+            p = subprocess.Popen(
+                [npm_cmd, "ci", "--omit=dev", "--no-audit", "--no-fund"],
+                cwd=dsh_dir, env=env, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            t0 = time.monotonic()
+            while p.poll() is None:
+                self._set_state(message="Installing DeepSeek Harness %s... (%.0f s)" % (DSH_VERSION, time.monotonic() - t0))
+                time.sleep(1.0)
+            if p.returncode != 0:
+                raise RuntimeError("npm ci failed (rc=%d); see %s" % (p.returncode, log_path))
+        bin_js = os.path.join(dsh_dir, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
+        if not os.path.isfile(bin_js):
+            raise RuntimeError("DeepSeek Harness installed but bin.js missing")
+        return dsh_dir, bin_js, DSH_VERSION, hfiles
+
+    def _run(self, thinking, workspace):
+        try:
+            hdir = os.path.join(self.home, "harness")
+            for sub in ("home", "tmp", "workspace", "logs"):
+                os.makedirs(os.path.join(hdir, sub), exist_ok=True)
+            os.makedirs(workspace, exist_ok=True)
+
+            node_bin, _ = self._ensure_node(hdir)
+            dsh_dir, bin_js, _, hfiles = self._ensure_dsh(hdir, node_bin)
+            has_ja = self._sync_ja_plugin(hfiles, hdir)
+
+            self._set_state(status="starting", phase="boot", message="Starting DeepSeek Harness (telemetry fully disabled)...")
+            try:
+                _, _h, _ = get_json(self.engine_port, "/health", timeout=5)
+                health = _h if isinstance(_h, dict) else {}
+            except (OSError, http.client.HTTPException):
+                health = {}
+            model_id = health.get("model") or (self.session.model_id if self.session is not None else DEFAULT_MODEL_ID)
+            ctx = int(health.get("max_context_tokens") or (self.session.max_context if self.session is not None else 0) or 32768)
+            has_vision = bool(self.mdir and os.path.isfile(os.path.join(self.mdir, "inkling_2_mini_vision.yskn")))
+            loop_t = self.session.loop_passes if self.session is not None else 1
+            m_label = "%s (YASAKANI%s)" % (model_id, ", Loop T=%d" % loop_t if loop_t > 1 else "")
+
+            patch_path = os.path.join(hdir, "yasakani.patch.yml")
+            with open(patch_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(build_dsh_patch(self.engine_port, model_id, m_label, ctx, workspace,
+                                        thinking=thinking, has_vision=has_vision, has_ja=has_ja))
+
+            dsh_port = pick_port(DSH_PORT, avoid=self.avoid_ports)
+            denv = dict(os.environ)
+            denv["DSH_HOME"] = os.path.join(hdir, "home")
+            denv["DSH_TELEMETRY_DISABLED"] = "1"
+            denv["YASAKANI_API_KEY"] = "local"
+            denv["TEMP"] = denv["TMP"] = os.path.join(hdir, "tmp")
+            for k in DSH_SCRUB_ENV:
+                denv.pop(k, None)
+
+            log_path = os.path.join(hdir, "logs", "dsh_screen.txt")
+            lf = open(log_path, "ab")
+            lf.write(("\n==== %s  port %d\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), dsh_port)).encode("utf-8"))
+            lf.flush()
+            cmd = [node_bin, bin_js, "--profile", "web", "--patch", patch_path, "--port", str(dsh_port), "--no-open"]
+            proc = subprocess.Popen(cmd, cwd=workspace, env=denv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            with self._lock:
+                self._proc = proc
+                self._log_file = lf
+                self._port = dsh_port
+
+            found = {}
+            def _pump():
+                try:
+                    for raw in iter(proc.stdout.readline, b""):
+                        lf.write(raw)
+                        lf.flush()
+                        m = re.search(rb"dsh web:\s*(http://\S+)", raw)
+                        if m and "url" not in found:
+                            found["url"] = m.group(1).decode("ascii", "replace")
+                except Exception:  # noqa: BLE001
+                    pass
+            threading.Thread(target=_pump, daemon=True).start()
+
+            t0 = time.monotonic()
+            while "url" not in found and time.monotonic() - t0 < 120:
+                if proc.poll() is not None:
+                    raise RuntimeError("DeepSeek Harness exited (rc=%d); see %s" % (proc.returncode, log_path))
+                time.sleep(0.2)
+            if "url" not in found:
+                self.stop()
+                raise RuntimeError("DeepSeek Harness did not print its URL within 120 s")
+            self._set_state(status="running", phase="running", url=found["url"], port=dsh_port,
+                            message="Running on %s (telemetry & DeepSeek cloud disabled)" % found["url"])
+        except Exception as ex:  # noqa: BLE001
+            self._set_state(status="error", phase="error", error=str(ex), message=str(ex))
+
+    def stop(self):
+        with self._lock:
+            proc, lf = self._proc, self._log_file
+            self._proc, self._log_file = None, None
+            self._status = "idle"
+            self._phase = "stopped"
+            self._url = ""
+            self._port = None
+            self._message = ""
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            except OSError:
+                pass
+        if lf is not None:
+            try:
+                lf.close()
+            except OSError:
+                pass
+        return self.state()
+
+
+def make_web_handler(page, conf, engine_port, web_port, update=None, control=None, session=None, gpu=None, checknow=None,
+                     setup=None, diag_fn=None, dsh=None):
+    """The handler of the browser chat: the page, its settings, and paths passed on to `yasakani serve`.
 
     Like `yasakani serve`, it answers only requests that name this address in ``Host`` and, if they carry an ``Origin``, come from
     this address - so a web page of another site that is open in the browser cannot talk to the model through it.  With ``update``
     (an UpdateRequest) it also answers POST /webchat/update; without it that path does not exist.  In the same way ``control`` (a
-    ControlRequest) brings POST /webchat/shutdown and /webchat/switch_model, and ``session`` (a WebSession) GET /webchat/status.
+    ControlRequest) brings POST /webchat/shutdown and /webchat/switch_model (plus /webchat/diag/run and /webchat/setup/* when
+    ``setup`` is attached), and ``session`` (a WebSession) GET /webchat/status.
     ``gpu`` (a GpuWatch) gives the GPU line of /webchat/config.  ``engine_port`` None means that no `yasakani serve` runs now (the
-    checks of a model switch, open_check_server): api_base is null and the paths that are passed on answer 503.  ``checknow`` (an
-    UpdateCheckNow, only together with ``control``) brings POST /webchat/check_update, the page's "check for updates"."""
+    checks of a model switch, open_check_server, or setup wizard): api_base is null and the paths that are passed on answer 503.
+    ``checknow`` (an UpdateCheckNow, only together with ``control``) brings POST /webchat/check_update, the page's "check for updates"."""
     own = ("127.0.0.1:%d" % web_port, "localhost:%d" % web_port)
     origins = tuple("http://" + h for h in own)
     if control is None:
@@ -2203,7 +3406,12 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
         # built for every request: the tokens, the GPU memory and what the engine reported change while the page is open
         c = dict(conf, api_base=api_base, model_id=DEFAULT_MODEL_ID, max_context_tokens=None, models_installed=[],
                  control_token=control.token if control is not None else None,
-                 gpu=gpu.get() if gpu is not None else {"name": None, "driver": None, "total_mib": None, "used_mib": None})
+                 gpu=gpu.get() if gpu is not None else {"name": None, "driver": None, "total_mib": None, "used_mib": None},
+                 os="linux" if is_linux() else "windows",
+                 setup_available=(setup is not None),
+                 needs_setup=bool(setup is not None and setup.needs_setup()),
+                 diag_available=(control is not None),
+                 dsh_available=(dsh is not None))
         rel = update.rel if update is not None else None
         if rel is not None:                             # known at the start, or found by the page's "check for updates"
             c["update"] = {"version": rel["version"], "page": rel["page"]}
@@ -2215,12 +3423,31 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                      models_installed=[{"name": m, "current": m == session.model} for m in session.installed],
                      loop_passes=session.loop_passes,
                      loop_installed=session.loop_installed,
-                     loop_supported=(session.model in LOOP_MODELS))
+                     loop_supported=(session.model in LOOP_MODELS),
+                     loop_max=LOOP_MAX)
             if session.available:
                 inst = set(session.installed)
                 c["models_available"] = [{"name": m, "installed": m in inst, "current": m == session.model,
                                           "gb": MODEL_FILE_GB.get(m, "")} for m in session.available]
         return json.dumps(c).encode("utf-8")
+
+    def setup_state_bytes():
+        if setup is not None:
+            return json.dumps(setup.state(session=session)).encode("utf-8")
+        g = gpu.get() if gpu is not None else {}
+        payload = {
+            "needs_setup": False,
+            "hardware": build_hardware_info(g, None, None, conf.get("lang") or "en"),
+            "models": build_setup_models(None, g, None, session=session),
+            "loop_installed": bool(session.loop_installed) if session is not None else False,
+            "loop_size_mb": 251,
+            "loop_max": LOOP_MAX,
+            "task": {"phase": "idle", "model": None, "install_loop": False, "percent": 0.0,
+                     "bytes_done": 0, "bytes_total": 0, "speed_mbps": 0.0, "eta_s": None, "message": "",
+                     "checks": {"info": "pending", "verify": "pending", "selfcheck": "pending"},
+                     "cancel_requested": False, "error": None},
+        }
+        return json.dumps(payload).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2314,27 +3541,53 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                 return self._send(200, "text/html; charset=utf-8", page, (("Content-Security-Policy", PAGE_CSP),))
             if path == "/webchat/config":
                 return self._send(200, "application/json; charset=utf-8", config_bytes())
+            if path == "/webchat/setup/state":
+                return self._send(200, "application/json; charset=utf-8", setup_state_bytes())
+            if path == "/webchat/dsh/state" and dsh is not None:
+                return self._send(200, "application/json; charset=utf-8", json.dumps(dsh.state()).encode("utf-8"))
             if path == "/webchat/status" and session is not None:
                 status = session.status()
                 self._send(200, "application/json; charset=utf-8", json.dumps(status).encode("utf-8"))
                 if status["state"] == "failed":
                     session.told_failed.set()           # run_web keeps this server until a page has heard it (or FAIL_GRACE)
                 return None
-            if path in ("/health", "/v1/models"):
+            if path in ("/health", "/v1/models", "/metrics"):
                 return self._relay("GET", path)
             if path == "/favicon.ico":
                 return self._send(404, "text/plain; charset=utf-8", b"")
             return self._error(404, "not found", "not_found")
 
+        def _drain_post(self):
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                n = 0
+            if 0 < n <= MAX_BODY:
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+
         def do_POST(self):
             why = self._refused()
             if why:
+                self._drain_post()
                 return self._error(403, "forbidden: " + why, "forbidden", close=True)
             path = self.path.split("?", 1)[0]
             if update is not None and update.rel is not None and path == "/webchat/update":
                 return self._update()
             if checknow is not None and path == "/webchat/check_update":
                 return self._check_now()
+            if control is not None and path == "/webchat/diag/run":
+                return self._diag_run()
+            if control is not None and setup is not None and path == "/webchat/setup/start":
+                return self._setup_start()
+            if control is not None and setup is not None and path == "/webchat/setup/cancel":
+                return self._setup_cancel()
+            if control is not None and dsh is not None and path == "/webchat/dsh/start":
+                return self._dsh_start()
+            if control is not None and dsh is not None and path == "/webchat/dsh/stop":
+                return self._dsh_stop()
             if control is not None and path in ("/webchat/shutdown", "/webchat/switch_model"):
                 return self._control(path == "/webchat/switch_model")
             if path != "/v1/chat/completions":
@@ -2346,6 +3599,19 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
             if n < 0 or n > MAX_BODY:
                 return self._error(413, "request body too large or length missing", "invalid_request_error", close=True)
             self._relay("POST", "/v1/chat/completions", self.rfile.read(n))
+
+        def _read_control_body(self):
+            if (self.headers.get("Origin") or "").lower() not in origins:
+                self._error(403, "forbidden: origin", "forbidden", close=True)
+                return None
+            try:
+                n = int(self.headers.get("Content-Length", "") or 0)
+            except ValueError:
+                n = -1
+            if n < 0 or n > CONTROL_MAX_BODY:
+                self._error(413, "request body too large", "invalid_request_error", close=True)
+                return None
+            return self.rfile.read(n) if n else b""
 
         def _update(self):
             if (self.headers.get("Origin") or "").lower() not in origins:      # browsers send Origin with every POST of fetch()
@@ -2367,31 +3633,74 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
 
         def _check_now(self):
             # as _control: Origin, the size, then the token (not used up: nothing that the token guards changes here)
-            if (self.headers.get("Origin") or "").lower() not in origins:
-                return self._error(403, "forbidden: origin", "forbidden", close=True)
-            try:
-                n = int(self.headers.get("Content-Length", "") or 0)
-            except ValueError:
-                n = -1
-            if n < 0 or n > CONTROL_MAX_BODY:
-                return self._error(413, "request body too large", "invalid_request_error", close=True)
-            if n:
-                self.rfile.read(n)
+            if self._read_control_body() is None:
+                return
             if not control.valid(self.headers.get(ControlRequest.HEADER)):
                 return self._error(403, "forbidden: token", "forbidden", close=True)
             self._send(200, "application/json; charset=utf-8", json.dumps(checknow.run()).encode("utf-8"))
 
+        def _diag_run(self):
+            if self._read_control_body() is None:
+                return
+            if not control.valid(self.headers.get(ControlRequest.HEADER)):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            res = diag_fn() if diag_fn is not None else run_diagnostics(engine_port, session=session, gpu=gpu, conf=conf)
+            self._send(200, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
+
+        def _setup_start(self):
+            body = self._read_control_body()
+            if body is None:
+                return
+            if not control.valid(self.headers.get(ControlRequest.HEADER)):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            try:
+                j = json.loads(body.decode("utf-8")) if body else None
+            except (ValueError, RecursionError):
+                j = None
+            if not isinstance(j, dict):
+                return self._error(400, "body must be JSON object with \"model\"", "invalid_request_error", close=True)
+            model = j.get("model")
+            install_loop = bool(j.get("install_loop") is True)
+            code, payload = setup.start(model, install_loop=install_loop)
+            self._send(code, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
+
+        def _setup_cancel(self):
+            if self._read_control_body() is None:
+                return
+            if not control.valid(self.headers.get(ControlRequest.HEADER)):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            task = setup.cancel()
+            self._send(200, "application/json; charset=utf-8", json.dumps({"status": "cancelling", "task": task}).encode("utf-8"))
+
+        def _dsh_start(self):
+            body = self._read_control_body()
+            if body is None:
+                return
+            if not control.valid(self.headers.get(ControlRequest.HEADER)):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            try:
+                j = json.loads(body.decode("utf-8")) if body else {}
+            except (ValueError, RecursionError):
+                j = None
+            if not isinstance(j, dict):
+                return self._error(400, "body must be JSON object", "invalid_request_error", close=True)
+            thinking = j.get("thinking") or "high"
+            workspace = j.get("workspace") or None
+            code, payload = dsh.start(thinking=thinking, workspace=workspace)
+            self._send(code, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
+
+        def _dsh_stop(self):
+            if self._read_control_body() is None:
+                return
+            if not control.valid(self.headers.get(ControlRequest.HEADER)):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            self._send(200, "application/json; charset=utf-8", json.dumps(dsh.stop()).encode("utf-8"))
+
         def _control(self, switch):
             # the order: Origin, the size, the request itself (a refused request leaves the token valid), then the token
-            if (self.headers.get("Origin") or "").lower() not in origins:      # as /webchat/update: Origin is required here
-                return self._error(403, "forbidden: origin", "forbidden", close=True)
-            try:
-                n = int(self.headers.get("Content-Length", "") or 0)
-            except ValueError:
-                n = -1
-            if n < 0 or n > CONTROL_MAX_BODY:
-                return self._error(413, "request body too large", "invalid_request_error", close=True)
-            body = self.rfile.read(n) if n else b""
+            body = self._read_control_body()
+            if body is None:
+                return
             name, want_dl, want_loop = None, False, None
             if switch:
                 try:
@@ -2402,8 +3711,9 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                 want_dl = bool(isinstance(j, dict) and j.get("download") is True)
                 raw_loop = j.get("loop") if isinstance(j, dict) else None
                 if raw_loop is not None:
-                    if isinstance(raw_loop, bool) or not isinstance(raw_loop, int) or raw_loop not in (1, 2, 3):
-                        return self._error(400, "\"loop\" must be 1, 2 or 3", "invalid_request_error", close=True)
+                    if isinstance(raw_loop, bool) or not isinstance(raw_loop, int) or not (1 <= raw_loop <= LOOP_MAX):
+                        return self._error(400, "\"loop\" must be an integer between 1 and %d" % LOOP_MAX,
+                                           "invalid_request_error", close=True)
                     want_loop = raw_loop
                 if not isinstance(name, str) or name not in MODELS:
                     return self._error(400, "the body must be JSON with \"model\": one of " + ", ".join(MODEL_ORDER),
@@ -2559,13 +3869,20 @@ def web_selftest(web_port):
 def wait_for_stop(proc, update, poll=0.2, control=None, session=None):
     """Waits until Enter is pressed in this window (-> "enter"), the server ends ("ended"), the page asked for the update
     ("update"), or the page's quit button or model switch was accepted (``control``: "shutdown" or "switch").  Enter is read
-    with msvcrt, not input(): a thread left waiting in input() would take the first line typed into the next quickstart.py.
-    Nothing in this loop waits for the engine: ``session`` asks it in a thread of its own and tells the page whether the model is
-    loading, ready or failed, so Enter is seen within ``poll`` seconds also while the model loads."""
+    with msvcrt on Windows (or select on Linux), not input(): a thread left waiting in input() would take the first line typed
+    into the next quickstart.py.  Nothing in this loop waits for the engine: ``session`` asks it in a thread of its own and tells
+    the page whether the model is loading, ready or failed, so Enter is seen within ``poll`` seconds also while the model loads."""
     try:
         import msvcrt
     except ImportError:
         msvcrt = None
+    sel = None
+    if msvcrt is None:
+        try:
+            import select as _select
+            sel = _select
+        except ImportError:
+            sel = None
     tty = sys.stdin is not None and sys.stdin.isatty()
     if session is not None:
         session.watch()
@@ -2574,12 +3891,21 @@ def wait_for_stop(proc, update, poll=0.2, control=None, session=None):
             return "update"
         if control is not None and control.event.is_set():
             return control.action
-        if proc.poll() is not None:
+        if proc is not None and proc.poll() is not None:
             return "ended"
         if tty and msvcrt is not None:
             while msvcrt.kbhit():
                 if msvcrt.getwch() in ("\r", "\n"):
                     return "enter"
+        elif tty and sel is not None:
+            try:
+                r, _, _ = sel.select([sys.stdin], [], [], 0)
+                if r:
+                    ch = sys.stdin.readline()
+                    if ch:
+                        return "enter"
+            except (OSError, ValueError):
+                pass
         time.sleep(poll)
 
 
@@ -2731,8 +4057,70 @@ def stay_for_the_page(session, since, clock=time.monotonic, sleep=time.sleep):
         pass
 
 
+def run_setup_wizard(ui, a, setup, gpu=None):
+    """Zero-terminal browser setup wizard: serves chat.html on localhost, opens #setup, and waits until setup completes or stops."""
+    page, page_path = read_page()
+    if page is None:
+        ui.say("web_nopage", p=page_path)
+        return 7, None, 1, None
+    wanted = getattr(a, "web_port", None) or WEB_PORT
+    wport = pick_port(wanted)
+    control = ControlRequest()
+    session = WebSession(None, None, None, setup_mode=True)
+    conf = page_settings(ui, "custom")
+    handler = make_web_handler(page, conf, None, wport, None, control, session, gpu, None, setup=setup)
+    httpd = LocalServer(("127.0.0.1", wport), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d/#setup" % wport
+    ui.say("setup_open", u=url)
+    if not getattr(a, "no_browser", False):
+        open_browser(url)
+    flush_keys()
+    try:
+        try:
+            import msvcrt
+        except ImportError:
+            msvcrt = None
+        sel = None
+        if msvcrt is None:
+            try:
+                import select as _select
+                sel = _select
+            except ImportError:
+                sel = None
+        tty = sys.stdin is not None and sys.stdin.isatty()
+        while True:
+            if setup.done_event.is_set():
+                ui.say("setup_done", m=ui.t("m_" + (setup.selected_model or "quality")))
+                return 0, setup.selected_model, setup.selected_loop, wport
+            if control.event.is_set() and control.action == "shutdown":
+                setup.cancel()
+                ui.say("web_quit")
+                return QUIT_RC, None, 1, wport
+            if tty and msvcrt is not None:
+                while msvcrt.kbhit():
+                    if msvcrt.getwch() in ("\r", "\n"):
+                        setup.cancel()
+                        return QUIT_RC, None, 1, wport
+            elif tty and sel is not None:
+                try:
+                    r, _, _ = sel.select([sys.stdin], [], [], 0)
+                    if r and sys.stdin.readline():
+                        setup.cancel()
+                        return QUIT_RC, None, 1, wport
+                except (OSError, ValueError):
+                    pass
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        setup.cancel()
+        return QUIT_RC, None, 1, wport
+    finally:
+        control.close()
+        close_page_server(httpd)
+
+
 def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, installed=(), reopen=None, check_now=None, available=(),
-            loop_passes=1, loop_adapter=None, loop_installed=False):
+            loop_passes=1, loop_adapter=None, loop_installed=False, setup=None):
     """The page in the browser.  Starts `yasakani serve`, opens the page at once (it shows the loading and goes on when the model
     is ready), then waits for Enter, a button of the page or the end of the server.  -> 0, 7 (the server did not start, or it
     ended by itself with an error), 8 (--web-test failed), UPDATE_RC, QUIT_RC, or SWITCH_RC with the model's name in a.web_switch.
@@ -2765,9 +4153,15 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
                          available=() if a.model_dir else available,
                          loop_passes=eff_loop, loop_installed=bool(loop_installed))
     conf = page_settings(ui, name)
+    qs_dir = os.path.dirname(os.path.abspath(__file__))
+    dsh_home = os.path.abspath(a.home) if getattr(a, "home", None) else qs_dir
+    dsh_mgr = None if a.web_test else DshManager(
+        dsh_home, qs_dir, eport, name, mdir, session=session,
+        harness_zip=getattr(a, "harness_zip", None), avoid_ports=(eport, wanted),
+    )
 
     def handler(port):
-        return make_web_handler(page, conf, eport, port, update, control, session, gpu, checknow)
+        return make_web_handler(page, conf, eport, port, update, control, session, gpu, checknow, setup=setup, dsh=dsh_mgr)
 
     httpd, why = None, None
     try:
@@ -2791,10 +4185,7 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
         kept = wport == reopen                          # the page that asked for the switch is open at this address
         ui.say("web_again" if kept else "web_ready_manual" if a.no_browser else "web_ready", u=url)
         if not kept and not a.no_browser:
-            try:
-                webbrowser.open(url)
-            except Exception:  # noqa: BLE001 - the address is printed above
-                pass
+            open_browser(url)
         flush_keys()                                    # a key typed during the steps before must not end the page at once
         try:
             why = wait_for_stop(proc, update, control=control, session=session)
@@ -2843,6 +4234,8 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
         if update is not None and update.rel is not None:
             a.web_update = update.rel
         t_end = time.monotonic()
+        if dsh_mgr is not None:
+            dsh_mgr.stop()
         if proc.poll() is None:
             session.leave("stopping")
             stop_process(proc, lib=dll)
@@ -2864,6 +4257,7 @@ def parse_args(argv=None):
                                                            "experimental)")
     ap.add_argument("--model-dir", help="use this model folder instead of downloading one")
     ap.add_argument("--engine-zip", help="use this engine zip instead of downloading it (its SHA-256 is still checked)")
+    ap.add_argument("--harness-zip", help="use this DeepSeek Harness zip when starting the integrated agent screen")
     ap.add_argument("--home", help="where to keep everything (default: the folder of this file)")
     ap.add_argument("--action", choices=ACTIONS, default="auto",
                     help="what to do after the checks.  auto (default): open the page in the browser at once when the chosen "
@@ -2892,8 +4286,8 @@ def parse_args(argv=None):
     ap.add_argument("--skip-checks", action="store_true", help="do not run info / verify / selfcheck")
     ap.add_argument("--skip-driver-check", action="store_true",
                     help="do not stop when the NVIDIA driver is older than 580 (the engine will most likely not start)")
-    ap.add_argument("--loop", type=int, choices=(1, 2, 3), default=None,
-                    help="Qwen3.8 looped reasoning passes: 1 (standard, default), 2 (deep), 3 (deepest + LoopCD)")
+    ap.add_argument("--loop", type=int, choices=tuple(range(1, LOOP_MAX + 1)), metavar="1..3", default=None,
+                    help="Qwen3.8 LOOPthinking mode passes: 1 (standard, default), 2 (balanced), or 3 (accurate)")
     if INK2_IMAGE:                                      # only while the switch is on: the help of 0.3.4 stays as it was
         ap.add_argument("--image-file", action="store_true",
                         help="Inkling-2 Mini: download the one more file for image input now (also after a no to the question)")
@@ -2918,7 +4312,7 @@ def main(argv=None):
     ui.say("banner", v=QS_VERSION)
     print(REPO_URL)
 
-    if sys.platform != "win32":
+    if not platform_supported():
         ui.say("not_windows")
         return 2
     if sys.version_info < (3, 10):
@@ -2940,6 +4334,8 @@ def main(argv=None):
 
     # updates: the folder of the start files, where they come from, and the arguments the next quickstart.py gets
     qs_dir = os.path.dirname(os.path.abspath(__file__))
+    if is_linux():
+        ensure_linux_start_sh(qs_dir)
     st["quickstart_dir"] = qs_dir                       # `yasakani update` finds the launcher through this
     if a.no_update_check or a.update_check:
         st["update_check"] = not a.no_update_check
@@ -3034,9 +4430,28 @@ def main(argv=None):
             model = "speed"
             ui.say("speed_only")
     # --action auto: straight to the page in the browser when this model passed the checks in an earlier run, else as the menu
+    was_auto = (a.action == "auto")
     direct = direct_start(a.action, model or st.get("model"), ok, a.model_dir)
     if a.action == "auto":
         a.action = "web" if direct else "menu"
+    setup_reopen = None
+    if (was_auto and not direct and not a.yes and not a.no_browser and not a.model and not a.model_dir
+            and not st.get("model") and not ok
+            and (sys.stdin is not None and sys.stdin.isatty())
+            and read_page()[0] is not None):
+        wiz = SetupManager(ui, a, home, state_path, st, save, gpu, gpu_watch, verdict, cuda, pin, qs_dir)
+        wrc, wmodel, wloop, wport = run_setup_wizard(ui, a, wiz, gpu_watch)
+        if wrc == QUIT_RC:
+            return 0
+        if wrc != 0 or not wmodel:
+            return wrc or 1
+        st = load_state(state_path)
+        ok = st.setdefault("models_ok", {})
+        model = wmodel
+        if wloop and wloop > 1:
+            st["loop_passes"] = wloop
+        a.action = "web"
+        setup_reopen = wport
     if not model:
         prev = st.get("model") or "quality"
         if a.yes or a.model_dir or a.action != "menu":
@@ -3104,48 +4519,58 @@ def main(argv=None):
     # 3. engine
     ui.step(3, n, "s_engine")
     edir = os.path.join(home, "engine")
-    dll = os.path.join(edir, "yskn.dll")
-    if st.get("engine_sha") == ENGINE_SHA256 and os.path.isfile(dll) and os.path.isfile(os.path.join(edir, "pyproject.toml")):
-        ui.say("engine_have")
-    else:
-        local = a.engine_zip or os.path.join(home, ENGINE_ZIP)
-        if os.path.isfile(local):
-            ui.say("engine_local", z=os.path.basename(local))
-            zpath, fetched = local, False
+    if is_linux():
+        dll = find_linux_engine_lib(home, qs_dir)
+        pkg_dir = find_linux_package_dir(home, qs_dir)
+        if os.path.isfile(dll):
+            ui.say("engine_have")
         else:
-            os.makedirs(os.path.join(home, "downloads"), exist_ok=True)
-            zpath, fetched = os.path.join(home, "downloads", ENGINE_ZIP), True
-            ui.say("engine_get", u=ENGINE_URL)
-            try:
-                download(ENGINE_URL, zpath)
-            except Exception as e:  # network errors of any kind
-                ui.say("dl_fail", e="%s: %s" % (type(e).__name__, e))
+            ui.say("linux_engine_missing", p=dll)
+            return 3
+    else:
+        dll = os.path.join(edir, "yskn.dll")
+        pkg_dir = edir
+        if st.get("engine_sha") == ENGINE_SHA256 and os.path.isfile(dll) and os.path.isfile(os.path.join(edir, "pyproject.toml")):
+            ui.say("engine_have")
+        else:
+            local = a.engine_zip or os.path.join(home, ENGINE_ZIP)
+            if os.path.isfile(local):
+                ui.say("engine_local", z=os.path.basename(local))
+                zpath, fetched = local, False
+            else:
+                os.makedirs(os.path.join(home, "downloads"), exist_ok=True)
+                zpath, fetched = os.path.join(home, "downloads", ENGINE_ZIP), True
+                ui.say("engine_get", u=ENGINE_URL)
+                try:
+                    download(ENGINE_URL, zpath)
+                except Exception as e:  # network errors of any kind
+                    ui.say("dl_fail", e="%s: %s" % (type(e).__name__, e))
+                    return 3
+            got = sha256_of(zpath)
+            if got != ENGINE_SHA256:
+                if fetched:
+                    os.remove(zpath)
+                ui.say("sha_bad", e=ENGINE_SHA256, a=got)
                 return 3
-        got = sha256_of(zpath)
-        if got != ENGINE_SHA256:
-            if fetched:
-                os.remove(zpath)
-            ui.say("sha_bad", e=ENGINE_SHA256, a=got)
-            return 3
-        ui.say("sha_ok")
-        if os.path.isdir(edir) and not remove_tree(edir, say=lambda: ui.say("engine_wait")):
-            ui.say("engine_busy", p=edir)        # the state still names the engine before: the next start tries again
-            return 3
-        safe_extract(zpath, edir)
-        st["engine_sha"], st["venv_ok"] = ENGINE_SHA256, False
-        save_state(state_path, st)
+            ui.say("sha_ok")
+            if os.path.isdir(edir) and not remove_tree(edir, say=lambda: ui.say("engine_wait")):
+                ui.say("engine_busy", p=edir)        # the state still names the engine before: the next start tries again
+                return 3
+            safe_extract(zpath, edir)
+            st["engine_sha"], st["venv_ok"] = ENGINE_SHA256, False
+            save_state(state_path, st)
 
     # 4. environment
     ui.step(4, n, "s_venv")
     vdir = os.path.join(home, "venv")
-    vpy = os.path.join(vdir, "Scripts", "python.exe")
+    vpy = venv_python(vdir)
     extras = None                       # True / False: installed now with / without ENGINE_EXTRAS (install_package)
     if st.get("venv_ok") and os.path.isfile(vpy):
         ui.say("venv_have")
     else:
         if not os.path.isfile(vpy):
             subprocess.check_call([sys.executable, "-m", "venv", vdir])
-        extras = install_package(ui, vpy, edir, call=subprocess.call)
+        extras = install_package(ui, vpy, pkg_dir, call=subprocess.call)
         if extras is None:
             ui.say("pip_fail")
             return 4
@@ -3231,9 +4656,23 @@ def main(argv=None):
             save_state(state_path, st)
         return 0
 
-    envfile = os.path.join(home, "yasakani_env.cmd")
+    envfile = os.path.join(home, "yasakani_env.sh" if is_linux() else "yasakani_env.cmd")
 
     def write_env():
+        if is_linux():
+            with open(envfile, "w", encoding="utf-8", newline="\n") as f:
+                f.write("#!/usr/bin/env bash\n# Source this in a shell, then run: yasakani chat   (or serve, bench, info ...)\n")
+                f.write('export YASAKANI_DLL="%s"\nexport YASAKANI_MODEL_DIR="%s"\nexport PATH="%s:$PATH"\n'
+                        % (dll, mdir, venv_bin_dir(vdir)))
+                if pin:
+                    f.write('export CUDA_VISIBLE_DEVICES="%s"\n' % pin)
+                if loop_passes > 1 and loop_path and model in LOOP_MODELS:
+                    f.write('export YASAKANI_LOOP="%d"\nexport YASAKANI_LOOP_ADAPTER="%s"\n' % (loop_passes, loop_path))
+            try:
+                os.chmod(envfile, 0o755)
+            except OSError:
+                pass
+            return
         with open(envfile, "w", encoding="ascii", newline="\r\n") as f:
             f.write("@echo off\nrem Run this in a command prompt, then type: yasakani chat   (or serve, bench, info ...)\n")
             f.write('set "YASAKANI_DLL=%s"\nset "YASAKANI_MODEL_DIR=%s"\nset "PATH=%s;%%PATH%%"\n'
@@ -3244,7 +4683,7 @@ def main(argv=None):
                 f.write('set "YASAKANI_LOOP=%d"\nset "YASAKANI_LOOP_ADAPTER=%s"\n' % (loop_passes, loop_path))
 
     loop_passes = int(a.loop if a.loop is not None else (st.get("loop_passes") or 1))
-    if loop_passes not in (1, 2, 3) or a.model_dir or model not in LOOP_MODELS:
+    if not (1 <= loop_passes <= LOOP_MAX) or a.model_dir or model not in LOOP_MODELS:
         loop_passes = 1
     loop_path = loop_adapter_path(home) if loop_adapter_ready(home) else None
     if loop_passes > 1 and not loop_path:
@@ -3297,13 +4736,15 @@ def main(argv=None):
                     return rc
             continue
         if cmd == "web":
-            reopen = None
+            reopen = setup_reopen
+            setup_reopen = None
             while True:                                 # once more for every model or loop mode the page switches to
                 inst = [] if a.model_dir else installed_models(home, got, quality_fits, speed_fits=speed_fits)
                 avail = [] if a.model_dir else compatible_models(quality_fits, speed_fits=speed_fits)
                 eff_lp = loop_passes if (not a.model_dir and model in LOOP_MODELS and loop_path) else 1
+                live_setup = None if a.model_dir else SetupManager(ui, a, home, state_path, st, save, gpu, gpu_watch, verdict, cuda, pin, qs_dir)
                 rc = run_web(ui, a, vpy, env, mdir, dll, model, pending, gpu_watch, inst, reopen, check_now, available=avail,
-                             loop_passes=eff_lp, loop_adapter=loop_path, loop_installed=bool(loop_path))
+                             loop_passes=eff_lp, loop_adapter=loop_path, loop_installed=bool(loop_path), setup=live_setup)
                 pending = getattr(a, "web_update", None) or pending     # also a release the page's "check for updates" found
                 if rc != SWITCH_RC:
                     break

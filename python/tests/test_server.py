@@ -9,9 +9,10 @@ import unittest
 from pathlib import Path
 
 from tests import support
+from yasakani import cli
 from yasakani.chat import ChatRunner, Usage
 from yasakani.runtime import EOS_IDS
-from yasakani.server import ApiState, ServerConfig, bind, timings_json
+from yasakani.server import ApiState, PrefixCacheIndex, ServerConfig, bind, timings_json
 from yasakani.textio import ChatFormatter
 
 EOS = EOS_IDS[0]
@@ -263,6 +264,172 @@ class ServerTests(unittest.TestCase):
                 break
         self.assertEqual(status, 200)                           # the engine was cancelled and the lock released
         self.assertLess(time.time() - t0, 8)
+
+
+class MetricsAndPrefixCacheTests(unittest.TestCase):
+    """0.5.2: Host-RAM LRU prefix cache metadata, GET /metrics Prometheus endpoint, and GET /health telemetry."""
+
+    def _start_mock_server(self, *, api_key=None, prefix_cache_mb=512):
+        class _FakeEngine:
+            max_ctx = 4096
+
+        class _FakeRunner:
+            engine = _FakeEngine()
+            vision = None
+
+            def prepare_checked(self, params):
+                # Deterministic synthetic token sequence per conversation length so multi-turn prompts share a prefix.
+                ids = []
+                for m in params.messages:
+                    role_id = {"system": 1, "user": 2, "assistant": 3, "tool": 4}.get(m["role"], 9)
+                    ids.append(role_id)
+                    for ch in str(m.get("content") or ""):
+                        ids.append(100 + (ord(ch) % 200))
+                return ids, False
+
+            def run(self, params, emit, prepared=None, eng=None):
+                prompt_ids, _ = prepared
+                emit("content", "ok")
+                return Usage(
+                    prompt_tokens=len(prompt_ids),
+                    completion_tokens=4,
+                    reasoning_tokens=1,
+                    cached_tokens=max(0, len(prompt_ids) - 5),
+                    finish="stop",
+                    passes=2,
+                    prefill_ms=12.5,
+                    gen_ms=25.0,
+                    prompt_ms=12.5,
+                    draft_n=10,
+                    draft_n_accepted=7,
+                )
+
+        cfg = ServerConfig(port=0, api_key=api_key, prefix_cache_mb=prefix_cache_mb)
+        state = ApiState(cfg)
+        state.version = "0.5.2"
+        state.runner = _FakeRunner()
+        httpd = bind(state)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True)
+        th.start()
+
+        def cleanup():
+            httpd.shutdown()
+            httpd.server_close()
+            th.join(timeout=3)
+
+        self.addCleanup(cleanup)
+        return state, port
+
+    def _req(self, port, method, path, body=None, headers=None, host=None):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        self.addCleanup(c.close)
+        h = {"Host": host or ("127.0.0.1:%d" % port)}
+        raw = None
+        if body is not None:
+            h["Content-Type"] = "application/json"
+            raw = json.dumps(body).encode("utf-8")
+        h.update(headers or {})
+        c.request(method, path, body=raw, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        return r.status, dict(r.getheaders()), data
+
+    def test_prefix_cache_lru_multiturn_and_eviction(self):
+        pc = PrefixCacheIndex(max_mb=1)
+        # Turn 1 of conversation A
+        self.assertEqual(pc.record([1, 2, 3, 4, 5]), 0)
+        self.assertEqual(pc.snapshot()["prefix_cache_entries"], 1)
+        self.assertEqual(pc.snapshot()["prefix_cache_hits_total"], 0)
+        # Turn 2 of conversation A extends Turn 1 in-place
+        self.assertEqual(pc.record([1, 2, 3, 4, 5, 6, 7, 8]), 5)
+        self.assertEqual(pc.snapshot()["prefix_cache_entries"], 1)
+        self.assertEqual(pc.snapshot()["prefix_cache_hits_total"], 1)
+        # Interleaved conversation B shares system prefix [1, 2] and keeps both sessions
+        self.assertEqual(pc.record([1, 2, 99, 100]), 2)
+        self.assertEqual(pc.snapshot()["prefix_cache_entries"], 2)
+        self.assertEqual(pc.snapshot()["prefix_cache_hits_total"], 2)
+        # Turn 3 of conversation A still hits A's 8-token prefix
+        self.assertEqual(pc.record([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 8)
+        self.assertEqual(pc.snapshot()["prefix_cache_entries"], 2)
+        self.assertEqual(pc.snapshot()["prefix_cache_hits_total"], 3)
+
+        # Tiny byte budget enforces LRU eviction
+        tiny = PrefixCacheIndex(max_mb=0)
+        tiny.max_bytes = 32  # room for at most 8 int32 tokens total
+        tiny.record([10, 11, 12, 13])     # 16 bytes
+        tiny.record([20, 21, 22, 23])     # 16 bytes -> 32 bytes total
+        self.assertEqual(tiny.snapshot()["prefix_cache_entries"], 2)
+        tiny.record([30, 31, 32, 33])     # evicts [10..13]
+        snap = tiny.snapshot()
+        self.assertEqual(snap["prefix_cache_entries"], 2)
+        self.assertLessEqual(snap["prefix_cache_bytes"], 32)
+        self.assertEqual(tiny.record([10, 11, 12, 13]), 0)  # evicted
+
+        # max_mb=0 disables tracking cleanly
+        off = PrefixCacheIndex(max_mb=0)
+        self.assertEqual(off.record([1, 2, 3]), 0)
+        self.assertEqual(off.snapshot()["prefix_cache_entries"], 0)
+
+    def test_metrics_endpoint_health_telemetry_and_security(self):
+        state, port = self._start_mock_server(api_key="topsecret")
+
+        # Host check (403) and API key check (401) on /metrics
+        code, _, _ = self._req(port, "GET", "/metrics", host="evil.example:%d" % port)
+        self.assertEqual(code, 403)
+        code, _, _ = self._req(port, "GET", "/metrics")
+        self.assertEqual(code, 401)
+
+        auth = {"Authorization": "Bearer topsecret"}
+        # Turn 1 + Turn 2 + an invalid request (400)
+        c1, _, _ = self._req(port, "POST", "/v1/chat/completions",
+                             {"messages": [{"role": "user", "content": "hello"}]}, headers=auth)
+        self.assertEqual(c1, 200)
+        c2, _, _ = self._req(port, "POST", "/v1/chat/completions",
+                             {"messages": [{"role": "user", "content": "hello"},
+                                           {"role": "assistant", "content": "ok"},
+                                           {"role": "user", "content": "next"}]}, headers=auth)
+        self.assertEqual(c2, 200)
+        c3, _, _ = self._req(port, "POST", "/v1/chat/completions",
+                             {"messages": [{"role": "user", "content": "x"}], "response_format": {"type": "xml"}}, headers=auth)
+        self.assertEqual(c3, 400)
+
+        # GET /metrics returns standard Prometheus 0.0.4 exposition text
+        code, hdrs, raw = self._req(port, "GET", "/metrics", headers=auth)
+        self.assertEqual(code, 200)
+        ctype = hdrs.get("Content-Type", "")
+        self.assertIn("text/plain", ctype)
+        self.assertIn("version=0.0.4", ctype)
+        text = raw.decode("utf-8")
+        for line in (
+            "yasakani_requests_total 3",
+            "yasakani_requests_error_total 1",
+            "yasakani_requests_inflight 0",
+            "yasakani_completion_tokens_total 8",
+            "yasakani_reasoning_tokens_total 2",
+            "yasakani_draft_proposed_total 20",
+            "yasakani_draft_accepted_total 14",
+            "yasakani_prefix_cache_entries 1",
+            "yasakani_prefix_cache_hits_total 1",
+        ):
+            self.assertIn(line, text)
+        self.assertIn("yasakani_prefill_seconds_total 0.025000", text)
+        self.assertIn("yasakani_generation_seconds_total 0.050000", text)
+
+        # GET /health needs no API key and exposes compact telemetry counters
+        code, _, hraw = self._req(port, "GET", "/health")
+        self.assertEqual(code, 200)
+        h = json.loads(hraw.decode("utf-8"))
+        self.assertEqual(h["status"], "ok")
+        self.assertEqual(h["requests_total"], 3)
+        self.assertGreater(h["cached_tokens_total"], 0)
+        self.assertAlmostEqual(h["draft_accept_rate"], 0.7)
+
+    def test_cli_prefix_cache_mb_option(self):
+        p = cli.build_parser()
+        self.assertEqual(p.parse_args(["serve"]).prefix_cache_mb, 512)
+        self.assertEqual(p.parse_args(["serve", "--prefix-cache-mb", "1024"]).prefix_cache_mb, 1024)
+        self.assertEqual(p.parse_args(["serve", "--prefix-cache-mb", "0"]).prefix_cache_mb, 0)
 
 
 if __name__ == "__main__":

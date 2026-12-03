@@ -187,10 +187,10 @@ def _add_yarn2_args(sp: argparse.ArgumentParser) -> None:
 
 
 def _add_loop_args(sp: argparse.ArgumentParser) -> None:
-    g = sp.add_argument_group("looped reasoning (optional Qwen3.8-27B add-on)")
+    g = sp.add_argument_group("LOOPthinking mode (optional Qwen3.8-27B add-on)")
     g.add_argument("--loop", type=int, default=None, metavar="T",
-                   help="repeat the middle 16 layers T times with the optional 251 MB Looped Qwen3.8 adapter "
-                        "(1 = off, 2 = deeper reasoning, 3 = deepest + LoopCD; default: $YASAKANI_LOOP or 1)")
+                   help="repeat the middle 16 layers T times (1..8) with the optional 251 MB Looped Qwen3.8 adapter "
+                        "(1 = off, 2 = balanced, 3 = accurate; default: $YASAKANI_LOOP or 1)")
     g.add_argument("--loop-omega", type=float, default=None, metavar="W",
                    help="LoopCD-Hidden extrapolation weight in [-1, 1] applied inside <think>...</think> "
                         "(default: 0.15 for T>=3, 0.0 for T=2, or $YASAKANI_LOOP_OMEGA)")
@@ -496,7 +496,7 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         extra_env.update(loop_adapter.loop_env_overrides(
             loop_passes, loop_omega, loop_adapter_path, think_only=loop_think_only
         ))
-        _say("looped reasoning: T=%d, omega=%.2f (%s), adapter %s"
+        _say("LOOPthinking mode: T=%d, omega=%.2f (%s), adapter %s"
              % (loop_passes, loop_omega, "<think> only" if loop_think_only else "all tokens", loop_adapter_path.name))
     profile = RuntimeProfile.default(pack, extra_env) if (extra_env or pack.is_hf_inkling2) else None
     replaced = [k for k in extra_env if k in os.environ]     # set in the shell, but the plan's value is used: named with the removed ones
@@ -843,9 +843,12 @@ def cmd_serve(args) -> int:
     n = _parallel_count(getattr(args, "parallel", None), env=True)
     if getattr(args, "max_queue", DEFAULT_MAX_QUEUE) < 1:
         raise YasakaniError("--max-queue must be 1 or more")
+    prefix_cache_mb = int(getattr(args, "prefix_cache_mb", 512))
+    if prefix_cache_mb < 0:
+        raise YasakaniError("--prefix-cache-mb must be 0 or more")
     _turn_settings(args)                         # a wrong value stops here, before the model loads
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, default_max_tokens=args.default_max_tokens,
-                       max_tokens_cap=args.max_tokens_cap)
+                       max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb)
     state = ApiState(cfg)
     state.version = __version__
     try:
@@ -1422,6 +1425,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--default-max-tokens", type=int, default=32768, help="answer limit when a request does not give one")
     sp.add_argument("--max-tokens-cap", type=int, default=None, help="upper limit for any request")
     sp.add_argument("--no-warmup", action="store_true", help="skip the short warm-up run at start")
+    sp.add_argument("--prefix-cache-mb", type=int, default=512, metavar="MB",
+                    help="host-RAM limit (MiB) for the LRU conversation prefix metadata index (default 512; 0 disables)")
     sp.add_argument("--parallel", type=int, default=None, metavar="N",
                     help="experimental: generate up to N requests at once (default 1, or $YASAKANI_PARALLEL).  Every request has a "
                          "context of its own, all of the same length, chosen from the free GPU memory unless --max-ctx gives it; at "

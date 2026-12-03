@@ -1,17 +1,18 @@
-YASAKANI harness 0.4.3
+YASAKANI harness 0.5.2
 ======================
 
 日本語
 ------
 このパソコンのモデルが動かす「エージェントの画面」を、ブラウザーで開くための起動ファイルです。
 モデルが、作業フォルダーのファイルを読み書きしたり、コマンドを実行したりしながら、頼まれた作業を進めます。
+（v0.5.2 では、クイックスタートのブラウザー画面「エージェント」タブからも直接起動できるようになりました。）
 
 画面は DeepSeek Harness（DeepSeek 社が MIT ライセンスで公開しているソフト。https://github.com/deepseek-ai/deepseek-harness）
 を、書きかえずにそのまま使っています。YASAKANI が足しているのは、設定のファイルと、日本語の表示だけです。
 YASAKANI は DeepSeek 社とは関係のない個人の開発で、この組み合わせは公式の物ではありません。
 
 使い方
-  1. 先に、クイックスタート（yasakani-quickstart-0.4.3.zip の START.cmd）を最後まで済ませます。
+  1. 先に、クイックスタート（yasakani-quickstart-0.5.2.zip の START.cmd）を最後まで済ませます。
   2. この zip を、クイックスタートのフォルダーの中か、その隣に展開します（英数字だけの場所）。
   3. START_HARNESS.cmd をダブルクリックします。ブラウザーに画面が開きます。
   4. 終わる時は、黒い窓で Ctrl+C を押します。
@@ -28,9 +29,11 @@ START_HARNESS.cmd がすること
   - 入れた物は、全て「harness」フォルダーの中に置きます（DeepSeek Harness、Node.js、設定、会話の記録、作業フォルダー、
     一時ファイル）。パソコン全体には何も入れません。やめる時は、harness フォルダーを消すだけです。
   - すでに DeepSeek Harness を使っていても、その設定や会話には触りません（別のフォルダー、別のポート番号で動きます）。
-  - モデルとのやりとりは、このパソコンの中だけで行われます（127.0.0.1）。DeepSeek 社への送信（利用状況の送信、評価ボタン、
-    記録のアップロード）は、設定で切ってあります。画面の「ログイン」「フィードバック」は DeepSeek 社のサービス用で、使いません。
-    ただし、モデルに Web のページを取りに行かせると、その通信は外に出ます。
+  - モデルとのやりとりは、このパソコンの中だけで行われます（127.0.0.1）。DeepSeek 社への送信（OTel テレメトリ・利用状況解析・
+    評価ボタン・セッションログのアップロード・DeepSeek アカウント連携・DeepSeek クラウド検索／API）は、環境変数
+    `DSH_TELEMETRY_DISABLED=1` と 18 個のプラグイン無効化パッチで起動時に完全に停止しています（匿名ユーザー ID ファイルも
+    作成しません）。ただし、モデルに Web のページを取りに行かせると、その通信は外に出ます。
+  - `--loop 2..3`（LOOPthinkingモード）にも対応しています。クイックスタート側で設定したループ回数も引き継ぎます。
   - モデルがファイルを書きかえてよいかどうかは、入力欄の下で選べます（読み取り専用／作業フォルダーへの書き込み）。
     モデルはコマンドも実行できます。大事なファイルのある場所を作業フォルダーにする時は、気をつけてください。
   - 最初は、一番長く考える設定（思考量 high）です。入力欄の下のモデル名のボタンから変えられます。
@@ -65,7 +68,8 @@ used unchanged. YASAKANI adds a settings file and a Japanese language pack, noth
 YASAKANI is an independent project, not affiliated with DeepSeek; this combination is not an official product.
 
 How to use
-  1. Run the quickstart first (START.cmd of yasakani-quickstart-0.4.3.zip), to the end.
+  1. Run the quickstart first (START.cmd of yasakani-quickstart-0.5.2.zip), to the end.
+     (Since v0.5.2, you can also start DeepSeek Harness directly from the "Agent" tab of the quickstart browser page.)
   2. Unpack this zip into the quickstart folder or next to it (a plain ASCII path).
   3. Double-click START_HARNESS.cmd. The screen opens in your browser.
   4. To stop, press Ctrl+C in the black window.
@@ -81,9 +85,11 @@ Good to know
   - Everything is kept in the folder "harness" (DeepSeek Harness, Node.js, settings, session records, the work folder, temporary
     files). Nothing is installed system-wide. To remove it, delete the folder "harness".
   - A DeepSeek Harness you already use is not touched: this one has its own folders and its own port.
-  - Everything between the screen and the model stays on this computer (127.0.0.1). Sending to DeepSeek (telemetry, feedback
-    buttons, upload of session logs) is switched off in the settings. "Sign in" and "Feedback" on the screen belong to
-    DeepSeek's services and are not used. If you let the model fetch a web page, that request does leave the computer.
+  - Everything between the screen and the model stays on this computer (127.0.0.1). All DeepSeek outbound features (OTel telemetry,
+    product analytics, feedback buttons, session-log upload, package inventory upload, DeepSeek account login, and DeepSeek cloud
+    LLM/search providers) are disabled at boot via `DSH_TELEMETRY_DISABLED=1` and 18 disabled plugin rows (no `.anonymous-user-id`
+    is created). If you let the model fetch a web page, that request does leave the computer.
+  - Supports `--loop 2..3` (LOOPthinking mode for Qwen3.8) and inherits the quickstart loop setting.
   - "Read Only / Workspace Write" under the message box decides whether the model may change files. The model can also run
     commands. Take care when the work folder holds files that matter.
   - A new session starts with the model's longest thinking setting (high). The button with the model name, under the message

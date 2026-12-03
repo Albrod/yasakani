@@ -397,7 +397,8 @@ class ParallelServerTests(unittest.TestCase):
         self.assertEqual((h["slots_busy"], h["queued"]), (0, 0))
         one = self.server(self.ref)                                            # without --parallel: as before
         status, h = one.health()
-        self.assertEqual(set(h), {"status", "version", "model", "max_context_tokens", "thinking_budget"})
+        self.assertEqual(set(h), {"status", "version", "model", "max_context_tokens", "thinking_budget",
+                                  "requests_total", "cached_tokens_total", "draft_accept_rate"})
         status, _, d = one.chat(dict(self.REQUESTS[0]))
         self.assertFalse({"queue_ms", "parallel_avg", "snap_mode"} & set(d["timings"]))
 

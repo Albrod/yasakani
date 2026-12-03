@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import loopguard
+from . import grammar, loopguard
 from ._native import YasakaniError
 from .engine import CONTEXT_MARGIN, Engine, GenResult, Sampling
 from .runtime import EOS_IDS
@@ -53,8 +54,9 @@ class ChatParams:
     template_kwargs: Dict[str, object] = field(default_factory=dict)
     tools: Optional[List[dict]] = None            # OpenAI-style tool definitions; None = a plain chat request
     tool_choice: Optional[str] = None             # "required": a call must be made (tool_choice "required" or a named function; the
-                                                  # server then offers only that function).  Read by the Inkling-2 runner; the Qwen3.8
-                                                  # runner has no constrained decoding and runs such a request as "auto"
+                                                  # server then offers only that function); enforced via constrained decoding on
+                                                  # Qwen3.8, Gemma 4 and Inkling-2
+    response_format: Optional[dict] = None        # OpenAI response_format: {"type": "json_object"} or {"type": "json_schema", ...}
 
 
 @dataclass
@@ -109,6 +111,22 @@ class StopFilter:
     def flush(self) -> str:
         out, self.buf = ("" if self.hit else self.buf), ""
         return out
+
+
+def _stop_prefix_tokens(fmt, ids, in_reasoning: bool, eos_ids, stops: Sequence[str], *, is_ink2: bool = False) -> int:
+    """Exact prefix token count in ``ids`` up to and including the token where :class:`StopFilter` first triggers."""
+    arr = np.asarray(ids, np.int32)
+    if not stops or arr.size == 0:
+        return int(arr.size)
+    sf = StopFilter(stops)
+    st = Inkling2OutputStream(fmt, hidden_ids=eos_ids) if is_ink2 else OutputStream(fmt, in_reasoning, hidden_ids=eos_ids)
+    for i in range(int(arr.size)):
+        for kind, text in st.feed(arr[:i + 1]):
+            if kind == "content":
+                sf.push(text)
+                if sf.hit:
+                    return i + 1
+    return int(arr.size)
 
 
 IMAGE_PART_TYPES = ("image_url", "input_image", "image")      # content parts that carry a still image
@@ -386,31 +404,68 @@ class ChatRunner:
         seed = p.seed if p.seed is not None else self.next_seed()
         eng.set_sampling(Sampling(p.temperature, p.top_p, p.top_k, p.min_p, seed))
         is_ink2 = bool(getattr(self.fmt, "hf_inkling2", False))
+        is_gemma4 = bool(getattr(self.fmt, "is_gemma4", False))
         eos_ids = getattr(getattr(eng, "pack", None), "eos_ids", EOS_IDS)
         stops = None if p.ignore_eos else eos_ids
         usage = Usage(prompt_tokens=len(prompt))
         stopf = StopFilter(p.stop)
-        toolf = ToolCallFilter(p.tools) if (p.tools and not is_ink2) else None
+        toolf = ToolCallFilter(p.tools, is_gemma4=is_gemma4) if (p.tools and not is_ink2) else None
         guard_on = p.loop_guard and not p.ignore_eos and not is_ink2
+
+        rf = p.response_format if isinstance(p.response_format, dict) else None
+        rf_type = rf.get("type") if rf is not None else None
+        want_rf = rf_type in ("json_object", "json_schema")
+        want_tool_req = (p.tool_choice == "required" and bool(p.tools))
+        has_logits = (callable(getattr(eng, "prefill_logits", None))
+                      and callable(getattr(eng, "step_logits", None))
+                      and bool(getattr(eng, "supports_logits", True)))
+        if not is_ink2 and want_rf:
+            if has_logits:
+                return self._run_constrained(p, emit, prompt, in_reasoning, eng, seed, eos_ids, usage, stopf, toolf,
+                                             guard_on, is_gemma4, rf, False)
+            raise RequestError("response_format constrained decoding requires single-stream engine logits support")
+
+        # For tool_choice="required" without response_format, run the fast speculative path first while buffering answer
+        # text until a tool call appears; if the model complies naturally we keep full speculative speed, and only if it
+        # finishes without any tool call do we fall back to grammar-constrained tool enforcement.
+        tool_req_fallback = (not is_ink2 and want_tool_req and has_logits)
+        buffered_answer: List[Tuple[str, object]] = []
+        seen_tool_call = [False]
+
+        def emit_or_buf(kind, item):
+            if not tool_req_fallback:
+                emit(kind, item)
+                return
+            if kind == "tool_call":
+                seen_tool_call[0] = True
+                if buffered_answer:
+                    for bk, bi in buffered_answer:
+                        emit(bk, bi)
+                    buffered_answer.clear()
+                emit(kind, item)
+            elif kind == "content" and not seen_tool_call[0]:
+                buffered_answer.append((kind, item))
+            else:
+                emit(kind, item)
 
         def answer(text):
             if toolf is None:
-                emit("content", text)
+                emit_or_buf("content", text)
             else:
                 for kind, item in toolf.push(text):          # ("content", text) or ("tool_call", {"name", "arguments"})
-                    emit(kind, item)
+                    emit_or_buf(kind, item)
 
         def deliver(events):
             for kind, text in events:
                 if kind == "tool_call":
-                    emit("tool_call", text)
+                    emit_or_buf("tool_call", text)
                     usage.tool_calls += 1
                 elif kind == "content":
                     text = stopf.push(text)
                     if text:
                         answer(text)
                 elif text:
-                    emit(kind, text)
+                    emit_or_buf(kind, text)
             if stopf.hit:
                 eng.cancel()
 
@@ -467,7 +522,11 @@ class ChatRunner:
         if hit is not None:
             out_ids = out_ids[:hit.at]
         deliver(stream.feed(out_ids, final=True))      # feed the complete array once more, then flush
-        n_out = len(out_ids)
+        if stopf.hit:
+            n_out = _stop_prefix_tokens(self.fmt, out_ids, in_reasoning, eos_ids, p.stop, is_ink2=is_ink2)
+            out_ids = out_ids[:n_out]
+        else:
+            n_out = len(out_ids)
         if is_ink2:
             usage.reasoning_tokens = stream.reasoning_tokens
         else:
@@ -488,8 +547,30 @@ class ChatRunner:
             answer(tail)
         if toolf is not None:
             for kind, item in toolf.flush():
-                emit(kind, item)
+                emit_or_buf(kind, item)
             usage.tool_calls = toolf.calls
+        if tool_req_fallback and usage.tool_calls == 0 and not stopf.hit:
+            # Model tried to skip calling a tool despite tool_choice="required": enforce a valid tool call via
+            # constrained logits decoding from the end of thinking (if any).  If the engine returns dummy all-zero
+            # logits (e.g. a C test stub without a model), keep the buffered plain text.
+            fb_prompt = np.asarray(prompt, np.int32)
+            fb_in_reasoning = in_reasoning
+            if in_reasoning and not is_ink2:
+                re_end = stream.think_end_at
+                if re_end is not None and re_end < len(out_ids):
+                    fb_prompt = np.concatenate([fb_prompt, out_ids[:re_end + 1]]).astype(np.int32)
+                    fb_in_reasoning = False
+            fb_stopf = StopFilter(p.stop)
+            fb_toolf = ToolCallFilter(p.tools, is_gemma4=is_gemma4)
+            res = self._run_constrained(p, emit, fb_prompt, fb_in_reasoning, eng, seed, eos_ids, usage, fb_stopf, fb_toolf,
+                                        guard_on, is_gemma4, None, True, allow_zero_fallback=True)
+            if res is not None:
+                buffered_answer.clear()
+                return res
+        if buffered_answer:
+            for bk, bi in buffered_answer:
+                emit(bk, bi)
+            buffered_answer.clear()
         usage.completion_tokens = n_out + (usage.loop_guard or {}).get("extra_tokens", 0)
         usage.finish = "stop" if finish == "stop" else "length"
         if usage.tool_calls and usage.finish == "stop":
@@ -528,6 +609,9 @@ class ChatRunner:
         if hit2["hit"] is not None:
             ids2 = ids2[:hit2["hit"].at]
         deliver(stream.feed(ids2, final=True))
+        if stopf.hit:
+            eos_ids = getattr(getattr(eng, "pack", None), "eos_ids", EOS_IDS)
+            ids2 = ids2[:_stop_prefix_tokens(self.fmt, ids2, False, eos_ids, p.stop, is_ink2=False)]
         info.update(answer_tokens=len(ids2), answer_cached=r2.cached_tokens, extra_tokens=len(self.bridge) + len(ids2))
         usage.passes += r2.passes
         usage.prefill_ms += r2.prefill_ms
@@ -539,3 +623,223 @@ class ChatRunner:
             info["answer_loop"] = dict(kind=hit2["hit"].kind, period=hit2["hit"].period, at=hit2["hit"].at)
             return "length"
         return r2.finish
+
+    def _run_constrained(self, p, emit, prompt, in_reasoning, eng, seed, eos_ids, usage, stopf, toolf,
+                         guard_on, is_gemma4, rf, want_tool_req, *, allow_zero_fallback: bool = False) -> Optional[Usage]:
+        """Two-stage constrained decoding: fast speculative thinking until ``think_end``, then grammar-masked logits decode."""
+        max_new = max(1, int(p.max_tokens))
+        gram = (grammar.tool_choice_grammar(p.tools, p.tool_choice, is_gemma4=is_gemma4)
+                if want_tool_req else grammar.response_format_grammar(rf))
+
+        def answer(text):
+            if toolf is None:
+                emit("content", text)
+            else:
+                for kind, item in toolf.push(text):
+                    emit(kind, item)
+
+        def deliver(events):
+            for kind, text in events:
+                if kind == "tool_call":
+                    emit("tool_call", text)
+                    usage.tool_calls += 1
+                elif kind == "content":
+                    text = stopf.push(text)
+                    if text:
+                        answer(text)
+                elif text:
+                    emit(kind, text)
+            if stopf.hit:
+                eng.cancel()
+
+        prefix = np.asarray(prompt, np.int32)
+        n_prefix_gen = 0
+        had_think_stage = False
+
+        def run_spec_thinking(cur_prefix: np.ndarray, cur_in_reasoning: bool, limit: int) -> Tuple[np.ndarray, int, bool]:
+            """Run fast speculative generation until ``think_end`` (or budget / loop guard).
+
+            Returns ``(next_prefix, tokens_consumed, closed_for_answer)``.
+            """
+            nonlocal had_think_stage
+            had_think_stage = True
+            stream = OutputStream(self.fmt, cur_in_reasoning, hidden_ids=eos_ids)
+            budget = max(0, int(p.thinking_budget)) if (cur_in_reasoning and not p.ignore_eos) else 0
+            watch = (loopguard.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, cur_in_reasoning, budget=budget, loops=guard_on)
+                     if (guard_on or budget) else None)
+            st: Dict[str, object] = {"hit": None}
+
+            def look(ids):
+                if watch is not None and st["hit"] is None:
+                    h = watch.check(ids)
+                    if h is not None:
+                        st["hit"] = h
+                        eng.cancel()
+
+            def on_tokens(ids):
+                look(ids)
+                h = st["hit"]
+                arr = ids[:h.at] if h is not None else ids
+                if self.fmt.think_end in arr.tolist():
+                    pos = arr.tolist().index(self.fmt.think_end)
+                    deliver(stream.feed(arr[:pos + 1]))
+                    eng.cancel()
+                else:
+                    deliver(stream.feed(arr))
+
+            think_stops = (self.fmt.think_end, eos_ids[0]) if eos_ids else (self.fmt.think_end,)
+            n1 = min(limit, budget) if budget else limit
+            r1 = eng.generate(cur_prefix, n1, stop_ids=think_stops, on_tokens=on_tokens)
+            out_ids = np.asarray(r1.ids, np.int32)
+            look(out_ids)
+            usage.cached_tokens = r1.cached_tokens
+            usage.snap_mode = r1.snap_mode
+            usage.passes += r1.passes
+            usage.prefill_ms += r1.prefill_ms
+            if usage.prompt_ms == 0.0:
+                usage.prompt_ms = r1.prefill_ms
+            usage.gen_ms += r1.gen_ms
+            usage.draft_n += r1.draft_n
+            usage.draft_n_accepted += r1.draft_n_accepted
+            _note_parallel(usage, r1)
+
+            hit = st["hit"]
+            if hit is not None:
+                out_ids = out_ids[:hit.at]
+            id_list = out_ids.tolist()
+            if self.fmt.think_end in id_list:
+                pos = id_list.index(self.fmt.think_end)
+                kept = out_ids[:pos + 1]
+                deliver(stream.feed(kept, final=True))
+                usage.reasoning_tokens += pos
+                return np.concatenate([cur_prefix, kept]).astype(np.int32), len(kept), True
+            deliver(stream.feed(out_ids, final=True))
+            if hit is not None and hit.where == "reasoning":
+                info = dict(where=hit.where, kind=hit.kind, period=hit.period, run=hit.run, at=hit.at, tokens_before=len(out_ids))
+                usage.loop_guard = info
+                usage.reasoning_tokens += len(out_ids)
+                if len(out_ids) + len(self.bridge) >= limit:
+                    return np.concatenate([cur_prefix, out_ids]).astype(np.int32), len(out_ids), False
+                emit("reasoning", loopguard.BUDGET_NOTICE if info.get("kind") == "budget" else loopguard.NOTICE)
+                nxt = np.concatenate([cur_prefix, out_ids, self.bridge]).astype(np.int32)
+                return nxt, len(out_ids) + len(self.bridge), True
+            usage.reasoning_tokens += len(out_ids)
+            return np.concatenate([cur_prefix, out_ids]).astype(np.int32), len(out_ids), False
+
+        if in_reasoning:
+            prefix, n_prefix_gen, closed = run_spec_thinking(prefix, True, max_new)
+            if not closed:
+                usage.completion_tokens = n_prefix_gen
+                usage.finish = "length"
+                return usage
+
+        rem = min(max_new - n_prefix_gen, eng.max_ctx - len(prefix) - CONTEXT_MARGIN)
+        if rem <= 0:
+            usage.completion_tokens = n_prefix_gen
+            usage.finish = "length"
+            return usage
+
+        special = set(int(x) for x in eos_ids)
+        for sp_tok in (getattr(self.fmt, "think_start", -1), getattr(self.fmt, "think_end", -1),
+                       getattr(self.fmt, "im_start", -1), getattr(self.fmt, "im_end", -1)):
+            if isinstance(sp_tok, int) and sp_tok >= 0:
+                special.add(sp_tok)
+        vocab_size = getattr(getattr(eng, "pack", None), "vocab_size", None)
+        mask_cache = grammar.get_token_mask_cache(self.fmt, vocab_size=vocab_size, special_ids=special)
+
+        if hasattr(eng, "_cancelled"):
+            eng._cancelled = False
+        t0 = time.perf_counter()
+        logits = eng.prefill_logits(prefix, reset=True)
+        if allow_zero_fallback and not np.any(logits):
+            return None
+        pre_ms = (time.perf_counter() - t0) * 1000.0
+        usage.prefill_ms += pre_ms
+        if not had_think_stage:
+            usage.prompt_ms = pre_ms
+
+        smp = Sampling(p.temperature, p.top_p, p.top_k, p.min_p, seed)
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+        gstate = gram.initial_state()
+
+        # Gemma 4 with enable_thinking=True starts outside <|channel>thought\n; allow clean entry into thinking at step 0.
+        first_tok: Optional[int] = None
+        g4_can_think = (is_gemma4 and not in_reasoning and bool(p.template_kwargs.get("enable_thinking"))
+                        and getattr(self.fmt, "think_start", -1) >= 0)
+        if g4_can_think and rem > 1:
+            extra0 = (self.fmt.think_start,)
+            allowed0 = mask_cache.allowed_token_ids(gram, gstate, eos_ids=eos_ids, ignore_eos=p.ignore_eos, extra_ids=extra0)
+            if allowed0.size > 0:
+                tok0 = grammar.sample_masked(logits, allowed0, smp, rng)
+                if tok0 == self.fmt.think_start:
+                    prefix_with_start = np.concatenate([prefix, np.asarray([tok0], np.int32)]).astype(np.int32)
+                    prefix, n_th, closed = run_spec_thinking(prefix_with_start, True, rem - 1)
+                    n_prefix_gen += 1 + n_th
+                    if not closed:
+                        usage.completion_tokens = n_prefix_gen
+                        usage.finish = "length"
+                        return usage
+                    rem = min(max_new - n_prefix_gen, eng.max_ctx - len(prefix) - CONTEXT_MARGIN)
+                    if rem <= 0:
+                        usage.completion_tokens = n_prefix_gen
+                        usage.finish = "length"
+                        return usage
+                    if hasattr(eng, "_cancelled"):
+                        eng._cancelled = False
+                    t1 = time.perf_counter()
+                    logits = eng.prefill_logits(prefix, reset=True)
+                    usage.prefill_ms += (time.perf_counter() - t1) * 1000.0
+                else:
+                    first_tok = tok0
+
+        ans_stream = OutputStream(self.fmt, False, hidden_ids=eos_ids)
+        ans_stream._lead = False
+        gen_ids: List[int] = []
+        finish = "length"
+        eos_set = frozenset(int(x) for x in eos_ids)
+        for step in range(rem):
+            if step == 0 and first_tok is not None:
+                tok = first_tok
+            else:
+                allowed = mask_cache.allowed_token_ids(gram, gstate, eos_ids=eos_ids, ignore_eos=p.ignore_eos)
+                if allowed.size == 0:
+                    break
+                tok = grammar.sample_masked(logits, allowed, smp, rng)
+            gen_ids.append(tok)
+            deliver(ans_stream.feed(np.asarray(gen_ids, np.int32)))
+            if not p.ignore_eos and tok in eos_set:
+                finish = "stop"
+                break
+            if stopf.hit:
+                finish = "stop"
+                break
+            nxt = gram.advance(gstate, mask_cache.token_text(tok))
+            if nxt is None:
+                break
+            gstate = nxt
+            if step + 1 < rem:
+                if getattr(eng, "_cancelled", False):
+                    finish = "cancelled"
+                    break
+                ts = time.perf_counter()
+                logits = eng.step_logits(tok)
+                usage.gen_ms += (time.perf_counter() - ts) * 1000.0
+                usage.passes += 1
+
+        deliver(ans_stream.feed(np.asarray(gen_ids, np.int32), final=True))
+        if stopf.hit:
+            finish = "stop"
+        tail = stopf.flush()
+        if tail:
+            answer(tail)
+        if toolf is not None:
+            for kind, item in toolf.flush():
+                emit(kind, item)
+            usage.tool_calls = toolf.calls
+        if usage.loop_guard is not None:
+            usage.loop_guard.update(answer_tokens=len(gen_ids), extra_tokens=len(self.bridge) + len(gen_ids))
+        usage.completion_tokens = n_prefix_gen + len(gen_ids)
+        usage.finish = "stop" if finish == "stop" else "length"
+        if usage.tool_calls and usage.finish == "stop":
+            usage.finish = "tool_calls"
+        return usage

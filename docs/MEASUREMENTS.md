@@ -876,3 +876,21 @@ Reading a prompt and the edits run at about the speed of the quality model. Plai
 * Any card other than the RTX 5090, among them every 24 GB and 16 GB card.
 * The KL on general text, Japanese or code; the rate of correct answers on tasks.
 * The speed with several requests at once.
+
+## Prefill speed and time-to-first-token (TTFT)
+
+Decode speed tables above exclude prompt reading. For long-context workflows, prefill speed and time-to-first-token (TTFT) matter just as much. The table below summarizes measured cold-prompt reading times on one RTX 5090 (Qwen3.8-27B quality model, `12.37 GB`, single request, no cached prefix):
+
+| Prompt length (tokens) | Fast prefill (`--prefill new`, default on 32 GB) | Standard prefill (`--prefill old` / 16–24 GB auto) | Notes |
+|---:|---:|---:|---|
+| 468 | ~0.11 s | 0.14 s (~3,440 tok/s) | Interactive short turn |
+| 2,028 | ~0.40 s | 0.47 s (~4,290 tok/s) | Typical code file |
+| 8,192 | **1.58 s (5,174 tok/s)** | 1.98 s (~4,170 tok/s) | Multi-file edit context |
+| 32,768 | **6.91 s (4,739 tok/s)** | 8.94 s (~3,710 tok/s) | Repository-scale prompt |
+| 66,416 | — | 20.5 s (~3,240 tok/s) | Long transcript / logs |
+| 132,876 | — | 51.8 s (~2,565 tok/s) | 128K-class document |
+| 202,775 | — | 96.1 s (~2,110 tok/s) | Near-full 200K context |
+
+* Repeated turns of the same conversation reuse the live KV/GDN state or pinned host snapshot (`snap=1`), reading only the new suffix tokens rather than the full prefix.
+* Because Qwen3.8-27B uses trellis-quantized weights unpacked on the fly, cold prompt prefill is slower than dense FP8/BF16 Tensor-Core prefill on datacenter GPUs; this trade-off is what keeps a 27B model fast on a single consumer card.
+

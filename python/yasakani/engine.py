@@ -861,6 +861,34 @@ class Engine:
                 for i, t in enumerate(list(times_us)[:4]):
                     self._check(f(self._e, OPT_WIDE_T16 + i, max(0, min(10000000, int(round(t))))))
 
+    @property
+    def supports_logits(self) -> bool:
+        return "yskn_prefill" in self._f and "yskn_logits" in self._f
+
+    def prefill_logits(self, ids: Sequence[int], *, reset: bool = True) -> np.ndarray:
+        """Prefill ``ids`` (optionally resetting state first) and return next-token float32 logits."""
+        a = np.ascontiguousarray(np.asarray(ids, dtype=np.int32))
+        if a.size < 1:
+            raise ValueError("prefill_logits requires at least one token id")
+        if not self.supports_logits:
+            raise YasakaniError("the engine library does not support yskn_prefill / yskn_logits")
+        padded = int(getattr(self.pack, "padded_vocab_size", VOCAB_SIZE))
+        vocab = int(getattr(self.pack, "vocab_size", padded))
+        out = np.zeros(max(padded, vocab), dtype=np.float32)
+        first = C.c_int32(0)
+        with self._lock:
+            self._need_open()
+            if reset:
+                self._cancelled = False
+                self._check(self._f["yskn_reset"](self._e))
+            self._check(self._f["yskn_prefill"](self._e, a.ctypes.data, int(a.size), C.byref(first)))
+            self._check(self._f["yskn_logits"](self._e, out.ctypes.data))
+        return out[:vocab]
+
+    def step_logits(self, token_id: int) -> np.ndarray:
+        """Advance state by one token id and return next-token float32 logits."""
+        return self.prefill_logits([int(token_id)], reset=False)
+
     def read_prompt(self, ids: Sequence[int], chunk: int | None = None) -> int:
         """Read ``ids`` from a fresh state (nothing generated); returns the predicted next id.  For the checks of widecheck.
 

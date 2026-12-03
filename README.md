@@ -4,13 +4,17 @@ English · [日本語](README.ja.md)
 
 <a name="what-it-is"></a>
 
-YASAKANI is a fast local inference engine that runs **Qwen3.8-27B** (and experimentally **Inkling-2 Mini** and **Gemma 4 31B**) on a Windows PC with a single NVIDIA RTX GPU (tested by the developer on the RTX 5090 only). After setup, you can chat, attach source files, and edit code completely offline in your browser, or connect tools like Cursor, Cline, Roo Code, and Continue through its OpenAI-compatible API (`http://127.0.0.1:8765/v1`).
+YASAKANI is a fast local inference engine that runs **Qwen3.8-27B** (and experimentally **Inkling-2 Mini** and **Gemma 4 31B**) on a Windows or Linux PC with a single NVIDIA RTX GPU (tested by the developer on the RTX 5090 only). After a zero-terminal browser setup, you can chat, branch conversations, run diagnostics, attach files, and edit code completely offline in your browser, or connect tools like Cursor, Cline, Roo Code, Claude Code, and Continue through its OpenAI-compatible API (`http://127.0.0.1:8765/v1`).
 
-* **New in v0.5.0**: Unifies all three model families (**Qwen3.8-27B**, **Gemma 4 31B**, **Inkling-2 Mini**, including `--loop`, `--parallel N`, and Linux `-DYSKN_WITH_INK2=ON`) onto a zero-calibration 4-bit **RotG4** (Rotated Gaussian 4-Bit) KV cache—retiring KV8, KV5, Inkling-2 MXFP8, and Linux global BF16 KV. Halves KV VRAM vs 8-bit (`4,430` vs `8,320 MiB` at 262K Qwen3.8; `3.20 GB` at 65K Gemma 4), expands auto-context across every GPU tier (24 GB: full `262K` Qwen3.8 quality & full `65K` Gemma 4; 16 GB: `65K–98K`; 12 GB: up to `49K`; 32 GB `--yarn2`: full `524K`), and works **100% unchanged with all existing downloaded model folders** ([details](#what-050-changed)).
-* **New in v0.4.4**: Integrates **Looped Qwen3.8-27B (`T=2 / T=3` looped reasoning)** into `yskn.dll` and the browser UI—one-click switching from Standard (`T=1`) to Deep (`T=2`) and Max (`T=3`) with automatic MIT adapter download and SHA-256 verification ([details](#what-044-changed)).
+* **New in v0.5.2**:
+  * **Complete Zero-Terminal Browser GUI & Zero-Telemetry DeepSeek Harness (`START.cmd` / `./START.sh`)**: First-run setup opens directly in your browser with visual hardware check cards, 6-model VRAM-aware picker, resumable live download progress, and green/red check badges. Adds a full pro chat workspace (collapsible sidebar with search, pin, rename, folders/tags, JSON/JSONL/Markdown import & export, **conversation branching** `< 1/2 >`, zero-CDN offline syntax highlighting, Dark/Light/High-Contrast themes, prompt presets, structured JSON Schema UI, **LOOPthinking mode `T=1..3`**), a **Diagnostics & Live Telemetry** tab (`#diag`), and an **Agent & API** tab (`#agent`) with a **1-click Zero-Telemetry DeepSeek Harness launcher** (zero extra VRAM, 18 outbound telemetry/account/cloud plugins disabled at boot) ([details](#what-052-changed)).
+  * **Structured Outputs (`response_format`), `tool_choice: "required"`, & Exact Stop Pruning**: Adds constrained decoding for `response_format: {"type": "json_object" | "json_schema"}` and strict `tool_choice: "required"` / named-function enforcement across Qwen3.8 and Gemma 4 (zero overhead when off), plus exact stop-string early pruning (`completion_tokens` aligned).
+  * **Linux `./START.sh`, 16 GB Safety Margin, Prometheus `/metrics`, CI & Prefill Table**: Adds root `./START.sh` + Linux support in `quickstart.py`, a POSIX 16 GB auto-context safety margin (`LINUX_EXTRA_MARGIN_MIB = 512`, [#37](https://github.com/yasakani-dev/yasakani/issues/37)), Prometheus `GET /metrics` + conversation prefix cache telemetry, GitHub Actions CI, and a transparent [Prefill / TTFT table](docs/MEASUREMENTS.md#prefill-speed-and-time-to-first-token-ttft) (engine binary `yskn.dll` is unchanged from v0.5.0).
+* **New in v0.5.0**: Unifies all three model families (**Qwen3.8-27B**, **Gemma 4 31B**, **Inkling-2 Mini**, including `--loop`, `--parallel N`, and Linux `-DYSKN_WITH_INK2=ON`) onto a zero-calibration 4-bit **RotG4** (Rotated Gaussian 4-Bit) KV cache—retiring KV8, KV5, Inkling-2 MXFP8, and Linux global BF16 KV ([details](#what-050-changed)).
+* **New in v0.4.4**: Integrates **Looped Qwen3.8-27B (`LOOPthinking mode T=2 / T=3`)** into `yskn.dll` and the browser UI ([details](#what-044-changed)).
 * **New in v0.4.0–v0.4.3**: Experimental **Gemma 4 31B Dense** ([0.4.3](#what-043-changed)), 16 GB / 24 GB auto-context & browser UI upgrade ([0.4.2](#what-042-changed)), 8.42 GB lightweight model for 12 GB cards ([0.4.1](#what-041-changed)), and multi-branch look-ahead tree, 2-to-64-row bit-exact width invariance, and pattern edit copy ([0.4.0](#what-040-changed)).
 
-**[Download for Windows (v0.5.0)](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/yasakani-quickstart-0.5.0.zip)** · [Release files & SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.5.0) · [Compare eight engines](docs/MEASUREMENTS.md#thinking-off-the-table-of-the-readme-average-without-repetition-loops-etc-toks) · [Quantization & converters (Apache-2.0)](tools/convert/README.md) · [Watch an uncut code edit](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.0/fast_live_uncut.mp4)
+**[Download for Windows (v0.5.2)](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/yasakani-quickstart-0.5.2.zip)** · [Release files & SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.5.2) · [Compare eight engines](docs/MEASUREMENTS.md#thinking-off-the-table-of-the-readme-average-without-repetition-loops-etc-toks) · [Quantization & converters (Apache-2.0)](tools/convert/README.md) · [Watch an uncut code edit](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/fast_live_uncut.mp4)
 
 <a name="two-models"></a>
 <a name="what-you-need"></a>
@@ -52,16 +56,16 @@ All speed figures above were measured on one RTX 5090, one request at a time, th
 
 You need 64-bit Windows 11, Python 3.10+, NVIDIA driver 580+, the Visual C++ 2015–2022 x64 runtime, and about 20 GB of free disk space.
 
-1. Extract `yasakani-quickstart-0.5.0.zip` to a plain ASCII path such as `C:\yasakani`.
-2. Double-click **`START.cmd`** and pick a model (12 GB cards select the lightweight model automatically). On the first run it downloads the engine and model, verifies SHA-256 checksums, and runs `selfcheck`.
-3. Press Enter at the menu to open the local browser page (`127.0.0.1` only). From the second run on, double-clicking `START.cmd` opens the browser page directly (run `START.cmd --menu` for the terminal menu).
+1. Extract `yasakani-quickstart-0.5.2.zip` to a plain ASCII path such as `C:\yasakani` (or clone on Linux and run `./START.sh`).
+2. Double-click **`START.cmd`** (or run `./START.sh` on Linux). The browser setup wizard opens immediately—review your GPU card, pick a model visually, and watch live resumable download progress & self-check badges without using terminal menus (`START.cmd --menu` keeps the classic terminal menu).
+3. From the second run on, double-clicking `START.cmd` opens the browser workspace directly (`127.0.0.1` only).
 
-### Inside the browser UI (upgraded with Looped Reasoning in 0.4.4)
+### Inside the browser UI (upgraded in 0.5.2 with Zero-Terminal Setup & DeepSeek Harness)
 
-* **Chat**: Attach or drag-and-drop code and text files (up to 6 files) with any model, plus still images with Inkling-2 Mini. Conversations auto-save locally in your browser (`localStorage`) with session switching, Markdown export, per-reply copy / regenerate / edit-and-resend, and collapsible system prompt and temperature controls. On Qwen3.8 models, switch **Loop: Standard (T=1) / Deep (T=2) / Max (T=3)** right in the composer (downloads and verifies the ~251 MB MIT adapter automatically on first use).
-* **Speed**: Benchmark both standard prose generation and high-speed edit copy (JSONL rewrite) directly in the browser (`yasakani bench` and `yasakani bench --edit` provide the CLI benchmarks).
-* **API**: Copy ready-to-use configuration snippets for Cursor / Cline / Roo Code, VS Code Continue, Python, and `curl` (the menu item “start the server” runs the headless server on `http://127.0.0.1:8765/v1`).
-* **Model & status**: View live VRAM use, switch between installed models, or click **Download & switch** to fetch, verify, and load any other model compatible with your GPU without leaving the browser.
+* **Chat (`#chat`)**: Collapsible sidebar (search, pins, rename, folders/tags, JSON/JSONL/Markdown import & export), **conversation branching (`< 1/2 >`)**, zero-CDN offline syntax highlighting, Dark/Light/High-Contrast themes, structured JSON Schema UI, plus code/text/image attachments. On Qwen3.8 models, switch **LOOPthinking mode (`T=1` Standard 64L / `T=2` 80L / `T=3` 96L)** in one click (downloads and verifies the ~251 MB MIT adapter automatically on first use).
+* **Diagnostics (`#diag`)**: Live VRAM meter & timeline sparkline, speculative acceptance ring, average `τ`, prompt cache hit ratio, 1-click diagnostics runner, prose & edit-copy speed benchmarks, and live `/metrics` viewer.
+* **Agent & API (`#agent`)**: **1-click Zero-Telemetry DeepSeek Harness launcher** reusing the running local server (zero extra VRAM, 18 outbound telemetry/feedback/log-upload/account/cloud plugins disabled at boot), interactive Tool-Use Playground, and ready-to-copy snippets for Cursor / Cline / Roo Code, VS Code Continue, Claude Code, Python, and `curl`.
+* **Setup (`#setup`) & Model drawer**: Hardware check cards, switch between installed models, click **Download & switch** to fetch and verify any compatible model, and check for updates without leaving the browser.
 
 In terminal chat, type `/effort medium` for shorter thinking or `/think off` to disable thinking. [Manual installation](python/README.md#install) · [API guide](python/README.md#the-server)
 
@@ -70,6 +74,14 @@ In terminal chat, type `/effort medium` for shorter thinking or `/think off` to 
 <a name="speed"></a>
 
 ## Speed and quality
+
+<a name="what-052-changed"></a>
+
+**What 0.5.2 changed** (Zero-Terminal Browser GUI, Zero-Telemetry DeepSeek Harness, structured outputs & Linux launcher)
+
+* **Zero-Terminal Browser GUI & Zero-Telemetry DeepSeek Harness (`quickstart/chat.html` & `quickstart/quickstart.py`)**: Replaces console-only first-run prompting with an interactive browser setup wizard (`#setup`) showing GPU/driver/disk checks, visual 6-model cards with VRAM fit indicators, live resumable download progress (bytes, MB/s, ETA, cancel/resume), and check badges. Upgrades the workspace with collapsible conversation sidebar (search, pin, rename, folders/tags, JSON/JSONL/Markdown import & export), **branching conversation trees** (`< 1/2 >` on edited/regenerated turns), zero-CDN offline syntax highlighting, manual Dark/Light/High-Contrast themes, prompt presets, a **Diagnostics & Telemetry (`#diag`)** tab, and an **Agent & API (`#agent`)** tab featuring a **1-click Zero-Telemetry DeepSeek Harness launcher** (reuses the running server with zero extra VRAM, disables all 18 telemetry / analytics / feedback / session-log-upload / DeepSeek-account / cloud-search plugins plus environment-level telemetry opt-out, and stops automatically on exit). Unifies Qwen3.8 recurrent reasoning under **LOOPthinking mode (`T=1..3`)**. Backward-compatible `START_FILES` keeps 1-click browser self-update working from v0.5.0.
+* **Constrained Structured Outputs & Tool Enforcement**: Implements `response_format` (`{"type": "json_object"}` and `{"type": "json_schema", ...}`) and strict `tool_choice: "required"` / named-function enforcement for both **Qwen3.8-27B** and **Gemma 4 31B** (zero overhead when off), plus exact stop-string early pruning (`completion_tokens` matches the truncated stop boundary).
+* **Linux First-Class Quickstart, 16 GB Safety Margin, Prometheus `/metrics` & CI**: Adds root `./START.sh` + Linux support in `quickstart.py`, adds a POSIX 16 GB VRAM safety margin (`LINUX_EXTRA_MARGIN_MIB = 512`) for [#37](https://github.com/yasakani-dev/yasakani/issues/37), exposes `GET /metrics` (Prometheus text format) and conversation prefix cache stats, adds GitHub Actions CI (`tools/ci/github-actions-ci.yml`), and documents honest [Prefill / TTFT measurements](docs/MEASUREMENTS.md#prefill-speed-and-time-to-first-token-ttft). Engine binary `yskn.dll` is unchanged from v0.5.0.
 
 <a name="what-050-changed"></a>
 
