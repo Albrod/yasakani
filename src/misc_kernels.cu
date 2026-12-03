@@ -187,6 +187,96 @@ __global__ void __launch_bounds__(256) topk8_stage2(TopkArgs A) { pdl_wait(); pd
   tk_block_pop8(tv, ti, A.top_val + (size_t)r * 8, A.top_idx + (size_t)r * 8);
 }
 
+template <bool Suppress>
+__global__ void __launch_bounds__(256) topk8_stripe_merge_kernel(TopkStripeArgs A) {
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* const yrow = A.y + (size_t)r * A.ns;
+  const float* const tau_s = A.tau + A.n0;
+  const uint8_t* const sup_s = Suppress ? (A.suppressed + A.n0) : nullptr;
+  float* const lrow = (A.logits_tail && r >= A.last_start)
+                          ? (A.logits_tail + (size_t)(r - A.last_start) * A.V + A.n0)
+                          : nullptr;
+
+  float tv[8];
+  int ti[8];
+  float cut_v = -FLT_MAX;
+  int cut_i = 0x7fffffff;
+  if (A.first_stripe) {
+    #pragma unroll
+    for (int q = 0; q < 8; ++q) { tv[q] = -FLT_MAX; ti[q] = 0x7fffffff; }
+  } else {
+    cut_v = A.top_val[(size_t)r * 8 + 7];
+    cut_i = A.top_idx[(size_t)r * 8 + 7];
+    if (tid == 0) {
+      #pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        tv[q] = A.top_val[(size_t)r * 8 + q];
+        ti[q] = A.top_idx[(size_t)r * 8 + q];
+      }
+    } else {
+      #pragma unroll
+      for (int q = 0; q < 8; ++q) { tv[q] = -FLT_MAX; ti[q] = 0x7fffffff; }
+    }
+  }
+
+  bool any_ins = false;
+  auto push_elem = [&](float x, int v) {
+    if (tk_better(x, v, cut_v, cut_i)) {
+      any_ins = true;
+      #pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        if (tk_better(x, v, tv[q], ti[q])) {
+          const float t0 = tv[q];
+          const int i0 = ti[q];
+          tv[q] = x;
+          ti[q] = v;
+          x = t0;
+          v = i0;
+        }
+      }
+      if (tk_better(tv[7], ti[7], cut_v, cut_i)) {
+        cut_v = tv[7];
+        cut_i = ti[7];
+      }
+    }
+  };
+
+  const int n4 = A.ns >> 2;
+  const float4* const y4p = reinterpret_cast<const float4*>(yrow);
+  const float4* const t4p = reinterpret_cast<const float4*>(tau_s);
+  const uchar4* const s4p = Suppress ? reinterpret_cast<const uchar4*>(sup_s) : nullptr;
+  float4* const l4p = lrow ? reinterpret_cast<float4*>(lrow) : nullptr;
+  for (int i = tid; i < n4; i += 256) {
+    const float4 y4 = __ldcs(y4p + i);
+    const float4 t4 = __ldg(t4p + i);
+    float x0 = __fmul_rn(y4.x, t4.x);
+    float x1 = __fmul_rn(y4.y, t4.y);
+    float x2 = __fmul_rn(y4.z, t4.z);
+    float x3 = __fmul_rn(y4.w, t4.w);
+    if constexpr (Suppress) {
+      const uchar4 s4 = __ldg(s4p + i);
+      if (s4.x) x0 = -CUDART_INF_F;
+      if (s4.y) x1 = -CUDART_INF_F;
+      if (s4.z) x2 = -CUDART_INF_F;
+      if (s4.w) x3 = -CUDART_INF_F;
+    }
+    if (l4p) l4p[i] = make_float4(x0, x1, x2, x3);
+    const int v0 = A.n0 + (i << 2);
+    push_elem(x0, v0 + 0);
+    push_elem(x1, v0 + 1);
+    push_elem(x2, v0 + 2);
+    push_elem(x3, v0 + 3);
+  }
+
+  if (A.first_stripe || __syncthreads_or(any_ins)) {
+    tk_block_pop8(tv, ti, A.top_val + (size_t)r * 8, A.top_idx + (size_t)r * 8);
+  }
+  if (A.last_stripe && tid == 0) {
+    A.d_next[r] = A.top_idx[(size_t)r * 8];
+  }
+}
+
 
 __global__ void nll_stage1(NllArgs A) { pdl_wait(); pdl_trigger();
   __shared__ float sm[256]; float mx = -FLT_MAX; const float* lg = A.logits + (size_t)blockIdx.y * A.V;
@@ -219,6 +309,10 @@ void launch_argmax(const ArgmaxArgs& A, cudaStream_t st) {
   if (!A.cnt) launch_k(argmax_stage2, dim3(A.rows), dim3(256), 0, st, A); }
 void launch_nll(const NllArgs& A, cudaStream_t st) { launch_k(nll_stage1, dim3(dim3(256, A.rows)), dim3(256), 0, st, A); launch_k(nll_stage2, dim3(A.rows), dim3(256), 0, st, A); }
 void launch_topk8(const TopkArgs& A, cudaStream_t st) { launch_k(topk8_stage1, dim3(dim3(256, A.rows)), dim3(256), 0, st, A); if (!A.cnt) launch_k(topk8_stage2, dim3(A.rows), dim3(256), 0, st, A); }
+void launch_topk8_stripe_merge(const TopkStripeArgs& A, cudaStream_t st) {
+  if (A.suppressed) topk8_stripe_merge_kernel<true><<<dim3(A.rows), dim3(256), 0, st>>>(A);
+  else topk8_stripe_merge_kernel<false><<<dim3(A.rows), dim3(256), 0, st>>>(A);
+}
 void launch_advance(int* d_pos, int* d_tok, const int* d_next, int greedy, cudaStream_t st) { launch_k(advance_kernel, dim3(1), dim3(32), 0, st, d_pos, d_tok, d_next, greedy); }
 void launch_set_int(int* p, int v, cudaStream_t st) { launch_k(set_int_kernel, dim3(1), dim3(32), 0, st, p, v); }
 __global__ void set_ints_kernel(SetInts s) { pdl_wait(); pdl_trigger(); const int i = threadIdx.x; if (i < s.n) *s.p[i] = s.src[i] ? *s.src[i] : s.v[i]; }

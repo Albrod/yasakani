@@ -22,7 +22,7 @@ from yasakani._native import YasakaniError
 
 from tests.test_inkling2_context import CONFIG, DRAFTER, WEIGHTS
 
-CAPS = ((7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0), (12, 1), None, ink.CAP_UNKNOWN)
+CAPS = ((7, 0), (7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0), (12, 1), None, ink.CAP_UNKNOWN)
 MODES = ("auto", "on", "off")
 
 
@@ -80,9 +80,9 @@ def one_gpu(cc, total=24564, used=1100, name="NVIDIA GeForce RTX 3090 Ti"):
 # ---- the rule ---------------------------------------------------------------------------------------------------------------------
 class RuleTests(unittest.TestCase):
     def test_the_caps(self):
-        self.assertEqual(ink.FAST_AUTO_CAPS, ((8, 6), (8, 9), (12, 0)))
+        self.assertEqual(ink.FAST_AUTO_CAPS, ((7, 0), (8, 6), (8, 9), (12, 0)))
         for cc in CAPS:
-            self.assertEqual(ink.fast_expected("auto", cc), cc in ((8, 6), (8, 9), (12, 0)), cc)
+            self.assertEqual(ink.fast_expected("auto", cc), cc in ((7, 0), (8, 6), (8, 9), (12, 0)), cc)
             self.assertTrue(ink.fast_expected("on", cc), cc)
             self.assertFalse(ink.fast_expected("off", cc), cc)
         self.assertTrue(ink.fast_expected("auto", [8, 6]))                         # a list from JSON counts as well

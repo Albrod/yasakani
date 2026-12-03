@@ -10,7 +10,7 @@
 #include <vector>
 namespace yskn {
 namespace {
-struct Rec { void* owner; size_t bytes; bool host; };
+struct Rec { void* owner; size_t bytes; bool host; int device; };
 std::mutex g_mu;
 std::unordered_map<void*, Rec>& reg() { static std::unordered_map<void*, Rec> r; return r; }
 thread_local void* t_owner = nullptr;
@@ -48,20 +48,34 @@ cudaError_t copy_weight_to_device(void* dst, const void* src, size_t bytes) {
 }
 
 cudaError_t tracked_malloc(void** p, size_t n) {
+  int dev = 0;
+  ::cudaGetDevice(&dev);
   const cudaError_t e = ::cudaMalloc(p, n);
   if (e == cudaSuccess && *p && t_owner) {
-    { std::lock_guard<std::mutex> l(g_mu); reg()[*p] = Rec{t_owner, n, false}; }
+    { std::lock_guard<std::mutex> l(g_mu); reg()[*p] = Rec{t_owner, n, false, dev}; }
     ::cudaMemset(*p, fill_byte(), n); ::cudaDeviceSynchronize();      
   }
   return e;
 }
 cudaError_t tracked_malloc_host(void** p, size_t n) {
   const cudaError_t e = ::cudaMallocHost(p, n);
-  if (e == cudaSuccess && *p && t_owner) { { std::lock_guard<std::mutex> l(g_mu); reg()[*p] = Rec{t_owner, n, true}; } std::memset(*p, fill_byte(), n); }
+  if (e == cudaSuccess && *p && t_owner) { { std::lock_guard<std::mutex> l(g_mu); reg()[*p] = Rec{t_owner, n, true, -1}; } std::memset(*p, fill_byte(), n); }
   return e;
 }
 cudaError_t tracked_free(void* p) {
-  if (p) { std::lock_guard<std::mutex> l(g_mu); reg().erase(p); }
+  int dev = -1;
+  if (p) {
+    std::lock_guard<std::mutex> l(g_mu);
+    auto it = reg().find(p);
+    if (it != reg().end()) { dev = it->second.device; reg().erase(it); }
+  }
+  int cur = -1;
+  if (dev >= 0 && ::cudaGetDevice(&cur) == cudaSuccess && cur != dev) {
+    ::cudaSetDevice(dev);
+    const cudaError_t e = ::cudaFree(p);
+    ::cudaSetDevice(cur);
+    return e;
+  }
   return ::cudaFree(p);
 }
 cudaError_t tracked_free_host(void* p) {
@@ -72,8 +86,20 @@ size_t devmem_release(void* owner) {
   std::vector<std::pair<void*, Rec>> mine;
   { std::lock_guard<std::mutex> l(g_mu);
     for (auto it = reg().begin(); it != reg().end();) { if (it->second.owner == owner) { mine.emplace_back(*it); it = reg().erase(it); } else ++it; } }
+  int orig_dev = -1, cur_dev = -1;
+  ::cudaGetDevice(&orig_dev);
+  cur_dev = orig_dev;
   size_t bytes = 0;
-  for (auto& [p, r] : mine) { if (r.host) ::cudaFreeHost(p); else { ::cudaFree(p); bytes += r.bytes; } }
+  for (auto& [p, r] : mine) {
+    if (r.host) {
+      ::cudaFreeHost(p);
+    } else {
+      if (r.device >= 0 && r.device != cur_dev) { ::cudaSetDevice(r.device); cur_dev = r.device; }
+      ::cudaFree(p);
+      bytes += r.bytes;
+    }
+  }
+  if (orig_dev >= 0 && cur_dev != orig_dev) ::cudaSetDevice(orig_dev);
   return bytes;
 }
 }

@@ -229,6 +229,12 @@ def open_dll(path):
     lib.ink2_memory_used.restype = cll
     if hasattr(lib, "ink2_kv_memory"):
         lib.ink2_kv_memory.argtypes = [vp, ctypes.POINTER(cll), ctypes.POINTER(cll)]
+    if hasattr(lib, "ink2_tp_info"):
+        lib.ink2_tp_info.argtypes = [
+            vp, ctypes.POINTER(ci), ctypes.POINTER(ci), ctypes.POINTER(ci),
+            ctypes.POINTER(cll), ctypes.POINTER(cll), ctypes.POINTER(ci),
+        ]
+        lib.ink2_tp_info.restype = ci
     lib.ink2_device_memory.argtypes = [vp, ctypes.POINTER(cll), ctypes.POINTER(cll)]
     lib.ink2_profile.argtypes = [vp, ci, ctypes.POINTER(ctypes.c_double), ci]
     lib.ink2_kernel_name.restype = ctypes.c_char_p
@@ -323,7 +329,7 @@ class Ink2Native:
     # -- loading -----------------------------------------------------------
     def load(self, model_dir, backend="host", max_positions=4096, dll=None, weights=None, log=None, max_rows=None,
              rollback=None, chunk=None, dense_dir=None, dense_mode="packed", dense_only=None, checkpoint=None,
-             kv_rotg4=None, kv_mxfp8=None, kv_hot=None, kv_split=None):
+             kv_rotg4=None, kv_mxfp8=None, kv_hot=None, kv_split=None, max_rows_auto=False):
         """max_rows / rollback / chunk (DLL version 2): largest pass, positions truncate() can always drop,
         rows per pass of feed_many(); None = the defaults of the DLL.
         dense_dir: folder of packed dense matrices (ink2_pack_dense.py); every matrix listed in its
@@ -374,6 +380,17 @@ class Ink2Native:
             raise RuntimeError("ink2_create: " + self.lib.ink2_last_error(None).decode("utf-8", "replace"))
         self.vocab, self.hidden_size = c.vocab, c.hidden
         self.abi = self.lib.abi
+        if max_rows_auto and backend == "cuda" and max_rows == 256 and self.abi >= 2:
+            free_b, total_b = ctypes.c_longlong(), ctypes.c_longlong()
+            if self.lib.ink2_device_memory(self.h, ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
+                kv_est = int(max_positions) * 20480
+                if total_b.value >= 30000 * (1 << 20) and free_b.value >= 21000 * (1 << 20) + kv_est:
+                    cap_rows = min(1024, 8192 // max(1, int(c.top_k)))
+                    wide = min(cap_rows, max(256, int(max_positions)))
+                    if wide > max_rows:
+                        max_rows = wide
+                        if chunk == 256:
+                            chunk = wide
         try:
             for name, value in (("max_rows", max_rows), ("rollback", rollback), ("chunk", chunk),
                                 ("kv_rotg4", kv_rotg4 if kv_rotg4 is not None else kv_mxfp8),

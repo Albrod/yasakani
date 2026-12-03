@@ -29,6 +29,17 @@ struct ArgmaxArgs { const float* part; const float* tau; int V; float* logits; i
 struct NllArgs { const float* logits; int V; const int* d_target; float* out_nll; float* blk_max; float* blk_sum; int rows = 1; };   
 
 struct TopkArgs { const float* logits; int V; float* cand_val; int* cand_idx; float* top_val; int* top_idx; int rows; unsigned* cnt = nullptr; };   
+struct TopkStripeArgs {
+  const float* y;
+  const float* tau;
+  const uint8_t* suppressed;
+  float* top_val;
+  int* top_idx;
+  int* d_next;
+  float* logits_tail;
+  int rows, n0, ns, V, last_start;
+  int first_stripe, last_stripe;
+};
 void launch_attention(const AttnArgs&, cudaStream_t);
 void launch_attn_combine(const AttnCombineArgs&, cudaStream_t);
 void launch_attn_combine_xform(const AttnCombineArgs&, const int8_t* signs, int8_t* qx, float* alpha, cudaStream_t);   
@@ -56,6 +67,7 @@ struct PromptHeadRows {
 void launch_prompt_head_rows(const PromptHeadRows&, cudaStream_t);
 void launch_nll(const NllArgs&, cudaStream_t);
 void launch_topk8(const TopkArgs&, cudaStream_t);
+void launch_topk8_stripe_merge(const TopkStripeArgs&, cudaStream_t);
 void launch_advance(int* d_pos, int* d_tok, const int* d_next, int greedy, cudaStream_t);
 void launch_set_int(int* p, int v, cudaStream_t);
 

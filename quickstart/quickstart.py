@@ -54,9 +54,9 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.5.2"
-ENGINE_ZIP = "yasakani-0.5.2-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/" + ENGINE_ZIP
+QS_VERSION = "0.6.0"
+ENGINE_ZIP = "yasakani-0.6.0-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.0/" + ENGINE_ZIP
 ENGINE_SHA256 = "5d47980d7e9382e4449f312aeb789d9bc230282b3efca0e9aa8752180ee8887f"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
@@ -1529,12 +1529,12 @@ def query_gpus(run=subprocess.run):
 
 
 def gpu_verdict(g):
-    """"tested" (the RTX 5090), "other" (runs, not optimized or tested), "small" (under 12 GB), "old" (compute capability below 8.6)
+    """"tested" (the RTX 5090), "other" (runs, not optimized or tested), "small" (under 12 GB), "old" (compute capability below 8.6 except 7.0 Volta)
     or "nocode" (9.x to 11.x, 13 and newer: the engine has no code for it)."""
     cc = g.get("cc")
-    if cc is not None and cc < (8, 6):
+    if cc is not None and cc != (7, 0) and cc < (8, 6):
         return "old"
-    if cc is not None and not (cc < (9, 0) or cc[0] == 12):
+    if cc is not None and cc != (7, 0) and not (cc < (9, 0) or cc[0] == 12):
         return "nocode"
     if re.search(r"(^|\s)RTX 5090$", g["name"].strip()) and cc in (None, (12, 0)):
         return "tested"
@@ -1590,9 +1590,9 @@ def estimate_gemma4_context(free_mib):
     return GEMMA4_DEFAULT_CONTEXT if n >= GEMMA4_DEFAULT_CONTEXT else (n // CONTEXT_STEP) * CONTEXT_STEP
 
 
-# A copy of FAST_AUTO_CAPS of the package (python/yasakani/inkling2.py): auto turns the fast path on for RTX 30 (8.6), RTX 40 (8.9)
-# and RTX 50 (12.0) cards (0.3.4; 12.0 only in 0.3.3).  Keep the two equal (tests/test_quickstart_checks_ctx.py compares them).
-INK2_FAST_AUTO_CAPS = ((8, 6), (8, 9), (12, 0))
+# A copy of FAST_AUTO_CAPS of the package (python/yasakani/inkling2.py): auto turns the fast path on for V100 (7.0), RTX 30 (8.6),
+# RTX 40 (8.9) and RTX 50 (12.0) cards.  Keep the two equal (tests/test_quickstart_checks_ctx.py compares them).
+INK2_FAST_AUTO_CAPS = ((7, 0), (8, 6), (8, 9), (12, 0))
 
 
 def ink2_fast_expected(cc, environ=None):

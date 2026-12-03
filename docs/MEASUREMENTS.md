@@ -879,7 +879,31 @@ Reading a prompt and the edits run at about the speed of the quality model. Plai
 
 ## Prefill speed and time-to-first-token (TTFT)
 
-Decode speed tables above exclude prompt reading. For long-context workflows, prefill speed and time-to-first-token (TTFT) matter just as much. The table below summarizes measured cold-prompt reading times on one RTX 5090 (Qwen3.8-27B quality model, `12.37 GB`, single request, no cached prefix):
+Decode speed tables above exclude prompt reading. For long-context workflows, prefill speed and time-to-first-token (TTFT) matter just as much.
+
+### v0.6.0 Prefill Turbo (one RTX 5090, single request, cold prompt, no cached prefix)
+
+#### Qwen3.8-27B quality model (`12.37 GB`, default `RotG4` 4-bit KV)
+
+| Prompt length (tokens) | v0.5.0/0.5.2 pure prefill | **v0.6.0 pure prefill** | v0.5.0/0.5.2 end-to-end (`specx`) | **v0.6.0 end-to-end (`specx`)** | Greedy 32-tok match |
+|---:|---:|---:|---:|---:|---|
+| 2,048 | 0.434 s (4,722 tok/s) | **0.351 s (5,841 tok/s, 1.24×)** | 0.477 s (4,292 tok/s) | **0.363 s (5,638 tok/s, 1.31×)** | 32/32 |
+| 8,192 | 1.543 s (5,311 tok/s) | **1.176 s (6,965 tok/s, 1.31×)** | 1.897 s (4,318 tok/s) | **1.391 s (5,889 tok/s, 1.36×)** | 32/32 |
+| 32,768 | 7.232 s (4,531 tok/s) | **5.325 s (6,153 tok/s, 1.36×)** | 8.173 s (4,009 tok/s) | **5.836 s (5,615 tok/s, 1.40×)** | 32/32 |
+| 65,536 | 17.307 s (3,787 tok/s) | **12.481 s (5,251 tok/s, 1.39×)** | 18.579 s (3,527 tok/s) | **12.991 s (5,045 tok/s, 1.43×)** | 32/32 |
+
+#### Inkling-2 Mini quality model (`15.05 GB`, `--draft auto`, `RotG4-128` 4-bit KV)
+
+| Prompt length (tokens) | v0.5.0/0.5.2 | **v0.6.0 default (`nvfp4_prefill=4`)** | **v0.6.0 2-plane (`YASAKANI_INK2_NVFP4_PLANES=2`)** |
+|---:|---:|---:|---:|
+| 512 | 0.393 s (1,303 tok/s) | **0.175 s (2,930 tok/s, 2.25×)** | **0.128 s (4,011 tok/s, 3.08×)** |
+| 2,048 | 1.357 s (1,509 tok/s) | **0.581 s (3,526 tok/s, 2.34×)** | **0.421 s (4,867 tok/s, 3.22×)** |
+| 8,192 | 5.274 s (1,553 tok/s) | **2.400 s (3,413 tok/s, 2.20×)** | **1.764 s (4,644 tok/s, 2.99×)** |
+| 32,768 | 22.128 s (1,481 tok/s) | **10.838 s (3,023 tok/s, 2.04×)** | **8.321 s (3,938 tok/s, 2.66×)** |
+
+* Core prefill speedups (`q35_g6_fast` 16-warp GEMM, WY Chunkwise-64 GDN, BF16 FA2 RotG4, Inkling-2 BF16 TC packed prefill & FlashAttention) apply across RTX 30, 40 and 50; ephemeral FP8 FA2 scratch applies on RTX 40 and 50; Inkling-2 NVFP4 prefill applies on RTX 50 (`sm_120a`). All numbers above were measured on one RTX 5090 only.
+
+### Earlier v0.5.0 / v0.5.2 cold-prompt reference (one RTX 5090, Qwen3.8-27B quality)
 
 | Prompt length (tokens) | Fast prefill (`--prefill new`, default on 32 GB) | Standard prefill (`--prefill old` / 16–24 GB auto) | Notes |
 |---:|---:|---:|---|
@@ -893,4 +917,10 @@ Decode speed tables above exclude prompt reading. For long-context workflows, pr
 
 * Repeated turns of the same conversation reuse the live KV/GDN state or pinned host snapshot (`snap=1`), reading only the new suffix tokens rather than the full prefix.
 * Because Qwen3.8-27B uses trellis-quantized weights unpacked on the fly, cold prompt prefill is slower than dense FP8/BF16 Tensor-Core prefill on datacenter GPUs; this trade-off is what keeps a 27B model fast on a single consumer card.
+
+## v0.6.0 Multi-GPU (`TP=2`), V100 (`sm_70`), and AMD RDNA 3/4 verification scope
+
+* **2-GPU `TP=2` (`YSKN_DEVICES=0,1`)**: Verified live on one RTX 5090 using `YSKN_DEVICES=0,0` (same-GPU, P2P, and forced host-fallback paths). Qwen3.8-27B splits `LNORD` weights (`7.87 GB → 3.93 + 3.93 GB`) and RotG4 KV (`208 → 104 + 104 MiB`) exactly 50.0% / 50.0%, achieving `0.00e+00` logit difference vs `TP=1` (`M <= 64`), `49/49` exact `spec_generate64`, and full `yasakani selfcheck` PASS. Inkling-2 Mini splits weights (`18.90 GB → 10.36 + 10.36 GB`) and KV (`751.3 → 375.7 MiB` per GPU) 50.0% / 50.0% with 100% exact token match across all 5 test modes. Physical two-GPU PCs have not been tested by the developer yet.
+* **NVIDIA V100 (`sm_70`, Volta)**: Verified by real CUDA 12.8 `sm_70` compilation + `ptxas`/`cuobjdump` ISA audit (Qwen3.8 `libyskn.so`: 73/73 Volta & TP=2 kernels at 0 B spills, `15,808 HMMA.884`, `5,120 IDP.4A`; Inkling-2 `libyskn_inkling2.so`: 17/17 kernels at 0 B spills, `1,792 HMMA.884`) and live virtual V100 (`YSKN_VOLTA_PATH=1`) & virtual 2×V100 (`YSKN_VOLTA_PATH=1 YSKN_DEVICES=0,0`) runs on RTX 5090 (Qwen3.8 `262,144`-ctx `selfcheck` PASS; Inkling-2 100% token-exact). Physical V100 hardware has not been tested by the developer yet.
+* **AMD RDNA 3 (`gfx1100`) & RDNA 4 (`gfx1201`) experimental HIP kernels (`src/hip/`)**: Verified by real ROCm 6.4.1 `hipcc` dual-arch compilation (`40/40` Wave32 kernels at 0 B scratch spills, LDS ≤ 53.5 KB on both `gfx1100` and `gfx1201`, emitting `v_wmma_f32_16x16x16_f16` and `v_dot4_i32_iu8`) plus shared-source live math verification on RTX 5090 (`ALL_RDNA_SHARED_SOURCE_TESTS_PASS`). Physical Radeon GPUs and full `engine35` host-runtime HIP wiring have not been tested yet.
 

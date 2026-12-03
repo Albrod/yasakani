@@ -7,7 +7,8 @@ rem   build.cmd cuda   ->  build\inkling2\yskn_inkling2.dll   (the released libr
 rem                                                           CPU emulation of the same kernels for its self-test)
 rem   build.cmd host   ->  build\inkling2\ink2_host.dll       (CPU emulation only; for the unit tests, not released)
 rem The build folder is build\inkling2 in the source folder (the one with CMakeLists.txt). Set INK2_ARCHS to build other GPU
-rem generations, for example  set INK2_ARCHS=-gencode arch=compute_120,code=sm_120   for the RTX 50 series only.
+rem generations, for example  set INK2_ARCHS=-gencode arch=compute_120,code=sm_120   for the RTX 50 series only,
+rem or  set INK2_ARCHS=-gencode arch=compute_70,code=sm_70  with  set INK2_NVFP4_TC=0  for Volta V100 (CUDA 12.x).
 setlocal
 set SRC=%~dp0
 if "%INK2_OUT%"=="" (set OUT=%~dp0..\..\build\inkling2) else (set OUT=%INK2_OUT%)

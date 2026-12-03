@@ -21,6 +21,7 @@ YSKNCUDA_API int yskn_repack_warp_to_frag_host(const uint32_t* h_words, uint32_t
 typedef struct yskn_engine yskn_engine;
  
 YSKN_API yskn_engine* yskn_open(const char* yskn_path, int max_ctx, int device, int flags);
+YSKN_API yskn_engine* yskn_open_tp(const char* yskn_path, int max_ctx, const int32_t* devices, int n_devices, int flags);
 YSKN_API void          yskn_close(yskn_engine* e);
 YSKN_API int           yskn_reset(yskn_engine* e);                                        
 YSKN_API int           yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first_pred);  

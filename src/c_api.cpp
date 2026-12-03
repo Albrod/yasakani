@@ -84,6 +84,23 @@ extern "C" yskn_engine* yskn_open(const char* path, int max_ctx, int device, int
     r->dev = device; return r; } catch (const std::exception& ex) { g_err = ex.what(); return nullptr; }
 }
 #endif
+extern "C" yskn_engine* yskn_open_tp(const char* path, int max_ctx, const int32_t* devices, int n_devices, int flags) {
+  try {
+    if (!devices || n_devices < 1 || n_devices > 2) throw std::runtime_error("yskn_open_tp: n_devices must be 1 or 2");
+    for (int i = 0; i < n_devices; ++i) yskn::select_gpu(devices[i]);
+    yskn::select_gpu(devices[0]);
+    std::vector<int> devs(devices, devices + n_devices);
+    std::string arch;
+    { yskn::Container c; c.open(path); arch = c.model.arch; }
+    yskn_engine* r = new yskn_engine{};
+    if (arch == "qwen3_5") r->q = new yskn::Engine35(path, max_ctx, flags, devs);
+    else if (n_devices > 1) throw std::runtime_error("yskn_open_tp: TP=2 is currently supported for qwen3_5 models");
+    else if (arch == "gemma4") r->g4 = new yskn::EngineGemma4(path, max_ctx, flags);
+    else r->e = new yskn::Engine(path, max_ctx, flags);
+    r->dev = devices[0];
+    return r;
+  } catch (const std::exception& ex) { g_err = ex.what(); return nullptr; }
+}
 extern "C" void yskn_close(yskn_engine* e) { if (e) { try { on_gpu(e); } catch (const std::exception&) {} delete e->e; delete e->q; delete e->g4; YSKN_INK2_ONLY(delete e->ink;) delete e; } }
 extern "C" int yskn_reset(yskn_engine* e) { YSKN_TRY(ms_gate(e); YSKN_INK2(e->ink->reset()) if (e->q) e->q->reset(); else if (e->g4) e->g4->reset(); else e->e->reset()) }
 extern "C" int yskn_prefill(yskn_engine* e, const int32_t* ids, int n, int32_t* first) { YSKN_TRY(ms_gate(e); YSKN_INK2(*first = e->ink->prefill(ids, n)) *first = e->q ? e->q->prefill(ids, n) : (e->g4 ? e->g4->prefill(ids, n) : e->e->prefill(ids, n))) }

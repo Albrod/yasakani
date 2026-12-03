@@ -19,10 +19,19 @@
 #include "args.hpp"
 #include "q35_g6.hpp"
 #include "q35_loop.hpp"
+#include "q35_tp.hpp"
 #include "kvx_host_runtime.hpp"
 #include <cstdio>
 namespace yskn {
 struct Shared35Weights;
+struct TpConfig {
+  int tp_size = 1;
+  int tp_rank = 0;
+  int dev_id = -1;
+  int peer_dev_id = -1;
+  bool same_gpu = false;
+  bool head_shard = true;
+};
 struct Q35Layer {
   bool full = false;
   DevTensor qkv, z, out, q, k, v, o, gate, up, down;
@@ -55,7 +64,11 @@ struct Q35Mtp {
 class Engine35 {
 public:
   Engine35(const std::string& path, int max_ctx, int flags);
+  Engine35(const std::string& path, int max_ctx, int flags, const std::vector<int>& devices);
   ~Engine35();
+  int tp_size() const { return tp_size_; }
+  size_t lno_bytes() const { return lno_bytes_; }
+  size_t peer_lno_bytes() const { return peer_ ? peer_->lno_bytes_ : 0; }
   void shared_info(uint64_t* out) const;
   void reset();
   int  prefill(const int32_t* ids, int n);                 
@@ -140,7 +153,7 @@ public:
   
   // Prompt snapshots: up to YSKN_SNAP_SLOTS saved states (pinned host memory), all prefixes of snap_seq(), whose KV rows stay on the
   // GPU.  A slot holds the linear-attention state, the conv history and the drafter ring at one position.
-  void snap_set_seq(const int32_t* ids, int n) { sh_seq_.assign(ids, ids + n); }
+  void snap_set_seq(const int32_t* ids, int n) { sh_seq_.assign(ids, ids + n); if (peer_) peer_->sh_seq_.assign(ids, ids + n); }
   const std::vector<int32_t>& snap_seq() const { return sh_seq_; }
   bool snap_save_at(int n, bool extra = false);
   void snap_add_gap_cuts(int n, std::vector<int>& cuts, std::vector<int>& extra);
@@ -158,7 +171,7 @@ public:
   bool snap_live_ok() const { return sh_note_ == sh_epoch_ && (int)sh_cur_.size() == pos_ && pos_ > 0; }
   const std::vector<int32_t>& snap_live() const { return sh_cur_; }
   int32_t snap_front() const { return snap_live_ok() ? sh_front_ : -1; }   // the frontier of the live sequence, -1 without one
-  void snap_drop() { for (SnapSlot& s : sh_slots_) s.pos = -1; sh_seq_.clear(); sh_last_ = -1; }
+  void snap_drop() { for (SnapSlot& s : sh_slots_) s.pos = -1; sh_seq_.clear(); sh_last_ = -1; if (peer_) peer_->snap_drop(); }
   int  snap_slots_max() const { return sh_max_; }
   int  snap_step() const { return sh_step_; }
   int  snap_tail() const { return sh_tail_; }
@@ -372,16 +385,33 @@ private:
   void apply_kz();   
   [[noreturn]] static void no_d3() { throw std::runtime_error("qwen3_5 engine: lazy D3 mode is not supported (use the eager MTP draft)"); }
   enum { HEAD_NONE = 0, HEAD_LAST = 1, HEAD_ALL = 2 };
+  enum class SliceKind { None, RowSplit, ColSplit, Qkv3Seg };
+  Engine35(const std::string& path, int max_ctx, int flags, const TpConfig& tp);
+  void init(const std::string& path, int max_ctx, int flags, const TpConfig& tp);
   DevTensor up(const std::string& name, int force_workers = 0, const Container* src = nullptr);
+  DevTensor up_tp(const std::string& name, SliceKind slice, int force_workers = 0, const Container* src = nullptr);
   uint16_t* vec(const std::string& name, size_t n, const Container* src = nullptr, bool host = false);
+  uint16_t* vec_tp(const std::string& name, size_t full_rows, size_t row_elems, SliceKind slice, const Container* src = nullptr);
   void gemv(std::initializer_list<DevTensor*> ts, int M);
   void res_norm(const DevTensor* src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out, const float* lora_add = nullptr);
+  void res_norm_ar(const DevTensor& src, int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out, int mode = 1);
   void norm_from_h(int M, const uint16_t* w, const int8_t* sg_in, uint16_t* xn_out);
   void emb_src(const int* ids, int M, const uint16_t*& emb, const int*& gids);   
-  void attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slices, const LoopLayerPass* lp = nullptr);
+  void attn_block(Q35Layer& Y, int l, int M, const int* dpos, int* slices, const LoopLayerPass* lp = nullptr, bool do_o_res = true);
   void mlp_block(Q35Layer& Y, int M, bool down = true, const LoopLayerPass* lp = nullptr);   
   void layer(int l, int M, int n_commit);
   void layer_run(Q35Layer& Y, int l, int M, int n_commit, const LoopLayerPass* lp, const Q35Layer* next_Y, bool do_next_norm, bool next_need_xn);
+  void layer_half1_tp(int l, int M, int n_commit);
+  void layer_tp2(int l, int M, int n_commit);
+  void tp2_sync_amax(int M, int G);
+  void tp2_allreduce_res(DevTensor& s0, DevTensor& s1, int M,
+                         const uint16_t* w0, const int8_t* sg0, uint16_t* xn0,
+                         const uint16_t* w1, const int8_t* sg1, uint16_t* xn1);
+  void tp2_copy_to_peer(void* dst_peer, const void* src_self, size_t bytes);
+  void tp2_copy_from_peer(void* dst_self, const void* src_peer, size_t bytes);
+  bool head_all_rows_g6_local(int M);
+  void head_slice_local(int row0, int rows, bool topk, bool nll);
+  void sync_peer_control(int M);
   Q35LoopState loop_;
   std::vector<std::vector<Q35Layer>> loop_L_;
   void mtp_pass(int M, bool head);                          
@@ -395,6 +425,25 @@ private:
   void upload_rows(const int32_t* ids, int M, const int32_t* targets);
   Model m_; std::vector<Q35Layer> L_; DevTensor head_; uint16_t *fnorm_ = nullptr, *emb_ = nullptr; Q35Mtp mtp_; size_t part_floats_ = 0; int vt_slot_ = 0;
   int V_ = 0, H_ = 0, F_ = 0, nlayers_ = 0, max_ctx_ = 0, splits_ = 32, want_ = 0, pos_ = 0, last_M_ = 0, flags_ = 0;
+  int tp_size_ = 1, tp_rank_ = 0, dev_id_ = 0, peer_dev_id_ = -1;
+  bool tp_same_gpu_ = false, tp_p2p_ = false, tp_p2p_opt_ = true, tp_head_shard_ = true;
+  int nh_ = Q35_NH, kvh_ = Q35_KVH, ngk_ = Q35_GK, ngv_ = Q35_GV, conv_dim_ = Q35_CONV, z_dim_ = Q35_Z, ab_dim_ = 96;
+  int V_local_ = 0, V_offset_ = 0;
+  std::unique_ptr<Engine35> peer_;
+  float* ar_buf_ = nullptr;
+  long long* ar_tmp_ = nullptr;
+  float *amax_buf_ = nullptr, *amax_tmp_ = nullptr;
+  const float* amax_in_ = nullptr;
+  float *h_ar0_ = nullptr, *h_ar1_ = nullptr;
+  uint8_t* h_tp_tmp_ = nullptr;
+  cudaEvent_t ev_tp0_{}, ev_tp1_{}, ev_ar_done0_{}, ev_ar_done1_{};
+  float *tp_val_ = nullptr, *tp_val1_ = nullptr;
+  int   *tp_idx_ = nullptr, *tp_idx1_ = nullptr;
+  float *tp_tv1_ = nullptr; int *tp_ti1_ = nullptr;
+  float *tp_k20v_ = nullptr, *tp_k20v1_ = nullptr;
+  int   *tp_k20i_ = nullptr, *tp_k20i1_ = nullptr;
+  float *tp_nll_max_ = nullptr, *tp_nll_sum_ = nullptr, *tp_nll_tlog_ = nullptr;
+  float *tp_nll_max1_ = nullptr, *tp_nll_sum1_ = nullptr, *tp_nll_tlog1_ = nullptr;
   int Mmax_ = 64;        
   int Pmax_ = 64;        
   uint16_t* pmix_big_ = nullptr; float* pab_big_ = nullptr;   
@@ -510,6 +559,10 @@ private:
   void rp_launch() { if (rp_deferred_) { cudaStreamWaitEvent(st2_, ev_v_, 0); cudaGraphLaunch(rp_graph_, st2_); cudaEventRecord(ev_rp_, st2_); rp_deferred_ = false; } }
   void replay_fence() { if (rp_pending_) { rp_launch(); cudaStreamWaitEvent(st_, ev_rp_, 0); rp_pending_ = false; } }
   float *h_ = nullptr, *alpha_ = nullptr, *z_ = nullptr, *gq_ = nullptr, *gk_ = nullptr, *gv_ = nullptr, *gbeta_ = nullptr, *gg_ = nullptr, *core_ = nullptr;
+  float *wy_w_ = nullptr, *wy_u_ = nullptr, *wy_a_ = nullptr;
+  uint8_t *fa2_sc_k_ = nullptr, *fa2_sc_vt_ = nullptr;
+  float *fa2_sc_ksc_ = nullptr, *fa2_sc_vsc_ = nullptr;
+  int fa2_sc_cap_ = 0, fa2_sc_layer_ = -1, fa2_sc_rot_end_ = 0, host_pos_ = -1;
   uint16_t *xn_ = nullptr, *q16_ = nullptr, *gate16_ = nullptr; int8_t* qx_ = nullptr;
   float *pm_ = nullptr, *pl_ = nullptr, *pacc_ = nullptr; float2* rope_ = nullptr; float* part_ = nullptr;
   uint8_t* suppressed_ = nullptr; bool suppress_on_ = false;
@@ -521,7 +574,7 @@ private:
   int uat2_ = 0;    
   int ovl_ = 0; cudaStream_t nb_st_ = nullptr; cudaEvent_t nb_e1_[2] = {}, nb_e2_[2] = {}; int nb_rows_ = 0;
   uint16_t* nb_pmx_[2] = {}; float *nb_z_[2] = {}, *nb_cq_[2] = {}, *nb_ck_[2] = {}, *nb_cv_[2] = {}, *nb_cb_[2] = {}, *nb_cg_[2] = {}, *nb_core_[2] = {};
-  void gdn_a(int l, int M, int b, const uint16_t* prev); void gdn_s(int l, int M, int b); void gdn_b(int l, int M, int b);
+  void gdn_a(int l, int M, int b, const uint16_t* prev); void gdn_s(int l, int M, int b, bool allow_chunk = true); void gdn_b(int l, int M, int b);
   float* tc_cap_ = nullptr; const float* dctx_cap_ = nullptr; int dctx_rows_ = 0;   
   int8_t* tc_dq_=nullptr; float* tc_da_=nullptr; const int8_t* dctx_q_=nullptr; const float* dctx_a_=nullptr;
   int layer_rows_=0; bool layer_ready_=false, layer_unavailable_=false;

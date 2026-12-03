@@ -172,7 +172,7 @@ KVX_HD float kvx_fmaf_rn(float a, float b, float c) {
 }
 
 KVX_HD uint16_t kvx_f32_to_bf16_bits(float x) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const __nv_bfloat16 v = __float2bfloat16_rn(x);
   uint16_t b; memcpy(&b, &v, 2); return b;
 #else
@@ -504,7 +504,7 @@ KVX_HD void kvx_s8x4_bf16_scaled(
   const float f1 = kvx_fmaf_rn(kvx_u2f(kvx_byte_perm(x, mf, 0x7641u)), sc_band, neg_bias);
   const float f2 = kvx_fmaf_rn(kvx_u2f(kvx_byte_perm(x, mf, 0x7642u)), sc_band, neg_bias);
   const float f3 = kvx_fmaf_rn(kvx_u2f(kvx_byte_perm(x, mf, 0x7643u)), sc_band, neg_bias);
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const __nv_bfloat162 v01 = __floats2bfloat162_rn(f0, f1);
   const __nv_bfloat162 v23 = __floats2bfloat162_rn(f2, f3);
   memcpy(&b01, &v01, 4);
@@ -907,6 +907,7 @@ KVX_D uint4 rotg4_decode_chunk8_bf16_u4_poly(
     const uint32_t nib = (w32 >> (4 * i)) & 0xFu;
     v[i] = rotg4_eval_poly_scaled(nib, a_s, b_s, d_s, e_s);
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const __nv_bfloat162 b0 = __floats2bfloat162_rn(v[0], v[1]);
   const __nv_bfloat162 b1 = __floats2bfloat162_rn(v[2], v[3]);
   const __nv_bfloat162 b2 = __floats2bfloat162_rn(v[4], v[5]);
@@ -915,6 +916,13 @@ KVX_D uint4 rotg4_decode_chunk8_bf16_u4_poly(
   memcpy(&u0, &b0, 4); memcpy(&u1, &b1, 4);
   memcpy(&u2, &b2, 4); memcpy(&u3, &b3, 4);
   return make_uint4(u0, u1, u2, u3);
+#else
+  const uint32_t u0 = (uint32_t)kvx_f32_to_bf16_bits(v[0]) | ((uint32_t)kvx_f32_to_bf16_bits(v[1]) << 16);
+  const uint32_t u1 = (uint32_t)kvx_f32_to_bf16_bits(v[2]) | ((uint32_t)kvx_f32_to_bf16_bits(v[3]) << 16);
+  const uint32_t u2 = (uint32_t)kvx_f32_to_bf16_bits(v[4]) | ((uint32_t)kvx_f32_to_bf16_bits(v[5]) << 16);
+  const uint32_t u3 = (uint32_t)kvx_f32_to_bf16_bits(v[6]) | ((uint32_t)kvx_f32_to_bf16_bits(v[7]) << 16);
+  return make_uint4(u0, u1, u2, u3);
+#endif
 }
 #endif
 

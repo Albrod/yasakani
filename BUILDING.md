@@ -15,7 +15,12 @@ Linux では CUDA Toolkit 13、GCC、CMake を入れ、下の「Linux (building 
 | Build tools | CMake (3.24 or newer is required) and Ninja |
 | Target | one DLL with machine code for compute capability 8.6 (`sm_86`, RTX 30 series), 8.9 (`sm_89`, RTX 40 series) and 12.0 (`sm_120`, RTX 50 series), plus PTX for `compute_120`. Tested on the RTX 5090 only |
 
-The `yskn.dll` on the release page is the build of 0.5.0 (SHA-256 `92b8bcaa3847ecba3adc6ccd9f349047f4c39fae5b8d658e87812a549bce2cc9`,
+The `yskn.dll` on the release page is the build of 0.6.0 (SHA-256 `a89a8a33e88d6ac1aa5a06ec0675f3eaa94020d9f6c1bd469f20a0dc755755fd`,
+101,763,584 bytes), compiled cleanly from the 0.6.0 source for all three consumer GPU generations (`86-real;89-real;120`) with the tool versions of
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It adds Prefill Turbo (`src/q35_g6_fast.cuh`, `src/q35_gdn_chunk.cuh`,
+`src/q35_atx_rotg4_fa2.cuh`), 2-GPU Tensor Parallelism (`TP=2`, `src/q35_tp.cu`, `yskn_open_tp`), and Volta V100 (`sm_70`, CUDA 12.x source build)
+kernel paths (`src/volta_compat.cuh`, `src/lnord_volta.cuh`, `src/q35_g6_volta.cuh`, `src/q35_atx_rotg4_volta.cuh`, runtime-testable via `YSKN_VOLTA_PATH=1`).
+Earlier, the `yskn.dll` of 0.5.0 to 0.5.2 (SHA-256 `92b8bcaa3847ecba3adc6ccd9f349047f4c39fae5b8d658e87812a549bce2cc9`,
 86,416,896 bytes), compiled cleanly from the 0.5.0 source for all three GPU generations (`86-real;89-real;120`) with the tool versions of
 the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It unifies Qwen3.8-27B (`Engine35`, including `--loop` and `--parallel N`
 multi-stream) and Gemma 4 31B (`EngineGemma4`) onto the zero-calibration 4-bit **RotG4** (Rotated Gaussian 4-Bit) KV cache (`YSKN_KVX_MODE=3
@@ -160,7 +165,10 @@ What is in `src/inkling2/`:
   `ink2_feed_many_img`; `ink2_capabilities()` bit 32). `build.cmd cuda` builds it in; the host build has no image tower.
 * `build.cmd`: the build. There is no CMake file for this library.
 
-The released `yskn_inkling2.dll` of 0.5.0 has SHA-256 `0d4e9067d218135480aae181c500d892d8f812a162773680f5c1fba9a5f68144` (26,212,864 bytes),
+The released `yskn_inkling2.dll` of 0.6.0 has SHA-256 `a33f50a793f3563d90ab989d6a6152b12ad5e302c2c4c8384b3846d6963f817f` (27,850,752 bytes),
+adding wide-batch BF16 TC / NVFP4 prefill speedups, 2-GPU Tensor Parallelism (`TP=2`, `ink2_tp_info`), and Volta V100 (`sm_70`, CUDA 12.x source build)
+support (`src/inkling2/ink2_volta.cuh`, `YSKN_VOLTA_PATH=1`) while keeping 4-bit RotG4-128 KV, interface version 4, capabilities 63, and bit-exact `--fast off` compatibility.
+Earlier, the released `yskn_inkling2.dll` of 0.5.0 to 0.5.2 had SHA-256 `0d4e9067d218135480aae181c500d892d8f812a162773680f5c1fba9a5f68144` (26,212,864 bytes),
 upgrading the fast path from 8-bit MXFP8 to 4-bit **RotG4-128** (`ink2_kv_rotg4.inc`) while keeping interface version 4, capabilities 63
 (packed dense matrices, drafter, converted drafter files, fast path, image tower), and bit-exact `--fast off` standard path compatibility.
 Earlier, the released `yskn_inkling2.dll` of 0.3.5 to 0.4.4 had SHA-256 `84916af8672a428f5aa512c54161ee7594a19b6d0cf719623fe6c7f2f18d9771` (25,181,184 bytes), and 0.3.3 to 0.3.4 shipped `282ddcc470e570207dae1362c188be57e6170518e03283475790a28c46a28c7f` (24,137,728 bytes) without the image tower. It was built with the tools of
@@ -482,14 +490,9 @@ yasakani chat      --model-dir ~/models/inkling2-mini
 
 ## GPUs
 
-By default the build makes machine code for three GPU generations in one DLL: `sm_86` (RTX 30 series), `sm_89` (RTX 40 series) and `sm_120`
-(RTX 50 series). Two features need compute capability 9.0 or newer: programmatic dependent launch and the bulk L2 prefetch. The RTX 30 and
-RTX 40 code is built without them, and the engine uses them only on a GPU that runs the RTX 50 code. When it opens a model, the engine checks
-the GPU and stops with a message on GPUs older than compute capability 8.6 (RTX 20 series and earlier) and on GPUs the build has no code for.
-AMD GPUs and Macs are not supported.
+By default the prebuilt release DLL makes machine code for three consumer GPU generations in one library: `sm_86` (RTX 30 series), `sm_89` (RTX 40 series) and `sm_120` (RTX 50 series), compiled with CUDA Toolkit 13.2. Since 0.6.0, the source also natively supports **NVIDIA V100 (`sm_70`, Volta)** when compiled with CUDA Toolkit 12.x (CUDA 13 dropped `sm_70`), **2-GPU Tensor Parallelism (`TP=2`)**, and includes an experimental **AMD Radeon RDNA 3 / RDNA 4 HIP core kernel library** (`src/hip/`). Two features need compute capability 9.0 or newer: programmatic dependent launch and the bulk L2 prefetch; the `sm_70`, `sm_86` and `sm_89` builds omit them automatically. Intel GPUs and Macs are not supported.
 
-Only the RTX 5090 has been tested. The other cards run code compiled from the same source but not tuned for them. They are slower than
-the RTX 5090, and we have not checked that the engine works on each of them.
+Only the RTX 5090 has been physically tested by the developer. Other RTX cards, physical V100 cards, physical 2-GPU systems, and physical Radeon GPUs have not been physically tested yet.
 
 To build for one generation only (a faster build and a smaller file), name it when you configure, in a new build folder:
 
@@ -497,12 +500,48 @@ To build for one generation only (a faster build and a smaller file), name it wh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 ```
 
-Use `120` for the RTX 50 series, `89` for the RTX 40 series or `86` for the RTX 30 series. Values below 86 are refused.
+Use `120` for the RTX 50 series, `89` for the RTX 40 series, `86` for the RTX 30 series, or `70` for NVIDIA V100 (Volta, with CUDA Toolkit 12.x). Values below 70 are refused.
 
-One process uses one GPU. On a PC with several GPUs, choose it with `--device N` (GPU N of `yasakani info` and nvidia-smi) or with the
-`CUDA_VISIBLE_DEVICES` environment variable. With 0.1.5, `--device` could fail while the other GPUs were visible
-([#20](https://github.com/yasakani-dev/yasakani/issues/20)); 0.1.6 has a fix for this, confirmed by the
-reporter of #20 on a PC with two GPUs on November 18, 2026.
+### Building for NVIDIA V100 (`sm_70`, Volta, CUDA 12.x)
+
+CUDA 13 removed `sm_70`, so build V100 binaries with **CUDA Toolkit 12.x** (verified with CUDA 12.8 on Ubuntu 24.04):
+
+```sh
+# Qwen3.8-27B (libyskn.so for sm_70)
+cmake -S . -B build_sm70 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DCMAKE_CUDA_ARCHITECTURES=70
+cmake --build build_sm70 --target yskn -j
+
+# Inkling-2 Mini (libyskn_inkling2.so for sm_70)
+CUDA_HOME=/usr/local/cuda-12.8 INK2_NVFP4_TC=0 \
+  INK2_ARCHS="-gencode arch=compute_70,code=sm_70" \
+  bash src/inkling2/build_linux.sh
+```
+
+On newer NVIDIA GPUs, set `YSKN_VOLTA_PATH=1` to exercise the exact Volta FP16 WMMA / DP4A kernel path virtually.
+
+### Multi-GPU 2-Card Tensor Parallelism (`TP=2`, since 0.6.0)
+
+By default one process uses one GPU (`--device N` or `CUDA_VISIBLE_DEVICES`, [#20](https://github.com/yasakani-dev/yasakani/issues/20)). Since 0.6.0, both **Qwen3.8-27B** and **Inkling-2 Mini** also support **2-GPU Tensor Parallelism (`TP=2`)**, splitting weights and KV cache 50% / 50% across two GPUs (P2P with automatic host fallback):
+
+```sh
+# Split Qwen3.8-27B or Inkling-2 Mini across GPU 0 and GPU 1
+YSKN_DEVICES=0,1 yasakani selfcheck --model-dir ~/models/qwen38-quality
+YSKN_DEVICES=0,1 yasakani serve     --model-dir ~/models/qwen38-quality
+```
+
+On Windows PowerShell: `$env:YSKN_DEVICES="0,1"; yasakani serve --model-dir D:\models\qwen38`.
+
+### Experimental AMD Radeon RDNA 3 / RDNA 4 HIP Kernel Library (`src/hip/`, since 0.6.0)
+
+An experimental dual-architecture HIP core kernel library (`src/gpu_compat.hpp`, `src/hip/yskn_rdna_kernels.hpp`, `src/hip/yskn_rdna_lib.hip`) compiles Wave32 kernels (LNORD WMMA/DP4A, G6 GEMM, RotG4 decode & FA2, exact `int64` `TP=2` AllReduce, Inkling-2 DP4A) for **RDNA 3 (`gfx1100`, RX 7900 XTX)** and **RDNA 4 (`gfx1201`, RX 9070 XT)** with ROCm 6.4.1 `hipcc`:
+
+```sh
+bash src/hip/build_hip.sh   # outputs build_amd_hip/libyskn_rdna_hip.so (40/40 Wave32 kernels, 0 B spills)
+```
+
+Full `engine35` host-runtime HIP integration is planned for a follow-up release; physical Radeon hardware has not been tested yet.
 
 ## Measurement builds: a plain 8-bit or an FP16 key-value cache
 

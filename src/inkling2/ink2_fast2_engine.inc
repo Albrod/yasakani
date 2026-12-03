@@ -288,7 +288,7 @@ bool f2_router_topk(const GemvArgs& g0, const RouterArgs& r, int R, bool group) 
     f.g.nrhs = R;
     f.g.blocks = f.g.total_rows;
     grid = f.g.total_rows * ((R + 7) / 8);
-    if (group && c.experts <= 256 && R * c.top_k <= 2048) {
+    if (group && c.experts <= 256 && R * c.top_k <= 8192) {
       f.gr.idx = r.idx;
       f.gr.gcount = gcount;
       f.gr.gexp = gexp;

@@ -8,8 +8,12 @@
 #include <cuda_bf16.h>
 
 __device__ __forceinline__ unsigned ftc_pack(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);  // .x (lo) in the low half
   return *reinterpret_cast<unsigned*>(&v);
+#else
+  return (unsigned)kv_bfloat(lo) | ((unsigned)kv_bfloat(hi) << 16);
+#endif
 }
 
 __device__ __forceinline__ void ftc_mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
@@ -252,7 +256,8 @@ __global__ void __launch_bounds__(32 * W) kk_attn_flash_tc(AttnArgs a) {
 }
 
 // The CUDA backend runs this instead of the FP32 form when flash_tc is 3 or 6. Returns false for other values.
-static bool ink2_flash_tc_launch(const AttnArgs& a, int grid, cudaStream_t stream) {
+static bool ink2_flash_tc_launch(const AttnArgs& a, int grid, cudaStream_t stream, bool use_volta = false) {
+  if (use_volta) return ink2_volta::launch_flash_tc_volta(a, grid, stream);
   if (a.flash_tc == 3) kk_attn_flash_tc<3><<<grid, 96, 0, stream>>>(a);
   else if (a.flash_tc == 6) kk_attn_flash_tc<6><<<grid, 192, 0, stream>>>(a);
   else return false;

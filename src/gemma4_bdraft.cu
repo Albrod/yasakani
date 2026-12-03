@@ -2,6 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 #include "pdl.cuh"
 #include "q35.hpp"
+#include "volta_compat.cuh"
 #include "a8_prologue.cuh"
 #include "gemma4_kernels.hpp"
 #include <cuda_bf16.h>
@@ -24,7 +25,7 @@ constexpr int G4B_DGRP = G4B_DLH / 16;  // 336 groups of 16
 constexpr int G4B_DDYN = 4 * G4B_DGRP;  // 1344 = 2 sides * 2 taps * 336 groups
 
 __device__ __forceinline__ float gb_bf2f(uint16_t u) { return __uint_as_float((unsigned)u << 16); }
-__device__ __forceinline__ uint16_t gb_f2bf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+__device__ __forceinline__ uint16_t gb_f2bf(float f) { return yskn_f2bf_rne(f); }
 __device__ __forceinline__ float gb_y(const long long* p, float us, float tau) {
   return __fmul_rn(__fmul_rn(__ll2float_rn(*p), us), tau);
 }

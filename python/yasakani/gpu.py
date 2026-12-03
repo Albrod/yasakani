@@ -125,11 +125,13 @@ class GpuInfo:
 
     @property
     def arch(self) -> str:
-        """"ok" (8.6 to 8.9, 12.x: the released engine has code for it), "old" (below 8.6), "no-code" (9.x to 11.x, 13 and newer)
+        """"ok" (7.0 Volta, 8.6 to 8.9, 12.x), "old" (below 8.6 except 7.0), "no-code" (9.x to 11.x, 13+)
         or "unknown" (nvidia-smi did not tell)."""
         cc = self.compute_cap
         if cc is None:
             return "unknown"
+        if cc == (7, 0):
+            return "ok"
         if cc < (8, 6):
             return "old"
         if cc < (9, 0) or cc[0] == 12:
@@ -329,9 +331,9 @@ def describe(g: GpuInfo) -> str:
     if g.tested:
         return "RTX 5090: the card YASAKANI is tested and tuned on"
     if g.arch == "old":
-        return "compute capability %s: below 8.6, the released engine has no code for it" % g.cc_text
+        return "compute capability %s: below 7.0, the engine has no code for it" % g.cc_text
     if g.arch == "no-code":
-        return "compute capability %s: the released engine has no code for it (it is built for 8.6, 8.9 and 12.x)" % g.cc_text
+        return "compute capability %s: the engine has no code for it (it is built for 7.0 Volta, 8.6, 8.9 and 12.x)" % g.cc_text
     if g.total_mib is not None and g.total_mib < COMPACT_MIN_TOTAL_MIB:
         return "%d MiB: too small, the released models need a 12 GB card" % g.total_mib
     if g.total_mib is not None and g.total_mib < MIN_TOTAL_MIB:

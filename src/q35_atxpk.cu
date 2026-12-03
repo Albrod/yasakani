@@ -34,25 +34,53 @@ namespace {
 constexpr int PK_KT = 32, PK_LD = Q35_HD + 8, PK_ROW = 128, PK_REC = 2048;   
 constexpr float PK_LOG2E = 1.4426950408889634f;
 __device__ __forceinline__ void pk_mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+#endif
 }
 __device__ __forceinline__ void pk_ldm4(unsigned* r, const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned s = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+#else
+  (void)p; r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
 }
 __device__ __forceinline__ void pk_ldm4t(unsigned* r, const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned s = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+#else
+  (void)p; r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
 }
 __device__ __forceinline__ void pk_cp16(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+  *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
 }
 __device__ __forceinline__ void pk_cp4(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+  *reinterpret_cast<uint32_t*>(smem) = *reinterpret_cast<const uint32_t*>(gmem);
+#endif
 }
-__device__ __forceinline__ void pk_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void pk_waitn() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void pk_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N> __device__ __forceinline__ void pk_waitn() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
 __device__ __forceinline__ unsigned pk_pack(float lo, float hi) {
   const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<const unsigned*>(&v);
 }
@@ -702,8 +730,9 @@ template <int KB, bool VPK> static void pk_vsp_go(const Q35AtxPkArgs& U, cudaStr
   else launch_k(q35_atxpk_vsp_kernel<KB, true, VPK, 6, 2>, dim3((M + 15) / 16, sp, Q35_KVH), dim3(384), pkt_smem<KB, true, VPK>(), st, U);
 }
 static bool pk_dispatch(const Q35AttnArgs& A, const uint8_t* wk, const Q35PkArgs& P, cudaStream_t st, bool head_first) {
-  static bool attr = false;
-  if (!attr) {
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t bit = 1u << q35_cur_dev();
+  if (!(attr_mask.load(std::memory_order_relaxed) & bit)) {
     cudaError_t e = cudaSuccess;
     auto set = [&](const void* f, size_t smem) { const cudaError_t r = cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem); if (r != cudaSuccess && e == cudaSuccess) e = r; };
     set((const void*)q35_atxpk_kernel<true, true, 2>, PK_SMEM(2)); set((const void*)q35_atxpk_kernel<true, false, 2>, PK_SMEM(2)); set((const void*)q35_atxpk_kernel<false, true, 2>, PK_SMEM(2));
@@ -711,7 +740,7 @@ static bool pk_dispatch(const Q35AttnArgs& A, const uint8_t* wk, const Q35PkArgs
     pk_vsp_set<4, true>(e); pk_vsp_set<4, false>(e); pk_vsp_set<5, true>(e); pk_vsp_set<5, false>(e);
     pk3_set_all(e); pk4_set_all(e);
     if (e != cudaSuccess) throw std::runtime_error(std::string("launch_q35_atx_pk: cudaFuncSetAttribute failed: ") + cudaGetErrorString(e));
-    attr = true; }
+    attr_mask.fetch_or(bit, std::memory_order_release); }
   if (A.kv_fp16) throw std::runtime_error("launch_q35_atx_pk: FP16 KV");
   if (!P.rec || (!P.kp && !P.vp)) throw std::runtime_error("launch_q35_atx_pk: no packed stream");
   if ((P.kp ? !P.kps : !A.k8) || (P.vp ? !P.vps : !A.v8)) throw std::runtime_error("launch_q35_atx_pk: missing scales / INT8 container");

@@ -4,8 +4,11 @@
 
 
 #include "q35_g6.hpp"
+#include "gpu_caps.hpp"
+#include "volta_compat.cuh"
 #include "prefill_mode.hpp"
 #include "pm_math.cuh"
+#include <mma.h>
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
@@ -25,17 +28,29 @@ template <int K> __device__ __forceinline__ unsigned g6_field(const unsigned* w,
   if constexpr (FB >= 32) return v; else return v & ((1u << FB) - 1u);
 }
 __device__ __forceinline__ void mt_mma(int* d, const unsigned* a, uint2 b) {       
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+#else
+  (void)d; (void)a; (void)b;
+#endif
 }
 // K = 10 (5 bits per weight): the 12-bit table index at bit o of a lane-row stream of 10 words (= lno10_win of lnord.cu)
 __device__ __forceinline__ unsigned g6_win10(const unsigned* r, int o) {
   const int wi = o >> 5, sh = o & 31;
   return (sh <= 20 ? (r[wi] >> sh) : __funnelshift_r(r[wi], r[wi + 1], sh)) & 0xFFFu;
 }
-__device__ __forceinline__ void mt_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void mt_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
 __device__ __forceinline__ void mt_cp16s(unsigned saddr, const void* gmem_src) {  
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_src) : "memory");
+#else
+  (void)saddr; (void)gmem_src;
+#endif
 }
 __device__ __forceinline__ void mt_mad_wide(long long& acc, int a, int b) { asm("mad.wide.s32 %0, %1, %2, %0;" : "+l"(acc) : "r"(a), "r"(b)); }
 template <int K> __global__ void __launch_bounds__(256) mt_predecode2_kernel(TensorDev t, uint4* w8) {
@@ -93,10 +108,18 @@ template <int MB> struct G6C {
   static constexpr size_t SMEM = (size_t)G6_S * (SA + SB) + (size_t)2 * BM * G6_GP * 4 + (size_t)2 * 2 * BM * 4;
   static constexpr int NACC = MB * 4 * 4;                              
 };
-template <int N> __device__ __forceinline__ void g6_cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
+template <int N> __device__ __forceinline__ void g6_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
 __device__ __forceinline__ void g6_mma0(int* d, const unsigned* a, uint2 b) {   
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
                : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(0));
+#else
+  (void)a; (void)b; d[0] = d[1] = d[2] = d[3] = 0;
+#endif
 }
 template <int MB, bool BG, bool PN>   
 __global__ void __launch_bounds__(G6_NT, 1) mt_gemm6_kernel(Q35G6Args P, int MT, int G, long long* skp, int* sks) {
@@ -114,11 +137,30 @@ __global__ void __launch_bounds__(G6_NT, 1) mt_gemm6_kernel(Q35G6Args P, int MT,
   const int nseg = P.n_seg;
   const int cb1 = nseg > 1 ? P.seg[1].cta_begin : 1 << 30, cb2 = nseg > 2 ? P.seg[2].cta_begin : 1 << 30;
   const int NT = P.seg[nseg - 1].cta_begin + P.seg[nseg - 1].ctas;    
-  const int U = MT * NT * G;                                           
+  const int total_tiles = MT * NT;
+  const int U = total_tiles * G;                                           
   const int u0 = (int)((long long)U * blockIdx.x / gridDim.x), u1 = (int)((long long)U * (blockIdx.x + 1) / gridDim.x);
   const int nq = (u1 - u0) * 8;                                        
   const unsigned sA_s = (unsigned)__cvta_generic_to_shared(sA), sB_s = (unsigned)__cvta_generic_to_shared(sB);
   auto seg_of = [&](int tn) { return tn >= cb2 ? 2 : (tn >= cb1 ? 1 : 0); };
+  const int W = (int)gridDim.x;
+  const bool swizzle_sk = (W < total_tiles);
+  const int sk_q = swizzle_sk ? (total_tiles / W) : 1;
+  const int sk_rem = swizzle_sk ? (total_tiles - sk_q * W) : 0;
+  const int sk_split = sk_rem * (sk_q + 1);
+  auto map_tile = [&](int raw_tile) -> int {
+    if (!swizzle_sk) return raw_tile;
+    int grp, loc;
+    if (raw_tile < sk_split) {
+      grp = raw_tile / (sk_q + 1);
+      loc = raw_tile - grp * (sk_q + 1);
+    } else {
+      const int d = raw_tile - sk_split;
+      grp = sk_rem + d / sk_q;
+      loc = d - (grp - sk_rem) * sk_q;
+    }
+    return loc * W + grp;
+  };
   
 #define G6F(f, s) ((s) == 0 ? P.seg[0].f : ((s) == 1 ? P.seg[1].f : P.seg[2].f))
   constexpr int NA = BM / 64;                                          
@@ -127,7 +169,8 @@ __global__ void __launch_bounds__(G6_NT, 1) mt_gemm6_kernel(Q35G6Args P, int MT,
   int pu = u0, pkk = 0, pg = 0, pcnt = 0, pkc = 0; bool pv0 = true, pv1 = true;   
   const int8_t* pa = nullptr; const uint4* pb = nullptr;
   auto psetup = [&]() {                                                
-    const int tile = pu / G; pg = pu - tile * G;
+    const int raw_tile = pu / G; pg = pu - raw_tile * G;
+    const int tile = map_tile(raw_tile);
     const int tn = tile / MT, tm = tile - tn * MT, s = seg_of(tn);
     const int row0 = tm * BM; pcnt = min(BM, P.R - row0); pkc = G6F(t.Kc, s);
     const int nblk = pkc >> 8;
@@ -182,13 +225,22 @@ __global__ void __launch_bounds__(G6_NT, 1) mt_gemm6_kernel(Q35G6Args P, int MT,
       const unsigned bb = bw + slot * SB, as = aw + slot * SA + (s ? a1off : a0off);
       asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];\n" : "=r"(ba.x), "=r"(ba.y), "=r"(ba.z), "=r"(ba.w) : "r"(bb + s * 512));
       asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];\n" : "=r"(bc.x), "=r"(bc.y), "=r"(bc.z), "=r"(bc.w) : "r"(bb + 1024 + s * 512));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(a[0][0]), "=r"(a[0][1]), "=r"(a[0][2]), "=r"(a[0][3]) : "r"(as));
+#else
+      a[0][0] = a[0][1] = a[0][2] = a[0][3] = 0u;
+#endif
       const uint2 b0 = make_uint2(ba.x, ba.y), b1 = make_uint2(ba.z, ba.w), b2 = make_uint2(bc.x, bc.y), b3 = make_uint2(bc.z, bc.w);
       #pragma unroll
       for (int i = 0; i < MB; ++i) {                                   
-        if (i + 1 < MB)
+        if (i + 1 < MB) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                        : "=r"(a[(i + 1) & 1][0]), "=r"(a[(i + 1) & 1][1]), "=r"(a[(i + 1) & 1][2]), "=r"(a[(i + 1) & 1][3]) : "r"(as + (i + 1) * 1024));
+#else
+          a[(i + 1) & 1][0] = a[(i + 1) & 1][1] = a[(i + 1) & 1][2] = a[(i + 1) & 1][3] = 0u;
+#endif
+        }
         if (first && s == 0) { g6_mma0(d[i][0], a[i & 1], b0); g6_mma0(d[i][1], a[i & 1], b1); g6_mma0(d[i][2], a[i & 1], b2); g6_mma0(d[i][3], a[i & 1], b3); }
         else { mt_mma(d[i][0], a[i & 1], b0); mt_mma(d[i][1], a[i & 1], b1); mt_mma(d[i][2], a[i & 1], b2); mt_mma(d[i][3], a[i & 1], b3); }
       }
@@ -202,7 +254,8 @@ __global__ void __launch_bounds__(G6_NT, 1) mt_gemm6_kernel(Q35G6Args P, int MT,
     const bool lastu = u + 1 == u1;                                    
     if (u == u0 || cg == 0) {                                          
       ++piece; pgs0 = cg;
-      const int tn = ctile / MT, tm = ctile - tn * MT, row0 = tm * BM;
+      const int m_tile = map_tile(ctile);
+      const int tn = m_tile / MT, tm = m_tile - tn * MT, row0 = tm * BM;
       fill(piece & 1, seg_of(tn), row0, min(BM, P.R - row0));
       
       if (tn == 0 && cg == 0 && tid < BM && row0 + tid < P.R && P.us_out)
@@ -270,7 +323,8 @@ __global__ void __launch_bounds__(G6_NT, 1) mt_gemm6_kernel(Q35G6Args P, int MT,
           for (int c = 0; c < 4; ++c) acc[i][j][c] += __ldcg(sp + (size_t)((i * 4 + j) * 4 + c) * G6_NT); } }
     }
     {                                                                  
-      const int tn = tile / MT, tm = tile - tn * MT, row0 = tm * BM, cnt = min(BM, P.R - row0), buf = piece & 1, s = seg_of(tn);
+      const int m_tile = map_tile(tile);
+      const int tn = m_tile / MT, tm = m_tile - tn * MT, row0 = tm * BM, cnt = min(BM, P.R - row0), buf = piece & 1, s = seg_of(tn);
       float* const yb = G6F(y, s); const int ldy = G6F(ldy, s); const bool wr = G6F(S, s) != nullptr;
       const int n = (tn - G6F(cta_begin, s)) * G6_BN + 32 * wn + 2 * tig, nN = G6F(t.N, s);   
       #pragma unroll
@@ -295,6 +349,8 @@ __global__ void __launch_bounds__(G6_NT, 1) mt_gemm6_kernel(Q35G6Args P, int MT,
 }
 
 #include "q35_g6_whole.cuh"
+#include "q35_g6_fast.cuh"
+#include "q35_g6_volta.cuh"
 
 template <int MB, bool BG, bool PN> static int g6_prepare_kernel(int sms) {
   using C = G6C<MB>;
@@ -306,6 +362,18 @@ template <int MB, bool BG, bool PN> static int g6_prepare_kernel(int sms) {
   return sms * per;
 }
 void q35_g6_prepare(Q35G6Workspace& W, int sms) {
+  if (gpu_volta_path()) {
+    W.fast_sms = sms;
+    W.partial_bytes = 256;
+    W.flags_bytes = 256;
+    W.tile = 0;
+    W.wide_ready = false;
+    W.fast_64_ready = true;
+    W.fast_128_bk64_ready = false;
+    W.fast_128_bk128_ready = false;
+    for (int i = 0; i < 4; ++i) W.resident[i] = sms * 2;
+    return;
+  }
   W.resident[0] = g6_prepare_kernel<4, false, false>(sms);
   W.resident[1] = g6_prepare_kernel<4, false, true>(sms);
   W.resident[2] = g6_prepare_kernel<2, true, false>(sms);
@@ -313,7 +381,11 @@ void q35_g6_prepare(Q35G6Workspace& W, int sms) {
   int cap = *std::max_element(W.resident, W.resident + 4);
   W.partial_bytes = (size_t)(cap + 1) * G6_NT * G6C<4>::NACC * sizeof(long long);
   W.flags_bytes = (size_t)(cap + 1) * 2 * sizeof(int);
-  if (W.tile == 4 && sms == 170) {
+  W.fast_sms = sms;
+  W.fast_64_ready        = g6_prepare_fast_one<2, 4, 2, 4, 64, 3, 2>();
+  W.fast_128_bk64_ready  = g6_prepare_fast_one<2, 4, 4, 4, 64, 4, 1>();
+  W.fast_128_bk128_ready = g6_prepare_fast_one<2, 4, 4, 4, 128, 3, 1>();
+  if (W.tile == 4) {
     Q35G6Workspace wide;
     g6_prepare_whole<4, 2, 4, 34>(wide, sms);
     W.wide_ready = wide.tile_rows == 128 && wide.tile_resident >= sms;
@@ -347,15 +419,103 @@ void q35_g6_decode(const TensorDev& t, uint4* dst, cudaStream_t st) {
   else if (t.k_default == 10) mt_predecode2_kernel<10><<<blocks, 256, 0, st>>>(t, dst);
   else throw std::runtime_error("q35_g6_decode: K must be 4, 6, 8 or 10");
 }
-bool launch_q35_g6(const GemvLaunch& P, Q35G6Workspace& W, int pm, cudaStream_t st) {
-  if (!W.weights || P.M < 256 || !P.xsum || P.lo || P.fuse || P.draft || P.e_fuse || P.f_mode || P.xsm_part || P.n_seg < 1 || P.n_seg > 3)
+bool launch_q35_g6(const GemvLaunch& P, Q35G6Workspace& W, int pm, cudaStream_t st, bool allow_fast) {
+  const char* e_fg = std::getenv("YSKN_Q35_PF_FAST_GEMM");
+  const int fast_env = (e_fg && e_fg[0]) ? std::atoi(e_fg) : 4; // 4=auto-hybrid (g6_whole when aligned, BK128 fast on tail/small-M)
+  const bool volta = gpu_volta_path();
+  const bool any_fast_ready = W.fast_64_ready || W.fast_128_bk64_ready || W.fast_128_bk128_ready;
+  const bool try_fast = allow_fast && fast_env != 0 && any_fast_ready && P.M >= 128;
+  if (!W.weights || (!volta && !try_fast && P.M < 256) || !P.xsum || P.lo || P.fuse || P.draft || P.e_fuse || P.f_mode || P.xsm_part || P.n_seg < 1 || P.n_seg > 3)
     return false;
   size_t bytes = 0, shape_bytes = 0; int nt = 0; bool pn = false; const int Kc = P.seg[0].t.Kc;
   if (Kc < 512 || Kc % 512) return false;
   const int groups = Kc / 512;
-  bool whole = W.tile && groups <= G6_GP && P.M % W.tile_rows == 0;
+
+  if (volta) {
+    constexpr int tile_cols = g6_volta::BN; // 128
+    Q35G6Args Q{}; Q.n_seg = P.n_seg; Q.R = P.M; Q.eps = P.xsm_eps; Q.us_out = P.us_out;
+    Q.xsm_sst = P.xsm_sst; Q.xsm_nb = P.xsm_nb; Q.xsm_n = P.xsm_n; Q.pm = pm;
+    for (int s = 0; s < P.n_seg; ++s) {
+      const auto& t = P.seg[s].t;
+      if (!t.lno || !t.lut8 || t.tile_k || t.group_worker || t.Kc != Kc || t.N <= 0 || t.N % 16 ||
+          (t.k_default != 4 && t.k_default != 6 && t.k_default != 8 && t.k_default != 10))
+        return false;
+      auto& g = Q.seg[s]; g.t = t; g.y = P.seg[s].part; g.ldy = t.N; g.qx = P.qx; g.alpha = P.alpha; g.S = P.xsm_S;
+      g.cta_begin = nt; g.ctas = (t.N + tile_cols - 1) / tile_cols; nt += g.ctas;
+      shape_bytes += (size_t)t.N * t.Kc;
+      const auto saved = W.cached.find(t.lno);
+      if (saved != W.cached.end()) g.w8 = saved->second;
+      else { g.w8 = reinterpret_cast<uint4*>(reinterpret_cast<char*>(W.weights) + bytes); bytes += (size_t)t.N * t.Kc; }
+    }
+    if (shape_bytes > W.weight_bytes) {
+      for (int s = 0; s < P.n_seg; ++s)
+        if ((size_t)P.seg[s].t.N * P.seg[s].t.Kc > W.weight_bytes) return false;
+      for (int s = 0; s < P.n_seg; ++s) {
+        GemvLaunch one = P; one.n_seg = 1; one.seg[0] = P.seg[s]; one.seg[0].cta_begin = 0;
+        if (!launch_q35_g6(one, W, pm, st, allow_fast)) throw std::runtime_error("q35_g6(volta): validated segment could not launch");
+      }
+      return true;
+    }
+    for (int s = 0; s < P.n_seg; ++s) {
+      const auto& t = P.seg[s].t;
+      if (W.cached.find(t.lno) != W.cached.end()) continue;
+      const int blocks = ((t.N / 16) * (t.Kc / 256) + 7) / 8;
+      uint4* dst = const_cast<uint4*>(Q.seg[s].w8);
+      if (t.k_default == 6) mt_predecode2_kernel<6><<<blocks, 256, 0, st>>>(t, dst);
+      else if (t.k_default == 8) mt_predecode2_kernel<8><<<blocks, 256, 0, st>>>(t, dst);
+      else if (t.k_default == 4) mt_predecode2_kernel<4><<<blocks, 256, 0, st>>>(t, dst);
+      else if (t.k_default == 10) mt_predecode2_kernel<10><<<blocks, 256, 0, st>>>(t, dst);
+      else throw std::runtime_error("q35_g6(volta): K must be 4, 6, 8 or 10");
+    }
+    const bool use_exact = (!allow_fast) || (fast_env == 0);
+    g6_volta::launch_g6_volta(Q, nt, groups, use_exact, st);
+    return true;
+  }
+
+  // 0 = exact int64, 1 = fast 64x128 (2 CTAs/SM, BK=64, 3-stage),
+  // 2 = fast 128x128 (16 warps, BK=64, 4-stage), 3 = fast 128x128 (16 warps, BK=128, 3-stage)
+  int fast_mode = 0;
+  if (try_fast) {
+    bool whole_elig = false;
+    if (fast_env == 4) {
+      const bool wide_ok = W.wide_ready && W.tile == 4 && P.M >= 512 && P.M % 128 == 0 && P.n_seg == 1 &&
+                           P.seg[0].t.N % 128 == 0 && Kc == 17408;
+      bool std_ok = W.tile && groups <= G6_GP && P.M >= 256 && P.M % W.tile_rows == 0;
+      for (int s = 0; std_ok && s < P.n_seg; ++s) std_ok = (P.seg[s].t.N % W.tile_cols == 0);
+      whole_elig = wide_ok || std_ok;
+    }
+    bool all128 = !whole_elig;
+    int nt128 = 0;
+    for (int s = 0; all128 && s < P.n_seg; ++s) {
+      const int n = P.seg[s].t.N;
+      if (n <= 0 || n % 128 != 0) { all128 = false; break; }
+      nt128 += n / 128;
+    }
+    if (all128) {
+      const int row_tiles_128 = (P.M + 127) / 128;
+      const bool small_grid = (P.M < 256) || (row_tiles_128 * nt128 < W.fast_sms);
+      if (fast_env == 3) {
+        if (W.fast_64_ready) fast_mode = 1;
+        else if (W.fast_128_bk64_ready) fast_mode = 2;
+        else if (W.fast_128_bk128_ready) fast_mode = 3;
+      } else if (fast_env == 2 || fast_env == 4) {
+        if (small_grid && W.fast_64_ready) fast_mode = 1;
+        else if (W.fast_128_bk128_ready) fast_mode = 3;
+        else if (W.fast_128_bk64_ready) fast_mode = 2;
+        else if (W.fast_64_ready) fast_mode = 1;
+      } else {
+        if (small_grid && W.fast_64_ready) fast_mode = 1;
+        else if (W.fast_128_bk64_ready) fast_mode = 2;
+        else if (W.fast_128_bk128_ready) fast_mode = 3;
+        else if (W.fast_64_ready) fast_mode = 1;
+      }
+    }
+  }
+  if (fast_mode == 0 && P.M < 256) return false;
+
+  bool whole = (fast_mode == 0) && W.tile && groups <= G6_GP && P.M % W.tile_rows == 0;
   for (int s = 0; whole && s < P.n_seg; ++s) whole = P.seg[s].t.N % W.tile_cols == 0;
-  const int tile_cols = whole ? W.tile_cols : G6_BN;
+  const int tile_cols = (fast_mode > 0) ? 128 : (whole ? W.tile_cols : G6_BN);
   Q35G6Args Q{}; Q.n_seg = P.n_seg; Q.R = P.M; Q.eps = P.xsm_eps; Q.us_out = P.us_out;
   Q.xsm_sst = P.xsm_sst; Q.xsm_nb = P.xsm_nb; Q.xsm_n = P.xsm_n; Q.pm = pm;
   for (int s = 0; s < P.n_seg; ++s) {
@@ -369,7 +529,7 @@ bool launch_q35_g6(const GemvLaunch& P, Q35G6Workspace& W, int pm, cudaStream_t 
     if (saved!=W.cached.end()) g.w8=saved->second;
     else { g.w8 = reinterpret_cast<uint4*>(reinterpret_cast<char*>(W.weights) + bytes); bytes += (size_t)t.N * t.Kc; }
   }
-  if ((long long)((P.M + 63) / 64) * nt * (Kc / 512) * 8 >= (1LL << 30)) return false;
+  if (fast_mode == 0 && (long long)((P.M + 63) / 64) * nt * (Kc / 512) * 8 >= (1LL << 30)) return false;
   if (shape_bytes > W.weight_bytes) {
     
     
@@ -377,7 +537,7 @@ bool launch_q35_g6(const GemvLaunch& P, Q35G6Workspace& W, int pm, cudaStream_t 
       if ((size_t)P.seg[s].t.N * P.seg[s].t.Kc > W.weight_bytes) return false;
     for (int s = 0; s < P.n_seg; ++s) {
       GemvLaunch one = P; one.n_seg = 1; one.seg[0] = P.seg[s]; one.seg[0].cta_begin = 0;
-      if (!launch_q35_g6(one, W, pm, st)) throw std::runtime_error("q35_g6: validated segment could not launch");
+      if (!launch_q35_g6(one, W, pm, st, allow_fast)) throw std::runtime_error("q35_g6: validated segment could not launch");
     }
     return true;
   }
@@ -392,8 +552,14 @@ bool launch_q35_g6(const GemvLaunch& P, Q35G6Workspace& W, int pm, cudaStream_t 
     else if (t.k_default == 10) mt_predecode2_kernel<10><<<blocks, 256, 0, st>>>(t, dst);
     else throw std::runtime_error("q35_g6: K must be 4, 6, 8 or 10");
   }
-  if (W.wide_ready && W.tile == 4 && P.M == 2048 && P.n_seg == 1 &&
-      P.seg[0].t.N == 5120 && Kc == 17408) {
+  if (fast_mode == 3) {
+    g6_launch_fast<2, 4, 4, 4, 128, 3, 1>(Q, nt, groups, st);
+  } else if (fast_mode == 2) {
+    g6_launch_fast<2, 4, 4, 4, 64, 4, 1>(Q, nt, groups, st);
+  } else if (fast_mode == 1) {
+    g6_launch_fast<2, 4, 2, 4, 64, 3, 2>(Q, nt, groups, st);
+  } else if (W.wide_ready && W.tile == 4 && P.M >= 512 && P.M % 128 == 0 && P.n_seg == 1 &&
+      P.seg[0].t.N % 128 == 0 && Kc == 17408) {
     g6_launch_whole<4, 2, 4, 34>(Q, nt, groups, st);
   } else if (whole) {
     switch (W.tile) {

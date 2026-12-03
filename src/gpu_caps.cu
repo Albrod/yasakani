@@ -11,6 +11,7 @@
 #include "gpu_caps.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -20,6 +21,13 @@ __global__ void gpu_caps_probe_kernel() {}   // never launched; only its attribu
 
 // -1: no GPU opened yet; 1: every GPU opened in this process runs sm_90+ code; 0: at least one does not.
 std::atomic<int> g_sm90{-1};
+// -1: unset; 1: Volta path active (sm_70/ptx<80 or YSKN_VOLTA_PATH=1); 0: sm_80+ native path.
+std::atomic<int> g_volta{-1};
+
+bool volta_env_forced() {
+  const char* e = std::getenv("YSKN_VOLTA_PATH");
+  return e && e[0] && std::atoi(e) != 0;
+}
 
 std::string cuda_error(cudaError_t e) { return std::string(cudaGetErrorName(e)) + ": " + cudaGetErrorString(e); }
 }  // namespace
@@ -31,22 +39,37 @@ void select_gpu(int device) {
   e = cudaGetDeviceProperties(&p, device);
   if (e != cudaSuccess) throw std::runtime_error("CUDA device " + std::to_string(device) + " cannot be used (" + cuda_error(e) + ")");
   const std::string gpu = std::string(p.name) + " (compute capability " + std::to_string(p.major) + "." + std::to_string(p.minor) + ")";
-  if (p.major * 10 + p.minor < 86)
-    throw std::runtime_error("this GPU is not supported: " + gpu + ". YASAKANI needs an NVIDIA GeForce RTX 30, 40 or 50 series GPU "
-                             "(compute capability 8.6 or newer).");
+  if (p.major * 10 + p.minor < 70)
+    throw std::runtime_error("this GPU is not supported: " + gpu + ". YASAKANI needs compute capability 7.0 (Volta V100) or newer.");
   cudaFuncAttributes fa{};
   e = cudaFuncGetAttributes(&fa, gpu_caps_probe_kernel);
   if (e != cudaSuccess) {
     (void)cudaGetLastError();   // clear the (non-sticky) error
-    throw std::runtime_error("this build of the engine has no GPU code for " + gpu + " (" + cuda_error(e) + "). The release build runs on "
-                             "compute capability 8.6, 8.9 and 12.x (RTX 30, 40 and 50 series).");
+    throw std::runtime_error("this build of the engine has no GPU code for " + gpu + " (" + cuda_error(e) + "). Build with "
+                             "-DCMAKE_CUDA_ARCHITECTURES=70 for Volta V100 or 86;89;120 for RTX 30/40/50.");
   }
-  const int sm90 = fa.ptxVersion >= 90 ? 1 : 0;
+  const bool forced = volta_env_forced();
+  const int volta = (forced || fa.ptxVersion < 80 || (p.major * 10 + p.minor) < 80) ? 1 : 0;
+  const int sm90 = (!volta && fa.ptxVersion >= 90) ? 1 : 0;
   int cur = g_sm90.load();
   while (!g_sm90.compare_exchange_weak(cur, cur == 0 ? 0 : sm90)) {}
+  int vcur = g_volta.load();
+  while (!g_volta.compare_exchange_weak(vcur, vcur == 1 ? 1 : volta)) {}
 }
 
 bool gpu_sm90_features() { return g_sm90.load(std::memory_order_relaxed) == 1; }
+
+bool gpu_volta_path() {
+  if (volta_env_forced()) return true;
+  const int v = g_volta.load(std::memory_order_relaxed);
+  if (v >= 0) return v == 1;
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, gpu_caps_probe_kernel) == cudaSuccess) {
+    return fa.ptxVersion < 80;
+  }
+  (void)cudaGetLastError();
+  return false;
+}
 
 void gpu_code_arch(int* ptx, int* sass) {
   cudaFuncAttributes fa{};

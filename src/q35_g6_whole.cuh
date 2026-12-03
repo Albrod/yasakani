@@ -137,10 +137,14 @@ g6_whole_kernel(const __grid_constant__ Q35G6Args P, int row_tiles, int groups) 
       #pragma unroll
       for (int i = 0; i < RM; ++i) {
         unsigned a[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const unsigned addr = a_warp + slot * Tile::ABytes + i * 1024 +
                               16 * ((2 * half + (lane >> 4)) ^ ((local_row >> 1) & 3));
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                      : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
+#else
+        a[0] = a[1] = a[2] = a[3] = 0u;
+#endif
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
           if (chunk == 0 && half == 0) g6_mma0(dots[i][j], a, weights[j]);

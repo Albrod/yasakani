@@ -87,6 +87,8 @@ struct NormArgs {
   // Image positions (ink2_vision_api.h): with img != NULL, a row of job 0 (embed_stride > 0) whose
   // st[row].pad = k > 0 takes the bfloat16 feature row img[k - 1] (n values) as it is: no table row, no norm.
   const u16* img;
+  // TP=2 embedding row range [embed_lo, embed_hi); embed_hi == 0 means full table (TP=1).
+  int embed_lo, embed_hi;
 };
 
 // Top-k routing from the router logits. One block of >= E threads.
@@ -335,7 +337,8 @@ struct PickArgs {
   INK2_DRAFT_KERNEL_LIST(X)  \
   X(kv_attention, AttnArgs) X(kv_merge, AttnArgs) X(kv_capture, KvCaptureArgs) X(kv_stripes, AttnArgs) \
   X(pick_tile, PickArgs) X(attn_gqa_splitk, AttnArgs) X(attn_splitk_reduce, AttnArgs) \
-  X(attn_rel, AttnArgs) X(attn_flash, AttnArgs)
+  X(attn_rel, AttnArgs) X(attn_flash, AttnArgs) \
+  X(ecomb_sum, ECombArgs) X(ecomb_conv, ECombArgs)
 
 enum {
 #define X(name, A) KID_##name,
@@ -364,7 +367,7 @@ struct Backend {
   // Optional: record the kernels of a step once and replay them with one call.
   virtual bool graph_supported() { return false; }
   virtual bool supports_nvfp4_prefill() { return false; }
-  virtual bool set_packed_prompt(bool enabled) { return !enabled; }
+  virtual bool set_packed_prompt(int mode) { return mode == 0; }
   virtual bool set_draft_l2(int mib) { return mib == 0; }
   virtual void graph_begin() {}
   virtual void* graph_end() { return nullptr; }
@@ -384,7 +387,17 @@ struct Backend {
   // CUDA: the stream (cudaStream_t) the kernels run on, for work launched outside this interface (the image
   // tower). NULL: the legacy default stream, which is ordered with the blocking stream of the CUDA backend.
   virtual void* native_stream() { return nullptr; }
+  virtual int device_id() { return 0; }
+  virtual bool volta_path() { return false; }
 };
 
 Backend* ink2_make_host_backend();
 Backend* ink2_make_cuda_backend(char* err, int err_cap);  // NULL on failure
+Backend* ink2_make_cuda_backend_dev(int device_id, char* err, int err_cap);  // NULL on failure
+
+// 2-GPU Tensor Parallelism AllReduce communicator (modes: 1=same-GPU zero-copy, 2=P2P pull-add, 3=pinned-host fallback).
+struct Ink2TpComm;
+Ink2TpComm* ink2_tp_comm_create(int dev0, void* stream0, int dev1, void* stream1, size_t max_floats, int p2p_opt,
+                                int* mode_out, char* err, int err_cap);
+void ink2_tp_comm_destroy(Ink2TpComm* c);
+int ink2_tp_comm_allreduce_sum(Ink2TpComm* c, float* buf0, float* buf1, size_t n);

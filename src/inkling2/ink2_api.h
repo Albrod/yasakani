@@ -94,7 +94,7 @@ INK2_API int ink2_feed(void* h, int token);
 // Options: "graph" 1 = record the kernels of a step once and replay them with one call (cuda only);
 // "gemvc" / "exp13c" 0 = use the row-per-warp kernels instead of the column-owner forms (default 1;
 // passes of several rows always use the column-owner expert form);
-// before ink2_finalize only: "max_rows" = largest R of a pass (default 128, R * top_k <= 2048),
+// before ink2_finalize only: "max_rows" = largest R of a pass (default 128, R * top_k <= 8192),
 // "rollback" = positions ink2_truncate can always drop (default 64; the rings keep
 // max(max_rows, rollback) extra positions); "chunk" = rows per pass of ink2_feed_many (default 128).
 // With INK2_CAP_KV, before finalize: "kv_rotg4" (legacy alias "kv_mxfp8") stores the keys and values of the
@@ -165,3 +165,8 @@ INK2_API int ink2_microbench(char* report, int report_cap);
 INK2_API int ink2_selftest(const char* backend, char* report, int report_cap);
 // Allocated KV payload (including precision metadata and history tail) and attention workspace, in bytes.
 INK2_API int ink2_kv_memory(void* h, long long* cache, long long* workspace);
+// Tensor Parallelism & Volta status query:
+// tp_size: 1 or 2; devs[2]: CUDA device ids; mode: 0=TP1, 1=same-GPU zero-copy, 2=P2P, 3=pinned-host;
+// rank_mem[2]: bytes allocated per rank; rank_kv[2]: KV cache bytes per rank; volta_out: 1 if Volta path active.
+INK2_API int ink2_tp_info(void* h, int* tp_size, int* devs2, int* mode, long long* rank_mem2, long long* rank_kv2,
+                          int* volta_out);

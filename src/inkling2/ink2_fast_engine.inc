@@ -31,17 +31,20 @@ void fast_resolve() {
   pdl_on = be->set_pdl(false) ? 1 : 0;
   if (!finalized || fast_opt <= 0) return;
   const int cc = be->fast_level();
-  if (cc < 86) return;
+  if (cc < 70) return;
   const int H = c.hidden, I = c.expert_inner, k = c.top_k;
-  // shapes the fast kernels handle: fx13 one thread per 16 columns (<= 256), fx2 two or three units per lane
-  if (H % 16 || H / 16 > 256 || I % 16 || I / 16 <= 64 || I / 16 > 96 || I % 8 || k > 32) return;
+  // shapes the fast kernels handle: fx13 one thread per 16 columns (<= 256), fxcol any I/16 <= 256 (fx2 up to 96)
+  if (H % 16 || H / 16 > 256 || I % 16 || I / 16 < 1 || I / 16 > 256 || (fx2_mode == 0 && I / 16 > 96) || I % 8 || k > 32) return;
   bool any = false;
   for (const Layer& L : layers) any = any || fast_layer_ok(L);
   if (!any) return;
-  // shared memory of fx2: (R * k + R) * hb floats for the largest pass
+  // shared memory of fx2: (R * k + R) * hb floats for the largest pass (only needed when fx2_mode == 0)
   int hb = fx2_hb;
   while (hb > 1 && (long long)(max_rows * k + max_rows) * hb * 4 > be_fast_smem()) hb >>= 1;
-  if ((long long)(max_rows * k + max_rows) * hb * 4 > be_fast_smem()) return;
+  if ((long long)(max_rows * k + max_rows) * hb * 4 > be_fast_smem()) {
+    if (fx2_mode != 1 || H % 16 != 0) return;
+    hb = 0;
+  }
   fx2_hb_used = hb;
   fast = cc;
   pdl_on = be->set_pdl(pdl_opt != 0) ? 1 : 0;

@@ -5,7 +5,10 @@
 #include <cstdlib>
 #include <algorithm>
 #include "kernels.hpp"
+#include "gpu_caps.hpp"
+#include "volta_compat.cuh"
 #include <cuda_bf16.h>
+#include <mma.h>
 #include "a8_prologue.cuh"
 namespace yskn {
 
@@ -48,8 +51,12 @@ __device__ __forceinline__ unsigned lno10_win(const unsigned* r, int o) {
   return (sh <= 20 ? (r[wi] >> sh) : __funnelshift_r(r[wi], r[wi + 1], sh)) & 0xFFFu;
 }
 __device__ __forceinline__ void lno_mma(int* d, const unsigned* a, uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+#else
+  (void)d; (void)a; (void)b;
+#endif
 }
 __device__ __forceinline__ float lno_madd(float acc, float a, float b) { return __fadd_rn(acc, __fmul_rn(a, b)); }   
 __device__ __forceinline__ void lno_touch(const uint4* p) { unsigned x; asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(x) : "l"(p)); asm volatile("" :: "r"(x)); }   
@@ -57,6 +64,8 @@ __device__ __forceinline__ void lno_touch(const uint4* p) { unsigned x; asm vola
 __device__ __forceinline__ float lno_xsm_rm(const float* __restrict__ al, int G) { float m = 0.f; for (int k = 0; k < G; ++k) m = fmaxf(m, __ldg(al + k)); return m > 0.f ? __fdiv_rn(16777216.f, m) : 0.f; }
 __device__ __forceinline__ float lno_xsm_us(const float* __restrict__ al, int G) { float m = 0.f; for (int k = 0; k < G; ++k) m = fmaxf(m, __ldg(al + k)); return ldexpf(m, -24); }
 __device__ __forceinline__ long long lno_xsm_A(float alpha, float rm) { return (long long)__float2int_rn(__fmul_rn(alpha, rm)); }
+
+#include "lnord_volta.cuh"
 
 
 
@@ -101,7 +110,7 @@ void lnord_build(const uint4* frag, int N, int Kc, int K, uint4* out, cudaStream
 
 
 __device__ __forceinline__ float uf_bf2f(uint16_t u) { return __uint_as_float((unsigned)u << 16); }
-__device__ __forceinline__ uint16_t uf_f2bf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+__device__ __forceinline__ uint16_t uf_f2bf(float f) { return yskn_f2bf_rne(f); }
 __device__ __forceinline__ float uf_rbf(float f) { return uf_bf2f(uf_f2bf(f)); }
 __device__ __forceinline__ void uf_fwht(float (&v)[8], float* xch) {
   const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
@@ -222,7 +231,7 @@ __global__ void __launch_bounds__((NR > 1 ? NR : (UWX ? UWX : lno_uw<MT>())) * 3
     #pragma unroll
     for (int u = 0; u < NU; ++u) mx[u] = __ldg(sp + boff(1) + 32 * u);
   }
-  if (XSM && G > 64 && blockIdx.x == 0 && blockIdx.y == 0 && (int)threadIdx.x < M) P.us_out[threadIdx.x] = lno_xsm_us(P.alpha + (size_t)threadIdx.x * G, G);
+  if (XSM && G > 64 && blockIdx.x == 0 && blockIdx.y == 0 && (int)threadIdx.x < M) P.us_out[threadIdx.x] = P.amax_in ? ldexpf(__ldg(P.amax_in + threadIdx.x), -24) : lno_xsm_us(P.alpha + (size_t)threadIdx.x * G, G);
   __syncthreads();
   if (NR == 1 && !FIN && (!active || nblk == 0)) return;            
   const int nblk_run = active ? nblk : 0;                              
@@ -235,15 +244,25 @@ __global__ void __launch_bounds__((NR > 1 ? NR : (UWX ? UWX : lno_uw<MT>())) * 3
     for (int q = 0; q < 4; ++q) { pacc[nb][q] = 0.f; d[nb][q] = 0; if (XSM) acc64[nb][q] = 0; }
     if (XSM && G > 64) {
       #pragma unroll
-      for (int k = 0; k < 2; ++k) { const int tk = 8 * nb + 2 * tig + k; rm[nb][k] = tk < M ? lno_xsm_rm(P.alpha + (size_t)tk * G, G) : 0.f; }
+      for (int k = 0; k < 2; ++k) { const int tk = 8 * nb + 2 * tig + k;
+        if (tk < M) {
+          if (P.amax_in) { const float mv = __ldg(P.amax_in + tk); rm[nb][k] = mv > 0.f ? __fdiv_rn(16777216.f, mv) : 0.f; }
+          else rm[nb][k] = lno_xsm_rm(P.alpha + (size_t)tk * G, G);
+        } else rm[nb][k] = 0.f; }
     }
   }
   float fin_us = 0.f; (void)fin_us;                                    
   if (XSM && G <= 64 && MT > 16) {
     // exact sums for 32 or 64 rows (passes of 17..64 rows): lane l takes rows l and l + 32; the same max and scales as below
     float m0 = 0.f, m1 = 0.f;
-    if (lane < M) { const float* al = P.alpha + (size_t)lane * G; for (int gx = 0; gx < G; ++gx) m0 = fmaxf(m0, __ldg(al + gx)); }
-    if (MT > 32 && lane + 32 < M) { const float* al = P.alpha + (size_t)(lane + 32) * G; for (int gx = 0; gx < G; ++gx) m1 = fmaxf(m1, __ldg(al + gx)); }
+    if (lane < M) {
+      if (P.amax_in) m0 = __ldg(P.amax_in + lane);
+      else { const float* al = P.alpha + (size_t)lane * G; for (int gx = 0; gx < G; ++gx) m0 = fmaxf(m0, __ldg(al + gx)); }
+    }
+    if (MT > 32 && lane + 32 < M) {
+      if (P.amax_in) m1 = __ldg(P.amax_in + lane + 32);
+      else { const float* al = P.alpha + (size_t)(lane + 32) * G; for (int gx = 0; gx < G; ++gx) m1 = fmaxf(m1, __ldg(al + gx)); }
+    }
     const float r0 = m0 > 0.f ? __fdiv_rn(16777216.f, m0) : 0.f, r1 = m1 > 0.f ? __fdiv_rn(16777216.f, m1) : 0.f;
     if (blockIdx.x == 0 && blockIdx.y == 0 && warp == 0) { if (lane < M) P.us_out[lane] = ldexpf(m0, -24); if (MT > 32 && lane + 32 < M) P.us_out[lane + 32] = ldexpf(m1, -24); }
     #pragma unroll
@@ -259,18 +278,22 @@ __global__ void __launch_bounds__((NR > 1 ? NR : (UWX ? UWX : lno_uw<MT>())) * 3
     constexpr int TM = MT < 16 ? 8 : 16, PP = 32 / TM, NV = 40 / PP;
     const int tkn = lane % TM, part = lane / TM;
     float m = 0.f;
-    if (tkn < M) {
-      const float* al = P.alpha + (size_t)tkn * G;
-      if (G <= 40) {
-        float v[NV];
-        #pragma unroll
-        for (int k = 0; k < NV; ++k) { const int gx = part + k * PP; v[k] = gx < G ? __ldg(al + gx) : 0.f; }
-        #pragma unroll
-        for (int k = 0; k < NV; ++k) m = fmaxf(m, v[k]);
-      } else for (int gx = part; gx < G; gx += PP) m = fmaxf(m, __ldg(al + gx));
+    if (P.amax_in) {
+      if (tkn < M) m = __ldg(P.amax_in + tkn);
+    } else {
+      if (tkn < M) {
+        const float* al = P.alpha + (size_t)tkn * G;
+        if (G <= 40) {
+          float v[NV];
+          #pragma unroll
+          for (int k = 0; k < NV; ++k) { const int gx = part + k * PP; v[k] = gx < G ? __ldg(al + gx) : 0.f; }
+          #pragma unroll
+          for (int k = 0; k < NV; ++k) m = fmaxf(m, v[k]);
+        } else for (int gx = part; gx < G; gx += PP) m = fmaxf(m, __ldg(al + gx));
+      }
+      #pragma unroll
+      for (int o = TM; o < 32; o <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));   
     }
-    #pragma unroll
-    for (int o = TM; o < 32; o <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));   
     const float rmv = m > 0.f ? __fdiv_rn(16777216.f, m) : 0.f;
     if constexpr (FIN) fin_us = ldexpf(__shfl_sync(0xffffffffu, m, 0), -24);   
     if (blockIdx.x == 0 && blockIdx.y == 0 && warp == 0 && part == 0 && tkn < M) P.us_out[tkn] = ldexpf(m, -24);
@@ -402,13 +425,16 @@ __global__ void __launch_bounds__((NR > 1 ? NR : (UWX ? UWX : lno_uw<MT>())) * 3
   }
 }
 
-static int lnord_k(const GemvLaunch& P, bool xw = false) {          
-  if (P.draft || P.e_fuse || P.M < 1 || P.M > 64 || (P.xsum && P.M > 16 && (!xw || P.M > 32 || P.xsm_part || P.lo)) || P.n_seg < 1) return 0;
+static int lnord_k(const GemvLaunch& P, bool xw = false) {
+  const bool volta = gpu_volta_path();
+  if (volta && (P.lo || P.f_mode)) return 0;
+  if (P.draft || P.e_fuse || P.M < 1 || P.M > 64 ||
+      (P.xsum && P.M > 16 && (!xw || (!volta && P.M > 32) || P.xsm_part || P.lo)) || P.n_seg < 1) return 0;
   if (P.f_mode && (P.M != 1 || !P.xsum || P.xsm_part || P.n_seg != 1 || P.seg[0].t.N % 512 || P.seg[0].t.Kc / 512 > 64)) return 0;
   const int K = P.seg[0].t.k_default;
   // K = 10 only for exact-sum passes with atomic partials: 1..16 rows (LO 1..8, FIN 1, else the 16-row shape)
-  // and the wide pass of 17..32 rows (xw, the 32-row shape); anything else is not eligible, and every caller then throws
-  if (K != 4 && K != 6 && K != 8 && !(K == 10 && P.xsum && !P.xsm_part && (P.M <= 16 || (xw && P.M <= 32 && !P.lo)))) return 0;
+  // and the wide pass of 17..32 rows (or up to 64 on Volta); anything else is not eligible
+  if (K != 4 && K != 6 && K != 8 && !(K == 10 && P.xsum && !P.xsm_part && (P.M <= 16 || (xw && (volta || P.M <= 32) && !P.lo)))) return 0;
   for (int s = 0; s < P.n_seg; ++s) { const TensorDev& t = P.seg[s].t;
     if (!t.lno || t.k_default != K || t.tile_k || t.group_worker || (t.N % 16) || (t.Kc % 512)) return 0; }
   return K;
@@ -484,7 +510,17 @@ static void launch_lno10(const GemvLaunch& P, cudaStream_t st) {
 }
 void launch_lnord_xw(const GemvLaunch& P, cudaStream_t st) {
   if (!lnord_xw_eligible(P)) throw std::runtime_error("launch_lnord_xw: launch not eligible");
-  switch (lnord_k(P, true)) {
+  const int K = lnord_k(P, true);
+  if (gpu_volta_path()) {
+    switch (K) {
+      case 4:  lnord_volta::launch_volta_k<4>(P, st); return;
+      case 6:  lnord_volta::launch_volta_k<6>(P, st); return;
+      case 8:  lnord_volta::launch_volta_k<8>(P, st); return;
+      case 10: lnord_volta::launch_volta_k<10>(P, st); return;
+      default: throw std::runtime_error("launch_lnord_xw: K must be 4, 6, 8 or 10");
+    }
+  }
+  switch (K) {
     case 4: launch_lno_m<4>(P, st); break;
     case 6: launch_lno_m<6>(P, st); break;
     case 8: launch_lno_m<8>(P, st); break;
@@ -493,7 +529,17 @@ void launch_lnord_xw(const GemvLaunch& P, cudaStream_t st) {
   }
 }
 void launch_lnord(const GemvLaunch& P, cudaStream_t st) {
-  switch (lnord_k(P)) {
+  const int K = lnord_k(P);
+  if (gpu_volta_path()) {
+    switch (K) {
+      case 4:  lnord_volta::launch_volta_k<4>(P, st); return;
+      case 6:  lnord_volta::launch_volta_k<6>(P, st); return;
+      case 8:  lnord_volta::launch_volta_k<8>(P, st); return;
+      case 10: lnord_volta::launch_volta_k<10>(P, st); return;
+      default: throw std::runtime_error("launch_lnord: launch not eligible");
+    }
+  }
+  switch (K) {
     case 4: launch_lno_m<4>(P, st); break;
     case 6: launch_lno_m<6>(P, st); break;
     case 8: launch_lno_m<8>(P, st); break;

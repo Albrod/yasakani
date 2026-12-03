@@ -238,10 +238,20 @@ KERNEL(norm, NormArgs) {
     if (pad > 0) {  // image position: the image vector is the embedding (already normalised by the tower)
       const u16* f = a.img + (size_t)(pad - 1) * (size_t)a.n;
       float* o = a.job[0].out + (size_t)row * (size_t)a.n;
-      for (int j = KTID; j < a.n; j += KNT) o[j] = k_bf(f[j]);
+      const int zero_img = a.embed_hi > 0 && a.embed_lo > 0;
+      for (int j = KTID; j < a.n; j += KNT) o[j] = zero_img ? 0.0f : k_bf(f[j]);
       return;  // the whole block returns: no barrier is left waiting
     }
-    size_t tok = (size_t)a.st[row].token;
+    int t_id = a.st[row].token;
+    if (a.embed_hi > 0) {
+      if (t_id < a.embed_lo || t_id >= a.embed_hi) {
+        float* o = a.job[0].out + (size_t)row * (size_t)a.n;
+        for (int j = KTID; j < a.n; j += KNT) o[j] = 0.0f;
+        return;  // whole block returns: owned by the other TP rank
+      }
+      t_id -= a.embed_lo;
+    }
+    size_t tok = (size_t)t_id;
     if (a.efmt == INK2_DFMT_MXFP8) {
       x8 = (const u8*)a.job[0].x + tok * (size_t)a.embed_stride;
       e8 = a.esc + tok * (size_t)(a.embed_stride >> 5);
@@ -1234,19 +1244,26 @@ KERNEL(gemvcm, GemvArgs) {
 }
 
 // egroup: the distinct experts of a pass and their (row, slot) pairs. One
-// block of at least E threads (a power of two >= E); R * k <= 2048.
+// block of at least E threads (a power of two >= E); R * k <= 8192 in SMEM.
 KERNEL(egroup, GroupArgs) {
-  KSHARED(int, sidx, 2048);
+  KSHARED(u16, sidx, 8192);
   KSHARED(int, cnt, 1024);
   KSHARED(int, start, 1024);
   KSHARED(int, used, 1024);
   int n = a.R * a.k;
-  for (int i = KTID; i < n; i += KNT) sidx[i] = a.idx[i];
-  KSYNC();
+  int use_smem = n <= 8192;
+  if (use_smem) {
+    for (int i = KTID; i < n; i += KNT) sidx[i] = (u16)a.idx[i];
+    KSYNC();
+  }
   int e = KTID;
   if (e < a.E) {
     int c = 0;
-    for (int i = 0; i < n; ++i) c += sidx[i] == e ? 1 : 0;
+    if (use_smem) {
+      for (int i = 0; i < n; ++i) c += (int)sidx[i] == e ? 1 : 0;
+    } else {
+      for (int i = 0; i < n; ++i) c += a.idx[i] == e ? 1 : 0;
+    }
     cnt[e] = c;
   }
   KSYNC();
@@ -1288,8 +1305,13 @@ KERNEL(egroup, GroupArgs) {
   KSYNC();
   if (e < a.E && cnt[e] > 0) {
     int p = start[e];
-    for (int i = 0; i < n; ++i)
-      if (sidx[i] == e) a.gpairs[p++] = i;
+    if (use_smem) {
+      for (int i = 0; i < n; ++i)
+        if ((int)sidx[i] == e) a.gpairs[p++] = i;
+    } else {
+      for (int i = 0; i < n; ++i)
+        if (a.idx[i] == e) a.gpairs[p++] = i;
+    }
   }
 }
 
@@ -1632,6 +1654,39 @@ KERNEL(ecomb, ECombArgs) {
     a.chist[(size_t)(pos % a.hr) * H + h] = x;
     a.cout[(size_t)r * H + h] = a.cres[(size_t)r * H + h] + o;
   }
+}
+
+// 1-read split of ecomb for wide prompt passes (R > 32):
+// Pass 1 (ecomb_sum) reads dots [R * k, H] once per element and writes y [R, H].
+// Pass 2 (ecomb_conv) applies the K-tap short convolution from y + chist + residual.
+// Bit-identical to ecomb (exact same unfused summation order).
+KERNEL(ecomb_sum, ECombArgs) {
+  int t = KBID * KNT + KTID;
+  int H = a.H;
+  if (t >= a.R * H) return;
+  int r = t / H, h = t - r * H;
+  float o = 0.0f;
+  for (int j = 0; j < a.k; ++j) o = o + a.dots[((size_t)r * a.k + j) * H + h] * a.wt[(size_t)r * a.k + j];
+  a.y[(size_t)r * H + h] = o;
+}
+KERNEL(ecomb_conv, ECombArgs) {
+  int t = KBID * KNT + KTID;
+  int H = a.H;
+  if (t >= a.R * H || !a.cw) return;
+  int r = t / H, h = t - r * H;
+  int K1 = a.K - 1;
+  int pos = a.st[r].pos;
+  float x = a.y[(size_t)r * H + h];
+  float o = 0.0f;
+  for (int tt = 0; tt < K1; ++tt) {
+    int lag = K1 - tt;
+    float hv = r >= lag ? a.y[(size_t)(r - lag) * H + h] : a.chist[(size_t)k_slot(pos - lag, a.hr) * H + h];
+    o = o + hv * k_bf(a.cw[(size_t)h * a.K + tt]);
+  }
+  o = o + x * k_bf(a.cw[(size_t)h * a.K + K1]);
+  o = (o + x) / a.cdiv;
+  a.chist[(size_t)(pos % a.hr) * H + h] = x;
+  a.cout[(size_t)r * H + h] = a.cres[(size_t)r * H + h] + o;
 }
 
 // ---------------------------------------------------------------------------

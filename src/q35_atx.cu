@@ -28,26 +28,58 @@ constexpr float ATX_LOG2E = 1.4426950408889634f;
 #endif
 constexpr bool ATX_CVT = ATX_CVT_DEFAULT != 0;                        
 __device__ __forceinline__ void atx_mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+#endif
 }
 __device__ __forceinline__ void atx_ldm4(unsigned* r, const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned s = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+#else
+  (void)p; r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
 }
 __device__ __forceinline__ void atx_ldm4t(unsigned* r, const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned s = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+#else
+  (void)p; r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
 }
 __device__ __forceinline__ void atx_cp16(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+  *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
 }
 __device__ __forceinline__ void atx_cp4(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+  *reinterpret_cast<uint32_t*>(smem) = *reinterpret_cast<const uint32_t*>(gmem);
+#endif
 }
-__device__ __forceinline__ void atx_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void atx_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
-template <int N> __device__ __forceinline__ void atx_waitn() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void atx_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void atx_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
+template <int N> __device__ __forceinline__ void atx_waitn() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
 __device__ __forceinline__ unsigned atx_pack(float lo, float hi) {
   const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<const unsigned*>(&v);
 }
@@ -72,8 +104,12 @@ __device__ __forceinline__ float atx_bf_lo(unsigned w) { return __uint_as_float(
 __device__ __forceinline__ float atx_bf_hi(unsigned w) { return __uint_as_float(w & 0xffff0000u); }
 template <bool F16> __device__ __forceinline__ void atx_mma16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
   if constexpr (F16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)c; (void)a; (void)b0; (void)b1;
+#endif
   } else atx_mma(c, a, b0, b1);
 }
 template <bool F16> __device__ __forceinline__ unsigned atx_pack16(float lo, float hi) {
@@ -234,8 +270,9 @@ __global__ void __launch_bounds__(NW * 32, NW == 6 ? 1 : 2) q35_atx_kernel(Q35At
   }
   unsigned qa[16][4];
   {
-    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[0] ? tk[0] : 0) * Q35_NH + hd[0]) * D);
-    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[1] ? tk[1] : 0) * Q35_NH + hd[1]) * D);
+    const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
+    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[0] ? tk[0] : 0) * nh + hd[0]) * D);
+    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[1] ? tk[1] : 0) * nh + hd[1]) * D);
     #pragma unroll
     for (int ks = 0; ks < 16; ++ks) {
       qa[ks][0] = vrow[0] ? q0[ks * 8 + tig] : 0u; qa[ks][1] = vrow[1] ? q1[ks * 8 + tig] : 0u;
@@ -253,7 +290,7 @@ __global__ void __launch_bounds__(NW * 32, NW == 6 ? 1 : 2) q35_atx_kernel(Q35At
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
   for (int t = 0; t < ntiles; ++t) {
     if constexpr (NST >= 2) { if (t + NST - 1 < ntiles) load_tile(t + NST - 1, (t + NST - 1) % NST); atx_commit(); atx_waitn<NST - 1>(); }
-    else { load_tile(t, 0); atx_commit(); asm volatile("cp.async.wait_group 0;\n" ::); }
+    else { load_tile(t, 0); atx_commit(); atx_waitn<0>(); }
     __syncthreads();
     const int stg = NST >= 2 ? t % NST : 0;
     const uint16_t* ks; const uint16_t* vs; const float* ksc = nullptr; const float* vsc = nullptr;
@@ -509,7 +546,8 @@ __global__ void __launch_bounds__(NW * 32, NW == 6 ? 1 : 2) q35_atx_kernel(Q35At
   #pragma unroll
   for (int h = 0; h < 2; ++h) {
     if (!vrow[h]) continue;
-    const size_t pidx = ((size_t)tk[h] * A.splits + split) * Q35_NH + hd[h];
+    const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
+    const size_t pidx = ((size_t)tk[h] * A.splits + split) * nh + hd[h];
     if (tig == 0) { A.pm[pidx] = h ? m1 : m0; A.pl[pidx] = h ? l1 : l0; }
     float* const pa = A.pacc + pidx * D + 2 * tig;
     #pragma unroll
@@ -616,8 +654,9 @@ __global__ void __launch_bounds__(RT * WPT * 32, 1) q35_atx_vsp_kernel(Q35AtxArg
   if (early) { pdl_wait(); pdl_trigger(); if (0 < ntiles) load_tile(0, 2); atx_commit(); }
   unsigned qa[16][4];
   {
-    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[0] ? tk[0] : 0) * Q35_NH + hd[0]) * D);
-    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[1] ? tk[1] : 0) * Q35_NH + hd[1]) * D);
+    const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
+    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[0] ? tk[0] : 0) * nh + hd[0]) * D);
+    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[1] ? tk[1] : 0) * nh + hd[1]) * D);
     #pragma unroll
     for (int ks = 0; ks < 16; ++ks) {
       qa[ks][0] = vrow[0] ? q0[ks * 8 + tig] : 0u; qa[ks][1] = vrow[1] ? q1[ks * 8 + tig] : 0u;
@@ -625,7 +664,7 @@ __global__ void __launch_bounds__(RT * WPT * 32, 1) q35_atx_vsp_kernel(Q35AtxArg
     }
   }
   if (0 < ntiles) {                                                  
-    asm volatile("cp.async.wait_group 0;\n" ::);
+    atx_waitn<0>();
     convert_own(0);
     if (1 < ntiles) load_tile(1, 0);
     atx_commit();
@@ -844,7 +883,7 @@ __global__ void __launch_bounds__(RT * WPT * 32, 1) q35_atx_vsp_kernel(Q35AtxArg
       }
     }
     if (t + 1 < ntiles) {                                            
-      asm volatile("cp.async.wait_group 0;\n" ::);
+      atx_waitn<0>();
       convert_own(b ^ 1);
       if (t + 2 < ntiles) load_tile(t + 2, 0);
       atx_commit();
@@ -886,7 +925,8 @@ __global__ void __launch_bounds__(RT * WPT * 32, 1) q35_atx_vsp_kernel(Q35AtxArg
   #pragma unroll
   for (int h = 0; h < 2; ++h) {
     if (!vrow[h]) continue;
-    const size_t pidx = ((size_t)tk[h] * A.splits + split) * Q35_NH + hd[h];
+    const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
+    const size_t pidx = ((size_t)tk[h] * A.splits + split) * nh + hd[h];
     if (tig == 0 && part == 0) { A.pm[pidx] = h ? m1 : m0; A.pl[pidx] = h ? l1 : l0; }
     float* const pa = A.pacc + pidx * D + 2 * tig;
     #pragma unroll
@@ -988,8 +1028,9 @@ __global__ void __launch_bounds__(192, 1) q35_atx2_kernel(Q35AtxArgs U) {
   if (ntiles > 0) convert(0, 0);
   unsigned qa[16][4];
   {
-    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[0] ? tk[0] : 0) * Q35_NH + hd[0]) * D);
-    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[1] ? tk[1] : 0) * Q35_NH + hd[1]) * D);
+    const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
+    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[0] ? tk[0] : 0) * nh + hd[0]) * D);
+    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(vrow[1] ? tk[1] : 0) * nh + hd[1]) * D);
     #pragma unroll
     for (int ks = 0; ks < 16; ++ks) {
       qa[ks][0] = vrow[0] ? q0[ks * 8 + tig] : 0u; qa[ks][1] = vrow[1] ? q1[ks * 8 + tig] : 0u;
@@ -1107,7 +1148,8 @@ __global__ void __launch_bounds__(192, 1) q35_atx2_kernel(Q35AtxArgs U) {
   #pragma unroll
   for (int h = 0; h < 2; ++h) {
     if (!vrow[h]) continue;
-    const size_t pidx = ((size_t)tk[h] * A.splits + split) * Q35_NH + hd[h];
+    const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
+    const size_t pidx = ((size_t)tk[h] * A.splits + split) * nh + hd[h];
     if (tig == 0 && cpart == 0) { A.pm[pidx] = h ? m1 : m0; A.pl[pidx] = h ? l1 : l0; }
     float* const pa = A.pacc + pidx * D + 2 * tig;
     #pragma unroll
@@ -1119,52 +1161,57 @@ static int atx_ns_env() { static const int v = [] { const char* e = std::getenv(
 constexpr size_t ATX_T_SMEM = (size_t)2 * 2 * ATX_KT * Q35_HD * 2 + (size_t)2 * ATX_KT * Q35_HD + (size_t)2 * ATX_KT * 4;   
 constexpr size_t atx_smem8(int ns) { return (size_t)2 * ATX_KT * ATX_LD * 2 + (size_t)ns * 2 * ATX_KT * Q35_HD + (size_t)ns * 2 * ATX_KT * 4; }   
 void launch_q35_atx(const Q35AttnArgs& A, const uint8_t* wk, cudaStream_t st) {
-  static bool attr = false;
-  if (!attr) { cudaFuncSetAttribute(q35_atx_kernel<false, 6, 2, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
-               cudaFuncSetAttribute(q35_atx_kernel<false, 6, 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
-               cudaFuncSetAttribute(q35_atx_kernel<false, 6, 2, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
-               cudaFuncSetAttribute(q35_atx_kernel<false, 6, 2, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
-               cudaFuncSetAttribute(q35_atx_kernel<true, 6, 2, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
-               cudaFuncSetAttribute(q35_atx_kernel<true, 6, 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
-               cudaFuncSetAttribute(q35_atx_kernel<false, 1, 1, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
-               cudaFuncSetAttribute(q35_atx_kernel<true, 1, 1, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
-               cudaFuncSetAttribute(q35_atx_kernel<true, 6, 3, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)atx_smem8(3));
-               cudaFuncSetAttribute(q35_atx_kernel<true, 6, 3, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)atx_smem8(3));
-               cudaFuncSetAttribute(q35_atx_kernel<true, 6, 4, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)atx_smem8(4));
-               cudaFuncSetAttribute(q35_atx_kernel<true, 6, 4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)atx_smem8(4));
-               cudaFuncSetAttribute(q35_atx2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX2_SMEM);
-               cudaFuncSetAttribute(q35_atx_vsp_kernel<1, 4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
-               cudaFuncSetAttribute(q35_atx_vsp_kernel<1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
-               cudaFuncSetAttribute(q35_atx_vsp_kernel<3, 4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
-               cudaFuncSetAttribute(q35_atx_vsp_kernel<3, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
-               cudaFuncSetAttribute(q35_atx_vsp_kernel<6, 2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
-               cudaFuncSetAttribute(q35_atx_vsp_kernel<6, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM); attr = true; }
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t bit = 1u << q35_cur_dev();
+  if (!(attr_mask.load(std::memory_order_relaxed) & bit)) {
+    cudaFuncSetAttribute(q35_atx_kernel<false, 6, 2, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
+    cudaFuncSetAttribute(q35_atx_kernel<false, 6, 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
+    cudaFuncSetAttribute(q35_atx_kernel<false, 6, 2, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
+    cudaFuncSetAttribute(q35_atx_kernel<false, 6, 2, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
+    cudaFuncSetAttribute(q35_atx_kernel<true, 6, 2, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
+    cudaFuncSetAttribute(q35_atx_kernel<true, 6, 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
+    cudaFuncSetAttribute(q35_atx_kernel<false, 1, 1, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
+    cudaFuncSetAttribute(q35_atx_kernel<true, 1, 1, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ATX_SMEM);
+    cudaFuncSetAttribute(q35_atx_kernel<true, 6, 3, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)atx_smem8(3));
+    cudaFuncSetAttribute(q35_atx_kernel<true, 6, 3, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)atx_smem8(3));
+    cudaFuncSetAttribute(q35_atx_kernel<true, 6, 4, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)atx_smem8(4));
+    cudaFuncSetAttribute(q35_atx_kernel<true, 6, 4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)atx_smem8(4));
+    cudaFuncSetAttribute(q35_atx2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX2_SMEM);
+    cudaFuncSetAttribute(q35_atx_vsp_kernel<1, 4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
+    cudaFuncSetAttribute(q35_atx_vsp_kernel<1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
+    cudaFuncSetAttribute(q35_atx_vsp_kernel<3, 4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
+    cudaFuncSetAttribute(q35_atx_vsp_kernel<3, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
+    cudaFuncSetAttribute(q35_atx_vsp_kernel<6, 2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
+    cudaFuncSetAttribute(q35_atx_vsp_kernel<6, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATX_T_SMEM);
+    attr_mask.fetch_or(bit, std::memory_order_release);
+  }
+  const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
   if (A.kv_fp16) {
     if (A.k8) throw std::runtime_error("FP16 ATX received INT8 cache");
-    if (wk) launch_k(q35_atx_kernel<false, 6, 2, true, true>, dim3((A.M + 15) / 16, A.splits, Q35_KVH), dim3(192), (size_t)ATX_SMEM, st, Q35AtxArgs{A, wk});
-    else launch_k(q35_atx_kernel<false, 6, 2, true, false>, dim3((A.M + 15) / 16, A.splits, Q35_KVH), dim3(192), (size_t)ATX_SMEM, st, Q35AtxArgs{A, wk});
+    if (wk) launch_k(q35_atx_kernel<false, 6, 2, true, true>, dim3((A.M + 15) / 16, A.splits, kvh_n), dim3(192), (size_t)ATX_SMEM, st, Q35AtxArgs{A, wk});
+    else launch_k(q35_atx_kernel<false, 6, 2, true, false>, dim3((A.M + 15) / 16, A.splits, kvh_n), dim3(192), (size_t)ATX_SMEM, st, Q35AtxArgs{A, wk});
     return;
   }
   constexpr int SM1_BF = 2 * ATX_KT * ATX_LD * 2, SM1_K8 = 2 * ATX_KT * ATX_LD * 2 + 2 * ATX_KT * Q35_HD + 2 * ATX_KT * 4;   
   if (A.M <= 2 && false) {                                            
-    const dim3 grid((A.M + 1) / 2, A.splits, Q35_KVH);
+    const dim3 grid((A.M + 1) / 2, A.splits, kvh_n);
     if (A.k8) launch_k(q35_atx_kernel<true, 1, 1, false, false>, grid, dim3(32), (size_t)SM1_K8, st, Q35AtxArgs{A, wk});
     else launch_k(q35_atx_kernel<false, 1, 1, false, false>, grid, dim3(32), (size_t)SM1_BF, st, Q35AtxArgs{A, wk});
     return; }
   if (A.k8 && ((A.vsp & 1) && A.M <= 8 || (A.vsp & 2) && A.M > 8 && A.M <= 16 || (A.vsp & 4) && A.M > 16)) {   
     const Q35AtxArgs UT{A, wk};
     if (A.M <= 2) {
-      if (wk) launch_k(q35_atx_vsp_kernel<1, 4, true>, dim3((A.M + 1) / 2, A.splits, Q35_KVH), dim3(128), ATX_T_SMEM, st, UT);
-      else launch_k(q35_atx_vsp_kernel<1, 4, false>, dim3((A.M + 1) / 2, A.splits, Q35_KVH), dim3(128), ATX_T_SMEM, st, UT);
+      if (wk) launch_k(q35_atx_vsp_kernel<1, 4, true>, dim3((A.M + 1) / 2, A.splits, kvh_n), dim3(128), ATX_T_SMEM, st, UT);
+      else launch_k(q35_atx_vsp_kernel<1, 4, false>, dim3((A.M + 1) / 2, A.splits, kvh_n), dim3(128), ATX_T_SMEM, st, UT);
     } else if (A.M <= 8) {
-      if (wk) launch_k(q35_atx_vsp_kernel<3, 4, true>, dim3((A.M + 7) / 8, A.splits, Q35_KVH), dim3(384), ATX_T_SMEM, st, UT);
-      else launch_k(q35_atx_vsp_kernel<3, 4, false>, dim3((A.M + 7) / 8, A.splits, Q35_KVH), dim3(384), ATX_T_SMEM, st, UT);
+      if (wk) launch_k(q35_atx_vsp_kernel<3, 4, true>, dim3((A.M + 7) / 8, A.splits, kvh_n), dim3(384), ATX_T_SMEM, st, UT);
+      else launch_k(q35_atx_vsp_kernel<3, 4, false>, dim3((A.M + 7) / 8, A.splits, kvh_n), dim3(384), ATX_T_SMEM, st, UT);
     } else {
-      if (wk) launch_k(q35_atx_vsp_kernel<6, 2, true>, dim3((A.M + 15) / 16, A.splits, Q35_KVH), dim3(384), ATX_T_SMEM, st, UT);
-      else launch_k(q35_atx_vsp_kernel<6, 2, false>, dim3((A.M + 15) / 16, A.splits, Q35_KVH), dim3(384), ATX_T_SMEM, st, UT);
+      if (wk) launch_k(q35_atx_vsp_kernel<6, 2, true>, dim3((A.M + 15) / 16, A.splits, kvh_n), dim3(384), ATX_T_SMEM, st, UT);
+      else launch_k(q35_atx_vsp_kernel<6, 2, false>, dim3((A.M + 15) / 16, A.splits, kvh_n), dim3(384), ATX_T_SMEM, st, UT);
     }
     return; }
-  const dim3 grid((A.M + 15) / 16, A.splits, Q35_KVH);
+  const dim3 grid((A.M + 15) / 16, A.splits, kvh_n);
   if (A.k8 && atx2_env()) { Q35AtxArgs ATX{A, wk}; ATX.cs_split = atx2_env() == 2; launch_k(q35_atx2_kernel, grid, dim3(192), ATX2_SMEM, st, ATX); return; }   
   if (A.k8) { const int ns = atx_ns_env();
     if (ns == 4) { if (wk) launch_k(q35_atx_kernel<true, 6, 4, false, true>, grid, dim3(192), atx_smem8(4), st, Q35AtxArgs{A, wk}); else launch_k(q35_atx_kernel<true, 6, 4, false, false>, grid, dim3(192), atx_smem8(4), st, Q35AtxArgs{A, wk}); }

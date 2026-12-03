@@ -113,6 +113,10 @@ FAST_ENV = "YASAKANI_INK2_FAST"
 FAST_LOAD_OPTIONS = (("max_rows", 256), ("chunk", 256), ("kv_rotg4", 1), ("kv_hot", 256))
 FAST_ENGINE_OPTIONS = (("packed_prefill", 1), ("nvfp4_prefill", 4), ("flash_attn", 3), ("rel_t", 1), ("fast", 1),
                        ("splitk_attn", 1), ("flash_min_rows", 9), ("splitk_max_rows", 8))
+MAX_ROWS_ENV = "YASAKANI_INK2_MAX_ROWS"
+CHUNK_ENV = "YASAKANI_INK2_CHUNK"
+NVFP4_PLANES_ENV = "YASAKANI_INK2_NVFP4_PLANES"
+PACKED_PREFILL_ENV = "YASAKANI_INK2_PACKED_PREFILL"
 # positions the engine can drop without reading the prompt again (its option "rollback"; the engine's own default is 64).  The next
 # request of a chat goes on from the ids already read only where it starts with them: a client that does not send the thinking of
 # the last reply back (most OpenAI clients) or that writes a tool call in another form drops the whole last reply, which the engine
@@ -143,7 +147,7 @@ def fast_mode_of(value: Optional[str] = None, environ=None) -> str:
 # auto turns the fast path on for these compute capabilities (0.3.4: RTX 30 8.6, RTX 40 8.9, RTX 50 12.0; 0.3.3: 12.0 only).  The
 # context planned before the load (fast_expected) and the engine (Ink2Engine through fast_choice) use this one rule;
 # quickstart/quickstart.py keeps a copy of it (INK2_FAST_AUTO_CAPS).
-FAST_AUTO_CAPS = ((8, 6), (8, 9), (12, 0))
+FAST_AUTO_CAPS = ((7, 0), (8, 6), (8, 9), (12, 0))
 CAP_UNKNOWN = (0, 0)                   # a caller asked nvidia-smi and got no answer: auto = off, and the engine does not ask again
 
 
@@ -1003,9 +1007,26 @@ class Ink2Engine:
         """The engine options of the fast path after the load (FAST_ENGINE_OPTIONS), the arg-max on the GPU for greedy steps
         (when the library has ink2_step_top1) and the drafter settings (``draft_fast``, read when the drafter is loaded)."""
         nat = self.native
+        nvfp4_env = (os.environ.get(NVFP4_PLANES_ENV) or "").strip()
+        packed_env = (os.environ.get(PACKED_PREFILL_ENV) or "").strip()
         for name, value in FAST_ENGINE_OPTIONS:
-            if name == "nvfp4_prefill" and not self.fast_nvfp4:
-                continue
+            if name == "nvfp4_prefill":
+                if not self.fast_nvfp4:
+                    continue
+                if nvfp4_env:
+                    try:
+                        value = int(nvfp4_env)
+                    except ValueError:
+                        raise YasakaniError("%s must be 0 .. 4, not %r" % (NVFP4_PLANES_ENV, nvfp4_env)) from None
+                    if not 0 <= value <= 4:
+                        raise YasakaniError("%s must be 0 .. 4, not %r" % (NVFP4_PLANES_ENV, nvfp4_env))
+            elif name == "packed_prefill" and packed_env:
+                try:
+                    value = int(packed_env)
+                except ValueError:
+                    raise YasakaniError("%s must be 0 .. 2, not %r" % (PACKED_PREFILL_ENV, packed_env)) from None
+                if not 0 <= value <= 2:
+                    raise YasakaniError("%s must be 0 .. 2, not %r" % (PACKED_PREFILL_ENV, packed_env))
             nat.set_option(name, value)
         nat.flash_attn = dict(FAST_ENGINE_OPTIONS)["flash_attn"]   # copy decoding keeps its passes below the flash kernels
         if self.backend == "cuda" and hasattr(lib, "ink2_step_top1"):
@@ -1021,6 +1042,27 @@ class Ink2Engine:
                 if name not in parameters:
                     raise YasakaniError("the fast path needs the binding of 0.3.3 or later (%s)" % self.binding_path)
                 kw[name] = value
+            mr_env = (os.environ.get(MAX_ROWS_ENV) or "").strip()
+            ch_env = (os.environ.get(CHUNK_ENV) or "").strip()
+            if mr_env:
+                try:
+                    mr = int(mr_env)
+                except ValueError:
+                    raise YasakaniError("%s must be a positive integer, not %r" % (MAX_ROWS_ENV, mr_env)) from None
+                if mr < 1:
+                    raise YasakaniError("%s must be a positive integer, not %r" % (MAX_ROWS_ENV, mr_env))
+                kw["max_rows"] = mr
+                kw["chunk"] = mr
+            if ch_env:
+                try:
+                    ch = int(ch_env)
+                except ValueError:
+                    raise YasakaniError("%s must be a positive integer, not %r" % (CHUNK_ENV, ch_env)) from None
+                if ch < 1:
+                    raise YasakaniError("%s must be a positive integer, not %r" % (CHUNK_ENV, ch_env))
+                kw["chunk"] = ch
+            if not mr_env and not ch_env and "max_rows_auto" in parameters:
+                kw["max_rows_auto"] = True
         return kw
 
     def _rollback_kw(self) -> dict:

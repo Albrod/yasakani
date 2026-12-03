@@ -17,10 +17,13 @@
 // Every reduction runs in a fixed order (no atomics, no split sums), so one image always gives the same bits.
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <mma.h>
 
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <new>
@@ -108,10 +111,26 @@ void build_table(std::vector<TensorInfo>& t) {
 
 // ------------------------------------------------------------------------------------------------ device helpers
 __device__ __forceinline__ float bf2f(u16 h) { return __uint_as_float((unsigned)h << 16); }
-__device__ __forceinline__ u16 f2bf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+__device__ __forceinline__ u16 f2bf(float f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __bfloat16_as_ushort(__float2bfloat16_rn(f));
+#else
+  unsigned u = __float_as_uint(f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x0040u);
+  return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+#endif
+}
 __device__ __forceinline__ unsigned pack2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);  // lo in the low half
   return *reinterpret_cast<unsigned*>(&v);
+#else
+  return (unsigned)f2bf(lo) | ((unsigned)f2bf(hi) << 16);
+#endif
+}
+__device__ __forceinline__ __half bf2h(u16 h) {
+  float f = bf2f(h);
+  return __float2half_rn(fminf(fmaxf(f, -65504.0f), 65504.0f));
 }
 __device__ __forceinline__ float gelu_erf(float x) { return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f)); }
 
@@ -536,12 +555,215 @@ __global__ void __launch_bounds__(128) k_attn(const u16* qkv, u16* out, int S) {
   }
 }
 
+// Volta (sm_70) FP16->FP32 WMMA fallback for vision GEMM (64 x 64 x 32, 256 threads = 8 warps = 4x2, SMEM = 16 KB).
+template <int MODE>
+__global__ void __launch_bounds__(256) k_gemm_volta(GemmArgs p) {
+  namespace wmma = nvcuda::wmma;
+  constexpr int BM = 64, BN = 64, BK = 32, ST = 40;
+  union Sm {
+    struct {
+      __align__(16) __half sa[BM * ST];
+      __align__(16) __half sb[BN * ST];
+    } ab;
+    __align__(16) float sc[8][16 * 32];
+  };
+  __shared__ Sm sm;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
+  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+  wmma::fill_fragment(acc[0], 0.0f);
+  wmma::fill_fragment(acc[1], 0.0f);
+  for (int k0 = 0; k0 < p.K; k0 += BK) {
+    for (int i = tid; i < BM * BK; i += 256) {
+      int r = i / BK, c = i % BK;
+      sm.ab.sa[r * ST + c] = (m0 + r < p.M && k0 + c < p.K) ? bf2h(p.a[(size_t)(m0 + r) * p.lda + (k0 + c)]) : __float2half(0.0f);
+      sm.ab.sb[r * ST + c] = (n0 + r < p.N && k0 + c < p.K) ? bf2h(p.w[(size_t)(n0 + r) * p.K + (k0 + c)]) : __float2half(0.0f);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < BK; kk += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
+      wmma::load_matrix_sync(fa, sm.ab.sa + wm * 16 * ST + kk, ST);
+      wmma::load_matrix_sync(fb0, sm.ab.sb + (wn * 32 + 0) * ST + kk, ST);
+      wmma::load_matrix_sync(fb1, sm.ab.sb + (wn * 32 + 16) * ST + kk, ST);
+      wmma::mma_sync(acc[0], fa, fb0, acc[0]);
+      wmma::mma_sync(acc[1], fa, fb1, acc[1]);
+    }
+    __syncthreads();
+  }
+  float* cw = sm.sc[warp];
+  wmma::store_matrix_sync(cw + 0, acc[0], 32, wmma::mem_row_major);
+  wmma::store_matrix_sync(cw + 16, acc[1], 32, wmma::mem_row_major);
+  __syncwarp();
+  // Pair-wise epilogue so EP_QKV_ROPE has both elements of each rotary pair (2*c, 2*c+1).
+  if (lane < 16) {
+    const int c = n0 + wn * 32 + 2 * lane;
+    if (c < p.N) {
+      for (int rr = 0; rr < 16; ++rr) {
+        const int r = m0 + wm * 16 + rr;
+        if (r >= p.M) continue;
+        float v0 = cw[rr * 32 + 2 * lane], v1 = cw[rr * 32 + 2 * lane + 1];
+        if (MODE != EP_F32 && p.bias) {
+          v0 += bf2f(p.bias[c]);
+          v1 += bf2f(p.bias[c + 1]);
+        }
+        if (MODE == EP_F32) {
+          *reinterpret_cast<float2*>(p.of + (size_t)r * p.ldo + c) = make_float2(v0, v1);
+        } else if (MODE == EP_RESID) {
+          float2* xp = reinterpret_cast<float2*>(p.of + (size_t)r * p.ldo + c);
+          float2 x = *xp;
+          x.x = x.x + bf2f(p.gamma[c]) * v0;
+          x.y = x.y + bf2f(p.gamma[c + 1]) * v1;
+          *xp = x;
+        } else if (MODE == EP_GELU) {
+          *reinterpret_cast<unsigned*>(p.oh + (size_t)r * p.ldo + c) = pack2(gelu_erf(v0), gelu_erf(v1));
+        } else {
+          if (c < 2 * kD) {
+            float ph = 0.0f, pw = 0.0f;
+            if (r > 0) {
+              int i, j;
+              native_ij(r, p.cols, &i, &j);
+              ph = (float)(i + 1);
+              pw = (float)(j + 1);
+            }
+            const int m = (c & (kHeadDim - 1)) >> 1;
+            const float ang = (m < 16 ? pw : ph) * p.rope[m & 15];
+            float sn, cs;
+            sincosf(ang, &sn, &cs);
+            const float y0 = v0 * cs - v1 * sn, y1 = v0 * sn + v1 * cs;
+            v0 = y0;
+            v1 = y1;
+          }
+          *reinterpret_cast<unsigned*>(p.oh + (size_t)r * p.ldo + c) = pack2(v0, v1);
+        }
+      }
+    }
+  }
+}
+
+// Volta (sm_70) FP16->FP32 WMMA bidirectional flash attention for vision (head_dim = 64, SMEM <= 34 KB).
+__global__ void __launch_bounds__(128) k_attn_volta(const u16* qkv, u16* out, int S) {
+  namespace wmma = nvcuda::wmma;
+  constexpr int VQ = 64, VKT = 32, VLD = kHeadDim + 8, PST = VKT + 8;
+  union Sm {
+    struct {
+      __align__(16) __half sq[VQ * VLD];
+      __align__(16) __half skv[VKT * VLD];
+      __align__(16) float sw[4][16 * VKT];
+    } lp;
+    __align__(16) float os[4][16 * kHeadDim];
+  };
+  __shared__ Sm sm;
+  __shared__ float m_sm[4][16], l_sm[4][16], al_sm[4][16];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int h = blockIdx.y, q0 = blockIdx.x * VQ;
+  const size_t ld = kQKV;
+  const float scale = 0.125f * 1.4426950408889634f;
+  const float ninf = __int_as_float(0xff800000);
+
+  for (int i = tid; i < VQ * kHeadDim; i += 128) {
+    int r = i / kHeadDim, c = i % kHeadDim;
+    sm.lp.sq[r * VLD + c] = (q0 + r < S) ? bf2h(qkv[(size_t)(q0 + r) * ld + h * kHeadDim + c]) : __float2half(0.0f);
+  }
+  if (lane < 16) {
+    m_sm[warp][lane] = -3.402823466e38f;
+    l_sm[warp][lane] = 0.0f;
+  }
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> of[4];
+#pragma unroll
+  for (int d = 0; d < 4; ++d) wmma::fill_fragment(of[d], 0.0f);
+  __syncthreads();
+
+  float* sw = sm.lp.sw[warp];
+  __half* pw = reinterpret_cast<__half*>(sw);
+  for (int k0 = 0; k0 < S; k0 += VKT) {
+    for (int i = tid; i < VKT * kHeadDim; i += 128) {
+      int r = i / kHeadDim, c = i % kHeadDim;
+      sm.lp.skv[r * VLD + c] = (k0 + r < S) ? bf2h(qkv[(size_t)(k0 + r) * ld + kD + h * kHeadDim + c]) : __float2half(0.0f);
+    }
+    __syncthreads();
+    for (int nt = 0; nt < 2; ++nt) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> sa;
+      wmma::fill_fragment(sa, 0.0f);
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
+        wmma::load_matrix_sync(qa, sm.lp.sq + warp * 16 * VLD + kk * 16, VLD);
+        wmma::load_matrix_sync(kb, sm.lp.skv + nt * 16 * VLD + kk * 16, VLD);
+        wmma::mma_sync(sa, qa, kb, sa);
+      }
+      wmma::store_matrix_sync(sw + nt * 16, sa, VKT, wmma::mem_row_major);
+    }
+    __syncwarp();
+    for (int r = 0; r < 16; ++r) {
+      float s0 = (k0 + lane < S) ? (sw[r * VKT + lane] * scale) : ninf;
+      float rmax = fmaxf(m_sm[warp][r], s0);
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, o));
+      float al = exp2f(m_sm[warp][r] - rmax);
+      float p0 = exp2f(s0 - rmax);
+      float rsum = p0;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, o);
+      if (lane == 0) {
+        al_sm[warp][r] = al;
+        m_sm[warp][r] = rmax;
+        l_sm[warp][r] = l_sm[warp][r] * al + rsum;
+      }
+      __syncwarp();
+      pw[r * PST + lane] = __float2half_rn(p0);
+      __syncwarp();
+    }
+    __syncthreads();
+    for (int i = tid; i < VKT * kHeadDim; i += 128) {
+      int r = i / kHeadDim, c = i % kHeadDim;
+      sm.lp.skv[r * VLD + c] = (k0 + r < S) ? bf2h(qkv[(size_t)(k0 + r) * ld + 2 * kD + h * kHeadDim + c]) : __float2half(0.0f);
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa[2];
+    wmma::load_matrix_sync(pa[0], pw + 0, PST);
+    wmma::load_matrix_sync(pa[1], pw + 16, PST);
+    __syncwarp();
+#pragma unroll
+    for (int dn = 0; dn < 4; ++dn) {
+      wmma::store_matrix_sync(sw, of[dn], 16, wmma::mem_row_major);
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < 8; ++i) sw[i * 32 + lane] *= al_sm[warp][(i * 32 + lane) >> 4];
+      __syncwarp();
+      wmma::load_matrix_sync(of[dn], sw, 16, wmma::mem_row_major);
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
+        wmma::load_matrix_sync(vb, sm.lp.skv + kk * 16 * VLD + dn * 16, VLD);
+        wmma::mma_sync(of[dn], pa[kk], vb, of[dn]);
+      }
+    }
+    __syncthreads();
+  }
+  float* ob = sm.os[warp];
+#pragma unroll
+  for (int dn = 0; dn < 4; ++dn) wmma::store_matrix_sync(ob + dn * 16, of[dn], kHeadDim, wmma::mem_row_major);
+  __syncwarp();
+  for (int r = 0; r < 16; ++r) {
+    const int q = q0 + warp * 16 + r;
+    if (q >= S) continue;
+    const float inv = 1.0f / l_sm[warp][r];
+    *reinterpret_cast<unsigned*>(out + (size_t)q * kD + h * kHeadDim + 2 * lane) =
+        pack2(ob[r * kHeadDim + 2 * lane] * inv, ob[r * kHeadDim + 2 * lane + 1] * inv);
+  }
+}
+
 }  // namespace
 
 // ================================================================================================ host side
 struct Ink2Vis {
   Ink2VisionConfig cfg;
   cudaStream_t stream;
+  int device_id = 0;
+  bool use_volta = false;
   std::vector<TensorInfo> table;
   std::unordered_map<std::string, int> index;
   std::vector<char> have;
@@ -624,12 +846,12 @@ Ink2Vis* ink2v_create(const Ink2VisionConfig* c, CUstream_st* stream, char* err)
     say(err, "vision: no CUDA device");
     return nullptr;
   }
-  if (major < 8) {
-    say(err, "vision: the image encoder needs a GPU of compute capability 8.0 or newer (this one: %d.x)", major);
+  if (major < 7) {
+    say(err, "vision: the image encoder needs a GPU of compute capability 7.0 or newer (this one: %d.x)", major);
     return nullptr;
   }
   cudaFuncAttributes fa{};
-  if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&k_gemm<EP_F32>)) != cudaSuccess) {  // no code for this GPU
+  if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&k_gemm_volta<EP_F32>)) != cudaSuccess) {  // no code for this GPU
     cudaGetLastError();
     say(err, "vision: this engine library has no image-encoder code for this GPU (compute capability %d.x)", major);
     return nullptr;
@@ -641,6 +863,9 @@ Ink2Vis* ink2v_create(const Ink2VisionConfig* c, CUstream_st* stream, char* err)
   }
   v->cfg = *c;
   v->stream = reinterpret_cast<cudaStream_t>(stream);
+  v->device_id = dev;
+  const char* venv = getenv("YSKN_VOLTA_PATH");
+  v->use_volta = (venv && venv[0] && venv[0] != '0') || (major < 8) || (fa.ptxVersion > 0 && fa.ptxVersion < 80);
   build_table(v->table);
   for (int k = 0; k < (int)v->table.size(); ++k) v->index[v->table[k].name] = k;
   v->have.assign(v->table.size(), 0);
@@ -780,6 +1005,16 @@ static void launch_gemm(Ink2Vis* v, int mode, const u16* a, int lda, const u16* 
   p.a = a, p.w = w, p.M = M, p.N = N, p.K = K, p.lda = lda, p.bias = bias, p.gamma = gamma, p.of = of, p.oh = oh;
   p.ldo = ldo, p.cols = v->last_cols;
   memcpy(p.rope, v->rope, sizeof(p.rope));
+  if (v->use_volta) {
+    dim3 grid((N + 63) / 64, (M + 63) / 64);
+    switch (mode) {
+      case EP_F32: k_gemm_volta<EP_F32><<<grid, 256, 0, v->stream>>>(p); break;
+      case EP_QKV_ROPE: k_gemm_volta<EP_QKV_ROPE><<<grid, 256, 0, v->stream>>>(p); break;
+      case EP_RESID: k_gemm_volta<EP_RESID><<<grid, 256, 0, v->stream>>>(p); break;
+      default: k_gemm_volta<EP_GELU><<<grid, 256, 0, v->stream>>>(p); break;
+    }
+    return;
+  }
   dim3 grid((N + GBN - 1) / GBN, (M + GBM - 1) / GBM);
   switch (mode) {
     case EP_F32: k_gemm<EP_F32><<<grid, 256, 0, v->stream>>>(p); break;
@@ -854,7 +1089,8 @@ int ink2v_encode(Ink2Vis* v, const unsigned char* rgb, int width, int height, lo
   for (int l = 0; l < kLayers; ++l) {
     k_layernorm<<<S, 256, 0, v->stream>>>(x, v->lw(l, L_LN1W), v->lw(l, L_LN1B), eps, nullptr, v->lnb);
     launch_gemm(v, EP_QKV_ROPE, v->lnb, kD, v->lw(l, L_QW), S, kQKV, kD, v->lw(l, L_QB), nullptr, nullptr, v->qkv, kQKV);
-    k_attn<<<agrid, 128, 0, v->stream>>>(v->qkv, v->lnb, S);
+    if (v->use_volta) k_attn_volta<<<agrid, 128, 0, v->stream>>>(v->qkv, v->lnb, S);
+    else k_attn<<<agrid, 128, 0, v->stream>>>(v->qkv, v->lnb, S);
     launch_gemm(v, EP_RESID, v->lnb, kD, v->lw(l, L_OW), S, kD, kD, v->lw(l, L_OB), v->lw(l, L_LS1), x, nullptr, kD);
     k_layernorm<<<S, 256, 0, v->stream>>>(x, v->lw(l, L_LN2W), v->lw(l, L_LN2B), eps, nullptr, v->lnb);
     launch_gemm(v, EP_GELU, v->lnb, kD, v->lw(l, L_FCW), S, kFF, kD, v->lw(l, L_FCB), nullptr, nullptr, v->mlp, kFF);

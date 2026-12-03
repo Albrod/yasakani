@@ -2,6 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 #include "pdl.cuh"
 #include "q35.hpp"
+#include "volta_compat.cuh"
 #include "smp_hash.cuh"
 #include "a8_prologue.cuh"
 #include <cstdint>
@@ -16,7 +17,7 @@ namespace yskn {
 namespace {
 constexpr int DH = 5120, DHD = 128, DNH = 32, DNKV = 8, DWIN = 2048, DRANK = 256, DTOPK = 16;
 __device__ __forceinline__ float bf2f(uint16_t u) { return __uint_as_float((unsigned)u << 16); }
-__device__ __forceinline__ uint16_t f2bf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+__device__ __forceinline__ uint16_t f2bf(float f) { return yskn_f2bf_rne(f); }
 __device__ __forceinline__ float block_sum256(float v, float* sh) {      
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;

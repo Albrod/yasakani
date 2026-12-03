@@ -140,8 +140,18 @@ __global__ void __launch_bounds__(RT * WPT * 32, 1) q35_atxpk4_kernel(Q35AtxPkAr
     const int per = (len + parts - 1) / parts;
     const int lo = split * per, hi = min(len - 1, lo + per);
     const bool has_range = valid && hi > lo;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     klo = __reduce_min_sync(0xffffffffu, has_range ? lo : 0x7fffffff);
     khi = __reduce_max_sync(0xffffffffu, has_range ? hi : 0);
+#else
+    klo = has_range ? lo : 0x7fffffff;
+    khi = has_range ? hi : 0;
+    #pragma unroll
+    for (int ro = 16; ro > 0; ro >>= 1) {
+      klo = min(klo, __shfl_xor_sync(0xffffffffu, klo, ro));
+      khi = max(khi, __shfl_xor_sync(0xffffffffu, khi, ro));
+    }
+#endif
   } else {
     if (!__syncthreads_or(r0.act || r1.act)) { if (early) { pdl_wait(); pdl_trigger(); } return; }
     if (threadIdx.x == 0) { s_lo = 0x7fffffff; s_hi = 0; }

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 #include "q35_loop.hpp"
 #include "q35.hpp"
+#include "volta_compat.cuh"
 #include "devmem.hpp"
 #include <cuda_bf16.h>
 #include <nlohmann/json.hpp>
@@ -23,7 +24,7 @@ using json = nlohmann::json;
 namespace {
 
 __device__ __forceinline__ float l_bf2f(uint16_t u) { return __uint_as_float((unsigned)u << 16); }
-__device__ __forceinline__ uint16_t l_f2bf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+__device__ __forceinline__ uint16_t l_f2bf(float f) { return yskn_f2bf_rne(f); }
 __device__ __forceinline__ float l_rbf(float f) { return l_bf2f(l_f2bf(f)); }
 
 __device__ __forceinline__ float l_xsm_r(const float* S, float eps) {

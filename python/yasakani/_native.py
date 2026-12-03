@@ -129,6 +129,10 @@ class NativeLib:
         if missing:
             raise YasakaniError("the engine library is missing exports: " + ", ".join(missing))
         # Optional so text-only users can keep using older engine libraries.
+        f = getattr(self.dll, "yskn_open_tp", None)
+        if f is not None:
+            f.argtypes, f.restype = [C.c_char_p, I, P, I, I], P
+            self.fn["yskn_open_tp"] = f
         f = getattr(self.dll, "yskn_set_visual", None)
         if f is not None:
             f.argtypes, f.restype = [P, P, P, I, P, I, I], I

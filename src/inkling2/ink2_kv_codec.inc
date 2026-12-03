@@ -39,7 +39,8 @@ KINL void kv_store_rotg4(KCTXP const KvStorage& k, int isv, int pos, int slot, i
     for (int g = 0; g < 4; ++g) np[g * 32 + lane] = kv_bfloat(v[g]);
   }
 
-  float sg4[4], sm4[4], g_xx[4];
+  float sg4[4], g_xx[4], g_amax[4];
+  bool try_m4 = false;  // warp-uniform: only evaluate MidRise16 when peak/rms >= 2.9 in any group
   KUNROLL
   for (int g = 0; g < 4; ++g) {
     const float x = v[g];
@@ -47,12 +48,13 @@ KINL void kv_store_rotg4(KCTXP const KvStorage& k, int isv, int pos, int slot, i
     const float xx = rotg4_wsum(KCTXA x * x);
     const float amax = rotg4_wmax(KCTXA ax);
     g_xx[g] = xx;
+    g_amax[g] = amax;
     if (amax <= 1.0e-12f) {
       sg4[g] = 0.0f;
-      sm4[g] = 0.0f;
       continue;
     }
     const float rms = sqrtf(xx * (1.0f / 32.0f) + 1.0e-24f);
+    if (amax >= 2.9f * rms) try_m4 = true;
     const float s_cands[4] = {rms * 0.84f, rms * 0.96f, rms * 1.09f, rms * 1.22f};
     float best_score = -1.0f, best_sls = 0.0f;
     KUNROLL
@@ -70,31 +72,12 @@ KINL void kv_store_rotg4(KCTXP const KvStorage& k, int isv, int pos, int slot, i
       }
     }
     sg4[g] = best_sls;
-
-    const float s_base = amax * (1.0f / 2.72727275f);
-    const float m4_mults[2] = {0.92f, 1.02f};
-    float b_sc = -1.0f, b_sls = 0.0f;
-    KUNROLL
-    for (int c = 0; c < 2; ++c) {
-      const float inv_s0 = 1.0f / (s_base * m4_mults[c] + 1.0e-24f);
-      const int kk = rotg4_quant_pos_m4(ax * inv_s0);
-      const float cv = rotg4_m4_pos(kk);
-      const float xc = rotg4_wsum(KCTXA ax * cv);
-      const float cc = rotg4_wsum(KCTXA cv * cv);
-      const float sls = (cc > 1.0e-24f) ? (xc / cc) : 0.0f;
-      const float score = sls * xc;
-      if (score > b_sc) {
-        b_sc = score;
-        b_sls = sls;
-      }
-    }
-    sm4[g] = b_sls;
   }
 
   const int sub8 = lane & 7;
   const int c8 = lane >> 3;
   u16 sv0 = 0, sv1 = 0;
-  unsigned r0[4], r1[4], w0[4], w1[4];
+  unsigned r0[4] = {}, r1[4] = {}, w0[4] = {}, w1[4] = {};
   float err0 = 0.0f, err1 = 0.0f;
 
   // Mode 0: Gauss4
@@ -125,10 +108,12 @@ KINL void kv_store_rotg4(KCTXP const KvStorage& k, int isv, int pos, int slot, i
         if (sc_g > 0.0f) {
           const int kk = rotg4_quant_pos_g4(fabsf(x) * (1.0f / sc_g));
           nib = rotg4_make_nib(x, kk);
-          xh = ((x < 0.0f) ? -1.0f : 1.0f) * rotg4_g4_pos(kk) * sc_g;
+          if (try_m4) xh = ((x < 0.0f) ? -1.0f : 1.0f) * rotg4_g4_pos(kk) * sc_g;
         }
-        const float df = x - xh;
-        err0 += rotg4_wsum(KCTXA df * df);
+        if (try_m4) {
+          const float df = x - xh;
+          err0 += rotg4_wsum(KCTXA df * df);
+        }
         unsigned w = ((unsigned)nib) << (4 * sub8);
         w |= KSHFL_XOR_U(w, 1);
         w |= KSHFL_XOR_U(w, 2);
@@ -138,8 +123,38 @@ KINL void kv_store_rotg4(KCTXP const KvStorage& k, int isv, int pos, int slot, i
     }
   }
 
-  // Mode 1: Adaptive MidRise16
-  {
+  // Mode 1: Adaptive MidRise16 (peak-ratio gated: skipped for ~95% smooth WHT blocks)
+  bool pick1 = false;
+  if (try_m4) {
+    float sm4[4];
+    KUNROLL
+    for (int g = 0; g < 4; ++g) {
+      const float amax = g_amax[g];
+      if (amax <= 1.0e-12f) {
+        sm4[g] = 0.0f;
+        continue;
+      }
+      const float ax = fabsf(v[g]);
+      const float s_base = amax * (1.0f / 2.72727275f);
+      const float m4_mults[2] = {0.92f, 1.02f};
+      float b_sc = -1.0f, b_sls = 0.0f;
+      KUNROLL
+      for (int c = 0; c < 2; ++c) {
+        const float inv_s0 = 1.0f / (s_base * m4_mults[c] + 1.0e-24f);
+        const int kk = rotg4_quant_pos_m4(ax * inv_s0);
+        const float cv = rotg4_m4_pos(kk);
+        const float xc = rotg4_wsum(KCTXA ax * cv);
+        const float cc = rotg4_wsum(KCTXA cv * cv);
+        const float sls = (cc > 1.0e-24f) ? (xc / cc) : 0.0f;
+        const float score = sls * xc;
+        if (score > b_sc) {
+          b_sc = score;
+          b_sls = sls;
+        }
+      }
+      sm4[g] = b_sls;
+    }
+
     const float smax = fmaxf(fmaxf(sm4[0], sm4[1]), fmaxf(sm4[2], sm4[3]));
     if (smax <= 1.0e-12f) {
       sv1 = 0;
@@ -177,9 +192,8 @@ KINL void kv_store_rotg4(KCTXP const KvStorage& k, int isv, int pos, int slot, i
         w1[g] = w;
       }
     }
+    pick1 = (err1 < err0);
   }
-
-  const bool pick1 = (err1 < err0);
   unsigned* pay = (unsigned*)((isv ? k.value : k.key) + ((size_t)slot * nkv + hk) * 64);
   if (sub8 == 0) {
     KUNROLL

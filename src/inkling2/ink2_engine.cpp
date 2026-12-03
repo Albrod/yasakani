@@ -130,7 +130,18 @@ struct Drafter;  // drafter hook (ink2_drafter.inc)
 
 struct Engine {
   Ink2Config c{};
+  Ink2Config c_full{};        // unsharded config (identical to c when tp_size == 1)
   Backend* be = nullptr;
+  int tp_size = 1;            // 1 or 2
+  int tp_rank = 0;            // 0 or 1
+  int tp_devs[2] = {0, 0};    // CUDA device ids
+  int tp_p2p_opt = 1;         // 0 = force pinned-host, 1 = auto (same-GPU / P2P / pinned-host)
+  int tp_mode = 0;            // 0=TP1, 1=same-GPU zero-copy, 2=P2P, 3=pinned-host
+  int tp_embed_lo = 0;        // [lo, hi) owned embedding rows (0, 0 = full table)
+  int tp_embed_hi = 0;
+  int tp_vocab_off = 0;       // rank 0: 0, rank 1: V0
+  Engine* tp_peer = nullptr;  // rank 1 engine (owned by rank 0 when tp_size == 2)
+  Ink2TpComm* tp_comm = nullptr;
   std::string err;
   std::map<std::string, Ten> ten;
   std::vector<void*> owned;
@@ -147,6 +158,7 @@ struct Engine {
   // 2 BF16 tensor cores (16 rows x 3 heads), 3 BF16 tensor cores (32 rows x 3 heads)
   int flash_attn = 0, flash_rel_cap = 0, flash_sms = 0;
   int flash_min_rows = 8;  // smallest pass for flash (9 keeps the 8-row draft checks on the cache kernels)
+  size_t flash_partial_rs = 0;  // capacity of flash_partial in (row * split) units
   float *flash_rel = nullptr, *flash_partial = nullptr;
   enum { flash_max_splits = 16 };
   bool flash_hook(AttnArgs& a, const Layer& L, const Visit& V, int R) {
@@ -160,7 +172,10 @@ struct Engine {
     const int per = flash_attn == 3 ? 32 : flash_attn == 2 ? 16 : 8;
     const int tiles = (R + per - 1) / per, blocks = tiles * L.nkv;
     int splits = flash_sms ? (2 * flash_sms + blocks - 1) / blocks : 1;
-    a.splits = splits < 1 ? 1 : splits > flash_max_splits ? flash_max_splits : splits;
+    int max_sp = flash_partial_rs ? (int)(flash_partial_rs / (size_t)R) : flash_max_splits;
+    if (max_sp > flash_max_splits) max_sp = flash_max_splits;
+    if (max_sp < 1) max_sp = 1;
+    a.splits = splits < 1 ? 1 : splits > max_sp ? max_sp : splits;
     a.partial = flash_partial;
     a.flash_tc = flash_attn == 3 ? 6 : flash_attn == 2 ? 3 : 0;
     run(KID_attn_flash, &a, blocks * a.splits, a.flash_tc ? 32 * a.flash_tc : 256, INK2_PROF_ATTENTION);
@@ -219,6 +234,7 @@ struct Engine {
   int nvfp4_planes = 0;
   u8* nvfp4_scratch = nullptr;
   int decode_tiles = 0;
+  int packed_prefill_mode = 0;  // 0 off, 1 BF16 TC GEMM (R > 32), 2 legacy scalar prompt_packed
 
   std::vector<Layer> layers;
   std::vector<Visit> visits;
@@ -301,6 +317,16 @@ struct Engine {
   void drf_destroy();
 
   ~Engine() {
+#ifdef INK2_WITH_CUDA
+    if (tp_comm) {
+      ink2_tp_comm_destroy(tp_comm);
+      tp_comm = nullptr;
+    }
+#endif
+    if (tp_peer) {
+      delete tp_peer;
+      tp_peer = nullptr;
+    }
     if (be) {
       drf_destroy();  // drafter hook
       vision_release();
@@ -473,7 +499,7 @@ struct Engine {
     if (H > 4096) fail("hidden size above 4096");
     if (c.max_positions < 1) fail("max_positions must be positive");
     if (I > 16 * 16 * 5 || H > 32 * 16 * 5) fail("expert inner size above 1280 or hidden size above 2560 (multi-row expert kernels)");
-    if (max_rows < 1 || (long long)max_rows * c.top_k > 2048) fail("max_rows must be 1 .. 2048 / top_k");
+    if (max_rows < 1 || (long long)max_rows * c.top_k > 8192) fail("max_rows must be 1 .. 8192 / top_k");
     if (rollback < 0 || rollback > 0x7fffffff - 256) fail("rollback out of range");
     margin = max_rows > rollback ? max_rows : rollback;
     if (kv_split) global_splits = kv_split;
@@ -700,6 +726,7 @@ struct Engine {
     }
     pos = 0;
     check_backend();
+    if (tp_peer) tp_peer->reset();
   }
 
   // Drops the positions from n on. The caches keep what positions below n
@@ -731,6 +758,7 @@ struct Engine {
       check_backend();
     }
     pos = n;
+    if (tp_peer) tp_peer->truncate(n);
   }
 
   // -- kernels with their launch shapes -------------------------------------
@@ -823,7 +851,7 @@ struct Engine {
     // The vocabulary projection is much larger than cache. Read its weights
     // together for the verifier's rows even when layer GEMVs run individually.
     const bool packed_head = (decode_tiles & 1) && a.njobs == 1 && a.job[0].w == unembed.w;
-    if (R > 1 && !packed_head && f2_dense_multi(a, cat, R)) return;  // fast kernels, second set (decode_tiles 1 keeps its head)
+    if (R > 1 && !(R > logit_rows && packed_prefill_mode == 1) && !packed_head && f2_dense_multi(a, cat, R)) return;  // fast kernels, second set (decode_tiles 1 keeps its head; prompt passes use TC packed_prefill)
     if (R > 1 && R <= 8 && ((R <= small_rows && use_small_dense) || packed_head)) {
       int nh = R <= 2 ? 2 : R <= 4 ? 4 : 8;
       int mr = nr;
@@ -1152,8 +1180,9 @@ struct Engine {
 
     // 6. router and experts; the last kernel also applies the short
     // convolution of the MLP output and adds the residual
-    // the NVFP4 prompt planes and decode_tiles 2 keep their own expert kernels
-    const bool use_fx = fast_experts(L) && !(R > logit_rows && nvfp4_planes) && !(R <= 8 && (decode_tiles & 2));
+    // the NVFP4 prompt planes, Volta WMMA prefill and decode_tiles 2 keep their own expert kernels
+    const bool use_fx =
+        fast_experts(L) && !(R > logit_rows && (nvfp4_planes || be->volta_path())) && !(R <= 8 && (decode_tiles & 2));
     {
       GemvArgs a{};
       a.job[0] = job(L.router_w, xmn, V.rlog, c.experts, H);
@@ -1365,7 +1394,388 @@ struct Engine {
     e.K = c.conv_k;
     e.hr = hr;
     e.cdiv = (float)sqrt((double)(c.conv_k + 1));
-    run(KID_ecomb, &e, (R * H + 255) / 256, 256, INK2_PROF_EXPERTS);
+    const int grid = (R * H + 255) / 256;
+    if (R > logit_rows) {
+      // Wide prompt passes: read ydots [R*k, H] once into ey [R, H], then run K-tap short conv from ey.
+      // 100% bit-identical to KID_ecomb while cutting DRAM traffic by Kx (~11 GB/chunk at R=1024).
+      run(KID_ecomb_sum, &e, grid, 256, INK2_PROF_EXPERTS);
+      if (e.cw) run(KID_ecomb_conv, &e, grid, 256, INK2_PROF_EXPERTS);
+    } else {
+      run(KID_ecomb, &e, grid, 256, INK2_PROF_EXPERTS);
+    }
+  }
+
+  // =========================================================================
+  // 2-GPU Tensor Parallelism (TP=2): split visit stages & lockstep forward
+  // =========================================================================
+  void tp_allreduce(float* b0, float* b1, size_t n) {
+#ifdef INK2_WITH_CUDA
+    int rc = ink2_tp_comm_allreduce_sum(tp_comm, b0, b1, n);
+    if (rc != 0) fail(fmt("tp allreduce failed (cuda error %d)", rc));
+#else
+    (void)b0; (void)b1; (void)n;
+    fail("tp allreduce requires CUDA backend");
+#endif
+  }
+
+  // TP=2 visit part 1: attention inputs, head-sharded projections, prep, attention, and partial wo -> ao [R, H].
+  void visit_attn(int vi, const float* hidden_in, std::vector<const float*>& blocks, const BarJob* msg_job, int R) {
+    Visit& V = visits[vi];
+    const int li = V.layer;
+    const Layer& L = layers[li];
+    const int H = c.hidden, K = c.conv_k, A = L.nh * L.hd, C = L.nkv * L.hd;
+    const bool with_msg = msg_job != nullptr;
+
+    float* ins[3] = {qin, kin, vin};
+    const u16* norms[3] = {L.norm_q, L.norm_k, L.norm_v};
+    const float *q_in = qin, *k_in = qin, *v_in = qin;
+    if (!L.sliding || with_msg) {
+      k_in = kin;
+      v_in = vin;
+    }
+    if (!with_msg) {
+      if (li > 0) {
+        k_bar(bar_job(blocks, hidden_in, L.attn_query, L.nq, ins, norms, nullptr), nullptr, R);
+      } else {
+        NormArgs n{};
+        int nj = L.sliding ? 1 : 3;
+        for (int j = 0; j < nj; ++j) {
+          n.job[j].x = hidden_in;
+          n.job[j].w = norms[j];
+          n.job[j].out = ins[j];
+        }
+        n.st = st;
+        n.n = H;
+        n.eps = c.eps;
+        n.nj = nj;
+        n.rows = R;
+        run(KID_norm, &n, nj * R, 256, INK2_PROF_MIX_NORM);
+      }
+    } else {
+      if (li == 0) fail("a loop layer cannot be layer 0");
+      k_bar(bar_job(blocks, hidden_in, L.attn_query, L.nq, xs, nullptr, xsn), msg_job, R);
+      const float* hs[3] = {xs[0], xs[0], xs[0]};
+      const float* hs_n[3] = {xsn[0], xsn[0], xsn[0]};
+      if (!L.sliding) hs[1] = xs[1], hs[2] = xs[2], hs_n[1] = xsn[1], hs_n[2] = xsn[2];
+      k_gates(L, 0, 3, hs, hs_n, norms, ins, R);
+    }
+
+    {
+      GemvArgs a{};
+      int n = 0;
+      a.job[n++] = job(L.wq, q_in, qv, A, H);
+      a.job[n++] = job(L.wr, q_in, rv, L.nh * c.d_rel, H);
+      a.job[n++] = job(L.w_gate, q_in, gatev, A, H, INK2_EPI_SIGMOID);
+      a.job[n++] = job(L.w_sink, q_in, sinkv, L.nh, H);
+      a.job[n++] = job(L.wk, k_in, kraw, C, H);
+      a.job[n++] = job(L.wv, v_in, vraw, C, H);
+      if (!L.sliding) {
+        a.job[n++] = job(L.k_wproj, k_in, kdyn, L.nkv * K, H);
+        a.job[n++] = job(L.v_wproj, v_in, vdyn, L.nkv * K, H);
+      }
+      a.njobs = n;
+      k_gemv(a, INK2_PROF_MATRIX, R);
+    }
+
+    const int ring = L.sliding ? V.cap : 0;
+    {
+      PrepArgs a{};
+      a.q = qv; a.q_scale = L.q_scale; a.r = rv; a.r_scale = L.rel_scale;
+      a.kraw = kraw; a.vraw = vraw; a.khist = V.khist; a.vhist = V.vhist;
+      a.kc = V.kc; a.vc = V.vc; a.kv = V.kv;
+      a.k_w = L.k_w; a.v_w = L.v_w; a.k_dyn = kdyn; a.v_dyn = vdyn;
+      a.st = st; a.nh = L.nh; a.nkv = L.nkv; a.hd = L.hd; a.drel = c.d_rel;
+      a.K = K; a.sliding = L.sliding ? 1 : 0; a.ring = ring;
+      a.qk_thr = c.qk_thr; a.rel_thr = c.rel_thr; a.eps = c.eps;
+      a.conv_div = (float)sqrt((double)(L.sliding ? K + 1 : 2 * K + 1));
+      int warps = 2 * L.nh + 2 * L.nkv;
+      a.bpr = (warps + 7) / 8;
+      a.rows = R; a.hr = hr;
+      if (fast_prep(a)) run_fx(INK2_FPREP, &a, a.bpr * R, 256, 0, INK2_PROF_ATTENTION);
+      else run(KID_prep, &a, a.bpr * R, 256, INK2_PROF_ATTENTION);
+    }
+
+    {
+      AttnArgs a{};
+      a.q = qv; a.r = rv; a.sink = sinkv; a.gate = gatev;
+      a.kc = V.kc; a.vc = V.vc; a.rel_proj = L.rel_proj;
+      a.rel_proj_t = rel_t ? L.rel_proj_t : nullptr;
+      a.scratch = scratch; a.out = att; a.st = st;
+      a.nh = L.nh; a.nkv = L.nkv; a.hd = L.hd; a.drel = c.d_rel;
+      a.rel_extent = L.rel_extent; a.ring = ring;
+      a.window = L.sliding ? c.window : 0; a.rows = R;
+      a.scratch_stride = scratch_stride;
+      a.scale = (float)pow((double)L.hd, -0.5);
+      if (flash_hook(a, L, V, R)) {
+      } else if (splitk_use(L, R)) {
+        a.kv = V.kv; a.partial = splitk_partial; a.rel_t = splitk_rel ? L.rel_t : nullptr;
+        a.splits = splitk_count(R, L.nkv); a.sk_chunk = splitk_chunk;
+        run(KID_attn_gqa_splitk, &a, R * L.nkv * a.splits, 256, INK2_PROF_ATTENTION);
+        if (a.splits > 1) run(KID_attn_splitk_reduce, &a, R * L.nh, 32, INK2_PROF_ATTENTION);
+      } else if ((kv_mode == INK2_KV_FP32 || L.sliding) && !kv_split) {
+        if (!f2_attn_run(a, R)) run(KID_attn, &a, L.nh * R, 1024, INK2_PROF_ATTENTION);
+      } else {
+        a.kv = V.kv;
+        a.row_tile = R == 1 ? 1 : R <= 4 ? 4 : 8;
+        a.splits = L.sliding ? 1 : global_splits;
+        a.partial = kv_partial;
+        int bundles = (a.row_tile * (L.nh / L.nkv) + 23) / 24;
+        int grid = ((R + a.row_tile - 1) / a.row_tile) * bundles * a.splits * L.nkv;
+        if (R <= 8 && L.nh == 3 * L.nkv)
+          run(KID_kv_stripes, &a, R * a.splits * L.nkv, 256, INK2_PROF_ATTENTION);
+        else
+          run(KID_kv_attention, &a, grid, 256, INK2_PROF_ATTENTION);
+        if (a.splits > 1) run(KID_kv_merge, &a, R * L.nh, 32, INK2_PROF_ATTENTION);
+      }
+    }
+    {
+      GemvArgs a{};
+      a.job[0] = job(L.wo, att, ao, H, A);
+      a.njobs = 1;
+      k_gemv(a, INK2_PROF_MATRIX, R);
+    }
+  }
+
+  // TP=2 visit part 2 (after AllReduce of ao): attn sconv+bar, router, sharded experts w13/w2 + slot sum -> partial ey [R, H].
+  void visit_moe_part1(int vi, const float* hidden_in, std::vector<const float*>& blocks, bool with_msg, int R) {
+    Visit& V = visits[vi];
+    const int li = V.layer;
+    const Layer& L = layers[li];
+    const int H = c.hidden, I = c.expert_inner, k = c.top_k;
+    const bool boundary = li % c.bar_block == 0;
+
+    if (boundary) blocks.push_back(hidden_in);
+    {
+      float* o1[1] = {with_msg ? xm : xmn};
+      float* on1[1] = {xm_n};
+      const u16* n1[1] = {L.mlp_norm};
+      BarJob j = bar_job(blocks, resid, L.mlp_query, 1, o1, with_msg ? nullptr : n1, with_msg ? on1 : nullptr);
+      j.cx = ao;
+      j.cw = L.attn_sconv;
+      j.chist = V.ahist;
+      j.cres = boundary ? nullptr : hidden_in;
+      j.cout = resid;
+      k_bar(j, nullptr, R);
+    }
+    if (with_msg) {
+      const float* hs[1] = {xm};
+      const float* hs_n[1] = {xm_n};
+      const u16* n1[1] = {L.mlp_norm};
+      float* outs[1] = {xmn};
+      k_gates(L, 3, 1, hs, hs_n, n1, outs, R);
+    }
+
+    const bool use_fx =
+        fast_experts(L) && !(R > logit_rows && (nvfp4_planes || be->volta_path())) && !(R <= 8 && (decode_tiles & 2));
+    {
+      GemvArgs a{};
+      a.job[0] = job(L.router_w, xmn, V.rlog, c.experts, H);
+      a.njobs = 1;
+      RouterArgs r{};
+      r.logits = V.rlog; r.bias = L.router_bias; r.idx = V.ridx; r.wt = V.rwt;
+      r.E = c.experts; r.k = k; r.route_scale = c.route_scale; r.rows = R;
+      f2_layer = &L;
+      if (!f2_router_topk(a, r, R, use_fx)) {
+        k_gemvw(a, INK2_PROF_CONV_ROUTER, R);
+        run(KID_topk, &r, R, (c.experts + 31) / 32 * 32, INK2_PROF_CONV_ROUTER);
+      }
+    }
+
+    auto run_ecomb_sum = [&]() {
+      ECombArgs e{};
+      e.dots = ydots; e.wt = V.rwt; e.y = ey;
+      e.R = R; e.k = k; e.H = H;
+      run(KID_ecomb_sum, &e, (R * H + 255) / 256, 256, INK2_PROF_EXPERTS);
+    };
+
+    if (use_fx && H % 16 == 0) {
+      int slots = k;
+      if (R > 1) {
+        GroupArgs g{};
+        g.idx = V.ridx; g.gcount = gcount; g.gexp = gexp; g.goff = goff; g.gpairs = gpairs;
+        g.R = R; g.k = k; g.E = c.experts;
+        int nb = 32;
+        while (nb < c.experts) nb <<= 1;
+        if (!f2_grouped) run(KID_egroup, &g, 1, nb, INK2_PROF_EXPERTS);
+        f2_grouped = false;
+        slots = R * k < c.experts ? R * k : c.experts;
+        int expect = (int)ceil(1.3 * (k + 0.38 * k * (R - 1)));
+        if (expect < slots) slots = expect;
+      }
+      FxArgs f{};
+      f.w = L.w13; f.sc = L.w13s; f.factor = L.f13;
+      f.idx = R == 1 ? V.ridx : nullptr;
+      f.gcount = gcount; f.gexp = gexp; f.goff = goff; f.gpairs = gpairs;
+      f.x = xmn; f.y = act; f.R = R; f.k = k; f.rows = 2 * I; f.cols = H;
+      f.gate_cap = c.gate_cap; f.up_cap = c.up_cap;
+      const int p = fx13_p == 4 ? 4 : 8;
+      f.nchunk = I / p;
+      int k13 = p == 4 ? (fx_lut ? INK2_FX13L4 : INK2_FX13_P4) : (fx_lut ? INK2_FX13L : INK2_FX13);
+      const int g = R < 2 ? 1 : R < fx_gp_rows ? fx_g : fx_gp;
+      if (g > 1 && k13 == INK2_FX13L4) k13 = g == 4 ? INK2_FX13G4 : fx_peel ? INK2_FX13G2 : INK2_FX13G2N;
+      run_fx(k13, &f, slots * f.nchunk, (H / 16 + 31) / 32 * 32, 0, INK2_PROF_EXPERTS);
+      f.w = L.w2; f.sc = L.w2s; f.factor = L.f2;
+      f.x = act; f.y = ydots; f.rows = H; f.cols = I;
+      const int p2 = fx2c_p == 4 ? 4 : 8;
+      f.nchunk = H / (2 * p2);
+      int k2 = p2 == 4 ? INK2_FX2CL4 : (fx_lut ? INK2_FX2CL : INK2_FX2C);
+      if (g > 1 && k2 == INK2_FX2CL4) k2 = g == 4 ? INK2_FX2CG4 : fx_peel ? INK2_FX2CG2 : INK2_FX2CG2N;
+      run_fx(k2, &f, slots * f.nchunk, (I / 16 + 31) / 32 * 32, 0, INK2_PROF_EXPERTS);
+      run_ecomb_sum();
+    } else if (R == 1) {
+      ExpArgs a{};
+      a.w = L.w13; a.sc = L.w13s; a.factor = L.f13; a.idx = V.ridx; a.wt = V.rwt;
+      a.x = xmn; a.y = act; a.e4m3 = e4m3; a.exp2t = exp2t;
+      a.fmt = L.fmt13; a.rows = 2 * I; a.cols = H; a.k = k;
+      a.gate_cap = c.gate_cap; a.up_cap = c.up_cap; a.hr = hr;
+      if (use_exp13c && H / 16 <= 1024)
+        run(KID_exp13c, &a, k * ((I + 7) / 8), (H / 16 + 31) / 32 * 32, INK2_PROF_EXPERTS);
+      else
+        run(KID_exp13, &a, (k * I + 7) / 8, 256, INK2_PROF_EXPERTS);
+      a.w = L.w2; a.sc = L.w2s; a.factor = L.f2; a.x = act; a.y = ey;
+      a.fmt = L.fmt2; a.rows = H; a.cols = I;
+      a.cw = nullptr;  // conv + residual run after TP AllReduce of ey
+      run(KID_exp2, &a, H, 16 * k, INK2_PROF_EXPERTS);
+    } else {
+      GroupArgs g{};
+      g.idx = V.ridx; g.gcount = gcount; g.gexp = gexp; g.goff = goff; g.gpairs = gpairs;
+      g.R = R; g.k = k; g.E = c.experts;
+      int nb = 32;
+      while (nb < c.experts) nb <<= 1;
+      run(KID_egroup, &g, 1, nb, INK2_PROF_EXPERTS);
+      int slots = R * k < c.experts ? R * k : c.experts;
+      int expect = (int)ceil(1.3 * (k + 0.38 * k * (R - 1)));
+      if (expect < slots) slots = expect;
+      ExpMArgs a{};
+      a.e4m3 = e4m3; a.exp2t = exp2t;
+      a.gcount = gcount; a.gexp = gexp; a.goff = goff; a.gpairs = gpairs;
+      a.k = k; a.gate_cap = c.gate_cap; a.up_cap = c.up_cap;
+      if (R > logit_rows) {
+        a.nvfp4_planes = nvfp4_planes;
+        a.nvfp4_scratch = nvfp4_scratch;
+      }
+      a.input_rows = R;
+      a.expert_slots = (std::min)(R * k, c.experts);
+      a.register_down = false;
+      a.w = L.w13; a.sc = L.w13s; a.factor = L.f13; a.fmt = L.fmt13;
+      a.rows = 2 * I; a.cols = H; a.x = xmn; a.y = act;
+      a.nchunk = (I + 15) / 16;
+      a.grid = slots * a.nchunk;
+      run(KID_exp13cm, &a, a.grid, 256, INK2_PROF_EXPERTS);
+      a.input_rows = R * k;
+      a.w = L.w2; a.sc = L.w2s; a.factor = L.f2; a.fmt = L.fmt2;
+      a.rows = H; a.cols = I; a.x = act; a.y = ydots;
+      a.nchunk = (H + 15) / 16;
+      a.grid = slots * a.nchunk;
+      run(KID_exp2m, &a, a.grid, 256, INK2_PROF_EXPERTS);
+      run_ecomb_sum();
+    }
+  }
+
+  // TP=2 visit part 3 (after AllReduce of ey): MLP short conv + residual -> V.hid [R, H].
+  const float* visit_moe_part2(int vi, int R) {
+    Visit& V = visits[vi];
+    const Layer& L = layers[V.layer];
+    const int H = c.hidden;
+    ECombArgs e{};
+    e.y = ey; e.cw = L.mlp_sconv; e.chist = V.mhist; e.cres = resid; e.cout = V.hid;
+    e.st = st; e.R = R; e.k = c.top_k; e.H = H; e.K = c.conv_k; e.hr = hr;
+    e.cdiv = (float)sqrt((double)(c.conv_k + 1));
+    run(KID_ecomb_conv, &e, (R * H + 255) / 256, 256, INK2_PROF_EXPERTS);
+    return V.hid;
+  }
+
+  // Lockstep 2-GPU Tensor Parallel forward pass (rank 0 = this, rank 1 = tp_peer).
+  void forward_tp2(bool with_logits, int R) {
+    Engine* r0 = this;
+    Engine* r1 = tp_peer;
+    const int H = c.hidden;
+    auto run_embed = [&](Engine* r) {
+      NormArgs n{};
+      n.job[0].x = r->embed.w;
+      n.esc = r->embed.sc;
+      n.efmt = r->embed.fmt;
+      n.job[0].x_bf16 = 1;
+      n.job[0].w = r->embed_norm;
+      n.job[0].out = r->emb;
+      n.st = r->st;
+      n.embed_stride = H;
+      n.n = H;
+      n.eps = r->c.eps;
+      n.nj = 1;
+      n.rows = R;
+      n.img = r->img_feat;
+      n.embed_lo = r->tp_embed_lo;
+      n.embed_hi = r->tp_embed_hi;
+      r->run(KID_norm, &n, R, 256, INK2_PROF_MIX_NORM);
+    };
+    run_embed(r0);
+    run_embed(r1);
+    tp_allreduce(r0->emb, r1->emb, (size_t)R * H);
+
+    const float* hidden0 = r0->emb;
+    const float* hidden1 = r1->emb;
+    std::vector<const float*> blocks0, blocks1;
+
+    auto step_visit = [&](int vi, const BarJob* mj0, const BarJob* mj1) {
+      r0->visit_attn(vi, hidden0, blocks0, mj0, R);
+      r1->visit_attn(vi, hidden1, blocks1, mj1, R);
+      tp_allreduce(r0->ao, r1->ao, (size_t)R * H);
+      r0->visit_moe_part1(vi, hidden0, blocks0, mj0 != nullptr, R);
+      r1->visit_moe_part1(vi, hidden1, blocks1, mj1 != nullptr, R);
+      tp_allreduce(r0->ey, r1->ey, (size_t)R * H);
+      hidden0 = r0->visit_moe_part2(vi, R);
+      hidden1 = r1->visit_moe_part2(vi, R);
+    };
+
+    int vi = 0;
+    for (int i = 0; i < c.loop_start; ++i, ++vi) step_visit(vi, nullptr, nullptr);
+    const float *pre_h0 = hidden0, *pre_h1 = hidden1;
+    std::vector<const float*> pre_b0 = blocks0, pre_b1 = blocks1;
+    size_t npre = pre_b0.size();
+    for (int i = c.loop_start; i < c.loop_end; ++i, ++vi) step_visit(vi, nullptr, nullptr);
+    for (int l = 1; l < c.loop_passes; ++l) {
+      std::vector<const float*> pb0(blocks0.begin() + npre + 1, blocks0.end());
+      std::vector<const float*> pb1(blocks1.begin() + npre + 1, blocks1.end());
+      const float *ph0 = hidden0, *ph1 = hidden1;
+      hidden0 = pre_h0; hidden1 = pre_h1;
+      blocks0 = pre_b0; blocks1 = pre_b1;
+      for (int i = c.loop_start; i < c.loop_end; ++i, ++vi) {
+        BarJob mj0 = bar_job(pb0, ph0, r0->msg_q + (size_t)(i - c.loop_start) * 4 * H, 4, r0->msg, nullptr, r0->msgn);
+        BarJob mj1 = bar_job(pb1, ph1, r1->msg_q + (size_t)(i - c.loop_start) * 4 * H, 4, r1->msg, nullptr, r1->msgn);
+        step_visit(vi, &mj0, &mj1);
+      }
+    }
+    for (int i = c.loop_end; i < c.layers; ++i, ++vi) step_visit(vi, nullptr, nullptr);
+    if (!with_logits && !r0->drf) {
+      r0->f2_flush();
+      r1->f2_flush();
+      return;
+    }
+
+    auto run_final = [&](Engine* r, const std::vector<const float*>& b, const float* h) {
+      float* o1[1] = {r->fh};
+      const u16* n1[1] = {r->final_norm};
+      r->k_bar(bar_job(b, h, r->output_query, 1, o1, n1, nullptr), nullptr, R);
+    };
+    run_final(r0, blocks0, hidden0);
+    run_final(r1, blocks1, hidden1);
+    if (r0->drf) r0->drf_commit(R);
+    if (!with_logits) return;
+
+    auto run_unembed = [&](Engine* r) {
+      GemvArgs a{};
+      a.job[0] = job(r->unembed, r->fh, r->logits, r->c.vocab, H, INK2_EPI_SOFTCAP, r->c.logit_cap);
+      a.njobs = 1;
+      r->k_gemv(a, INK2_PROF_OUTPUT, R);
+      if (R > 1) {
+        ArgmaxArgs m{};
+        m.logits = r->logits; m.idx = r->amax_idx; m.val = r->amax_val; m.n = r->c.vocab;
+        r->run(KID_argmax, &m, R, 1024, INK2_PROF_OUTPUT);
+      }
+    };
+    run_unembed(r0);
+    run_unembed(r1);
   }
 
   // All kernels of one pass of R rows (ink2_ref.Ink2Model.forward). Nothing
@@ -1444,42 +1854,75 @@ struct Engine {
   // img_row >= 0: an image position that takes feature row img_row (checked by the caller).
   void step(int token, float* logits_out, bool with_logits, int* top1 = nullptr, int img_row = -1) {
     if (!finalized) fail("step before finalize");
-    if (token < 0 || token >= c.embed_rows) fail("token id out of range");
+    const int full_embed = tp_size > 1 ? c_full.embed_rows : c.embed_rows;
+    if (token < 0 || token >= full_embed) fail("token id out of range");
     if (pos >= c.max_positions) fail(fmt("context full: %d positions", c.max_positions));
     caps.clear();
     StepState s = state_at(token, pos);
     s.pad = img_row + 1;  // 0: text
     be->upload(st, &s, sizeof s);
+    if (tp_peer) tp_peer->be->upload(tp_peer->st, &s, sizeof s);
     if (prof) {
       be->sync();
+      if (tp_peer) tp_peer->be->sync();
       prof_mark = now_s();
     }
     double t0 = now_s();
     f2_attn_lv = kv_mode == INK2_KV_FP32 && !kv_split && f2_attn_use(pos, 1);  // fast kernels: split attention
-    bool direct = !(use_graph && be->graph_supported()) || prof || cap_visit >= 0 || bench_reps > 0;
-    if (direct) {
-      forward(with_logits, 1);
+    if (tp_peer) tp_peer->f2_attn_lv = tp_peer->kv_mode == INK2_KV_FP32 && !tp_peer->kv_split && tp_peer->f2_attn_use(pos, 1);
+    if (tp_size > 1 && tp_peer) {
+      forward_tp2(with_logits, 1);
     } else {
-      void*& g = graph[(f2_attn_lv ? 2 : 0) + (with_logits ? 1 : 0)];
-      if (!g) {
-        be->graph_begin();
+      bool direct = !(use_graph && be->graph_supported()) || prof || cap_visit >= 0 || bench_reps > 0;
+      if (direct) {
         forward(with_logits, 1);
-        g = be->graph_end();
-        check_backend();
-        ++graphs_built;
+      } else {
+        void*& g = graph[(f2_attn_lv ? 2 : 0) + (with_logits ? 1 : 0)];
+        if (!g) {
+          be->graph_begin();
+          forward(with_logits, 1);
+          g = be->graph_end();
+          check_backend();
+          ++graphs_built;
+        }
+        be->graph_launch(g);
       }
-      be->graph_launch(g);
     }
     double t1 = now_s();
     if (top1) {
-      int tiles = (c.vocab + ink2_pick_tile - 1) / ink2_pick_tile;
-      PickArgs filter{logits, nullptr, pick_values, pick_indices, c.vocab};
-      run(KID_pick_tile, &filter, tiles, 256, INK2_PROF_OUTPUT);
-      PickArgs pick{pick_values, pick_indices, amax_val, amax_idx, tiles};
-      run(KID_pick_tile, &pick, 1, 256, INK2_PROF_OUTPUT);
-      be->download(top1, amax_idx, sizeof(*top1));
+      if (tp_size > 1 && tp_peer) {
+        auto run_pick = [](Engine* r) {
+          int tiles = (r->c.vocab + ink2_pick_tile - 1) / ink2_pick_tile;
+          PickArgs filter{r->logits, nullptr, r->pick_values, r->pick_indices, r->c.vocab};
+          r->run(KID_pick_tile, &filter, tiles, 256, INK2_PROF_OUTPUT);
+          PickArgs pick{r->pick_values, r->pick_indices, r->amax_val, r->amax_idx, tiles};
+          r->run(KID_pick_tile, &pick, 1, 256, INK2_PROF_OUTPUT);
+        };
+        run_pick(this);
+        run_pick(tp_peer);
+        int idx0 = 0, idx1 = 0;
+        float val0 = -3.4e38f, val1 = -3.4e38f;
+        be->download(&idx0, amax_idx, sizeof(int));
+        be->download(&val0, amax_val, sizeof(float));
+        tp_peer->be->download(&idx1, tp_peer->amax_idx, sizeof(int));
+        tp_peer->be->download(&val1, tp_peer->amax_val, sizeof(float));
+        *top1 = (val1 > val0) ? (idx1 + tp_peer->tp_vocab_off) : idx0;
+      } else {
+        int tiles = (c.vocab + ink2_pick_tile - 1) / ink2_pick_tile;
+        PickArgs filter{logits, nullptr, pick_values, pick_indices, c.vocab};
+        run(KID_pick_tile, &filter, tiles, 256, INK2_PROF_OUTPUT);
+        PickArgs pick{pick_values, pick_indices, amax_val, amax_idx, tiles};
+        run(KID_pick_tile, &pick, 1, 256, INK2_PROF_OUTPUT);
+        be->download(top1, amax_idx, sizeof(*top1));
+      }
     } else if (with_logits) {
-      be->download(logits_out ? logits_out : logits_host.data(), logits, (size_t)c.vocab * 4);
+      float* dst = logits_out ? logits_out : logits_host.data();
+      if (tp_size > 1 && tp_peer) {
+        be->download(dst, logits, (size_t)c.vocab * 4);
+        tp_peer->be->download(dst + tp_peer->tp_vocab_off, tp_peer->logits, (size_t)tp_peer->c.vocab * 4);
+      } else {
+        be->download(dst, logits, (size_t)c.vocab * 4);
+      }
     }
     double t2 = now_s();
     t_enqueue += t1 - t0;
@@ -1490,7 +1933,9 @@ struct Engine {
       prof_mark = t2;
     }
     check_backend();
+    if (tp_peer) tp_peer->check_backend();
     ++pos;
+    if (tp_peer) ++tp_peer->pos;
   }
 
   // One pass over R consecutive positions (R >= 2). img (may be NULL): per row -1 for text, else the
@@ -1501,24 +1946,37 @@ struct Engine {
     if (R < 2 || R > max_rows) fail(fmt("rows of a pass must be 2 .. %d", max_rows));
     if (with_logits && R > logit_rows) fail(fmt("at most %d rows with logits", logit_rows));
     if (pos + R > c.max_positions) fail(fmt("context full: %d positions", c.max_positions));
+    const int full_embed = tp_size > 1 ? c_full.embed_rows : c.embed_rows;
     for (int r = 0; r < R; ++r) {
-      if (ids[r] < 0 || ids[r] >= c.embed_rows) fail("token id out of range");
+      if (ids[r] < 0 || ids[r] >= full_embed) fail("token id out of range");
       st_host[r] = state_at(ids[r], pos + r);
       st_host[r].pad = img ? img[r] + 1 : 0;  // every row is written: 0 for text
     }
     caps.clear();
     be->upload(st, st_host.data(), (size_t)R * sizeof(StepState));
-    const bool direct = !(use_graph && be->graph_supported()) || prof || bench_reps > 0;
+    if (tp_peer) tp_peer->be->upload(tp_peer->st, st_host.data(), (size_t)R * sizeof(StepState));
+    const bool direct = (tp_size > 1) || !(use_graph && be->graph_supported()) || prof || bench_reps > 0 || (R > logit_rows && !with_logits);
     const int joint_key = drf ? drf_before_pass(R, joined_draft_graph && !direct && with_logits) : 0;
     if (prof) {
       be->sync();
+      if (tp_peer) tp_peer->be->sync();
       prof_mark = now_s();
     }
     double t0 = now_s();
     f2_attn_lv = kv_mode == INK2_KV_FP32 && !kv_split && f2_attn_use(pos, R);  // fast kernels: split attention
     cur_logits = with_logits;  // read by exact_logit_pass while the pass is recorded / run
-    struct ClearLogits { bool& f; ~ClearLogits() { f = false; } } clear_logits{cur_logits};
-    if (direct) {
+    if (tp_peer) {
+      tp_peer->f2_attn_lv = tp_peer->kv_mode == INK2_KV_FP32 && !tp_peer->kv_split && tp_peer->f2_attn_use(pos, R);
+      tp_peer->cur_logits = with_logits;
+    }
+    struct ClearLogits {
+      bool& f;
+      Engine* p;
+      ~ClearLogits() { f = false; if (p) p->cur_logits = false; }
+    } clear_logits{cur_logits, tp_peer};
+    if (tp_size > 1 && tp_peer) {
+      forward_tp2(with_logits, R);
+    } else if (direct) {
       forward(with_logits, R);
     } else {
       const int key = 4 * R + (f2_attn_lv ? 2 : 0) + int(with_logits);  // + 2: split attention of the fast kernels
@@ -1535,9 +1993,35 @@ struct Engine {
     }
     double t1 = now_s();
     if (with_logits) {
-      if (argmax_out) be->download(argmax_out, amax_idx, (size_t)R * 4);
-      if (max_out) be->download(max_out, amax_val, (size_t)R * 4);
-      if (logits_out) be->download(logits_out, logits, (size_t)R * c.vocab * 4);
+      if (tp_size > 1 && tp_peer) {
+        const int v0 = c.vocab, v1 = tp_peer->c.vocab, vf = c_full.vocab;
+        if (argmax_out || max_out) {
+          std::vector<int> i0(R), i1(R);
+          std::vector<float> m0(R), m1(R);
+          be->download(i0.data(), amax_idx, (size_t)R * 4);
+          be->download(m0.data(), amax_val, (size_t)R * 4);
+          tp_peer->be->download(i1.data(), tp_peer->amax_idx, (size_t)R * 4);
+          tp_peer->be->download(m1.data(), tp_peer->amax_val, (size_t)R * 4);
+          for (int r = 0; r < R; ++r) {
+            bool pick1 = m1[r] > m0[r];
+            if (argmax_out) argmax_out[r] = pick1 ? (i1[r] + tp_peer->tp_vocab_off) : i0[r];
+            if (max_out) max_out[r] = pick1 ? m1[r] : m0[r];
+          }
+        }
+        if (logits_out) {
+          std::vector<float> b0((size_t)R * v0), b1((size_t)R * v1);
+          be->download(b0.data(), logits, (size_t)R * v0 * 4);
+          tp_peer->be->download(b1.data(), tp_peer->logits, (size_t)R * v1 * 4);
+          for (int r = 0; r < R; ++r) {
+            memcpy(logits_out + (size_t)r * vf, b0.data() + (size_t)r * v0, (size_t)v0 * 4);
+            memcpy(logits_out + (size_t)r * vf + v0, b1.data() + (size_t)r * v1, (size_t)v1 * 4);
+          }
+        }
+      } else {
+        if (argmax_out) be->download(argmax_out, amax_idx, (size_t)R * 4);
+        if (max_out) be->download(max_out, amax_val, (size_t)R * 4);
+        if (logits_out) be->download(logits_out, logits, (size_t)R * c.vocab * 4);
+      }
     }
     double t2 = now_s();
     t_enqueue += t1 - t0;
@@ -1548,11 +2032,14 @@ struct Engine {
       prof_mark = t2;
     }
     check_backend();
+    if (tp_peer) tp_peer->check_backend();
     pos += R;
+    if (tp_peer) tp_peer->pos += R;
   }
 
-  // Prompt tokens: passes of `chunk` rows; the rest in passes of falling
-  // powers of two (so that only a few pass sizes are ever recorded).
+  // Prompt tokens: passes of `chunk` rows; any large remainder (> logit_rows) runs in a
+  // single direct bulk pass (avoiding multi-pass power-of-two splitting), while tiny tails
+  // (<= logit_rows) use falling powers of two so small graphs stay reused.
   // img (may be NULL): the feature rows of image positions, -1 for text (checked by the caller).
   void feed_many(const int* ids, int n, const int* img = nullptr) {
     if (n < 0) fail("negative count");
@@ -1561,8 +2048,12 @@ struct Engine {
     while (i < n) {
       int left = n - i, R = chunk;
       if (left < R) {
-        R = 1;
-        while (R * 2 <= left) R *= 2;
+        if (left > logit_rows) {
+          R = left;
+        } else {
+          R = 1;
+          while (R * 2 <= left) R *= 2;
+        }
       }
       if (R <= 1) step(ids[i], nullptr, false, nullptr, img ? img[i] : -1);
       else pass(ids + i, R, false, nullptr, nullptr, nullptr, img ? img + i : nullptr);
@@ -1571,20 +2062,152 @@ struct Engine {
   }
 };
 
-Backend* make_backend(const char* name) {
+Backend* make_backend_dev(const char* name, int dev_id) {
   std::string n = name ? name : "host";
   if (n == "host") return ink2_make_host_backend();
   if (n == "cuda") {
 #ifdef INK2_WITH_CUDA
     char err[300] = "";
-    Backend* b = ink2_make_cuda_backend(err, sizeof err);
+    Backend* b = ink2_make_cuda_backend_dev(dev_id, err, sizeof err);
     if (!b) fail(err);
     return b;
 #else
+    (void)dev_id;
     fail("this build has no cuda backend");
 #endif
   }
   fail("unknown backend " + n);
+}
+
+Backend* make_backend(const char* name) { return make_backend_dev(name, 0); }
+
+void parse_tp_env(int& tp_size, int devs[2], int& p2p_opt) {
+  tp_size = 1;
+  devs[0] = 0;
+  devs[1] = 0;
+  p2p_opt = 1;
+  if (const char* p2p = getenv("YSKN_TP_P2P")) {
+    if (p2p[0] == '0' && p2p[1] == '\0') p2p_opt = 0;
+  }
+  bool have_devs = false;
+  if (const char* ds = getenv("YSKN_DEVICES")) {
+    std::vector<int> parsed;
+    const char* p = ds;
+    while (*p) {
+      while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+      if (!*p) break;
+      char* end = nullptr;
+      long v = strtol(p, &end, 10);
+      if (end == p) break;
+      parsed.push_back((int)v);
+      p = end;
+    }
+    if (parsed.size() >= 2) {
+      tp_size = 2;
+      devs[0] = parsed[0];
+      devs[1] = parsed[1];
+      have_devs = true;
+    } else if (parsed.size() == 1) {
+      tp_size = 1;
+      devs[0] = parsed[0];
+      have_devs = true;
+    }
+  }
+  if (const char* tp = getenv("YSKN_TP")) {
+    if (tp[0] == '1' && tp[1] == '\0') {
+      tp_size = 1;
+    } else if (tp[0] == '2' && tp[1] == '\0') {
+      tp_size = 2;
+      if (!have_devs) {
+        devs[0] = 0;
+        devs[1] = 1;
+      }
+    }
+  }
+}
+
+void set_tensor_single(Engine* e, const char* name, const void* data, long long nbytes) {
+  Ten& t = e->ten[name];
+  if (t.p) fail(std::string("tensor set twice: ") + name);
+  t.p = e->be->alloc((size_t)nbytes);
+  if (!t.p) fail(e->be->error() ? e->be->error() : "allocation failed");
+  t.nbytes = nbytes;
+  e->be->upload(t.p, data, (size_t)nbytes);
+  if (nbytes <= 65536) t.host.assign((const unsigned char*)data, (const unsigned char*)data + nbytes);
+  e->check_backend();
+}
+
+void set_tensor_col_split(Engine* r0, Engine* r1, const char* name, const void* data, long long nbytes,
+                          long long nrows) {
+  if (nrows <= 0 || (nbytes % nrows) != 0)
+    fail(fmt("tp2 col-split %s: nbytes %lld not divisible by nrows %lld", name, nbytes, nrows));
+  const long long row_bytes = nbytes / nrows;
+  if (row_bytes & 1) fail(fmt("tp2 col-split %s: odd row_bytes %lld", name, row_bytes));
+  const long long half = row_bytes >> 1;
+  const unsigned char* src = (const unsigned char*)data;
+  std::vector<unsigned char> b0((size_t)(nrows * half)), b1((size_t)(nrows * half));
+  for (long long i = 0; i < nrows; ++i) {
+    memcpy(b0.data() + (size_t)(i * half), src + (size_t)(i * row_bytes), (size_t)half);
+    memcpy(b1.data() + (size_t)(i * half), src + (size_t)(i * row_bytes + half), (size_t)half);
+  }
+  set_tensor_single(r0, name, b0.data(), nrows * half);
+  set_tensor_single(r1, name, b1.data(), nrows * half);
+}
+
+void set_tensor_tp2(Engine* r0, Engine* r1, const char* name, const void* data, long long nbytes) {
+  const std::string s(name);
+  const unsigned char* bytes = (const unsigned char*)data;
+  auto row_split_at = [&](long long r0_bytes) {
+    if (r0_bytes <= 0 || r0_bytes >= nbytes)
+      fail(fmt("tp2 row-split %s: bad split %lld / %lld", name, r0_bytes, nbytes));
+    set_tensor_single(r0, name, bytes, r0_bytes);
+    set_tensor_single(r1, name, bytes + r0_bytes, nbytes - r0_bytes);
+  };
+  if (s == "embed" || s == "embed_scale") {
+    const long long total = r0->c_full.embed_rows;
+    if ((nbytes % total) != 0) fail(fmt("tp2 %s: nbytes %lld not divisible by embed_rows %lld", name, nbytes, total));
+    row_split_at((long long)r0->c.embed_rows * (nbytes / total));
+    return;
+  }
+  if (s == "unembed" || s == "unembed_scale") {
+    const long long total = r0->c_full.vocab;
+    if ((nbytes % total) != 0) fail(fmt("tp2 %s: nbytes %lld not divisible by vocab %lld", name, nbytes, total));
+    row_split_at((long long)r0->c.vocab * (nbytes / total));
+    return;
+  }
+  if (s.size() > 2 && s[0] == 'L') {
+    size_t dot = s.find('.');
+    if (dot != std::string::npos) {
+      const std::string suf = s.substr(dot + 1);
+      if (suf == "wq" || suf == "wq_scale" || suf == "wk" || suf == "wk_scale" || suf == "wv" || suf == "wv_scale" ||
+          suf == "wr" || suf == "wr_scale" || suf == "w_gate" || suf == "w_gate_scale" || suf == "w_sink" ||
+          suf == "w_sink_scale" || suf == "k_wproj" || suf == "k_wproj_scale" || suf == "v_wproj" ||
+          suf == "v_wproj_scale" || suf == "q_scale" || suf == "rel_scale" || suf == "k_conv" || suf == "v_conv") {
+        if (nbytes & 1) fail(fmt("tp2 row-split %s: odd nbytes %lld", name, nbytes));
+        row_split_at(nbytes >> 1);
+        return;
+      }
+      if (suf == "wo" || suf == "wo_scale") {
+        set_tensor_col_split(r0, r1, name, data, nbytes, r0->c_full.hidden);
+        return;
+      }
+      if (suf == "k_static" || suf == "v_static") {
+        set_tensor_col_split(r0, r1, name, data, nbytes, r0->c_full.conv_k);
+        return;
+      }
+      if (suf == "w13" || suf == "w13_scale") {
+        set_tensor_col_split(r0, r1, name, data, nbytes, r0->c_full.experts);
+        return;
+      }
+      if (suf == "w2" || suf == "w2_scale") {
+        set_tensor_col_split(r0, r1, name, data, nbytes, (long long)r0->c_full.experts * r0->c_full.hidden);
+        return;
+      }
+    }
+  }
+  // Everything else (factors, amax, den, norms, queries, router, sconv, rel_proj, gates) is replicated.
+  set_tensor_single(r0, name, data, nbytes);
+  set_tensor_single(r1, name, data, nbytes);
 }
 
 }  // namespace
@@ -1683,10 +2306,60 @@ INK2_API void* ink2_create(const Ink2Config* cfg, const char* backend) {
   try {
     if (!cfg) fail("no config");
     check_config(*cfg);
+    int tp_size = 1, devs[2] = {0, 0}, p2p_opt = 1;
+    std::string bname = backend ? backend : "host";
+    if (bname == "cuda") parse_tp_env(tp_size, devs, p2p_opt);
     e = new Engine();
+    e->c_full = *cfg;
     e->c = *cfg;
-    e->be = make_backend(backend);
-    if (std::string(e->be->name()) == "cuda") e->kv_mode = INK2_KV_ROTG4;
+    e->tp_size = tp_size;
+    e->tp_rank = 0;
+    e->tp_devs[0] = devs[0];
+    e->tp_devs[1] = devs[1];
+    e->tp_p2p_opt = p2p_opt;
+    if (tp_size == 2) {
+      if ((cfg->nh_full & 1) || (cfg->nkv_full & 1) || (cfg->nh_sw & 1) || (cfg->nkv_sw & 1))
+        fail("TP=2 requires even head and KV-head counts");
+      if ((cfg->expert_inner & 1) || ((cfg->expert_inner / 2) % 32) != 0)
+        fail("TP=2 requires expert_inner / 2 to be a multiple of 32");
+      const int E0 = cfg->embed_rows / 2;
+      const int E1 = cfg->embed_rows - E0;
+      int V0 = ((cfg->vocab / 2) + 63) & ~63;
+      if (V0 <= 0 || V0 >= cfg->vocab) V0 = cfg->vocab / 2;
+      const int V1 = cfg->vocab - V0;
+      e->c.nh_full /= 2;
+      e->c.nkv_full /= 2;
+      e->c.nh_sw /= 2;
+      e->c.nkv_sw /= 2;
+      e->c.expert_inner /= 2;
+      e->c.embed_rows = E0;
+      e->c.vocab = V0;
+      e->tp_embed_lo = 0;
+      e->tp_embed_hi = E0;
+      e->tp_vocab_off = 0;
+      e->be = make_backend_dev(backend, devs[0]);
+      e->kv_mode = INK2_KV_ROTG4;
+
+      Engine* peer = new Engine();
+      e->tp_peer = peer;
+      peer->c_full = *cfg;
+      peer->c = e->c;
+      peer->c.embed_rows = E1;
+      peer->c.vocab = V1;
+      peer->tp_size = 2;
+      peer->tp_rank = 1;
+      peer->tp_devs[0] = devs[0];
+      peer->tp_devs[1] = devs[1];
+      peer->tp_p2p_opt = p2p_opt;
+      peer->tp_embed_lo = E0;
+      peer->tp_embed_hi = cfg->embed_rows;
+      peer->tp_vocab_off = V0;
+      peer->be = make_backend_dev(backend, devs[1]);
+      peer->kv_mode = INK2_KV_ROTG4;
+    } else {
+      e->be = make_backend_dev(backend, devs[0]);
+      if (std::string(e->be->name()) == "cuda") e->kv_mode = INK2_KV_ROTG4;
+    }
     return e;
   } catch (const std::exception& ex) {
     g_last_error = ex.what();
@@ -1703,14 +2376,11 @@ INK2_API int ink2_set_tensor(void* h, const char* name, const void* data, long l
   API_BEGIN(h)
   if (e->finalized) fail("set_tensor after finalize");
   if (nbytes <= 0) fail(std::string("empty tensor ") + name);
-  Ten& t = e->ten[name];
-  if (t.p) fail(std::string("tensor set twice: ") + name);
-  t.p = e->be->alloc((size_t)nbytes);
-  if (!t.p) fail(e->be->error() ? e->be->error() : "allocation failed");
-  t.nbytes = nbytes;
-  e->be->upload(t.p, data, (size_t)nbytes);
-  if (nbytes <= 65536) t.host.assign((const unsigned char*)data, (const unsigned char*)data + nbytes);
-  e->check_backend();
+  if (e->tp_size == 2 && e->tp_peer) {
+    set_tensor_tp2(e, e->tp_peer, name, data, nbytes);
+  } else {
+    set_tensor_single(e, name, data, nbytes);
+  }
   return 0;
   API_END
 }
@@ -1718,6 +2388,19 @@ INK2_API int ink2_set_tensor(void* h, const char* name, const void* data, long l
 INK2_API int ink2_finalize(void* h) {
   API_BEGIN(h)
   e->finalize();
+  if (e->tp_size == 2 && e->tp_peer) {
+    e->tp_peer->finalize();
+    e->logits_host.resize(e->c_full.vocab);
+    e->use_graph = false;
+    e->tp_peer->use_graph = false;
+#ifdef INK2_WITH_CUDA
+    char cerr[300] = "";
+    e->tp_comm = ink2_tp_comm_create(e->tp_devs[0], e->be->native_stream(), e->tp_devs[1],
+                                     e->tp_peer->be->native_stream(), (size_t)e->max_rows * (size_t)e->c.hidden,
+                                     e->tp_p2p_opt, &e->tp_mode, cerr, sizeof cerr);
+    if (!e->tp_comm) fail(cerr);
+#endif
+  }
   return 0;
   API_END
 }
@@ -1763,8 +2446,9 @@ INK2_API int ink2_step_many(void* h, const int* ids, int n, float* logits_out, i
   if (n == 1) {  // one row: the single step (bit for bit the same results)
     float* lo = logits_out ? logits_out : e->logits_host.data();
     e->step(ids[0], lo, true);
+    const int full_vocab = e->tp_size > 1 ? e->c_full.vocab : e->c.vocab;
     int best = 0;
-    for (int i = 1; i < e->c.vocab; ++i)
+    for (int i = 1; i < full_vocab; ++i)
       if (lo[i] > lo[best]) best = i;
     if (argmax_out) argmax_out[0] = best;
     if (max_out) max_out[0] = lo[best];
@@ -1793,10 +2477,8 @@ INK2_API int ink2_limits(void* h, int* out4) {
   return 0;
 }
 
-INK2_API int ink2_set_option(void* h, const char* name, int value) {
-  API_BEGIN(h)
-  std::string n = name;
-  if (n == "graph") e->use_graph = value != 0;
+static void set_option_single(Engine* e, const std::string& n, int value) {
+  if (n == "graph") e->use_graph = (e->tp_size > 1) ? false : (value != 0);
   else if (n == "kv_split") {
     if (value < 1 || value > 32) fail("kv_split must be 1 .. 32");
     if (e->finalized) {
@@ -1862,8 +2544,9 @@ INK2_API int ink2_set_option(void* h, const char* name, int value) {
     e->drf_free_graphs();
   }
   else if (n == "packed_prefill") {
-    if ((value != 0 && value != 1) || !e->be->set_packed_prompt(value != 0))
-      fail("packed_prefill requires 0 or 1 and a CUDA backend when enabled");
+    if ((value < 0 || value > 2) || !e->be->set_packed_prompt(value))
+      fail("packed_prefill requires 0 .. 2 and a CUDA backend when enabled");
+    e->packed_prefill_mode = value;
   }
   else if (n == "flash_min_rows") {
     if (value < 8 || value > 1 << 20) fail("flash_min_rows must be 8 or more");
@@ -1878,7 +2561,11 @@ INK2_API int ink2_set_option(void* h, const char* name, int value) {
       int nh = (std::max)(e->c.nh_full, e->c.nh_sw);
       e->flash_rel_cap = (std::max)(e->c.window, e->c.rel_extent);
       e->flash_rel = e->alloc<float>((size_t)e->max_rows * nh * e->flash_rel_cap);
-      e->flash_partial = e->alloc<float>((size_t)e->max_rows * nh * Engine::flash_max_splits * 130);
+      size_t rs = (size_t)e->max_rows * Engine::flash_max_splits;
+      size_t cap_rs = (std::max)((size_t)e->max_rows * 4, (size_t)256 * Engine::flash_max_splits);
+      if (rs > cap_rs) rs = cap_rs;
+      e->flash_partial_rs = rs;
+      e->flash_partial = e->alloc<float>(rs * nh * 130);
       e->flash_sms = e->be->sm_count();
     }
     e->flash_attn = value;
@@ -1892,7 +2579,7 @@ INK2_API int ink2_set_option(void* h, const char* name, int value) {
       if (!e->pick_values) e->pick_values = e->alloc<float>(tiles);
     }
     e->device_greedy = value != 0;
-    return 0;  // selects only the read-back after the existing graph
+    return;  // selects only the read-back after the existing graph
   }
   else if (n == "nvfp4_prefill") {
     if (value < 0 || value > 4) fail("nvfp4_prefill must be 0 .. 4");
@@ -1901,7 +2588,7 @@ INK2_API int ink2_set_option(void* h, const char* name, int value) {
     if (value && !e->nvfp4_scratch) {
       size_t width = (std::max)((size_t)e->c.hidden, (size_t)e->c.top_k * e->c.expert_inner);
       // Per plane: one nibble per element and one scale byte per 16.
-      e->nvfp4_scratch = e->alloc<u8>(4 * (width / 16) * 9 * e->max_rows);
+      e->nvfp4_scratch = e->alloc<u8>(4 * (width / 16) * 9 * (size_t)e->max_rows);
     }
     e->nvfp4_planes = value;
   }
@@ -1968,15 +2655,22 @@ INK2_API int ink2_set_option(void* h, const char* name, int value) {
   } else if (n == "chunk") {
     if (value < 1 || (e->finalized && value > e->max_rows)) fail("chunk must be 1 .. max_rows");
     e->chunk = value;
-    return 0;
+    return;
   } else if (n == "vision_capture") {
     if (value != 0 && value != 1) fail("vision_capture must be 0 or 1");
     if (e->vis_ready) fail("option vision_capture must be set before ink2_vision_finalize");
     e->vis_capture = value != 0;
-    return 0;
+    return;
   } else fail("unknown option " + n);
   e->f2_resolve();  // fast kernels, second set
   e->free_graphs();  // the recorded kernel sequences depend on the options
+}
+
+INK2_API int ink2_set_option(void* h, const char* name, int value) {
+  API_BEGIN(h)
+  std::string n = name;
+  set_option_single(e, n, value);
+  if (e->tp_size == 2 && e->tp_peer) set_option_single(e->tp_peer, n, value);
   return 0;
   API_END
 }
@@ -2014,6 +2708,17 @@ INK2_API int ink2_get_row(void* h, int what, int visit, int row, void* out, long
   if (row < 0 || row >= rows) fail("row out of range");
   const size_t r = (size_t)row;
   const Ink2Config& c = e->c;
+  if (what == INK2_GET_LOGITS && e->tp_size == 2 && e->tp_peer) {
+    const long long full_n = 4LL * e->c_full.vocab;
+    if (out_bytes != full_n) fail(fmt("buffer has %lld bytes, the data %lld", out_bytes, full_n));
+    float* dst = (float*)out;
+    e->be->download(dst, e->logits + r * e->c.vocab, (size_t)e->c.vocab * 4);
+    e->tp_peer->be->download(dst + e->tp_peer->tp_vocab_off, e->tp_peer->logits + r * e->tp_peer->c.vocab,
+                             (size_t)e->tp_peer->c.vocab * 4);
+    e->check_backend();
+    e->tp_peer->check_backend();
+    return 0;
+  }
   switch (what) {
     case INK2_GET_HIDDEN: src = e->visits[visit].hid + r * c.hidden, n = 4LL * c.hidden; break;
     case INK2_GET_ROUTER_INDEX: src = e->visits[visit].ridx + r * c.top_k, n = 4LL * c.top_k; break;
@@ -2042,6 +2747,29 @@ INK2_API int ink2_kv_memory(void* h, long long* cache, long long* workspace) {
   if (!e->finalized || !cache || !workspace) fail("kv_memory needs a finalized engine and two outputs");
   *cache = (long long)e->kv_cache_bytes;
   *workspace = (long long)e->kv_work_bytes;
+  return 0;
+  API_END
+}
+
+INK2_API int ink2_tp_info(void* h, int* tp_size, int* devs2, int* mode, long long* rank_mem2, long long* rank_kv2,
+                          int* volta_out) {
+  API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (tp_size) *tp_size = e->tp_size;
+  if (devs2) {
+    devs2[0] = e->tp_devs[0];
+    devs2[1] = e->tp_size > 1 ? e->tp_devs[1] : -1;
+  }
+  if (mode) *mode = e->tp_mode;
+  if (rank_mem2) {
+    rank_mem2[0] = e->be ? (long long)e->be->bytes_allocated() : 0;
+    rank_mem2[1] = (e->tp_peer && e->tp_peer->be) ? (long long)e->tp_peer->be->bytes_allocated() : 0;
+  }
+  if (rank_kv2) {
+    rank_kv2[0] = (long long)e->kv_cache_bytes;
+    rank_kv2[1] = e->tp_peer ? (long long)e->tp_peer->kv_cache_bytes : 0;
+  }
+  if (volta_out) *volta_out = (e->be && e->be->volta_path()) ? 1 : 0;
   return 0;
   API_END
 }
@@ -2401,8 +3129,9 @@ INK2_API int ink2_feed_many_img(void* h, const int* ids, const int* img_row, int
   if ((long long)e->pos + n > e->c.max_positions) fail(fmt("context full: %d positions", e->c.max_positions));
   // Every row is checked before the first pass runs, so a refused call changes nothing.
   int last = -1, first_img = -1;
+  const int full_embed = e->tp_size > 1 ? e->c_full.embed_rows : e->c.embed_rows;
   for (int i = 0; i < n; ++i) {
-    if (ids[i] < 0 || ids[i] >= e->c.embed_rows) fail(fmt("position %d: token id %d out of range", i, ids[i]));
+    if (ids[i] < 0 || ids[i] >= full_embed) fail(fmt("position %d: token id %d out of range", i, ids[i]));
     const int r = img_row ? img_row[i] : -1;
     if (r == -1) continue;
     if (r < -1) fail(fmt("position %d: feature row %d (expected -1 for text, else a row >= 0)", i, r));

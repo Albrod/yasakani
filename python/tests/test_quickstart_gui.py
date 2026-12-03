@@ -110,9 +110,9 @@ class PackagingAndSafetyTests(unittest.TestCase):
                 self.assertLess(p.stat().st_size, QS.MAX_START_FILE, p.name)
 
     def test_version_constants(self):
-        self.assertEqual(QS.QS_VERSION, "0.5.2")
-        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.5.2-win-x64.zip")
-        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/" + QS.ENGINE_ZIP)
+        self.assertEqual(QS.QS_VERSION, "0.6.0")
+        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.6.0-win-x64.zip")
+        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.0/" + QS.ENGINE_ZIP)
         self.assertRegex(QS.ENGINE_SHA256, r"^[0-9a-f]{64}$")
         self.assertEqual(QS.LOOP_MAX, 3)
 
@@ -137,7 +137,8 @@ class PackagingAndSafetyTests(unittest.TestCase):
         banned = [
             "ka" + "sane", "ks" + "n6", "ten" + "bin", "shi" + "ori", "ju" + "roku",
             "co-authored-" + "by", "#" + "6", "pull/" + "6", "bf" + "cl",
-            "vol" + "ta", "v1" + "00", "gau" + "ge", "fix" + "105", "lane_" + "fix", "strong" + "est",
+            "gau" + "ge", "fix" + "105", "lane_" + "fix", "strong" + "est",
+            "yskn-" + "kv1", "loop_" + "kv",
         ]
         for path in (QS_PATH, PAGE_PATH, START_CMD_PATH, README_PATH, START_SH_PATH, Path(__file__)):
             text = path.read_text(encoding="utf-8").lower()

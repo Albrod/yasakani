@@ -117,21 +117,45 @@ __device__ __forceinline__ void kz_vsplit(float s, unsigned& M, int& e) {
   M = e8 ? ((b & 0x7FFFFFu) | 0x800000u) : (b & 0x7FFFFFu); e = e8 ? e8 - 126 : -125;
 }
 __device__ __forceinline__ void kz_mma_s8(int* c, const unsigned* a, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+#endif
 }
 __device__ __forceinline__ void kz_mma_u8(int* c, const unsigned* a, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+#endif
 }
 __device__ __forceinline__ void kz_cp16(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+  *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
 }
 __device__ __forceinline__ void kz_cp4(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+  *reinterpret_cast<uint32_t*>(smem) = *reinterpret_cast<const uint32_t*>(gmem);
+#endif
 }
-__device__ __forceinline__ void kz_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void kz_waitn() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void kz_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N> __device__ __forceinline__ void kz_waitn() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
 __device__ __forceinline__ unsigned kz_ld16(const uint8_t* p) { return *reinterpret_cast<const unsigned short*>(p); }
 __device__ __forceinline__ unsigned kz_ld32(const uint8_t* p) { return *reinterpret_cast<const unsigned*>(p); }
 
@@ -467,8 +491,12 @@ __host__ __device__ constexpr size_t kr_wf(int rt) { return (size_t)rt * 3 * 16 
 __host__ __device__ constexpr size_t kr_x(int rt) { return (size_t)rt * 4 * 16 * 4; }            
 constexpr size_t kr_smem(int rt) { return KR_ST + KR_SC + KR_VT + kr_q(rt) + kr_wf(rt) + 2 * kr_x(rt) + 2 * kr_x(rt) + 2 * kr_x(rt) + 256 * 4; }
 __device__ __forceinline__ void kz_ldm4(unsigned* r, const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+  (void)p; r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
 }
 __device__ __forceinline__ int kz_swz(int row) { return ((row >> 2) & 1) << 4; }       
 __device__ __forceinline__ unsigned long long kz_shfl64(unsigned long long v, int o) {
@@ -797,12 +825,16 @@ __global__ void __launch_bounds__(128 * RT, 1) q35_kzs_kernel(Q35KzArgs U) {
 }
 
 void launch_q35_kz(const Q35AttnArgs& A, const uint8_t* wk, cudaStream_t st) {
-  static bool attr = false;
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t bit = 1u << q35_cur_dev();
   static const bool v1 = [] { const char* e = std::getenv("YSKN_Q35_KZV1"); return e && e[0] == '1'; }();   
   static const int rt = [] { const char* e = std::getenv("YSKN_Q35_KZRT"); return e && e[0] == '2' ? 2 : 3; }();   
-  if (!attr) { cudaFuncSetAttribute(q35_kz_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kz_smem(2));
-               cudaFuncSetAttribute(q35_kzs_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kr_smem(2));
-               cudaFuncSetAttribute(q35_kzs_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kr_smem(3)); attr = true; }
+  if (!(attr_mask.load(std::memory_order_relaxed) & bit)) {
+    cudaFuncSetAttribute(q35_kz_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kz_smem(2));
+    cudaFuncSetAttribute(q35_kzs_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kr_smem(2));
+    cudaFuncSetAttribute(q35_kzs_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kr_smem(3));
+    attr_mask.fetch_or(bit, std::memory_order_release);
+  }
   if (!A.k8) throw std::runtime_error("PMATH needs the KV8 cache");
   if (v1) { const dim3 grid((A.M + 15) / 16, A.splits, Q35_KVH); launch_k(q35_kz_kernel<2>, grid, dim3(192), kz_smem(2), st, Q35KzArgs{A, wk}); return; }
   const int rows = 16 * rt; const dim3 grid((A.M * (Q35_NH / Q35_KVH) + rows - 1) / rows, A.splits, Q35_KVH);

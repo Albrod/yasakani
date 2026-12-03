@@ -19,27 +19,55 @@ constexpr int FA_KT = 32, FA_LD = Q35_HD + 8;
 constexpr int FA_SMEM = 2 * 2 * FA_KT * FA_LD * 2;                  
 constexpr float FA_LOG2E = 1.4426950408889634f;
 __device__ __forceinline__ void fa_mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+#endif
 }
 __device__ __forceinline__ void fa_ldm4(unsigned* r, const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned s = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+#else
+  (void)p; r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
 }
 __device__ __forceinline__ void fa_ldm4t(unsigned* r, const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned s = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+#else
+  (void)p; r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
 }
 __device__ __forceinline__ void fa_cp16(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem));
+#else
+  *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
 }
 __device__ __forceinline__ void fa_cp4(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(s), "l"(gmem));
+#else
+  *reinterpret_cast<uint32_t*>(smem) = *reinterpret_cast<const uint32_t*>(gmem);
+#endif
 }
-__device__ __forceinline__ void fa_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void fa_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
+__device__ __forceinline__ void fa_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void fa_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
 __device__ __forceinline__ unsigned fa_pack(float lo, float hi) {
   const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<const unsigned*>(&v);
 }
@@ -71,11 +99,12 @@ __global__ void __launch_bounds__(192, 1) q35_fa_kernel(Q35AttnArgs A) {
   };
   if (ntiles > 0) load_tile(0, 0);
   fa_commit();
+  const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
   unsigned qa[16][4];                                                 
   {
     const bool v0 = r0 + gi < R, v1 = r0 + gi + 8 < R;
-    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(v0 ? r0 + gi : 0) * Q35_NH + head) * D);
-    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(v1 ? r0 + gi + 8 : 0) * Q35_NH + head) * D);
+    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(v0 ? r0 + gi : 0) * nh + head) * D);
+    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(v1 ? r0 + gi + 8 : 0) * nh + head) * D);
     #pragma unroll
     for (int ks = 0; ks < 16; ++ks) {
       qa[ks][0] = v0 ? q0[ks * 8 + tig] : 0u; qa[ks][1] = v1 ? q1[ks * 8 + tig] : 0u;
@@ -153,7 +182,7 @@ __global__ void __launch_bounds__(192, 1) q35_fa_kernel(Q35AttnArgs A) {
   for (int h = 0; h < 2; ++h) {
     const int row = r0 + gi + 8 * h;
     if (row >= R) continue;
-    const size_t pidx = ((size_t)row * A.splits + split) * Q35_NH + head;
+    const size_t pidx = ((size_t)row * A.splits + split) * nh + head;
     if (tig == 0) { A.pm[pidx] = h ? m1 : m0; A.pl[pidx] = h ? l1 : l0; }
     float* const pa = A.pacc + pidx * D + 2 * tig;
     #pragma unroll
@@ -198,11 +227,12 @@ __global__ void __launch_bounds__(192, 1) q35_fa8_kernel(Q35AttnArgs A) {
   };
   if (ntiles > 0) load_tile(0, 0);
   fa_commit();
+  const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
   unsigned qa[16][4];
   {
     const bool v0 = r0 + gi < R, v1 = r0 + gi + 8 < R;
-    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(v0 ? r0 + gi : 0) * Q35_NH + head) * D);
-    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(v1 ? r0 + gi + 8 : 0) * Q35_NH + head) * D);
+    const unsigned* q0 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(v0 ? r0 + gi : 0) * nh + head) * D);
+    const unsigned* q1 = reinterpret_cast<const unsigned*>(A.q16 + ((size_t)(v1 ? r0 + gi + 8 : 0) * nh + head) * D);
     #pragma unroll
     for (int ks = 0; ks < 16; ++ks) {
       qa[ks][0] = v0 ? q0[ks * 8 + tig] : 0u; qa[ks][1] = v1 ? q1[ks * 8 + tig] : 0u;
@@ -294,7 +324,7 @@ __global__ void __launch_bounds__(192, 1) q35_fa8_kernel(Q35AttnArgs A) {
   for (int h = 0; h < 2; ++h) {
     const int row = r0 + gi + 8 * h;
     if (row >= R) continue;
-    const size_t pidx = ((size_t)row * A.splits + split) * Q35_NH + head;
+    const size_t pidx = ((size_t)row * A.splits + split) * nh + head;
     if (tig == 0) { A.pm[pidx] = h ? m1 : m0; A.pl[pidx] = h ? l1 : l0; }
     float* const pa = A.pacc + pidx * D + 2 * tig;
     #pragma unroll
@@ -302,10 +332,15 @@ __global__ void __launch_bounds__(192, 1) q35_fa8_kernel(Q35AttnArgs A) {
   }
 }
 void launch_q35_fa(const Q35AttnArgs& A, cudaStream_t st) {
-  static bool attr = false;
-  if (!attr) { cudaFuncSetAttribute(q35_fa_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FA_SMEM);
-              cudaFuncSetAttribute(q35_fa8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FA_SMEM); attr = true; }
-  if (A.k8) launch_k(q35_fa8_kernel, dim3((A.M + 15) / 16, A.splits, Q35_KVH), dim3(192), (size_t)FA_SMEM, st, A);
-  else launch_k(q35_fa_kernel, dim3((A.M + 15) / 16, A.splits, Q35_KVH), dim3(192), (size_t)FA_SMEM, st, A);
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t bit = 1u << q35_cur_dev();
+  if (!(attr_mask.load(std::memory_order_relaxed) & bit)) {
+    cudaFuncSetAttribute(q35_fa_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FA_SMEM);
+    cudaFuncSetAttribute(q35_fa8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FA_SMEM);
+    attr_mask.fetch_or(bit, std::memory_order_release);
+  }
+  const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
+  if (A.k8) launch_k(q35_fa8_kernel, dim3((A.M + 15) / 16, A.splits, kvh_n), dim3(192), (size_t)FA_SMEM, st, A);
+  else launch_k(q35_fa_kernel, dim3((A.M + 15) / 16, A.splits, kvh_n), dim3(192), (size_t)FA_SMEM, st, A);
 }
 }  

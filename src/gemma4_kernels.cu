@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
 #include "pdl.cuh"
+#include "volta_compat.cuh"
 #include "a8_prologue.cuh"
 #include "gemma4_kernels.hpp"
 #include "q35_kvx_post_combine.cuh"
@@ -15,7 +16,7 @@ namespace yskn {
 namespace {
 
 __device__ __forceinline__ float g4_bf2f(uint16_t u) { return __uint_as_float((unsigned)u << 16); }
-__device__ __forceinline__ uint16_t g4_f2bf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+__device__ __forceinline__ uint16_t g4_f2bf(float f) { return yskn_f2bf_rne(f); }
 __device__ __forceinline__ float g4_rbf(float f) { return g4_bf2f(g4_f2bf(f)); }
 
 __device__ __forceinline__ uint32_t g4_read_win(const uint32_t* w, uint32_t start, uint32_t width) {

@@ -553,8 +553,12 @@ __device__ __forceinline__ void fx2_spans(const F2Spans& s) {
     const long long nl = (long long)((a1 - a0 + 127) >> 7);
     for (long long q = g; q < nl; q += nt) {
       const void* ad = (const void*)(a0 + ((size_t)q << 7));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       if (s.evict_last) asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(ad));
       else asm volatile("prefetch.global.L2 [%0];" ::"l"(ad));
+#else
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(ad));
+#endif
     }
     g = (g + nl) % nt;  // spread the next span over the threads evenly
   }
@@ -585,6 +589,7 @@ __global__ void __launch_bounds__(256, 2) fx2(FxArgs a, F2Launch l) {
   if (h >= a.rows) return;  // whole warp
   const int nunit = a.cols >> 4;
   const size_t wbytes = (size_t)(a.cols >> 1), sbytes = (size_t)(a.cols >> 4);
+  const bool ok1 = lane + 32 < nunit;
   const bool ok2 = lane + 64 < nunit;
   float* dots = dsm;
   float* sums = dsm + (size_t)a.R * a.k * hb;
@@ -604,10 +609,14 @@ __global__ void __launch_bounds__(256, 2) fx2(FxArgs a, F2Launch l) {
         const size_t row = (size_t)id * a.rows + (size_t)h;
         const u8* wp = a.w + row * wbytes;
         const u8* sp = a.sc + row * sbytes;
-        c[e][0] = __ldg((const unsigned long long*)(wp + (size_t)lane * 8));
-        c[e][1] = __ldg((const unsigned long long*)(wp + (size_t)(lane + 32) * 8));
-        sb[e][0] = __ldg(sp + lane);
-        sb[e][1] = __ldg(sp + lane + 32);
+        if (lane < nunit) {
+          c[e][0] = __ldg((const unsigned long long*)(wp + (size_t)lane * 8));
+          sb[e][0] = __ldg(sp + lane);
+        }
+        if (ok1) {
+          c[e][1] = __ldg((const unsigned long long*)(wp + (size_t)(lane + 32) * 8));
+          sb[e][1] = __ldg(sp + lane + 32);
+        }
         if (ok2) {
           c[e][2] = __ldg((const unsigned long long*)(wp + (size_t)(lane + 64) * 8));
           sb[e][2] = __ldg(sp + lane + 64);
@@ -632,10 +641,15 @@ __global__ void __launch_bounds__(256, 2) fx2(FxArgs a, F2Launch l) {
         for (int q = qb; q < qe; ++q) {
           const int p = a.idx ? q : a.gpairs[q];
           const float* xx = a.x + (size_t)p * (size_t)a.cols;
-          const float* x0 = xx + ((size_t)lane << 4);
-          float acc = __fmul_rn(fx_dot16(fx_opaque(c[e][0]), fx_ld4(x0), fx_ld4(x0 + 4), fx_ld4(x0 + 8), fx_ld4(x0 + 12)), s0);
-          const float* x1 = xx + ((size_t)(lane + 32) << 4);
-          acc = fmaf(fx_dot16(fx_opaque(c[e][1]), fx_ld4(x1), fx_ld4(x1 + 4), fx_ld4(x1 + 8), fx_ld4(x1 + 12)), s1, acc);
+          float acc = 0.0f;
+          if (lane < nunit) {
+            const float* x0 = xx + ((size_t)lane << 4);
+            acc = __fmul_rn(fx_dot16(fx_opaque(c[e][0]), fx_ld4(x0), fx_ld4(x0 + 4), fx_ld4(x0 + 8), fx_ld4(x0 + 12)), s0);
+          }
+          if (ok1) {
+            const float* x1 = xx + ((size_t)(lane + 32) << 4);
+            acc = fmaf(fx_dot16(fx_opaque(c[e][1]), fx_ld4(x1), fx_ld4(x1 + 4), fx_ld4(x1 + 8), fx_ld4(x1 + 12)), s1, acc);
+          }
           if (ok2) {
             const float* x2 = xx + ((size_t)(lane + 64) << 4);
             acc = fmaf(fx_dot16(fx_opaque(c[e][2]), fx_ld4(x2), fx_ld4(x2 + 4), fx_ld4(x2 + 8), fx_ld4(x2 + 12)), s2, acc);
@@ -1051,7 +1065,10 @@ __global__ void __launch_bounds__(256, MINB) fprep(PrepArgs a, F2Launch l) {
   }
 }
 
-int g_smem_max = 48 * 1024;
+constexpr int kMaxFastDevs = 16;
+int g_smem_max[kMaxFastDevs] = {
+    48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024,
+    48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024, 48 * 1024};
 
 }  // namespace
 
@@ -1067,16 +1084,20 @@ int ink2_fast_probe(void) {
   cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
   cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
   int cc = maj * 10 + mnr;
-  if (cc < 86) return 0;
+  if (cc < 70) return 0;
   int dyn = optin - (int)fa.sharedSizeBytes;
   if (dyn > 48 * 1024 && cudaFuncSetAttribute(fx2<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn) == cudaSuccess &&
       cudaFuncSetAttribute(fx2<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn) == cudaSuccess)
-    g_smem_max = dyn;
+    g_smem_max[dev & (kMaxFastDevs - 1)] = dyn;
   cudaGetLastError();
   return cc;
 }
 
-int ink2_fast_smem_max(void) { return g_smem_max; }
+int ink2_fast_smem_max(void) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return 48 * 1024;
+  return g_smem_max[dev & (kMaxFastDevs - 1)];
+}
 
 int ink2_fast_ptx_version(void) {
   cudaFuncAttributes fa{};
@@ -1159,19 +1180,27 @@ static void fx_launch_bar(void (*k)(BarArgs, F2Launch, FxArgs), const BarArgs& a
   cudaLaunchKernelEx(&cfg, k, a, l, c);
 }
 
-// second set: the options of ink2_fast2.h (set by the backend) and the launch details of every fast kernel
-static F2Opts g_f2 = {};
-void ink2_fast_set_f2(const F2Opts* o) { g_f2 = o ? *o : F2Opts{}; }
+// second set: the options of ink2_fast2.h (set by the backend) and the launch details of every fast kernel (per device)
+static F2Opts g_f2_dev[kMaxFastDevs] = {};
+static inline F2Opts& cur_f2() {
+  int dev = 0;
+  cudaGetDevice(&dev);
+  return g_f2_dev[dev & (kMaxFastDevs - 1)];
+}
+void ink2_fast_set_f2(const F2Opts* o) { cur_f2() = o ? *o : F2Opts{}; }
 template <int NR, int MODE, int LUT>
 static F2Launch fx2_launch_col(const FxArgs& a, int grid, int block, bool pdl) {
+  const F2Opts& g_f2 = cur_f2();
   F2Launch l{};
   l.pf = pdl && g_f2.pf ? g_f2.pf : 0;
   if (l.pf == 3 && !(g_f2.reg & 8)) l.pf = 1;  // MODE 1: own rows before the wait (3: in registers); extra waves: pf_extra bit 2 (w2) / bit 4 (w13)
   if (!l.pf || !(g_f2.pf_extra & (MODE == 1 ? 2 : 4))) return l;
-  static int res = -1;
+  static int res_dev[kMaxFastDevs] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  int dev = 0;
+  cudaGetDevice(&dev);
+  int& res = res_dev[dev & (kMaxFastDevs - 1)];
   if (res < 0) {
-    int per = 0, dev = 0, sms = 0;
-    cudaGetDevice(&dev);
+    int per = 0, sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fxcol<NR / 2, MODE, LUT, 0>, block, 0) != cudaSuccess) per = 0;
     cudaGetLastError();
@@ -1188,22 +1217,25 @@ static F2Launch fx2_launch_col(const FxArgs& a, int grid, int block, bool pdl) {
 
 // grid of the PIPE form: at most the blocks that are resident at once (times g_f2.pipe_waves)
 static int fx2_pipe_grid(void (*k)(FxArgs, F2Launch, F2ColComb), int grid, int block) {
-  static const void* kk[4] = {};
-  static int rr[4] = {};
+  const F2Opts& g_f2 = cur_f2();
+  static const void* kk[kMaxFastDevs][4] = {};
+  static int rr[kMaxFastDevs][4] = {};
+  int dev = 0;
+  cudaGetDevice(&dev);
+  const int d = dev & (kMaxFastDevs - 1);
   int res = 0;
   for (int i = 0; i < 4; ++i)
-    if (kk[i] == (const void*)k) res = rr[i];
+    if (kk[d][i] == (const void*)k) res = rr[d][i];
   if (!res) {
-    int per = 0, dev = 0, sms = 0;
-    cudaGetDevice(&dev);
+    int per = 0, sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, block, 0) != cudaSuccess) per = 1;
     cudaGetLastError();
     res = per * sms;
     for (int i = 0; i < 4; ++i)
-      if (!kk[i]) {
-        kk[i] = (const void*)k;
-        rr[i] = res;
+      if (!kk[d][i]) {
+        kk[d][i] = (const void*)k;
+        rr[d][i] = res;
         break;
       }
   }
@@ -1211,6 +1243,7 @@ static int fx2_pipe_grid(void (*k)(FxArgs, F2Launch, F2ColComb), int grid, int b
   return grid < g ? grid : g;
 }
 int ink2_fast_run(int fid, const void* args, int grid, int block, int smem, void* stream, bool pdl) {
+  const F2Opts& g_f2 = cur_f2();
   cudaStream_t s = (cudaStream_t)stream;
   const FxArgs& a = *(const FxArgs*)args;
   F2Launch l0{};  // the general order: wait, then trigger

@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <string>
@@ -71,6 +72,7 @@
 #include "ink2_kernels.inc"
 #include "ink2_packed_prefill.cuh"
 #include "ink2_decode_experts.cuh"
+#include "ink2_volta.cuh"
 #include "ink2_flash_tc.cuh"
 
 #ifdef INK2_WITH_NVFP4_TC
@@ -81,20 +83,38 @@ cudaError_t ink2_nvfp4_experts(const ExpMArgs& a, bool gate_up, cudaStream_t str
 
 namespace {
 
+static bool env_volta_path() {
+  const char* v = getenv("YSKN_VOLTA_PATH");
+  return v && v[0] && v[0] != '0';
+}
+
 struct CudaBackend : Backend {
+  int dev_id = 0;
+  bool use_volta = false;
+  int max_block_cache[KID_COUNT] = {};
   size_t used = 0;
   bool failed = false;
   int multiprocessors = 0;
   size_t draft_l2_bytes = 0;
+
+  void bind_dev() const { cudaSetDevice(dev_id); }
+
+  ~CudaBackend() override {
+    bind_dev();
+    if (stream) cudaStreamDestroy(stream);
+  }
+  int device_id() override { return dev_id; }
+  bool volta_path() override { return use_volta; }
+
   bool set_draft_l2(int mib) override {
+    bind_dev();
     if (!mib) {
       draft_l2_bytes = 0;
       return true;
     }
-    int dev = 0, window = 0;
+    int window = 0;
     size_t reserved = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&window, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess ||
+    if (cudaDeviceGetAttribute(&window, cudaDevAttrMaxAccessPolicyWindowSize, dev_id) != cudaSuccess ||
         cudaDeviceGetLimit(&reserved, cudaLimitPersistingL2CacheSize) != cudaSuccess ||
         window <= 0 || !reserved) return false;
     size_t bytes = static_cast<size_t>(mib) << 20;
@@ -103,14 +123,14 @@ struct CudaBackend : Backend {
     draft_l2_bytes = bytes;
     return true;
   }
-  bool packed_prompt = false;
-  bool set_packed_prompt(bool enabled) override {
-    if (enabled && !multiprocessors) {
-      int dev = 0;
-      if (cudaGetDevice(&dev) != cudaSuccess ||
-          cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return false;
+  int packed_prompt = 0;  // 0 off, 1 TC GEMM (BF16 on sm_80+, FP16 WMMA on Volta), 2 legacy scalar prompt_packed
+  bool set_packed_prompt(int mode) override {
+    bind_dev();
+    if (mode < 0 || mode > 2) return false;
+    if (mode && !multiprocessors) {
+      if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, dev_id) != cudaSuccess) return false;
     }
-    packed_prompt = enabled;
+    packed_prompt = mode;
     return true;
   }
   std::string err;
@@ -121,17 +141,18 @@ struct CudaBackend : Backend {
     if (failed) return;
     failed = true;
     char msg[300];
-    snprintf(msg, sizeof msg, "cuda backend: %s: %s", what, cudaGetErrorString(e));
+    snprintf(msg, sizeof msg, "cuda backend (dev %d): %s: %s", dev_id, what, cudaGetErrorString(e));
     err = msg;
   }
   const char* name() override { return "cuda"; }
   int sm_count() override {
-    int device = 0, n = 0;
-    if (cudaGetDevice(&device) == cudaSuccess)
-      cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device);
+    bind_dev();
+    int n = 0;
+    cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev_id);
     return n;
   }
   void* alloc(size_t bytes) override {
+    bind_dev();
     size_t n = (bytes + 255) & ~(size_t)255;
     if (n == 0) n = 256;
     void* p = nullptr;
@@ -145,25 +166,36 @@ struct CudaBackend : Backend {
     used += n;
     return p;
   }
-  void release(void* p) override { cudaFree(p); }
+  void release(void* p) override {
+    if (!p) return;
+    bind_dev();
+    cudaFree(p);
+  }
   void upload(void* dst, const void* src, size_t bytes) override {
-    cudaError_t e = cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
+    bind_dev();
+    cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(stream);
     if (e != cudaSuccess) fail("cudaMemcpy to device", e);
   }
   void download(void* dst, const void* src, size_t bytes) override {
-    cudaError_t e = cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost);
+    bind_dev();
+    cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(stream);
     if (e != cudaSuccess) fail("cudaMemcpy to host", e);
   }
   void zero(void* dst, size_t bytes) override {
-    cudaError_t e = cudaMemset(dst, 0, bytes);
+    bind_dev();
+    cudaError_t e = cudaMemsetAsync(dst, 0, bytes, stream);
     if (e != cudaSuccess) fail("cudaMemset", e);
   }
   void sync() override {
-    cudaError_t e = cudaDeviceSynchronize();
-    if (e != cudaSuccess) fail("cudaDeviceSynchronize", e);
+    bind_dev();
+    cudaError_t e = cudaStreamSynchronize(stream);
+    if (e != cudaSuccess) fail("cudaStreamSynchronize", e);
   }
   void run(int kid, const void* args, int grid, int block) override {
     if (failed) return;
+    bind_dev();
     if (kid == KID_dfold && draft_l2_bytes) {
       const auto& a = *static_cast<const DFoldArgs*>(args);
       const void* weights = a.fp ? static_cast<const void*>(a.fp) : a.f16 ? static_cast<const void*>(a.f16) : a.f32;
@@ -187,7 +219,26 @@ struct CudaBackend : Backend {
       if (error != cudaSuccess) fail("drafter cache hint", error);
       return;
     }
-    if (packed_prompt && (kid == KID_pgemvcm || kid == KID_pgemvcm8 || kid == KID_pgemvcm4 || kid == KID_pgemvcm2)) {
+    if (packed_prompt == 1 &&
+        (kid == KID_pgemvcm || kid == KID_pgemvcm8 || kid == KID_pgemvcm4 || kid == KID_pgemvcm2 ||
+         kid == KID_pgemvc || kid == KID_pgemvc8 || kid == KID_pgemvc4 || kid == KID_pgemvc2 ||
+         kid == KID_pgemv || kid == KID_pgemvw || kid == KID_pgemvn ||
+         kid == KID_gemvcm || kid == KID_gemvm || kid == KID_gemvwm)) {
+      const auto& a = *static_cast<const GemvArgs*>(args);
+      int total_ntiles = 0;
+      if (packed_prompt_tc_shape(a, total_ntiles)) {
+        const int total_mtiles = (a.nrhs + pp_bm - 1) / pp_bm;
+        if (use_volta) {
+          ink2_volta::prompt_packed_tc_volta<<<dim3(total_mtiles, total_ntiles), 256, 0, stream>>>(a);
+        } else {
+          prompt_packed_tc<<<dim3(total_mtiles, total_ntiles), 256, 0, stream>>>(a);
+        }
+        cudaError_t error = cudaGetLastError();
+        if (error != cudaSuccess) fail("packed prompt TC product", error);
+        return;
+      }
+    }
+    if (packed_prompt == 2 && (kid == KID_pgemvcm || kid == KID_pgemvcm8 || kid == KID_pgemvcm4 || kid == KID_pgemvcm2)) {
       auto a = *static_cast<const GemvArgs*>(args);
       if (packed_prompt_shape(a, block)) {
         int groups = a.nrhs / prompt_in;
@@ -211,8 +262,16 @@ struct CudaBackend : Backend {
         return;
       }
     }
+    if (use_volta && (kid == KID_exp13cm || kid == KID_exp2m)) {
+      const auto& a = *static_cast<const ExpMArgs*>(args);
+      if (a.input_rows > 0 && a.expert_slots > 0 && a.cols % 64 == 0 && a.rows > 0) {
+        cudaError_t err = ink2_volta::launch_exp_wmma_volta(a, kid == KID_exp13cm, stream);
+        if (err != cudaSuccess) fail("Volta WMMA expert product", err);
+        return;
+      }
+    }
 #ifdef INK2_WITH_NVFP4_TC
-    if (kid == KID_exp13cm || kid == KID_exp2m) {
+    if (!use_volta && (kid == KID_exp13cm || kid == KID_exp2m)) {
       const auto& a = *static_cast<const ExpMArgs*>(args);
       if (a.nvfp4_planes && a.fmt == INK2_FMT_NVFP4 && a.cols % 64 == 0 && a.rows % 8 == 0) {
         cudaError_t err = ink2_nvfp4_experts(a, kid == KID_exp13cm, stream);
@@ -222,10 +281,31 @@ struct CudaBackend : Backend {
     }
 #endif
     if (kid == KID_attn_flash && static_cast<const AttnArgs*>(args)->flash_tc) {
-      if (!ink2_flash_tc_launch(*static_cast<const AttnArgs*>(args), grid, stream)) fail("flash attention", cudaErrorInvalidValue);
+      if (!ink2_flash_tc_launch(*static_cast<const AttnArgs*>(args), grid, stream, use_volta))
+        fail("flash attention", cudaErrorInvalidValue);
       cudaError_t error = cudaGetLastError();
       if (error != cudaSuccess) fail("flash attention (tensor cores)", error);
       return;
+    }
+    if (use_volta) {
+      if (kid == KID_pgemvc || kid == KID_pgemvc8 || kid == KID_pgemvc4 || kid == KID_pgemvc2) {
+        const auto& a = *static_cast<const GemvArgs*>(args);
+        if (ink2_volta::volta_pgemvc_dp4a_ok(a, block)) {
+          if (kid == KID_pgemvc) ink2_volta::volta_pgemvc_dp4a<16><<<grid, block, 0, stream>>>(a);
+          else if (kid == KID_pgemvc8) ink2_volta::volta_pgemvc_dp4a<8><<<grid, block, 0, stream>>>(a);
+          else if (kid == KID_pgemvc4) ink2_volta::volta_pgemvc_dp4a<4><<<grid, block, 0, stream>>>(a);
+          else ink2_volta::volta_pgemvc_dp4a<2><<<grid, block, 0, stream>>>(a);
+          cudaError_t error = cudaGetLastError();
+          if (error != cudaSuccess) fail("Volta dp4a pgemvc", error);
+          return;
+        }
+      } else if (kid == KID_gemvc && block <= 384) {
+        const auto& a = *static_cast<const GemvArgs*>(args);
+        ink2_volta::volta_gemvc_h2<<<grid, block, 0, stream>>>(a);
+        cudaError_t error = cudaGetLastError();
+        if (error != cudaSuccess) fail("Volta half2 gemvc", error);
+        return;
+      }
     }
     if (pdl && f2on && ink2_f2_run(kid, args, grid, block, stream, pdl, f2)) {  // fast kernels, second set
       cudaError_t e = cudaGetLastError();
@@ -246,9 +326,9 @@ struct CudaBackend : Backend {
     if (e != cudaSuccess) fail("kernel launch", e);
   }
   int max_block(int kid) override {
-    static int cache[KID_COUNT] = {};
     if (kid < 0 || kid >= KID_COUNT) return 0;
-    if (cache[kid] == 0) {
+    if (max_block_cache[kid] == 0) {
+      bind_dev();
       cudaFuncAttributes fa{};
       cudaError_t e = cudaErrorInvalidValue;
       switch (kid) {
@@ -261,12 +341,13 @@ struct CudaBackend : Backend {
         default:
           break;
       }
-      cache[kid] = e == cudaSuccess ? fa.maxThreadsPerBlock : 256;
+      max_block_cache[kid] = e == cudaSuccess ? fa.maxThreadsPerBlock : 256;
     }
-    return cache[kid];
+    return max_block_cache[kid];
   }
   size_t bytes_allocated() override { return used; }
   bool device_memory(long long* free_bytes, long long* total_bytes) override {
+    bind_dev();
     size_t f = 0, t = 0;
     if (cudaMemGetInfo(&f, &t) != cudaSuccess) return false;
     *free_bytes = (long long)f;
@@ -277,13 +358,19 @@ struct CudaBackend : Backend {
 
   bool graph_supported() override { return true; }
 #ifdef INK2_WITH_NVFP4_TC
-  bool supports_nvfp4_prefill() override { return ink2_nvfp4_available(); }
+  bool supports_nvfp4_prefill() override {
+    if (use_volta) return false;
+    bind_dev();
+    return ink2_nvfp4_available();
+  }
 #endif
   void graph_begin() override {
+    bind_dev();
     cudaError_t e = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
     if (e != cudaSuccess) fail("cudaStreamBeginCapture", e);
   }
   void* graph_end() override {
+    bind_dev();
     cudaGraph_t graph = nullptr;
     cudaError_t e = cudaStreamEndCapture(stream, &graph);
     if (e != cudaSuccess) {
@@ -300,10 +387,12 @@ struct CudaBackend : Backend {
     return exec;
   }
   void graph_launch(void* g) override {
+    bind_dev();
     cudaError_t e = cudaGraphLaunch((cudaGraphExec_t)g, stream);
     if (e != cudaSuccess) fail("cudaGraphLaunch", e);
   }
   void graph_free(void* g) override {
+    bind_dev();
     if (g) cudaGraphExecDestroy((cudaGraphExec_t)g);
   }
   // fast kernels (ink2_fast.cu)
@@ -329,9 +418,13 @@ struct CudaBackend : Backend {
   // Only when the code that runs was compiled for sm_90 or later (it then has the griddepcontrol prologue): a library
   // with PTX for an older target compiled at load time on a new card must not be launched as dependents.
   bool set_pdl(bool on) override {
-    int dev = 0, maj = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+    bind_dev();
+    if (use_volta) {
+      pdl = false;
+      return false;
+    }
+    int maj = 0;
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev_id);
     cudaFuncAttributes fa{};
     bool code90 = cudaFuncGetAttributes(&fa, kk_norm) == cudaSuccess && fa.ptxVersion >= 90 && ink2_fast_ptx_version() >= 90;
     cudaGetLastError();
@@ -340,58 +433,298 @@ struct CudaBackend : Backend {
   }
   int fast_cc = -1;
   int fast_level() override {
+    bind_dev();
     if (fast_cc < 0) fast_cc = ink2_fast_probe();
     return fast_cc;
   }
   void run_fast(int fid, const void* args, int grid, int block, int smem) override {
     if (failed) return;
+    bind_dev();
     int rc = ink2_fast_run(fid, args, grid, block, smem, stream, pdl);
     if (rc) fail("fast kernel launch", (cudaError_t)rc);
   }
-  int fast_smem() override { return fast_level() ? ink2_fast_smem_max() : 0; }
+  int fast_smem() override {
+    bind_dev();
+    return fast_level() ? ink2_fast_smem_max() : 0;
+  }
   // fast kernels, second set (ink2_fast2_gen.inc)
   F2Opts f2 = {};
   bool f2on = false;
   void set_f2(const F2Opts* o) override {
+    bind_dev();
     f2 = o ? *o : F2Opts{};
     f2on = o != nullptr;
     ink2_fast_set_f2(o);
   }
   int run_f2(int fid, const void* args, int grid, int block) override {
     if (failed) return 0;
+    bind_dev();
     int rc = ink2_f2_run_own(fid, args, grid, block, stream, pdl, f2);
     if (rc) fail("kernel launch (second set)", (cudaError_t)rc);
     return rc;
   }
-  int f2_gemvm_block() override { return ink2_f2_gemvm_max_block(); }
+  int f2_gemvm_block() override {
+    bind_dev();
+    return ink2_f2_gemvm_max_block();
+  }
 };
+
+// ============================================================================
+// 2-GPU Tensor Parallelism AllReduce kernels (Mode 1 same-GPU, Mode 2 P2P)
+// ============================================================================
+__global__ void kk_tp_allreduce_same_gpu(float* __restrict__ a, float* __restrict__ b, size_t n) {
+  const size_t n4 = n >> 2;
+  const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  float4* a4 = reinterpret_cast<float4*>(a);
+  float4* b4 = reinterpret_cast<float4*>(b);
+  for (size_t i = tid; i < n4; i += stride) {
+    const float4 va = a4[i];
+    const float4 vb = b4[i];
+    const float4 s = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
+    a4[i] = s;
+    b4[i] = s;
+  }
+  for (size_t i = (n4 << 2) + tid; i < n; i += stride) {
+    const float s = a[i] + b[i];
+    a[i] = s;
+    b[i] = s;
+  }
+}
+
+__global__ void kk_tp_p2p_pull_add(float* __restrict__ dst, const float* __restrict__ local_src,
+                                   const float* __restrict__ peer_src, size_t n) {
+  const size_t n4 = n >> 2;
+  const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  float4* d4 = reinterpret_cast<float4*>(dst);
+  const float4* l4 = reinterpret_cast<const float4*>(local_src);
+  const float4* p4 = reinterpret_cast<const float4*>(peer_src);
+  for (size_t i = tid; i < n4; i += stride) {
+    const float4 vl = l4[i];
+    const float4 vp = p4[i];
+    d4[i] = make_float4(vl.x + vp.x, vl.y + vp.y, vl.z + vp.z, vl.w + vp.w);
+  }
+  for (size_t i = (n4 << 2) + tid; i < n; i += stride) {
+    dst[i] = local_src[i] + peer_src[i];
+  }
+}
 
 }  // namespace
 
-Backend* ink2_make_cuda_backend(char* errbuf, int err_cap) {
+struct Ink2TpComm {
+  int dev0 = 0, dev1 = 0;
+  int mode = 3;  // 1 = same-GPU zero-copy, 2 = physical P2P pull-add, 3 = pinned-host fallback
+  cudaStream_t s0 = nullptr, s1 = nullptr;
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev0_b = nullptr, ev1_b = nullptr;
+  float *tmp0 = nullptr, *tmp1 = nullptr;
+  float *h0 = nullptr, *h1 = nullptr;
+  size_t cap_floats = 0;
+};
+
+Ink2TpComm* ink2_tp_comm_create(int dev0, void* stream0, int dev1, void* stream1, size_t max_floats, int p2p_opt,
+                                int* mode_out, char* err, int err_cap) {
+  Ink2TpComm* c = new Ink2TpComm();
+  c->dev0 = dev0;
+  c->dev1 = dev1;
+  c->s0 = reinterpret_cast<cudaStream_t>(stream0);
+  c->s1 = reinterpret_cast<cudaStream_t>(stream1);
+  c->cap_floats = max_floats > 256 ? max_floats : 256;
+
+  cudaError_t e = cudaSuccess;
+  cudaSetDevice(dev0);
+  e = cudaEventCreateWithFlags(&c->ev0, cudaEventDisableTiming);
+  if (e == cudaSuccess) e = cudaEventCreateWithFlags(&c->ev0_b, cudaEventDisableTiming);
+  if (e == cudaSuccess) {
+    cudaSetDevice(dev1);
+    e = cudaEventCreateWithFlags(&c->ev1, cudaEventDisableTiming);
+    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&c->ev1_b, cudaEventDisableTiming);
+  }
+  if (e != cudaSuccess) {
+    snprintf(err, err_cap, "tp comm: event create (%s)", cudaGetErrorString(e));
+    ink2_tp_comm_destroy(c);
+    return nullptr;
+  }
+
+  if (p2p_opt == 0) {
+    c->mode = 3;
+  } else if (dev0 == dev1) {
+    c->mode = 1;
+  } else {
+    int can01 = 0, can10 = 0;
+    cudaDeviceCanAccessPeer(&can01, dev0, dev1);
+    cudaDeviceCanAccessPeer(&can10, dev1, dev0);
+    bool p2p_ok = false;
+    if (can01 && can10) {
+      cudaSetDevice(dev0);
+      cudaError_t e0 = cudaDeviceEnablePeerAccess(dev1, 0);
+      if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
+      cudaSetDevice(dev1);
+      cudaError_t e1 = cudaDeviceEnablePeerAccess(dev0, 0);
+      if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
+      p2p_ok = (e0 == cudaSuccess && e1 == cudaSuccess);
+    }
+    c->mode = p2p_ok ? 2 : 3;
+  }
+
+  const size_t bytes = c->cap_floats * sizeof(float);
+  if (c->mode == 2) {
+    cudaSetDevice(dev0);
+    e = cudaMalloc(&c->tmp0, bytes);
+    if (e == cudaSuccess) {
+      cudaSetDevice(dev1);
+      e = cudaMalloc(&c->tmp1, bytes);
+    }
+    if (e != cudaSuccess) {
+      cudaGetLastError();
+      if (c->tmp0) { cudaSetDevice(dev0); cudaFree(c->tmp0); c->tmp0 = nullptr; }
+      if (c->tmp1) { cudaSetDevice(dev1); cudaFree(c->tmp1); c->tmp1 = nullptr; }
+      c->mode = 3;
+    }
+  }
+  if (c->mode == 3) {
+    cudaSetDevice(dev0);
+    e = cudaMallocHost(&c->h0, bytes);
+    if (e == cudaSuccess) e = cudaMallocHost(&c->h1, bytes);
+    if (e != cudaSuccess) {
+      snprintf(err, err_cap, "tp comm: cudaMallocHost (%s)", cudaGetErrorString(e));
+      ink2_tp_comm_destroy(c);
+      return nullptr;
+    }
+  }
+  if (mode_out) *mode_out = c->mode;
+  return c;
+}
+
+void ink2_tp_comm_destroy(Ink2TpComm* c) {
+  if (!c) return;
+  cudaSetDevice(c->dev0);
+  if (c->ev0) cudaEventDestroy(c->ev0);
+  if (c->ev0_b) cudaEventDestroy(c->ev0_b);
+  if (c->tmp0) cudaFree(c->tmp0);
+  if (c->h0) cudaFreeHost(c->h0);
+  if (c->h1) cudaFreeHost(c->h1);
+  cudaSetDevice(c->dev1);
+  if (c->ev1) cudaEventDestroy(c->ev1);
+  if (c->ev1_b) cudaEventDestroy(c->ev1_b);
+  if (c->tmp1) cudaFree(c->tmp1);
+  delete c;
+}
+
+int ink2_tp_comm_allreduce_sum(Ink2TpComm* c, float* buf0, float* buf1, size_t n) {
+  if (!c || n == 0) return 0;
+  const int threads = 256;
+  const size_t n4 = (n + 3) >> 2;
+  int grid = (int)((n4 + threads - 1) / threads);
+  if (grid < 1) grid = 1;
+  if (grid > 1024) grid = 1024;
+
+  if (c->mode == 1) {
+    cudaSetDevice(c->dev0);
+    cudaEventRecord(c->ev1, c->s1);
+    cudaStreamWaitEvent(c->s0, c->ev1, 0);
+    kk_tp_allreduce_same_gpu<<<grid, threads, 0, c->s0>>>(buf0, buf1, n);
+    cudaEventRecord(c->ev0, c->s0);
+    cudaStreamWaitEvent(c->s1, c->ev0, 0);
+    return (int)cudaGetLastError();
+  }
+  if (c->mode == 2) {
+    cudaSetDevice(c->dev0);
+    cudaEventRecord(c->ev0, c->s0);
+    cudaSetDevice(c->dev1);
+    cudaEventRecord(c->ev1, c->s1);
+
+    cudaSetDevice(c->dev0);
+    cudaStreamWaitEvent(c->s0, c->ev1, 0);
+    kk_tp_p2p_pull_add<<<grid, threads, 0, c->s0>>>(c->tmp0, buf0, buf1, n);
+    cudaEventRecord(c->ev0_b, c->s0);
+
+    cudaSetDevice(c->dev1);
+    cudaStreamWaitEvent(c->s1, c->ev0, 0);
+    kk_tp_p2p_pull_add<<<grid, threads, 0, c->s1>>>(c->tmp1, buf1, buf0, n);
+    cudaEventRecord(c->ev1_b, c->s1);
+
+    cudaSetDevice(c->dev0);
+    cudaStreamWaitEvent(c->s0, c->ev1_b, 0);
+    cudaMemcpyAsync(buf0, c->tmp0, n * sizeof(float), cudaMemcpyDeviceToDevice, c->s0);
+
+    cudaSetDevice(c->dev1);
+    cudaStreamWaitEvent(c->s1, c->ev0_b, 0);
+    cudaMemcpyAsync(buf1, c->tmp1, n * sizeof(float), cudaMemcpyDeviceToDevice, c->s1);
+    return (int)cudaGetLastError();
+  }
+  // Mode 3: pinned-host fallback (separate h0 / h1 buffers per stream -> 100% race-free).
+  const size_t bytes = n * sizeof(float);
+  cudaSetDevice(c->dev0);
+  cudaError_t e = cudaMemcpyAsync(c->h0, buf0, bytes, cudaMemcpyDeviceToHost, c->s0);
+  if (e != cudaSuccess) return (int)e;
+  cudaSetDevice(c->dev1);
+  e = cudaMemcpyAsync(c->h1, buf1, bytes, cudaMemcpyDeviceToHost, c->s1);
+  if (e != cudaSuccess) return (int)e;
+  cudaSetDevice(c->dev0);
+  e = cudaStreamSynchronize(c->s0);
+  if (e != cudaSuccess) return (int)e;
+  cudaSetDevice(c->dev1);
+  e = cudaStreamSynchronize(c->s1);
+  if (e != cudaSuccess) return (int)e;
+
+  float* p0 = c->h0;
+  float* p1 = c->h1;
+  for (size_t i = 0; i < n; ++i) {
+    const float v = p0[i] + p1[i];
+    p0[i] = v;
+    p1[i] = v;
+  }
+
+  cudaSetDevice(c->dev0);
+  e = cudaMemcpyAsync(buf0, c->h0, bytes, cudaMemcpyHostToDevice, c->s0);
+  if (e != cudaSuccess) return (int)e;
+  cudaSetDevice(c->dev1);
+  e = cudaMemcpyAsync(buf1, c->h1, bytes, cudaMemcpyHostToDevice, c->s1);
+  return (int)e;
+}
+
+Backend* ink2_make_cuda_backend_dev(int device_id, char* errbuf, int err_cap) {
   int count = 0;
   cudaError_t e = cudaGetDeviceCount(&count);
   if (e != cudaSuccess || count < 1) {
     snprintf(errbuf, err_cap, "cuda backend: no device (%s)", cudaGetErrorString(e));
     return nullptr;
   }
-  e = cudaSetDevice(0);
+  if (device_id < 0 || device_id >= count) {
+    snprintf(errbuf, err_cap, "cuda backend: device %d out of range (0..%d)", device_id, count - 1);
+    return nullptr;
+  }
+  e = cudaSetDevice(device_id);
   if (e == cudaSuccess) e = cudaFree(0);  // creates the context
   if (e != cudaSuccess) {
-    snprintf(errbuf, err_cap, "cuda backend: cannot start the device (%s)", cudaGetErrorString(e));
+    snprintf(errbuf, err_cap, "cuda backend: cannot start device %d (%s)", device_id, cudaGetErrorString(e));
     return nullptr;
   }
   CudaBackend* b = new CudaBackend();
+  b->dev_id = device_id;
   e = cudaStreamCreate(&b->stream);
   if (e != cudaSuccess) {
     snprintf(errbuf, err_cap, "cuda backend: cudaStreamCreate (%s)", cudaGetErrorString(e));
     delete b;
     return nullptr;
   }
+  int maj = 0, mnr = 0;
+  cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_id);
+  cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, device_id);
+  cudaFuncAttributes fa{};
+  int ptx_ver = (cudaFuncGetAttributes(&fa, kk_norm) == cudaSuccess) ? fa.ptxVersion : 0;
+  cudaGetLastError();
+  b->use_volta = env_volta_path() || (maj * 10 + mnr < 80) || (ptx_ver > 0 && ptx_ver < 80);
   return b;
 }
 
+Backend* ink2_make_cuda_backend(char* errbuf, int err_cap) {
+  return ink2_make_cuda_backend_dev(0, errbuf, err_cap);
+}
+
 int ink2_cuda_nvfp4_prompt() {
+  if (env_volta_path()) return 0;
 #ifdef INK2_WITH_NVFP4_TC
   return ink2_nvfp4_available() ? 1 : 0;
 #else

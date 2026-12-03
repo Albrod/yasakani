@@ -1006,24 +1006,25 @@ void f2_launch(void (*k)(A, F2Launch), const A& a, const F2Launch& l, int grid, 
   cfg.numAttrs = 1;
   cudaLaunchKernelEx(&cfg, k, a, l);
 }
-// resident blocks of a kernel on the whole device (cached per kernel and block size)
+// resident blocks of a kernel on the whole device (cached per device, kernel and block size)
 template <class A>
 int f2_resident(void (*k)(A, F2Launch), int block) {
   struct C {
     const void* k;
-    int block, n;
+    int dev, block, n;
   };
-  static C cache[64];
+  static C cache[128];
   static int nc = 0;
-  for (int i = 0; i < nc; ++i)
-    if (cache[i].k == (const void*)k && cache[i].block == block) return cache[i].n;
-  int per = 0, dev = 0, sms = 0;
+  int dev = 0;
   cudaGetDevice(&dev);
+  for (int i = 0; i < nc; ++i)
+    if (cache[i].dev == dev && cache[i].k == (const void*)k && cache[i].block == block) return cache[i].n;
+  int per = 0, sms = 0;
   cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
   if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, block, 0) != cudaSuccess) per = 0;
   cudaGetLastError();
   int n = per * sms;
-  if (nc < 64) cache[nc++] = {(const void*)k, block, n};
+  if (nc < 128) cache[nc++] = {(const void*)k, dev, block, n};
   return n;
 }
 size_t f2_weight_bytes(const GemvArgs& a) {

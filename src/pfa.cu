@@ -40,26 +40,30 @@ template <int LB> __host__ __device__ constexpr int pfa_minb() { return (LB == 2
 __device__ __forceinline__ void pfa_mma(int* d, const unsigned* a, uint2 b) {       
 #ifdef PFA_EMU
   emu::mma_m16n8k32_s8(d, a, b.x, b.y);
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+#else
+  (void)d; (void)a; (void)b;
 #endif
 }
 __device__ __forceinline__ void pfa_cp8(void* smem_dst, const void* gmem_src) {    
 #ifdef PFA_EMU
   std::memcpy(smem_dst, gmem_src, 8);
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   unsigned s; asm volatile("{ .reg .u64 t; cvta.to.shared.u64 t, %1; cvt.u32.u64 %0, t; }\n" : "=r"(s) : "l"(smem_dst));
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(s), "l"(gmem_src) : "memory");
+#else
+  *reinterpret_cast<uint2*>(smem_dst) = *reinterpret_cast<const uint2*>(gmem_src);
 #endif
 }
 __device__ __forceinline__ void pfa_cp_commit() {
-#ifndef PFA_EMU
+#if !defined(PFA_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 __device__ __forceinline__ void pfa_cp_wait() {
-#ifndef PFA_EMU
+#if !defined(PFA_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.wait_all;\n" ::: "memory");
 #endif
 }
@@ -166,7 +170,7 @@ __global__ void __launch_bounds__(pfa_maxt<LB>(), pfa_minb<LB>()) pfa_kernel(Gem
   if constexpr (XSM) {                                                             
     for (int i = threadIdx.x; i < 16 * NF; i += blockDim.x) {
       const int tk = tok0 + i; float m = 0.f;
-      if (tk < M) for (int k = 0; k < G; ++k) m = fmaxf(m, __ldg(P.alpha + (size_t)tk * G + k));
+      if (tk < M) { if (P.amax_in) m = __ldg(P.amax_in + tk); else for (int k = 0; k < G; ++k) m = fmaxf(m, __ldg(P.alpha + (size_t)tk * G + k)); }
       s_rm[i] = m > 0.f ? __fdiv_rn(16777216.f, m) : 0.f; s_us[i] = ldexpf(m, -24);
       if (blockIdx.y == 0 && tk < M) P.us_out[tk] = s_us[i];
       float rr = 0.f;                                                              
@@ -411,7 +415,7 @@ __global__ void __launch_bounds__(pfa_maxt<LB>(), pfa_minb<LB>()) pfa_xw_kernel(
   pdl_wait(); pdl_trigger();
   for (int i = threadIdx.x; i < 16 * NF; i += blockDim.x) {               // the row scales of the 16-row path (max over the groups)
     const int tk = tok0 + i; float m = 0.f;
-    if (tk < M) for (int k = 0; k < G; ++k) m = fmaxf(m, __ldg(P.alpha + (size_t)tk * G + k));
+    if (tk < M) { if (P.amax_in) m = __ldg(P.amax_in + tk); else for (int k = 0; k < G; ++k) m = fmaxf(m, __ldg(P.alpha + (size_t)tk * G + k)); }
     s_rm[i] = m > 0.f ? __fdiv_rn(16777216.f, m) : 0.f;
     if (blockIdx.y == 0 && blockIdx.z == 0 && tk < M) P.us_out[tk] = ldexpf(m, -24);
   }
@@ -530,8 +534,11 @@ template <int K, int LNF, int FOLD, bool XG, int LB, bool XSM = false> static vo
 
 
 static int pfa_auto_wpc(const GemvLaunch& P, int tile_tokens, int cap) {
-  static int sms = 0;
-  if (!sms) { int dev = 0; cudaDeviceProp prop; sms = (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.multiProcessorCount : 170; }
+  static int sms_arr[32] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) dev = 0;
+  int sms = sms_arr[dev];
+  if (!sms) { cudaDeviceProp prop{}; sms = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.multiProcessorCount : 170; sms_arr[dev] = sms; }
   long long tasks = 0; for (int s = 0; s < P.n_seg; ++s) tasks += (long long)(P.seg[s].t.N / 16) * ((P.M + tile_tokens - 1) / tile_tokens);   
   const long long w = (tasks + 2 * sms - 1) / (2 * sms);              
   return (int)(w < 1 ? 1 : w > cap ? cap : w);

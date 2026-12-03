@@ -49,6 +49,7 @@ CARDS = [
     ("NVIDIA GeForce RTX 5090 D", "12.0", 32607, "other", True),
     ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "12.0", 97887, "other", True),
     ("NVIDIA RTX A6000", "8.6", 49140, "other", True),
+    ("NVIDIA Tesla V100-SXM2-32GB", "7.0", 32768, "other", True),
     ("NVIDIA GeForce RTX 2080 Ti", "7.5", 11264, "old", False),
     ("NVIDIA GeForce GTX 1080 Ti", "6.1", 11264, "old", False),
     ("NVIDIA A100 80GB PCIe", "8.0", 81920, "old", True),
@@ -744,8 +745,8 @@ class QuickstartTests(unittest.TestCase):
             raise unittest.SkipTest("quickstart/quickstart.py not found (set YASAKANI_QUICKSTART)")
 
     def test_version(self):
-        self.assertEqual(self.qs.QS_VERSION, "0.5.2")
-        self.assertIn("/v0.5.2/", self.qs.ENGINE_URL)
+        self.assertEqual(self.qs.QS_VERSION, "0.6.0")
+        self.assertIn("/v0.6.0/", self.qs.ENGINE_URL)
 
     def test_decision_table(self):
         for name, cc, total, qs, quality in CARDS:

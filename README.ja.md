@@ -6,15 +6,16 @@
 
 YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップからブラウザーだけで完結でき、チャット・会話分岐・診断テレメトリ・ファイル添付編集をネット接続なしで使えます。Cursor・Cline・Continue・Claude Code などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
 
-* **v0.5.2 の主な更新**：
-  * **脱・黒画面の完全ブラウザー GUI＆ゼロテレメトリ DeepSeek Harness 統合（`START.cmd` / `./START.sh`）**：初回起動から黒いコマンド画面で番号入力を待たず、そのままブラウザーのセットアップウィザードが開きます（GPU／ドライバー／空き容量診断カード、VRAM 適合バッジ付き 6 モデル視覚選択、速度・残り時間・一時停止再開つきのダウンロード進捗、点検バッジ）。チャット画面も全面刷新し、左サイドバー（検索・ピン留め・リネーム・フォルダ／タグ・JSON/JSONL/Markdown 入出力）、**会話ブランチ分岐（`< 1/2 >`）**、外部通信ゼロのコードハイライト、Dark/Light/High-Contrast 手動テーマ切替、プロンプトプリセット、JSON Schema 設定 UI、**診断・ライブテレメトリ（`#diag`）**、**エージェント＆DeepSeek Harness 1 クリック起動（`#agent`・追加 VRAM ゼロ・テレメトリ／クラウド連携 18 プラグイン完全停止）** を完備しました（[詳細](#052-で変わったこと)）。
-  * **構造化出力（`response_format`）・`tool_choice: "required"`・ストップ厳密打ち切り**：Qwen3.8・Gemma 4 の両方で `json_object` / `json_schema` および必須ツール呼び出しをトークンレベルで厳密強制し（通常チャット時はオーバーヘッドゼロ）、ストップ文字列の厳密打ち切り（`completion_tokens` 整合）に対応しました。
-  * **Linux `./START.sh`・16 GB 安全マージン・Prometheus `/metrics`・CI・Prefill 実測表**：リポジトリルートに `./START.sh` を追加して `quickstart.py` を Linux 対応化し、Linux 16 GB GPU 向けの安全マージン（`LINUX_EXTRA_MARGIN_MIB = 512`・[#37](https://github.com/yasakani-dev/yasakani/issues/37)）、Prometheus 形式の `GET /metrics`、会話プレフィックスキャッシュ統計、GitHub Actions CI、および正直な [入力読込（Prefill / TTFT）実測表](docs/MEASUREMENTS.ja.md#入力読込prefill速度と初回応答時間ttft) を追加しました（`yskn.dll` は v0.5.0 と同一です）。
+* **v0.6.0 の主な更新**：
+  * **初回入力読込（Prefill）の大幅高速化（RTX 30・40・50 全般）**：**Qwen3.8-27B** は 16-warp ゼロ再読込 GEMM・WY Chunkwise-64 GDN・4-bit RotG4 KV 上の BF16／一時 FP8 FlashAttention-2 により、RTX 5090 実測で入力読込が **最大 1.43 倍**（64K：`18.6 秒 → 13.0 秒`、8K 純粋読込：`5,311 → 6,965 tok/s`・32/32 出力一致・通常生成の速度低下なし）になりました。**Inkling-2 Mini** も BF16 TC 最適化と RTX 50 向け NVFP4 読込で **2.04〜2.39 倍**（2K：`3,526 tok/s`、2-plane 設定時は最大 `4,930 tok/s`・`3.32 倍`）へ高速化しました（[詳細](#060-で変わったこと) · [Prefill 実測表](docs/MEASUREMENTS.ja.md#入力読込prefill速度と初回応答時間ttft)）。
+  * **2 枚 GPU 並列（`TP=2`・`YSKN_DEVICES=0,1`）対応**：**Qwen3.8-27B** と **Inkling-2 Mini** の両方で、2 枚の GPU に重みと KV キャッシュをちょうど **50% ずつ分割** して 1 つのモデルを動かせます（Qwen3.8 は `int64` 厳密加算 AllReduce で `M <= 64` のロジット差 `0.00e+00`・`selfcheck` 合格、Inkling-2 も全 5 モードでトークン 100% 一致。RTX 5090 での同一 GPU／P2P／Host 経路検証済み、物理 2 枚実機は未検証）。
+  * **NVIDIA V100（`sm_70`・Volta）ネイティブ対応＆AMD Radeon RDNA 3 / 4 実験用 HIP カーネル基盤**：Qwen3.8-27B・Inkling-2 Mini の両系統に V100 専用 `HMMA.884`／`IDP.4A` 経路を実装しました（CUDA 12.x ソースビルド対応。CUDA 12.8 実 `sm_70` SASS で全カーネル 0 B スピル確認＋RTX 5090 での仮想 1×V100・仮想 2×V100 `262K` `selfcheck` 合格、V100 実機は未検証）。あわせて **AMD RX 7900 XTX（`gfx1100`）・RX 9070 XT（`gfx1201`）向け実験用 HIP コア計算カーネル群**（`src/gpu_compat.hpp`・`src/hip/`、ROCm 6.4.1 `hipcc` で 40/40 Wave32 カーネル 0 B スピル確認＋共通ソース数値検証合格、フルランタイム統合は次段）を先行公開します。
+* **v0.5.2 の主な更新**：脱・黒画面の完全ブラウザー GUI とゼロテレメトリ DeepSeek Harness 統合（`START.cmd` / `./START.sh`）を追加しました。あわせて構造化出力（`response_format`・`tool_choice: "required"`）・ストップ厳密打ち切り・16 GB 安全マージン（[#37](https://github.com/yasakani-dev/yasakani/issues/37)）・Prometheus `/metrics` に対応しています（[詳細](#052-で変わったこと)）。
 * **v0.5.0 の主な更新**：全 3 モデル系統（**Qwen3.8-27B**・**Gemma 4 31B**・**Inkling-2 Mini**）の KV キャッシュを、キャリブレーション不要の 4-bit **RotG4** へ一本化しました（[詳細](#050-で変わったこと)）。
 * **v0.4.4 の主な更新**：**Looped Qwen3.8-27B（LOOPthinkingモード `T=2 / T=3`）** を `yskn.dll` とブラウザー画面へ統合しました（[詳細](#044-で変わったこと)）。
 * **v0.4.0〜v0.4.3 の主な更新**：**Gemma 4 31B Dense** 試験対応（[0.4.3](#043-で変わったこと)）やブラウザー UI 強化（[0.4.2](#042-で変わったこと)）、12 GB 帯向け軽量モデル 8.42 GB（[0.4.1](#041-で変わったこと)）のほか、多段ブランチ先読みツリー・2〜64行ビット完全一致・パターン置換再利用（[0.4.0](#040-で変わったこと)）を備えています。
 
-**[Windows 版をダウンロード（v0.5.2）](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/yasakani-quickstart-0.5.2.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.5.2) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.5.2/fast_live_uncut.mp4)
+**[Windows 版をダウンロード（v0.6.0）](https://github.com/yasakani-dev/yasakani/releases/download/v0.6.0/yasakani-quickstart-0.6.0.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.6.0) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.6.0/fast_live_uncut.mp4)
 
 <a name="2-つのモデル"></a>
 <a name="必要なもの"></a>
@@ -45,10 +46,12 @@ YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（およ�
 | RTX 3090・3090 Ti・4090（24 GB） | 全6モデル（0.5.0 の RotG4 で Qwen3.8 品質はフル `262K`・Gemma 4 はフル `65K`・最高品質は最大 `212K`。利用者報告は [#24](https://github.com/yasakani-dev/yasakani/issues/24)・[#29](https://github.com/yasakani-dev/yasakani/issues/29)） | 対応ビルドあり。開発者は未検証・最適化なし |
 | 対象の RTX 40・50 シリーズ（16 GB） | 最速・軽量（0.5.0 の RotG4 で自動文脈は最大 `65K`〔`shead` 有〕〜`98K`〔`shead` 無〕） | 対応ビルドあり。開発者は未検証・最適化なし |
 | 対象の RTX 30・40・50 シリーズ（12 GB） | 軽量（8.42 GB。0.5.0 の RotG4 で自動文脈は最大 `49K`・空き 11.7 GiB 以上推奨） | 対応ビルドあり。12 GB 実機は未検証（RTX 5090 での制限検証のみ） |
+| NVIDIA V100 16 GB / 32 GB（`sm_70`・Volta、単体または 2 枚 `TP=2`） | Qwen3.8-27B・Inkling-2 Mini（CUDA 12.x ソースビルド対応。2 枚刺し `YSKN_DEVICES=0,1` で VRAM を 50/50 分割） | CUDA 12.8 `sm_70` SASS・RTX 5090 仮想 `YSKN_VOLTA_PATH=1` 検証済み（V100 実機は未検証） |
+| AMD Radeon RX 7900 XTX（`gfx1100`）・RX 9070 XT（`gfx1201`） | 実験用 HIP コア計算カーネル基盤（`src/hip/`・ROCm 6.4.1。フルランタイム統合は次段） | `hipcc` ISA・0 B スピル・共通ソース数値検証済み（Radeon 実機は未検証） |
 
 * **広い写しの自動確認（0.1.7〜）**：RTX 30・40・50 シリーズでは初回起動時にカード上で 16 トークン計算とのビット完全一致と速度を確認し、速くなる幅だけを有効化します（利用者報告：RTX 4090 で編集 1.85〜1.99 倍・RTX 3090 / 3090 Ti で 1.52〜1.61 倍・RTX 5060 Ti で 64 幅有効。[#24](https://github.com/yasakani-dev/yasakani/issues/24) · [仕組み](docs/FAQ.ja.md#wide-copy-passes-per-gpu)）。
-* **入力の高速読み込み（0.2.0 / 0.3.4〜）**：VRAM 30,000 MiB 以上のカードでは新しい入力読込を既定で使います。22,000〜30,000 MiB のカードでも `--max-ctx` 指定時に 1,800 MiB 以上の空きが残れば自動で有効になります（[#24](https://github.com/yasakani-dev/yasakani/issues/24)・[#34](https://github.com/yasakani-dev/yasakani/pull/34) · [小さいカードでの設定](docs/FAQ.ja.md#prompt-reading-smaller-cards)）。
-* **複数 GPU と Linux**：複数 GPU 環境では `--device N` で `nvidia-smi` と同じ番号のカードを選びます（[#20](https://github.com/yasakani-dev/yasakani/issues/20)）。Linux は寄稿者検証によるソースビルド手順があります（AMD・Intel GPU と Mac は非対応）。[対象 GPU と要件](docs/FAQ.ja.md#どの-gpuどの-os-で動く) · [Linux ビルド手順](BUILDING.md#linux-building-from-source)
+* **入力の高速読み込み（0.2.0 / 0.3.4 / 0.6.0〜）**：VRAM 30,000 MiB 以上のカードでは新しい入力読込を既定で使います。22,000〜30,000 MiB のカードでも `--max-ctx` 指定時に 1,800 MiB 以上の空きが残れば自動で有効になります（[#24](https://github.com/yasakani-dev/yasakani/issues/24)・[#34](https://github.com/yasakani-dev/yasakani/pull/34) · [小さいカードでの設定](docs/FAQ.ja.md#prompt-reading-smaller-cards)）。0.6.0 では RTX 30・40・50 共通の入力読込カーネルを全面高速化しました（さらに RTX 40/50 は一時 FP8 注意スクラッチ、RTX 50 は Inkling-2 の NVFP4 読込も効きます）。
+* **複数 GPU（`TP=2`）・V100・Linux・AMD HIP**：1 枚だけ選ぶ時は `--device N`（[#20](https://github.com/yasakani-dev/yasakani/issues/20)）、2 枚で 1 つのモデルを動かす時は `YSKN_DEVICES=0,1`（Qwen3.8-27B・Inkling-2 Mini の重みと KV を 50/50 分割）を使います。Linux・V100（CUDA 12.x）はソースビルド手順があり、AMD RDNA 3/4 向け実験用 HIP コアカーネル基盤は `src/hip/` にあります（Intel GPU と Mac は非対応）。[対象 GPU と要件](docs/FAQ.ja.md#どの-gpuどの-os-で動く) · [ソースビルド手順（Linux / V100 / HIP）](BUILDING.md#linux-building-from-source)
 
 <a name="使いはじめ"></a>
 
@@ -56,7 +59,7 @@ YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（およ�
 
 Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 以上・Visual C++ 2015–2022 ランタイム（x64）・ディスク空き容量約 20 GB を用意します。
 
-1. `yasakani-quickstart-0.5.2.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
+1. `yasakani-quickstart-0.6.0.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
 2. **`START.cmd`** をダブルクリックします（Linux は `./START.sh`）。すぐにブラウザーのセットアップ画面が開き、GPU の自動診断・6 モデルの視覚選択・ダウンロード進捗・点検バッジまでコマンド入力なしで完結します（従来のコンソールメニューを出す時は `START.cmd --menu`）。
 3. 2 回目以降は `START.cmd` を開くだけでブラウザー画面（`127.0.0.1` のみで動作）が直接立ち上がります。
 
@@ -74,6 +77,22 @@ Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 �
 <a name="速さ"></a>
 
 ## 速度と品質
+
+<a name="060-で変わったこと"></a>
+
+**0.6.0 で変わったこと**（RTX 30/40/50 全般の入力読込高速化、2 枚 GPU 並列 `TP=2`、NVIDIA V100 `sm_70` ネイティブ対応、AMD RDNA 3/4 実験用 HIP カーネル基盤）
+
+* **初回入力読込（Prefill）の大幅高速化（通常生成の速度低下なし・モデル再取得不要）**：
+  * **Qwen3.8-27B（`yskn.dll`）**：16-warp ゼロ再読込 GEMM（`src/q35_g6_fast.cuh`）・WY Chunkwise-64 TF32 GDN（`src/q35_gdn_chunk.cuh`）・4-bit RotG4 KV キャッシュ上の FlashAttention-2（`src/q35_atx_rotg4_fa2.cuh`、RTX 30 以降は BF16、RTX 40/50 は KV 本体 4-bit のまま計算時だけ一時 FP8 化）を追加しました。RTX 5090 実測（品質 27B）で純粋読込が `2K: 4,722 → 5,841 tok/s`（`1.24 倍`）・`8K: 5,311 → 6,965 tok/s`（`1.31 倍`）・`32K: 4,531 → 6,153 tok/s`（`1.36 倍`）・`64K: 3,787 → 5,251 tok/s`（`1.39 倍`）に向上し、先読み込みの通し入力読込は **1.31〜1.43 倍**（`64K: 18.58 秒 → 12.99 秒`・貪欲 32/32 完全一致）です。
+  * **Inkling-2 Mini（`yskn_inkling2.dll`）**：広い自動バッチ（`max_rows` 最大 `1024`）・RTX 30/40/50 共通の BF16 Tensor Core 読込 GEMM と FlashAttention（`ink2_packed_prefill.cuh`・`ink2_flash_tc.cuh`）・RTX 50 向け NVFP4 MoE 読込（`ink2_nvfp4.cu`）を統合しました。RTX 5090 実測で既定 **2.04〜2.39 倍**（`2K: 1,509 → 3,526 tok/s`、`32K: 22.1 秒 → 10.8 秒`、2K/8K/32K 貪欲 32/32 一致）、`YASAKANI_INK2_NVFP4_PLANES=2` 指定時は最大 **3.32 倍**（`4,930 tok/s`）です。
+* **2 枚 GPU 並列（`TP=2`・`YSKN_DEVICES=0,1`）**：
+  * **Qwen3.8-27B（`src/q35_tp.hpp`・`src/q35_tp.cu`・`yskn_open_tp`）**：2 枚の GPU へ重みと 4-bit RotG4 KV キャッシュを **50.0% ずつ厳密分割**（`LNORD 7.87 GB → 3.93 + 3.93 GB`、`RotG4 KV 208 → 104 + 104 MiB`）し、`int64` 厳密加算 AllReduce と `tp2_sync_amax`（P2P 優先・Host 自動フォールバック）で統合します。RTX 5090（`YSKN_DEVICES=0,0`・P2P／Host 両経路）で `M <= 64` ロジット差 **`0.00e+00`** 完全一致・`spec_generate64` `49/49` 一致・`yasakani selfcheck` 合格を確認しました。
+  * **Inkling-2 Mini（`src/inkling2/ink2_engine.cpp`・`ink2_tp_info`）**：重みと KV キャッシュを **50.0% ずつ分割**（`18.90 GB → 10.36 + 10.36 GB`、KV `751.3 → 375.7 MiB`／GPU）。RTX 5090 の全 5 モード検証（`tp1`・`volta_tp1`・`tp2_samegpu`・`tp2_hostfallback`・`volta_tp2`）でトークン 100% 一致を確認しました。
+* **NVIDIA V100（`sm_70`・Volta）ネイティブ対応（CUDA 12.x ソースビルド）**：
+  * **Qwen3.8-27B**（`src/lnord_volta.cuh`・`src/q35_g6_volta.cuh`・`src/q35_atx_rotg4_volta.cuh`）と **Inkling-2 Mini**（`src/inkling2/ink2_volta.cuh`）の両方に、`sm_70` 専用 FP16 WMMA（`HMMA.884`）・`IDP.4A` DP4A・`volta_compat.cuh` 経路と仮想テスト用フラグ `YSKN_VOLTA_PATH=1` を追加しました。CUDA 13 が `sm_70` を廃止しているため、配布版 Windows DLL は `sm_86 / sm_89 / sm_120` 向けとし、V100 は CUDA 12.x でソースビルドして利用します（[BUILDING.md](BUILDING.md#gpus)）。
+  * CUDA 12.8 の実 `sm_70` ビルドで全カーネル 0 B スピル（Qwen3.8：73/73 カーネル 0 B・`15,808 HMMA.884`・`5,120 IDP.4A`、Inkling-2：17/17 カーネル 0 B・`1,792 HMMA.884`）を確認し、RTX 5090 上の仮想 1×V100・仮想 2×V100 とも `262,144` 文脈 `selfcheck` 合格を確認しました（V100 実機は未検証）。
+* **AMD Radeon RDNA 3（`gfx1100`）・RDNA 4（`gfx1201`）実験用 HIP カーネル基盤（`src/gpu_compat.hpp`・`src/hip/`）**：
+  * 共通 GPU 抽象化ヘッダーと Wave32 向けコア計算カーネル群（`LNORD` WMMA/DP4A・`G6` 融合 GEMM・`RotG4` デコード／FA2・`int64` 厳密 `TP=2` AllReduce・Inkling-2 DP4A、`src/hip/build_hip.sh`）を先行公開します。ROCm 6.4.1 `hipcc` で RX 7900 XTX（`gfx1100`）・RX 9070 XT（`gfx1201`）双方の 40/40 Wave32 カーネル 0 B スクラッチスピル（LDS 最大 53.5 KB、`v_wmma_f32_16x16x16_f16`・`v_dot4_i32_iu8` 出力）を確認し、RTX 5090 での共通ソース数値等価検証にも合格しました。`engine35` 本体ランタイムのフル HIP 統合は次段予定、Radeon 実機は未検証です。
 
 <a name="052-で変わったこと"></a>
 

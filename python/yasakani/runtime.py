@@ -128,7 +128,10 @@ class RuntimeProfile:
             env["YSKN_BDR_SHEAD"] = str(pack.draft_head)
         for k in ("YSKN_OMEGA", "YSKN_OMEGA_T12", "YSKN_OMEGA_T16", "YSKN_HCAP", "YSKN_BLK16_LOG", "YSKN_G4_WANT",
                   "YSKN_LOOP_ADAPTER", "YSKN_LOOP_PASSES", "YSKN_LOOP_OMEGA", "YSKN_LOOP_REF", "YSKN_LOOP_CD_RMS", "YSKN_LOOP_ZERO", "YSKN_LOOP_CLAMP_SLOT",
-                  "YSKN_LOOP_THINK_ONLY", "YSKN_LOOP_THINK_START", "YSKN_LOOP_THINK_END"):
+                  "YSKN_LOOP_THINK_ONLY", "YSKN_LOOP_THINK_START", "YSKN_LOOP_THINK_END",
+                  "YSKN_Q35_PF_FA2", "YSKN_Q35_PF_FA3", "YSKN_Q35_PF_FP8", "YSKN_Q35_PF_FAST_GEMM", "YSKN_Q35_PF_CHUNK_GDN",
+                  "YSKN_Q35_HEAD_G6", "YSKN_Q35_HEAD_STRIPE", "YSKN_Q35_G6_TILE", "YSKN_Q35_ATX_PF32",
+                  "YSKN_DEVICES", "YSKN_TP", "YSKN_TP_HEAD_SHARD", "YSKN_TP_P2P", "YSKN_VOLTA_PATH"):
             if k in os.environ:      # experimental getenv() knobs of the engine library: the shell value passes through
                 env[k] = os.environ[k]
         for k, v in (overrides or {}).items():

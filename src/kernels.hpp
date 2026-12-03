@@ -32,6 +32,7 @@ struct GemvLaunch {
   int pdl_prew_m = 1 << 30; int prew = 1;                 
   int pre = 3;                                                 
   int xsum = 0; float* us_out = nullptr;                     
+  const float* amax_in = nullptr;
   int xsm_part = 0;                                            
   int lno_cfg = -1;                                            
   int lo = 0, lo_t0 = 0;                                       

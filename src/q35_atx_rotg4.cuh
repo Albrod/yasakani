@@ -103,6 +103,7 @@ __device__ __forceinline__ float r4_scale_base(uint64_t pk, float extra_mul) {
 }
 
 __device__ __forceinline__ unsigned r4_hmul2(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __nv_bfloat162 va, vb, vc;
   memcpy(&va, &a, 4);
   memcpy(&vb, &b, 4);
@@ -110,6 +111,11 @@ __device__ __forceinline__ unsigned r4_hmul2(unsigned a, unsigned b) {
   unsigned out;
   memcpy(&out, &vc, 4);
   return out;
+#else
+  const float lo = __fmul_rn(__uint_as_float(a << 16), __uint_as_float(b << 16));
+  const float hi = __fmul_rn(__uint_as_float(a & 0xFFFF0000u), __uint_as_float(b & 0xFFFF0000u));
+  return yskn::yskn_f2bf2_rne(lo, hi);
+#endif
 }
 
 __device__ __forceinline__ float r4_decode_elem_plut(
@@ -575,10 +581,11 @@ q35_atxpk3_rotg4_kernel(Q35AtxKvxArgs U) {
       kvx_commit();
     }
     if (phase == 0 && is_compute) {
+      const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
       const unsigned* q0 = reinterpret_cast<const unsigned*>(
-          A.q16 + ((size_t)(rp0.v ? rp0.tk : 0) * Q35_NH + rp0.hd) * D);
+          A.q16 + ((size_t)(rp0.v ? rp0.tk : 0) * nh + rp0.hd) * D);
       const unsigned* q1 = reinterpret_cast<const unsigned*>(
-          A.q16 + ((size_t)(rp1.v ? rp1.tk : 0) * Q35_NH + rp1.hd) * D);
+          A.q16 + ((size_t)(rp1.v ? rp1.tk : 0) * nh + rp1.hd) * D);
       #pragma unroll
       for (int ks = 0; ks < 16; ++ks) {
         qa[ks][0] = rp0.v ? q0[ks * 8 + tig]     : 0u;
@@ -959,7 +966,8 @@ q35_atxpk3_rotg4_kernel(Q35AtxKvxArgs U) {
           }
         }
         if (!vr) continue;
-        const size_t pidx = ((size_t)r.tk * A.splits + split) * Q35_NH + r.hd;
+        const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
+        const size_t pidx = ((size_t)r.tk * A.splits + split) * nh + r.hd;
         if (tig == 0 && part == 0) { A.pm[pidx] = m; A.pl[pidx] = l; }
         float* const pa = A.pacc + pidx * D + 2 * tig;
         #pragma unroll
@@ -1201,10 +1209,11 @@ q35_atxpk4_rotg4_kernel(Q35AtxKvxArgs U) {
       kvx_commit();
     }
     if (phase == 0) {
+      const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
       const unsigned* q0 = reinterpret_cast<const unsigned*>(
-          A.q16 + ((size_t)(rp0.v ? rp0.tk : 0) * Q35_NH + rp0.hd) * D);
+          A.q16 + ((size_t)(rp0.v ? rp0.tk : 0) * nh + rp0.hd) * D);
       const unsigned* q1 = reinterpret_cast<const unsigned*>(
-          A.q16 + ((size_t)(rp1.v ? rp1.tk : 0) * Q35_NH + rp1.hd) * D);
+          A.q16 + ((size_t)(rp1.v ? rp1.tk : 0) * nh + rp1.hd) * D);
       #pragma unroll
       for (int ks = 0; ks < 16; ++ks) {
         qa[ks][0] = rp0.v ? q0[ks * 8 + tig]     : 0u;
@@ -1519,9 +1528,10 @@ q35_atxpk4_rotg4_kernel(Q35AtxKvxArgs U) {
         }
       }
       if (!vr) continue;
+      const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
       const size_t pidx = HEAD_FIRST
-          ? ((size_t)r.tk * Q35_NH + r.hd) * A.splits + split
-          : ((size_t)r.tk * A.splits + split) * Q35_NH + r.hd;
+          ? ((size_t)r.tk * nh + r.hd) * A.splits + split
+          : ((size_t)r.tk * A.splits + split) * nh + r.hd;
       if (tig == 0 && part == 0) { A.pm[pidx] = m; A.pl[pidx] = l; }
       float* const pa = A.pacc + pidx * D + 2 * tig;
       #pragma unroll
@@ -1554,24 +1564,25 @@ static bool launch_q35_atx_rotg4_impl(const Q35AtxKvxArgs& U, cudaStream_t st, b
   constexpr size_t sm4 = r4_pk4_smem();
   const int M  = U.a.M;
   const int sp = U.a.splits;
+  const int kvh_n = (U.a.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
   const bool with_wk = (U.wk != nullptr);
 
   if (allow_head_first && M == 64 && !with_wk && sp == 42 &&
       (U.a.splits_short == 0 || U.a.splits_short == 31)) {
     launch_k(q35_atxpk4_rotg4_kernel<6, 2, false, true>,
-             dim3(4, sp, Q35_KVH), dim3(384), sm4, st, U);
+             dim3(4, sp, kvh_n), dim3(384), sm4, st, U);
     return true;
   }
   if (M <= 2) {
-    const dim3 grid((M + 1) / 2, sp, Q35_KVH);
+    const dim3 grid((M + 1) / 2, sp, kvh_n);
     if (with_wk) launch_k(q35_atxpk3_rotg4_kernel<1, 4, 3, true, 4, true>,  grid, dim3(256), sm3, st, U);
     else         launch_k(q35_atxpk3_rotg4_kernel<1, 4, 3, true, 4, false>, grid, dim3(256), sm3, st, U);
   } else if (M <= 8) {
-    const dim3 grid((M + 7) / 8, sp, Q35_KVH);
+    const dim3 grid((M + 7) / 8, sp, kvh_n);
     if (with_wk) launch_k(q35_atxpk4_rotg4_kernel<3, 4, true,  false>, grid, dim3(384), sm4, st, U);
     else         launch_k(q35_atxpk4_rotg4_kernel<3, 4, false, false>, grid, dim3(384), sm4, st, U);
   } else {
-    const dim3 grid((M + 15) / 16, sp, Q35_KVH);
+    const dim3 grid((M + 15) / 16, sp, kvh_n);
     if (with_wk) launch_k(q35_atxpk4_rotg4_kernel<6, 2, true,  false>, grid, dim3(384), sm4, st, U);
     else         launch_k(q35_atxpk4_rotg4_kernel<6, 2, false, false>, grid, dim3(384), sm4, st, U);
   }
