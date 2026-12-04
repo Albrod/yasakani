@@ -5,6 +5,11 @@
 // Targets AMD RDNA 3 (gfx1100/1101/1102) and RDNA 4 (gfx1200/1201) Wave32 GPUs.
 #pragma once
 
+// ROCm 7 declares __activemask, __syncwarp and the __shfl_*_sync family itself (opt-out); this shim defines its own (32-bit masks,
+// as CUDA), so the ROCm ones are turned off. ROCm 6.x only declares them on request, so this changes nothing there.
+#ifndef HIP_DISABLE_WARP_SYNC_BUILTINS
+#define HIP_DISABLE_WARP_SYNC_BUILTINS 1
+#endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>

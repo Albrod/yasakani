@@ -8,7 +8,8 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__HIP_DEVICE_COMPILE__)
+// ROCm 7 provides __floats2half2_rn as a __host__ __device__ function (a second __device__ one does not compile).
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(HIP_VERSION_MAJOR) || HIP_VERSION_MAJOR < 7)
 #ifndef __YSKN_HIP_FP16_HELPERS__
 #define __YSKN_HIP_FP16_HELPERS__
 
