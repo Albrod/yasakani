@@ -745,8 +745,8 @@ class QuickstartTests(unittest.TestCase):
             raise unittest.SkipTest("quickstart/quickstart.py not found (set YASAKANI_QUICKSTART)")
 
     def test_version(self):
-        self.assertEqual(self.qs.QS_VERSION, "0.6.0")
-        self.assertIn("/v0.6.0/", self.qs.ENGINE_URL)
+        self.assertEqual(self.qs.QS_VERSION, "0.6.1")
+        self.assertIn("/v0.6.1/", self.qs.ENGINE_URL)
 
     def test_decision_table(self):
         for name, cc, total, qs, quality in CARDS:
@@ -1642,6 +1642,51 @@ class Tp2MultiGpuTests(unittest.TestCase):
         p_exp = G.plan_given_context(FakePack(QUALITY), det, 32768, os_name="nt", environ=env_exp)
         self.assertEqual(p_exp.env.get("YSKN_BDR_SHEAD"), "0")
         self.assertNotIn("YSKN_TP_HEAD_SHARD", p_exp.env)
+
+
+class AmdRocmDetectionTests(unittest.TestCase):
+    """0.6.1: AMD ROCm rocm-smi JSON GPU discovery and context planning."""
+
+    SAMPLE_R9700 = (
+        '{"card0": {"Card Series": "AMD Radeon AI PRO R9700", '
+        '"VRAM Total Memory (B)": "34359738368", "VRAM Total Used Memory (B)": "536870912"}}'
+    )
+    SAMPLE_DUAL_9070XT = (
+        '{"card0": {"Card Series": "AMD Radeon RX 9070 XT", '
+        '"VRAM Total Memory (B)": "17179869184", "VRAM Total Used Memory (B)": "268435456"}, '
+        '"card1": {"Card Series": "AMD Radeon RX 9070 XT", '
+        '"VRAM Total Memory (B)": "17179869184", "VRAM Total Used Memory (B)": "268435456"}}'
+    )
+
+    def test_parse_rocm_smi_json_r9700_32gb(self):
+        gpus = G.parse_rocm_smi_json(self.SAMPLE_R9700)
+        self.assertEqual(len(gpus), 1)
+        g = gpus[0]
+        self.assertEqual(g.index, 0)
+        self.assertEqual(g.name, "AMD Radeon AI PRO R9700")
+        self.assertEqual(g.total_mib, 32768)
+        self.assertEqual(g.used_mib, 512)
+        self.assertEqual(g.free_mib, 32256)
+        self.assertEqual(g.driver, "ROCm")
+        self.assertEqual(g.arch, "unknown")
+        # 32 GB Radeon AI PRO R9700 keeps full native 262K context automatically!
+        det = G.Detected(gpus=gpus, candidates=gpus, device=0, numbered=True)
+        plan = G.plan_context(FakePack(QUALITY), det, os_name="posix")
+        self.assertIsNone(plan.max_ctx)
+
+    def test_query_falls_back_to_rocm_smi(self):
+        fake = subprocess.CompletedProcess(["rocm-smi"], 0, stdout=self.SAMPLE_DUAL_9070XT, stderr="")
+        gpus = G.query(
+            environ={"YASAKANI_NVIDIA_SMI": "none", "YASAKANI_ROCM_SMI": "/opt/rocm/bin/rocm-smi"},
+            run=lambda *a, **kw: fake,
+        )
+        self.assertIsNotNone(gpus)
+        self.assertEqual(len(gpus), 2)
+        self.assertEqual(gpus[0].total_mib, 16384)
+        self.assertEqual(gpus[1].name, "AMD Radeon RX 9070 XT")
+
+        # YASAKANI_NVIDIA_SMI=none alone (without YASAKANI_ROCM_SMI) still returns None for test isolation.
+        self.assertIsNone(G.query(environ={"YASAKANI_NVIDIA_SMI": "none"}, run=lambda *a, **kw: fake))
 
 
 if __name__ == "__main__":

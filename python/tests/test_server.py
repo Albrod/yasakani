@@ -431,6 +431,66 @@ class MetricsAndPrefixCacheTests(unittest.TestCase):
         self.assertEqual(p.parse_args(["serve", "--prefix-cache-mb", "1024"]).prefix_cache_mb, 1024)
         self.assertEqual(p.parse_args(["serve", "--prefix-cache-mb", "0"]).prefix_cache_mb, 0)
 
+    def test_inkling2_tools_three_tuple_prepared_nonstream_and_stream(self):
+        """Regression test (v0.6.1): Ink2Runner.prepare() returns a 3-tuple (ids, start, plan) when tools are set.
+        Both non-streaming and streaming /v1/chat/completions must return HTTP 200 (never 500)."""
+        class _FakeInk2Engine:
+            max_ctx = 4096
+
+        class _FakeInk2Runner:
+            engine = _FakeInk2Engine()
+            vision = None
+
+            def prepare_checked(self, params):
+                ids = [10, 20, 30, 40]
+                if params.tools:
+                    return ids, "free", dict(call=None, ban_first=[], trie=None)
+                return ids, False
+
+            def run(self, params, emit, prepared=None, eng=None):
+                prompt_ids = prepared[0]
+                if params.tools:
+                    emit("tool_call", {"name": params.tools[0]["function"]["name"], "arguments": {"q": "tokyo"}})
+                    return Usage(prompt_tokens=len(prompt_ids), completion_tokens=6, finish="tool_calls", tool_calls=1)
+                emit("content", "plain")
+                return Usage(prompt_tokens=len(prompt_ids), completion_tokens=2, finish="stop")
+
+        cfg = ServerConfig(port=0, hf_inkling2=True)
+        state = ApiState(cfg)
+        state.version = "0.6.1"
+        state.runner = _FakeInk2Runner()
+        httpd = bind(state)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True)
+        th.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), th.join(timeout=3)))
+
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]
+        # Non-streaming with tools -> HTTP 200 + tool_calls + prefix cache recorded
+        code, _, raw = self._req(port, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tools": tools,
+            "stream": False,
+        })
+        self.assertEqual(code, 200, raw.decode("utf-8", "replace"))
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(body["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_weather")
+        self.assertEqual(state.prefix_cache.snapshot()["prefix_cache_entries"], 1)
+
+        # Streaming with tools -> HTTP 200 + tool_calls delta + [DONE] (no server_error)
+        code, _, raw = self._req(port, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tools": tools,
+            "stream": True,
+        })
+        self.assertEqual(code, 200, raw.decode("utf-8", "replace"))
+        text = raw.decode("utf-8")
+        self.assertNotIn("server_error", text)
+        self.assertIn("get_weather", text)
+        self.assertIn("data: [DONE]", text)
+        self.assertEqual(state.prefix_cache.snapshot()["prefix_cache_hits_total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

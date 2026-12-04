@@ -462,6 +462,9 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
   tp_same_gpu_ = tp.same_gpu;
   tp_head_shard_ = (tp_size_ == 2) && tp.head_shard;
   { const char* p2p_e = std::getenv("YSKN_TP_P2P"); tp_p2p_opt_ = (!p2p_e || !p2p_e[0] || std::atoi(p2p_e) != 0); }
+  { const char* le = std::getenv("YSKN_TP_HOST_LEGACY"); tp_host_legacy_ = (le && le[0] && std::atoi(le) != 0); }
+  { const char* ze = std::getenv("YSKN_TP_HOST_ZC"); tp_host_zc_ = (!ze || !ze[0] || std::atoi(ze) != 0); }
+  { const char* be = std::getenv("YSKN_TP_HOST_BF16"); tp_host_bf16_ = (be && be[0] && std::atoi(be) != 0); }
   {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) throw std::runtime_error("Engine35: no CUDA device found");
@@ -969,10 +972,21 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
     ar_tmp_ = dz35<long long>((size_t)64 * H_ * sizeof(long long));
     amax_buf_ = dz35<float>((size_t)64 * sizeof(float));
     amax_tmp_ = dz35<float>((size_t)64 * sizeof(float));
+    if (tp_host_bf16_) {
+      const size_t bf_bytes = (size_t)M * H_ * sizeof(uint16_t);
+      bf16_tx_ = dz35<uint16_t>(bf_bytes);
+      bf16_rx_ = dz35<uint16_t>(bf_bytes);
+    }
+    cudaStreamCreateWithFlags(&st_tp_d2h_, cudaStreamNonBlocking);
+    cudaStreamCreateWithFlags(&st_tp_h2d_, cudaStreamNonBlocking);
     cudaEventCreateWithFlags(&ev_tp0_, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&ev_tp1_, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&ev_ar_done0_, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&ev_ar_done1_, cudaEventDisableTiming);
+    for (int k = 0; k < kTpChunks; ++k) {
+      cudaEventCreateWithFlags(&ev_tp_d2h_[k], cudaEventDisableTiming);
+      cudaEventCreateWithFlags(&ev_tp_h2d_[k], cudaEventDisableTiming);
+    }
     if (tp_head_shard_) {
       tp_val_ = dz35<float>((size_t)HM_ * 4); tp_idx_ = dz35<int>((size_t)HM_ * 4);
       tp_k20v_ = dz35<float>((size_t)HM_ * Q35_SMP_K * 4); tp_k20i_ = dz35<int>((size_t)HM_ * Q35_SMP_K * 4);
@@ -985,8 +999,26 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
       }
     }
     if (tp_rank_ == 0) {
-      cudaMallocHost(&h_ar0_, ar_bytes);
-      cudaMallocHost(&h_ar1_, ar_bytes);
+      int m0 = 0, m1 = 0;
+      cudaDeviceGetAttribute(&m0, cudaDevAttrCanMapHostMemory, dev_id_);
+      cudaDeviceGetAttribute(&m1, cudaDevAttrCanMapHostMemory, peer_dev_id_);
+      if (m0 && m1 && !tp_host_legacy_) {
+        cudaError_t he0 = cudaHostAlloc(&h_ar0_, ar_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaError_t he1 = (he0 == cudaSuccess)
+                              ? cudaHostAlloc(&h_ar1_, ar_bytes, cudaHostAllocMapped | cudaHostAllocPortable)
+                              : he0;
+        if (he0 == cudaSuccess && he1 == cudaSuccess) {
+          tp_host_mapped_ = true;
+        } else {
+          cudaGetLastError();
+          if (h_ar0_) { cudaFreeHost(h_ar0_); h_ar0_ = nullptr; }
+          if (h_ar1_) { cudaFreeHost(h_ar1_); h_ar1_ = nullptr; }
+        }
+      }
+      if (!h_ar0_) {
+        cudaMallocHost(&h_ar0_, ar_bytes);
+        cudaMallocHost(&h_ar1_, ar_bytes);
+      }
       cudaMallocHost(&h_tp_tmp_, (size_t)256 * 1024);
     }
   }
@@ -1003,7 +1035,31 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
     pcfg.same_gpu = tp_same_gpu_; pcfg.head_shard = tp_head_shard_;
     { DevGuard g(peer_dev_id_); peer_.reset(new Engine35(path, max_ctx, flags, pcfg)); }
     peer_->tp_p2p_ = tp_p2p_;
-    const char* mode_s = (tp_same_gpu_ && tp_p2p_opt_) ? "same-gpu-fused" : (tp_p2p_ ? "p2p-pull" : "pinned-host");
+    if (tp_host_mapped_) {
+      cudaError_t g0 = cudaHostGetDevicePointer(&d_h_ar0_, h_ar0_, 0);
+      cudaError_t g1 = cudaHostGetDevicePointer(&d_h_ar1_, h_ar1_, 0);
+      cudaError_t g2 = cudaErrorUnknown, g3 = cudaErrorUnknown;
+      {
+        DevGuard g(peer_dev_id_);
+        g2 = cudaHostGetDevicePointer(&peer_->d_h_ar0_, h_ar0_, 0);
+        g3 = cudaHostGetDevicePointer(&peer_->d_h_ar1_, h_ar1_, 0);
+      }
+      if (g0 != cudaSuccess || g1 != cudaSuccess || g2 != cudaSuccess || g3 != cudaSuccess) {
+        cudaGetLastError();
+        tp_host_mapped_ = false;
+        d_h_ar0_ = d_h_ar1_ = nullptr;
+        peer_->d_h_ar0_ = peer_->d_h_ar1_ = nullptr;
+      }
+    }
+    const char* mode_s = (tp_same_gpu_ && tp_p2p_opt_)
+                             ? "same-gpu-fused"
+                             : (tp_p2p_ ? "p2p-pull"
+                                        : (tp_host_legacy_
+                                               ? "pinned-host-legacy"
+                                               : (tp_host_bf16_
+                                                      ? "pinned-host-async-bf16"
+                                                      : (tp_host_mapped_ && tp_host_zc_ ? "pinned-host-async-zc"
+                                                                                         : "pinned-host-async"))));
     std::fprintf(stderr, "[qwen3_5] TP=2 ready (dev %d + dev %d, mode=%s, head=%s, rank0=%.2f GB, rank1=%.2f GB)\n",
                  dev_id_, peer_dev_id_, mode_s, tp_head_shard_ ? "sharded" : "replicated",
                  lno_bytes_ / 1e9, peer_->lno_bytes_ / 1e9);
@@ -1040,6 +1096,12 @@ Engine35::~Engine35() {
   snap_free();
   if(nb_st_){cudaStreamSynchronize(nb_st_);cudaStreamDestroy(nb_st_);}
   for(int i=0;i<2;++i){if(nb_e1_[i])cudaEventDestroy(nb_e1_[i]);if(nb_e2_[i])cudaEventDestroy(nb_e2_[i]);}
+  if (st_tp_d2h_) { cudaStreamSynchronize(st_tp_d2h_); cudaStreamDestroy(st_tp_d2h_); }
+  if (st_tp_h2d_) { cudaStreamSynchronize(st_tp_h2d_); cudaStreamDestroy(st_tp_h2d_); }
+  for (int k = 0; k < kTpChunks; ++k) {
+    if (ev_tp_d2h_[k]) cudaEventDestroy(ev_tp_d2h_[k]);
+    if (ev_tp_h2d_[k]) cudaEventDestroy(ev_tp_h2d_[k]);
+  }
   if (ev_tp0_) cudaEventDestroy(ev_tp0_);
   if (ev_tp1_) cudaEventDestroy(ev_tp1_);
   if (ev_ar_done0_) cudaEventDestroy(ev_ar_done0_);
@@ -1519,12 +1581,22 @@ void Engine35::tp2_copy_to_peer(void* dst_peer, const void* src_self, size_t byt
       cudaEventRecord(peer_->ev_tp1_, peer_->st_);
     }
     cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
-  } else {
+  } else if (tp_host_legacy_) {
     cudaMemcpyAsync(h_tp_tmp_, src_self, bytes, cudaMemcpyDeviceToHost, st_);
     cudaStreamSynchronize(st_);
     DevGuard g(peer_->dev_id_);
     cudaMemcpyAsync(dst_peer, h_tp_tmp_, bytes, cudaMemcpyHostToDevice, peer_->st_);
     cudaStreamSynchronize(peer_->st_);
+  } else {
+    cudaMemcpyAsync(h_tp_tmp_, src_self, bytes, cudaMemcpyDeviceToHost, st_);
+    cudaEventRecord(ev_tp0_, st_);
+    {
+      DevGuard g(peer_->dev_id_);
+      cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
+      cudaMemcpyAsync(dst_peer, h_tp_tmp_, bytes, cudaMemcpyHostToDevice, peer_->st_);
+      cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+    }
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
   }
 }
 
@@ -1542,12 +1614,22 @@ void Engine35::tp2_copy_from_peer(void* dst_self, const void* src_peer, size_t b
     cudaMemcpyPeerAsync(dst_self, dev_id_, src_peer, peer_->dev_id_, bytes, st_);
     cudaEventRecord(ev_tp0_, st_);
     { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0); }
-  } else {
+  } else if (tp_host_legacy_) {
     { DevGuard g(peer_->dev_id_);
       cudaMemcpyAsync(h_tp_tmp_, src_peer, bytes, cudaMemcpyDeviceToHost, peer_->st_);
       cudaStreamSynchronize(peer_->st_); }
     cudaMemcpyAsync(dst_self, h_tp_tmp_, bytes, cudaMemcpyHostToDevice, st_);
     cudaStreamSynchronize(st_);
+  } else {
+    {
+      DevGuard g(peer_->dev_id_);
+      cudaMemcpyAsync(h_tp_tmp_, src_peer, bytes, cudaMemcpyDeviceToHost, peer_->st_);
+      cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+    }
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
+    cudaMemcpyAsync(dst_self, h_tp_tmp_, bytes, cudaMemcpyHostToDevice, st_);
+    cudaEventRecord(ev_tp0_, st_);
+    { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0); }
   }
 }
 
@@ -1575,7 +1657,7 @@ void Engine35::tp2_sync_amax(int M, int G) {
     cudaEventRecord(ev_ar_done0_, st_);
     cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
     { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
-  } else {
+  } else if (tp_host_legacy_) {
     const size_t ab = (size_t)M * sizeof(float);
     launch_tp2_amax_local(alpha_, amax_tmp_, M, G, st_);
     cudaMemcpyAsync(h_ar0_, amax_tmp_, ab, cudaMemcpyDeviceToHost, st_);
@@ -1592,6 +1674,43 @@ void Engine35::tp2_sync_amax(int M, int G) {
     }
     cudaMemcpyAsync(amax_buf_, h_ar0_, ab, cudaMemcpyHostToDevice, st_);
     { DevGuard g(peer_->dev_id_); cudaMemcpyAsync(peer_->amax_buf_, h_ar1_, ab, cudaMemcpyHostToDevice, peer_->st_); }
+  } else if (tp_host_mapped_ && tp_host_zc_) {
+    launch_tp2_amax_local_dual(alpha_, amax_tmp_, d_h_ar0_, M, G, st_);
+    cudaEventRecord(ev_tp0_, st_);
+    {
+      DevGuard g(peer_->dev_id_);
+      launch_tp2_amax_local_dual(peer_->alpha_, peer_->amax_tmp_, peer_->d_h_ar1_, M, G, peer_->st_);
+      cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+      cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
+      launch_tp2_amax_merge(peer_->amax_tmp_, peer_->d_h_ar0_, peer_->amax_buf_, M, peer_->st_);
+      cudaEventRecord(peer_->ev_ar_done1_, peer_->st_);
+    }
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
+    launch_tp2_amax_merge(amax_tmp_, d_h_ar1_, amax_buf_, M, st_);
+    cudaEventRecord(ev_ar_done0_, st_);
+    cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
+    { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
+  } else {
+    const size_t ab = (size_t)M * sizeof(float);
+    launch_tp2_amax_local(alpha_, amax_tmp_, M, G, st_);
+    cudaMemcpyAsync(h_ar0_, amax_tmp_, ab, cudaMemcpyDeviceToHost, st_);
+    cudaEventRecord(ev_tp0_, st_);
+    {
+      DevGuard g(peer_->dev_id_);
+      launch_tp2_amax_local(peer_->alpha_, peer_->amax_tmp_, M, G, peer_->st_);
+      cudaMemcpyAsync(h_ar1_, peer_->amax_tmp_, ab, cudaMemcpyDeviceToHost, peer_->st_);
+      cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+      cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
+      cudaMemcpyAsync(peer_->amax_buf_, h_ar0_, ab, cudaMemcpyHostToDevice, peer_->st_);
+      launch_tp2_amax_merge(peer_->amax_tmp_, peer_->amax_buf_, peer_->amax_buf_, M, peer_->st_);
+      cudaEventRecord(peer_->ev_ar_done1_, peer_->st_);
+    }
+    cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
+    cudaMemcpyAsync(amax_buf_, h_ar1_, ab, cudaMemcpyHostToDevice, st_);
+    launch_tp2_amax_merge(amax_tmp_, amax_buf_, amax_buf_, M, st_);
+    cudaEventRecord(ev_ar_done0_, st_);
+    cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
+    { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
   }
   amax_in_ = amax_buf_;
   peer_->amax_in_ = peer_->amax_buf_;
@@ -1650,7 +1769,7 @@ void Engine35::tp2_allreduce_res(DevTensor& s0, DevTensor& s1, int M,
       cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
       { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
     }
-  } else {
+  } else if (tp_host_legacy_) {
     if (is_i64) {
       launch_tp2_copy_zero_i64(s0.part, ar_tmp_, M, H_, st_);
       cudaMemcpyAsync(h_ar0_, ar_tmp_, bytes, cudaMemcpyDeviceToHost, st_);
@@ -1685,6 +1804,123 @@ void Engine35::tp2_allreduce_res(DevTensor& s0, DevTensor& s1, int M,
       }
       cudaMemcpyAsync(ar_buf_, h_ar0_, bytes, cudaMemcpyHostToDevice, st_);
       { DevGuard g(peer_->dev_id_); cudaMemcpyAsync(peer_->ar_buf_, h_ar1_, bytes, cudaMemcpyHostToDevice, peer_->st_); }
+    }
+  } else {
+    // Optimized non-P2P pinned-host fallback: zero CPU arithmetic, zero CPU stream syncs.
+    if (is_i64) {
+      if (tp_host_mapped_ && tp_host_zc_) {
+        // Zero-copy mapped host exchange + GPU int64 pull-add (0-ULP bit-exact, 0 DMA queue stalls).
+        launch_tp2_copy_zero_i64_dual(s0.part, ar_tmp_, reinterpret_cast<long long*>(d_h_ar0_), M, H_, st_);
+        cudaEventRecord(ev_tp0_, st_);
+        {
+          DevGuard g(peer_->dev_id_);
+          launch_tp2_copy_zero_i64_dual(s1.part, peer_->ar_tmp_, reinterpret_cast<long long*>(peer_->d_h_ar1_), M, H_, peer_->st_);
+          cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+          cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
+          launch_tp2_allreduce_p2p_pull_i64(peer_->ar_tmp_, reinterpret_cast<const long long*>(peer_->d_h_ar0_),
+                                            reinterpret_cast<long long*>(peer_->ar_buf_), (int)total, peer_->st_);
+          cudaEventRecord(peer_->ev_ar_done1_, peer_->st_);
+        }
+        cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
+        launch_tp2_allreduce_p2p_pull_i64(ar_tmp_, reinterpret_cast<const long long*>(d_h_ar1_),
+                                          reinterpret_cast<long long*>(ar_buf_), (int)total, st_);
+        cudaEventRecord(ev_ar_done0_, st_);
+        cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
+        { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
+      } else {
+        // Async DMA + GPU int64 add (0-ULP bit-exact, 0 CPU sync).
+        launch_tp2_copy_zero_i64(s0.part, ar_tmp_, M, H_, st_);
+        cudaMemcpyAsync(h_ar0_, ar_tmp_, bytes, cudaMemcpyDeviceToHost, st_);
+        cudaEventRecord(ev_tp0_, st_);
+        {
+          DevGuard g(peer_->dev_id_);
+          launch_tp2_copy_zero_i64(s1.part, peer_->ar_tmp_, M, H_, peer_->st_);
+          cudaMemcpyAsync(h_ar1_, peer_->ar_tmp_, bytes, cudaMemcpyDeviceToHost, peer_->st_);
+          cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+          cudaStreamWaitEvent(peer_->st_, ev_tp0_, 0);
+          cudaMemcpyAsync(peer_->ar_buf_, h_ar0_, bytes, cudaMemcpyHostToDevice, peer_->st_);
+          launch_tp2_add_inplace_i64(peer_->ar_tmp_, reinterpret_cast<long long*>(peer_->ar_buf_), (int)total, peer_->st_);
+          cudaEventRecord(peer_->ev_ar_done1_, peer_->st_);
+        }
+        cudaStreamWaitEvent(st_, peer_->ev_tp1_, 0);
+        cudaMemcpyAsync(ar_buf_, h_ar1_, bytes, cudaMemcpyHostToDevice, st_);
+        launch_tp2_add_inplace_i64(ar_tmp_, reinterpret_cast<long long*>(ar_buf_), (int)total, st_);
+        cudaEventRecord(ev_ar_done0_, st_);
+        cudaStreamWaitEvent(st_, peer_->ev_ar_done1_, 0);
+        { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_ar_done0_, 0); }
+      }
+    } else {
+      // Prefill float32: chunked full-duplex pipelined DMA (D2H overlaps peer H2D) + GPU IEEE-754 add.
+      const float* src0 = pt(s0, M);
+      const float* src1 = peer_->pt(s1, M);
+      const bool use_bf16 = (tp_host_bf16_ && bf16_tx_ && bf16_rx_ && peer_->bf16_tx_ && peer_->bf16_rx_);
+      const int K = (bytes >= (1u << 20)) ? kTpChunks : 1;
+
+      if (use_bf16) launch_tp2_f32_to_bf16(src0, bf16_tx_, (int)total, st_);
+      cudaEventRecord(ev_tp0_, st_);
+      cudaStreamWaitEvent(st_tp_d2h_, ev_tp0_, 0);
+      cudaStreamWaitEvent(st_tp_h2d_, ev_tp0_, 0);
+      {
+        DevGuard g(peer_->dev_id_);
+        if (use_bf16) launch_tp2_f32_to_bf16(src1, peer_->bf16_tx_, (int)total, peer_->st_);
+        cudaEventRecord(peer_->ev_tp1_, peer_->st_);
+        cudaStreamWaitEvent(peer_->st_tp_d2h_, peer_->ev_tp1_, 0);
+        cudaStreamWaitEvent(peer_->st_tp_h2d_, peer_->ev_tp1_, 0);
+      }
+
+      int last_c = 0;
+      for (int c = 0; c < K; ++c) {
+        const int r0 = (M * c) / K;
+        const int r1 = (M * (c + 1)) / K;
+        if (r1 <= r0) continue;
+        const size_t off = (size_t)r0 * H_;
+        const size_t cnt = (size_t)(r1 - r0) * H_;
+        const size_t cbytes = cnt * (use_bf16 ? sizeof(uint16_t) : sizeof(float));
+        last_c = c;
+
+        if (use_bf16) {
+          uint16_t* h0_b = reinterpret_cast<uint16_t*>(h_ar0_) + off;
+          uint16_t* h1_b = reinterpret_cast<uint16_t*>(h_ar1_) + off;
+          cudaMemcpyAsync(h0_b, bf16_tx_ + off, cbytes, cudaMemcpyDeviceToHost, st_tp_d2h_);
+          cudaEventRecord(ev_tp_d2h_[c], st_tp_d2h_);
+          {
+            DevGuard g(peer_->dev_id_);
+            cudaMemcpyAsync(h1_b, peer_->bf16_tx_ + off, cbytes, cudaMemcpyDeviceToHost, peer_->st_tp_d2h_);
+            cudaEventRecord(peer_->ev_tp_d2h_[c], peer_->st_tp_d2h_);
+            cudaStreamWaitEvent(peer_->st_tp_h2d_, ev_tp_d2h_[c], 0);
+            cudaMemcpyAsync(peer_->bf16_rx_ + off, h0_b, cbytes, cudaMemcpyHostToDevice, peer_->st_tp_h2d_);
+            cudaEventRecord(peer_->ev_tp_h2d_[c], peer_->st_tp_h2d_);
+            cudaStreamWaitEvent(peer_->st_, peer_->ev_tp_h2d_[c], 0);
+            launch_tp2_add_bf16_to_f32(src1 + off, peer_->bf16_rx_ + off, peer_->ar_buf_ + off, (int)cnt, peer_->st_);
+          }
+          cudaStreamWaitEvent(st_tp_h2d_, peer_->ev_tp_d2h_[c], 0);
+          cudaMemcpyAsync(bf16_rx_ + off, h1_b, cbytes, cudaMemcpyHostToDevice, st_tp_h2d_);
+          cudaEventRecord(ev_tp_h2d_[c], st_tp_h2d_);
+          cudaStreamWaitEvent(st_, ev_tp_h2d_[c], 0);
+          launch_tp2_add_bf16_to_f32(src0 + off, bf16_rx_ + off, ar_buf_ + off, (int)cnt, st_);
+        } else {
+          cudaMemcpyAsync(h_ar0_ + off, src0 + off, cbytes, cudaMemcpyDeviceToHost, st_tp_d2h_);
+          cudaEventRecord(ev_tp_d2h_[c], st_tp_d2h_);
+          {
+            DevGuard g(peer_->dev_id_);
+            cudaMemcpyAsync(h_ar1_ + off, src1 + off, cbytes, cudaMemcpyDeviceToHost, peer_->st_tp_d2h_);
+            cudaEventRecord(peer_->ev_tp_d2h_[c], peer_->st_tp_d2h_);
+            cudaStreamWaitEvent(peer_->st_tp_h2d_, ev_tp_d2h_[c], 0);
+            cudaMemcpyAsync(peer_->ar_buf_ + off, h_ar0_ + off, cbytes, cudaMemcpyHostToDevice, peer_->st_tp_h2d_);
+            cudaEventRecord(peer_->ev_tp_h2d_[c], peer_->st_tp_h2d_);
+            cudaStreamWaitEvent(peer_->st_, peer_->ev_tp_h2d_[c], 0);
+            launch_tp2_add_inplace_f32(src1 + off, peer_->ar_buf_ + off, (int)cnt, peer_->st_);
+          }
+          cudaStreamWaitEvent(st_tp_h2d_, peer_->ev_tp_d2h_[c], 0);
+          cudaMemcpyAsync(ar_buf_ + off, h_ar1_ + off, cbytes, cudaMemcpyHostToDevice, st_tp_h2d_);
+          cudaEventRecord(ev_tp_h2d_[c], st_tp_h2d_);
+          cudaStreamWaitEvent(st_, ev_tp_h2d_[c], 0);
+          launch_tp2_add_inplace_f32(src0 + off, ar_buf_ + off, (int)cnt, st_);
+        }
+      }
+      // Fence: both host buffers are completely consumed by peer H2D before returning.
+      cudaStreamWaitEvent(st_, peer_->ev_tp_h2d_[last_c], 0);
+      { DevGuard g(peer_->dev_id_); cudaStreamWaitEvent(peer_->st_, ev_tp_h2d_[last_c], 0); }
     }
   }
 

@@ -50,7 +50,7 @@ struct KvxLayerDesc {
   uint32_t        rotg4_opts  = 0;       // bits 0..1: kmode (0=ls,1=norm,2=ip), bit 2: adapt_on
 };
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 
 // Deterministic 256-point orthonormal Walsh-Hadamard transform on half-block (256 threads)
 KVX_D float kvx_fwht256_halfblk(float x, float* smem512) {
@@ -167,7 +167,7 @@ KVX_D void kvx_store_two_heads_512(
     uint8_t* g_pay, uint16_t* g_scl) {
   __shared__ uint32_t s_band_umax[2][8];      // 2 heads x 8 warps
   __shared__ float    s_band_err[2][2][8];    // 2 candidates x 2 heads x 8 warps
-  __shared__ alignas(16) uint8_t s_pay[2][128];
+  __shared__ __align__(16) uint8_t s_pay[2][128];
   __shared__ uint16_t s_scl[2][4];
 
   const int tid      = threadIdx.x;
@@ -313,7 +313,7 @@ KVX_D void rotg4_store_two_heads_512(
   __shared__ float    s_ratio[2][8];
   __shared__ float    s_err[2][2][8];
   __shared__ uint32_t s_rg[2][2][8];
-  __shared__ alignas(16) uint8_t s_pay[2][128];
+  __shared__ __align__(16) uint8_t s_pay[2][128];
   __shared__ uint16_t s_scl[2][4];
 
   const int tid     = threadIdx.x;

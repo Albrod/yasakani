@@ -30,6 +30,20 @@ __global__ void tp2_amax_local_kernel(const float* __restrict__ alpha,
   out_amax[r] = m;
 }
 
+__global__ void tp2_amax_local_dual_kernel(const float* __restrict__ alpha,
+                                           float* __restrict__ out_local,
+                                           float* __restrict__ out_mapped,
+                                           int M, int G) {
+  pdl_wait(); pdl_trigger();
+  const int r = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (r >= M) return;
+  const float* al = alpha + (size_t)r * G;
+  float m = 0.f;
+  for (int g = 0; g < G; ++g) m = fmaxf(m, __ldg(al + g));
+  out_local[r] = m;
+  out_mapped[r] = m;
+}
+
 __global__ void tp2_amax_same_gpu_kernel(const float* __restrict__ alpha0,
                                          const float* __restrict__ alpha1,
                                          float* __restrict__ dst0,
@@ -66,6 +80,20 @@ __global__ void tp2_copy_zero_i64_kernel(const float* __restrict__ part,
   dst[(size_t)row * H + col] = xsum_combine(part, 1, M, H, row, col);
 }
 
+__global__ void tp2_copy_zero_i64_dual_kernel(const float* __restrict__ part,
+                                              long long* __restrict__ dst_local,
+                                              long long* __restrict__ dst_mapped,
+                                              int M, int H) {
+  pdl_wait(); pdl_trigger();
+  const int row = (int)blockIdx.y;
+  const int col = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (row >= M || col >= H) return;
+  const long long v = xsum_combine(part, 1, M, H, row, col);
+  const size_t off = (size_t)row * H + col;
+  dst_local[off] = v;
+  dst_mapped[off] = v;
+}
+
 __global__ void tp2_allreduce_same_gpu_i64_exact_kernel(const float* __restrict__ part0,
                                                         const float* __restrict__ part1,
                                                         long long* __restrict__ dst0,
@@ -93,6 +121,17 @@ __global__ void tp2_allreduce_p2p_pull_i64_kernel(const long long* __restrict__ 
   const longlong2 a = reinterpret_cast<const longlong2*>(local_src)[idx];
   const longlong2 b = reinterpret_cast<const longlong2*>(peer_src)[idx];
   reinterpret_cast<longlong2*>(dst)[idx] = make_longlong2(a.x + b.x, a.y + b.y);
+}
+
+__global__ void tp2_add_inplace_i64_kernel(const long long* __restrict__ local_src,
+                                           long long* __restrict__ dst_inout,
+                                           int n2) {
+  pdl_wait(); pdl_trigger();
+  const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (idx >= n2) return;
+  const longlong2 a = reinterpret_cast<const longlong2*>(local_src)[idx];
+  const longlong2 b = reinterpret_cast<longlong2*>(dst_inout)[idx];
+  reinterpret_cast<longlong2*>(dst_inout)[idx] = make_longlong2(a.x + b.x, a.y + b.y);
 }
 
 __global__ void tp2_dequant_zero_kernel(const float* __restrict__ part,
@@ -155,6 +194,59 @@ __global__ void tp2_allreduce_p2p_pull_kernel(const float* __restrict__ local_sr
   reinterpret_cast<float4*>(dst)[idx] = make_float4(
       __fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
       __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+}
+
+__global__ void tp2_add_inplace_f32_kernel(const float* __restrict__ local_src,
+                                           float* __restrict__ dst_inout,
+                                           int n4) {
+  pdl_wait(); pdl_trigger();
+  const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (idx >= n4) return;
+  const float4 a = reinterpret_cast<const float4*>(local_src)[idx];
+  const float4 b = reinterpret_cast<float4*>(dst_inout)[idx];
+  reinterpret_cast<float4*>(dst_inout)[idx] = make_float4(
+      __fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
+      __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+}
+
+__device__ __forceinline__ uint16_t tp2_f32_to_bf16_rne(float f) {
+  const uint32_t u = __float_as_uint(f);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+  return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ float tp2_bf16_to_f32(uint16_t b) {
+  return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__global__ void tp2_f32_to_bf16_kernel(const float* __restrict__ src,
+                                       uint16_t* __restrict__ dst,
+                                       int n4) {
+  pdl_wait(); pdl_trigger();
+  const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (idx >= n4) return;
+  const float4 a = reinterpret_cast<const float4*>(src)[idx];
+  const uint32_t p0 = (uint32_t)tp2_f32_to_bf16_rne(a.x) | ((uint32_t)tp2_f32_to_bf16_rne(a.y) << 16);
+  const uint32_t p1 = (uint32_t)tp2_f32_to_bf16_rne(a.z) | ((uint32_t)tp2_f32_to_bf16_rne(a.w) << 16);
+  reinterpret_cast<uint2*>(dst)[idx] = make_uint2(p0, p1);
+}
+
+__global__ void tp2_add_bf16_to_f32_kernel(const float* __restrict__ local_src,
+                                           const uint16_t* __restrict__ peer_bf16,
+                                           float* __restrict__ dst,
+                                           int n4) {
+  pdl_wait(); pdl_trigger();
+  const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (idx >= n4) return;
+  const float4 a = reinterpret_cast<const float4*>(local_src)[idx];
+  const uint2 p = reinterpret_cast<const uint2*>(peer_bf16)[idx];
+  const float bx = tp2_bf16_to_f32(static_cast<uint16_t>(p.x & 0xFFFFu));
+  const float by = tp2_bf16_to_f32(static_cast<uint16_t>(p.x >> 16));
+  const float bz = tp2_bf16_to_f32(static_cast<uint16_t>(p.y & 0xFFFFu));
+  const float bw = tp2_bf16_to_f32(static_cast<uint16_t>(p.y >> 16));
+  reinterpret_cast<float4*>(dst)[idx] = make_float4(
+      __fadd_rn(a.x, bx), __fadd_rn(a.y, by),
+      __fadd_rn(a.z, bz), __fadd_rn(a.w, bw));
 }
 
 __global__ void tp2_reduce_local_argmax_kernel(const float* __restrict__ blk_val,
@@ -474,6 +566,11 @@ void launch_tp2_amax_local(const float* alpha, float* out_amax, int M, int G, cu
   launch_k(tp2_amax_local_kernel, dim3((M + b - 1) / b), dim3(b), 0, st, alpha, out_amax, M, G);
 }
 
+void launch_tp2_amax_local_dual(const float* alpha, float* out_local, float* out_mapped, int M, int G, cudaStream_t st) {
+  const int b = (M <= 32) ? 32 : 64;
+  launch_k(tp2_amax_local_dual_kernel, dim3((M + b - 1) / b), dim3(b), 0, st, alpha, out_local, out_mapped, M, G);
+}
+
 void launch_tp2_amax_same_gpu(const float* alpha0, const float* alpha1,
                               float* dst0, float* dst1, int M, int G, cudaStream_t st) {
   const int b = (M <= 32) ? 32 : 64;
@@ -491,6 +588,12 @@ void launch_tp2_copy_zero_i64(const float* part, long long* dst, int M, int H, c
   launch_k(tp2_copy_zero_i64_kernel, grid, block, 0, st, part, dst, M, H);
 }
 
+void launch_tp2_copy_zero_i64_dual(const float* part, long long* dst_local, long long* dst_mapped, int M, int H, cudaStream_t st) {
+  const dim3 block(256);
+  const dim3 grid((H + 255) / 256, M);
+  launch_k(tp2_copy_zero_i64_dual_kernel, grid, block, 0, st, part, dst_local, dst_mapped, M, H);
+}
+
 void launch_tp2_allreduce_same_gpu_i64_exact(const float* part0, const float* part1,
                                              float* dst0, float* dst1,
                                              int M, int H, cudaStream_t st) {
@@ -506,6 +609,34 @@ void launch_tp2_allreduce_p2p_pull_i64(const long long* local_src, const long lo
   const dim3 block(256);
   const dim3 grid((n2 + 255) / 256);
   launch_k(tp2_allreduce_p2p_pull_i64_kernel, grid, block, 0, st, local_src, peer_src, dst, n2);
+}
+
+void launch_tp2_add_inplace_i64(const long long* local_src, long long* dst_inout, int total_elems, cudaStream_t st) {
+  const int n2 = total_elems / 2;
+  const dim3 block(256);
+  const dim3 grid((n2 + 255) / 256);
+  launch_k(tp2_add_inplace_i64_kernel, grid, block, 0, st, local_src, dst_inout, n2);
+}
+
+void launch_tp2_add_inplace_f32(const float* local_src, float* dst_inout, int total_floats, cudaStream_t st) {
+  const int n4 = total_floats / 4;
+  const dim3 block(256);
+  const dim3 grid((n4 + 255) / 256);
+  launch_k(tp2_add_inplace_f32_kernel, grid, block, 0, st, local_src, dst_inout, n4);
+}
+
+void launch_tp2_f32_to_bf16(const float* src, uint16_t* dst, int total_floats, cudaStream_t st) {
+  const int n4 = total_floats / 4;
+  const dim3 block(256);
+  const dim3 grid((n4 + 255) / 256);
+  launch_k(tp2_f32_to_bf16_kernel, grid, block, 0, st, src, dst, n4);
+}
+
+void launch_tp2_add_bf16_to_f32(const float* local_src, const uint16_t* peer_bf16, float* dst, int total_floats, cudaStream_t st) {
+  const int n4 = total_floats / 4;
+  const dim3 block(256);
+  const dim3 grid((n4 + 255) / 256);
+  launch_k(tp2_add_bf16_to_f32_kernel, grid, block, 0, st, local_src, peer_bf16, dst, n4);
 }
 
 void launch_tp2_dequant_zero(const float* part, const float* us, float* ybuf,

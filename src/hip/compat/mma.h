@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Portable nvcuda::wmma 16x16x16 FP16->FP32 backend over native AMD RDNA 3 & RDNA 4 Wave32 WMMA.
+// Register/lane layouts verified against AMD's official amd_matrix_instruction_calculator:
+//   - RDNA 3 (gfx1100/1101/1102/1103/1150/1151): __builtin_amdgcn_wmma_f32_16x16x16_f16_w32
+//       A[m = lane&15, k=0..15] replicated in both half-waves
+//       B[k=0..15, n = lane&15] replicated in both half-waves
+//       D[row = (lane>>4) + 2*i, col = lane&15] for i = 0..7
+//   - RDNA 4 (gfx1200/1201, RX 9070 XT / Radeon AI PRO R9700 32 GB):
+//       __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12
+//       kb = (lane>>4)*4; A[m = lane&15, kb+0..3 & kb+8..11]
+//       kb = (lane>>4)*4; B[kb+0..3 & kb+8..11, n = lane&15]
+//       D[row = (lane>>4)*8 + i, col = lane&15] for i = 0..7
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <type_traits>
+
+namespace nvcuda {
+namespace wmma {
+
+struct matrix_a {};
+struct matrix_b {};
+struct accumulator {};
+
+struct row_major {};
+struct col_major {};
+
+enum layout_t { mem_row_major = 0, mem_col_major = 1 };
+
+using yskn_half16_t = _Float16 __attribute__((ext_vector_type(16)));
+using yskn_half8_t  = _Float16 __attribute__((ext_vector_type(8)));
+using yskn_float8_t = float __attribute__((ext_vector_type(8)));
+
+template <typename Use, int M, int N, int K, typename T, typename Layout = void>
+struct fragment;
+
+// Matrix A / B fragment (16x16x16 FP16)
+template <typename Use, typename Layout>
+struct fragment<Use, 16, 16, 16, __half, Layout> {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+  static constexpr int num_elements = 8;
+  yskn_half8_t v;
+#else
+  static constexpr int num_elements = 16;
+  yskn_half16_t v;
+#endif
+};
+
+// Accumulator fragment (16x16x16 FP32)
+template <>
+struct fragment<accumulator, 16, 16, 16, float, void> {
+  static constexpr int num_elements = 8;
+  yskn_float8_t v;
+};
+
+__device__ __forceinline__ void fill_fragment(fragment<accumulator, 16, 16, 16, float>& f, float val) {
+  f.v = {val, val, val, val, val, val, val, val};
+}
+
+// Load Matrix A (row_major: A[m, k] = ptr[m * ldm + k])
+__device__ __forceinline__ void load_matrix_sync(
+    fragment<matrix_a, 16, 16, 16, __half, row_major>& f, const __half* ptr, unsigned ldm) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int m    = lane & 15;
+  const _Float16* const p = reinterpret_cast<const _Float16*>(ptr + m * ldm);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+  const int kb = (lane >> 4) * 4;
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    f.v[k]     = p[kb + k];
+    f.v[k + 4] = p[kb + 8 + k];
+  }
+#else
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) f.v[k] = p[k];
+#endif
+}
+
+// Load Matrix B (col_major: B[k, n] stored as [N][K] -> ptr[n * ldm + k])
+__device__ __forceinline__ void load_matrix_sync(
+    fragment<matrix_b, 16, 16, 16, __half, col_major>& f, const __half* ptr, unsigned ldm) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int n    = lane & 15;
+  const _Float16* const p = reinterpret_cast<const _Float16*>(ptr + n * ldm);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+  const int kb = (lane >> 4) * 4;
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    f.v[k]     = p[kb + k];
+    f.v[k + 4] = p[kb + 8 + k];
+  }
+#else
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) f.v[k] = p[k];
+#endif
+}
+
+// Load Matrix B (row_major: B[k, n] stored as [K][N] -> ptr[k * ldm + n])
+__device__ __forceinline__ void load_matrix_sync(
+    fragment<matrix_b, 16, 16, 16, __half, row_major>& f, const __half* ptr, unsigned ldm) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int n    = lane & 15;
+  const _Float16* const p = reinterpret_cast<const _Float16*>(ptr);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+  const int kb = (lane >> 4) * 4;
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    f.v[k]     = p[(kb + k) * ldm + n];
+    f.v[k + 4] = p[(kb + 8 + k) * ldm + n];
+  }
+#else
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) f.v[k] = p[k * ldm + n];
+#endif
+}
+
+// Matrix Multiply-Accumulate: D = A * B + C
+template <typename LayoutA, typename LayoutB>
+__device__ __forceinline__ void mma_sync(
+    fragment<accumulator, 16, 16, 16, float>& d,
+    const fragment<matrix_a, 16, 16, 16, __half, LayoutA>& a,
+    const fragment<matrix_b, 16, 16, 16, __half, LayoutB>& b,
+    const fragment<accumulator, 16, 16, 16, float>& c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+  d.v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a.v, b.v, c.v);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+      defined(__gfx1150__) || defined(__gfx1151__)
+  d.v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a.v, b.v, c.v);
+#else
+  // Portable Wave32 fallback for non-WMMA targets (computes exact D[row, col] = sum_k A[row, k]*B[k, col] + C)
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int half_w = lane >> 4;
+  const int col = lane & 15;
+  (void)col;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int row = half_w * 8 + i;
+    float acc = c.v[i];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const float ak = __shfl(static_cast<float>(a.v[k]), row, 32);
+      const float bk = static_cast<float>(b.v[k]);
+      acc += ak * bk;
+    }
+    d.v[i] = acc;
+  }
+#endif
+}
+
+// Store Accumulator D[16, 16] to memory (row_major or col_major)
+__device__ __forceinline__ void store_matrix_sync(
+    float* dst, const fragment<accumulator, 16, 16, 16, float>& f, unsigned ldm, layout_t layout) {
+  const int lane   = static_cast<int>(threadIdx.x) & 31;
+  const int col    = lane & 15;
+  const int half_w = lane >> 4;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+  if (layout == mem_row_major) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dst[(half_w + 2 * i) * ldm + col] = f.v[i];
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dst[col * ldm + (half_w + 2 * i)] = f.v[i];
+  }
+#else
+  // RDNA 4 (gfx12) & generic fallback: lanes 0..15 hold rows 0..7, lanes 16..31 hold rows 8..15
+  if (layout == mem_row_major) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dst[(half_w * 8 + i) * ldm + col] = f.v[i];
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dst[col * ldm + (half_w * 8 + i)] = f.v[i];
+  }
+#endif
+}
+
+// Load Accumulator C[16, 16] from memory (row_major or col_major)
+__device__ __forceinline__ void load_matrix_sync(
+    fragment<accumulator, 16, 16, 16, float>& f, const float* src, unsigned ldm, layout_t layout) {
+  const int lane   = static_cast<int>(threadIdx.x) & 31;
+  const int col    = lane & 15;
+  const int half_w = lane >> 4;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+  if (layout == mem_row_major) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) f.v[i] = src[(half_w + 2 * i) * ldm + col];
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) f.v[i] = src[col * ldm + (half_w + 2 * i)];
+  }
+#else
+  if (layout == mem_row_major) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) f.v[i] = src[(half_w * 8 + i) * ldm + col];
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) f.v[i] = src[col * ldm + (half_w * 8 + i)];
+  }
+#endif
+}
+
+}  // namespace wmma
+}  // namespace nvcuda

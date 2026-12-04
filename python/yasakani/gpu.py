@@ -184,20 +184,92 @@ def parse(text: str, fields: Sequence[str] = QUERY_FIELDS) -> List[GpuInfo]:
     return out
 
 
-def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run, timeout: float = 15) -> Optional[List[GpuInfo]]:
-    """Every GPU nvidia-smi lists, or None when it cannot be asked.  Drivers that do not know ``compute_cap`` are asked without it."""
-    exe = smi_path(environ)
+def rocm_smi_path(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The rocm-smi binary on Linux/ROCm systems.  ``YASAKANI_ROCM_SMI=none`` disables it."""
+    env = os.environ if environ is None else environ
+    if "YASAKANI_ROCM_SMI" in env:
+        p = env["YASAKANI_ROCM_SMI"].strip()
+        return p if p and p.lower() != "none" else None
+    p = shutil.which("rocm-smi")
+    if p:
+        return p
+    if os.path.isfile("/opt/rocm/bin/rocm-smi"):
+        return "/opt/rocm/bin/rocm-smi"
+    return None
+
+
+def parse_rocm_smi_json(text: str) -> List[GpuInfo]:
+    """Parse ``rocm-smi --showproductname --showmeminfo vram --json`` -> list of GpuInfo (VRAM in MiB)."""
+    import json
+    try:
+        raw = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    cards: List[Tuple[int, dict]] = []
+    for k, v in raw.items():
+        if not isinstance(v, dict):
+            continue
+        m = re.fullmatch(r"card(\d+)", str(k).strip().lower())
+        if m:
+            cards.append((int(m.group(1)), v))
+    cards.sort(key=lambda item: item[0])
+    out: List[GpuInfo] = []
+    for idx, info in cards:
+        name = (
+            _value(str(info.get("Card Series") or ""))
+            or _value(str(info.get("Card Model") or ""))
+            or _value(str(info.get("Card series") or ""))
+            or _value(str(info.get("Market Name") or ""))
+            or ("AMD Radeon GPU %d" % idx)
+        )
+        tot_b = _int(_value(str(info.get("VRAM Total Memory (B)") or "")))
+        used_b = _int(_value(str(info.get("VRAM Total Used Memory (B)") or "")))
+        total_mib = (tot_b // MIB) if (tot_b is not None and tot_b > 0) else None
+        used_mib = (used_b // MIB) if (used_b is not None and used_b >= 0) else None
+        out.append(GpuInfo(index=idx, name=name, uuid=None, compute_cap=None,
+                           total_mib=total_mib, used_mib=used_mib, driver="ROCm"))
+    return out
+
+
+def query_rocm(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run,
+               timeout: float = 15) -> Optional[List[GpuInfo]]:
+    """Query AMD Radeon GPUs via rocm-smi when nvidia-smi is unavailable."""
+    exe = rocm_smi_path(environ)
     if not exe:
         return None
-    for fields in (QUERY_FIELDS, tuple(f for f in QUERY_FIELDS if f != "compute_cap")):
-        try:
-            r = run([exe, "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"], capture_output=True, text=True,
-                    timeout=timeout)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return None
-        if r.returncode == 0:
-            return parse(r.stdout or "", fields)
-    return None
+    try:
+        r = run([exe, "--showproductname", "--showmeminfo", "vram", "--json"],
+                capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if r.returncode != 0:
+        return None
+    gpus = parse_rocm_smi_json(r.stdout or "")
+    return gpus if gpus else None
+
+
+def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run, timeout: float = 15) -> Optional[List[GpuInfo]]:
+    """Every GPU nvidia-smi (or rocm-smi on AMD ROCm systems) lists, or None when neither can be asked."""
+    env = os.environ if environ is None else environ
+    exe = smi_path(env)
+    if exe:
+        for fields in (QUERY_FIELDS, tuple(f for f in QUERY_FIELDS if f != "compute_cap")):
+            try:
+                r = run([exe, "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                        timeout=timeout)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                break
+            if r.returncode == 0:
+                gpus = parse(r.stdout or "", fields)
+                if gpus:
+                    return gpus
+                break
+    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless YASAKANI_ROCM_SMI is set.
+    if "YASAKANI_NVIDIA_SMI" in env and not exe and "YASAKANI_ROCM_SMI" not in env:
+        return None
+    return query_rocm(env, run=run, timeout=timeout)
 
 
 @dataclass

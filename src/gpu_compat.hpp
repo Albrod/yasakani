@@ -229,12 +229,20 @@ struct WmmaAcc16x16 {
     const int lane = threadIdx.x & 31;
     const int rc   = lane & 15;
   #if defined(__gfx1200__) || defined(__gfx1201__)
-    const int k0 = (lane >> 4) * 8;
+    // Verified via AMD matrix_calculator.py (rdna4 v_wmma_f32_16x16x16_f16 w32):
+    // Lanes 0..15 hold k=0..3 (idx 0..3) and k=8..11 (idx 4..7);
+    // Lanes 16..31 hold k=4..7 (idx 0..3) and k=12..15 (idx 4..7).
+    const int kb = (lane >> 4) * 4;
     half8_t af, bf;
-    const _Float16* const pa = reinterpret_cast<const _Float16*>(A + rc * ldA + k0);
-    const _Float16* const pb = reinterpret_cast<const _Float16*>(B_t + rc * ldB + k0);
+    const _Float16* const pa = reinterpret_cast<const _Float16*>(A + rc * ldA);
+    const _Float16* const pb = reinterpret_cast<const _Float16*>(B_t + rc * ldB);
     #pragma unroll
-    for (int k = 0; k < 8; ++k) { af[k] = pa[k]; bf[k] = pb[k]; }
+    for (int k = 0; k < 4; ++k) {
+      af[k]     = pa[kb + k];
+      af[k + 4] = pa[kb + 8 + k];
+      bf[k]     = pb[kb + k];
+      bf[k + 4] = pb[kb + 8 + k];
+    }
     c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, c);
   #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
         defined(__gfx1150__) || defined(__gfx1151__)
@@ -264,14 +272,16 @@ struct WmmaAcc16x16 {
     const int lane = threadIdx.x & 31;
     const int rc   = lane & 15;
   #if defined(__gfx1200__) || defined(__gfx1201__)
-    const int k0 = (lane >> 4) * 8;
+    const int kb = (lane >> 4) * 4;
     half8_t af, bf;
-    const _Float16* const pa = reinterpret_cast<const _Float16*>(A + rc * ldA + k0);
+    const _Float16* const pa = reinterpret_cast<const _Float16*>(A + rc * ldA);
     const _Float16* const pb = reinterpret_cast<const _Float16*>(B);
     #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      af[k] = pa[k];
-      bf[k] = pb[(k0 + k) * ldB + rc];
+    for (int k = 0; k < 4; ++k) {
+      af[k]     = pa[kb + k];
+      af[k + 4] = pa[kb + 8 + k];
+      bf[k]     = pb[(kb + k) * ldB + rc];
+      bf[k + 4] = pb[(kb + 8 + k) * ldB + rc];
     }
     c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, c);
   #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \

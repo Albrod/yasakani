@@ -730,8 +730,7 @@ def make_handler(state: ApiState):
                     u = runner.run(params, emit, prepared) if eng is None else runner.run(params, emit, prepared, eng=eng)
                     generated(u)
                     if prepared is not None:
-                        prompt_ids, _ = prepared
-                        state.prefix_cache.record(prompt_ids)
+                        state.prefix_cache.record(prepared[0])
                     state.metrics.record_usage(u)
                     start()
                     # the timings go with the last chunk, as with the llama.cpp server: the usage chunk when it is asked for,
@@ -753,8 +752,7 @@ def make_handler(state: ApiState):
                     u = runner.run(params, collect, prepared) if eng is None else runner.run(params, collect, prepared, eng=eng)
                     generated(u)
                     if prepared is not None:
-                        prompt_ids, _ = prepared
-                        state.prefix_cache.record(prompt_ids)
+                        state.prefix_cache.record(prepared[0])
                     state.metrics.record_usage(u)
                     msg = dict(role="assistant", content="".join(parts["content"]))
                     if parts["reasoning"]:

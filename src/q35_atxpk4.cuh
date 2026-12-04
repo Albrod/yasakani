@@ -65,7 +65,13 @@ template <int HALF> __device__ __forceinline__ void pk4_conv16_k5_s8(const unsig
   #pragma unroll
   for (int j = 0; j < 4; ++j) w[j] = pk3_lk4(tab8, s[4 * j], s[4 * j + 1], s[4 * j + 2], s[4 * j + 3]);
 }
-__device__ __forceinline__ void pk4_bar(int id, int nthreads) { asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(nthreads) : "memory"); }   
+__device__ __forceinline__ void pk4_bar(int id, int nthreads) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)id; (void)nthreads; __syncthreads();
+#else
+  asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(nthreads) : "memory");
+#endif
+}   
 }  
 
 template <int KB, bool VPK, int RT, int WPT, bool QK8, bool STREAM_Q = false, bool WARP_BOUNDS = false, bool HeadFirst = false>
@@ -121,10 +127,14 @@ __global__ void __launch_bounds__(RT * WPT * 32, 1) q35_atxpk4_kernel(Q35AtxPkAr
     unsigned p0, p1, p2, p3;
     const unsigned* a0 = query0 + 8 * k + tig;
     const unsigned* a1 = query1 + 8 * k + tig;
+#if defined(__HIP_PLATFORM_AMD__)
+    p0 = *a0; p1 = *a1; p2 = *(a0 + 4); p3 = *(a1 + 4);
+#else
     asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(p0) : "l"(a0));
     asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(p1) : "l"(a1));
     asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(p2) : "l"(a0 + 4));
     asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(p3) : "l"(a1 + 4));
+#endif
     f[0] = vrow0 ? p0 : 0u; f[1] = vrow1 ? p1 : 0u;
     f[2] = vrow0 ? p2 : 0u; f[3] = vrow1 ? p3 : 0u;
   };

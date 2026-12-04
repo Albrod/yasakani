@@ -115,7 +115,9 @@ extern "C" const char* yskn_last_error(void) { return g_err.c_str(); }
 #define YSKN_STR_(x) #x
 #define YSKN_STR(x) YSKN_STR_(x)
 // ink2=1: a library built with YSKN_WITH_INK2 (the Inkling-2 engine of #28 opens a folder of the published safetensors).
-#if YSKN_WITH_INK2
+#if defined(__HIP_PLATFORM_AMD__)
+extern "C" YSKN_API const char* yskn_build_info(void) { return "hip=" YSKN_STR(HIP_VERSION_MAJOR) "." YSKN_STR(HIP_VERSION_MINOR) "." YSKN_STR(HIP_VERSION_PATCH) ";amd=1;wide=1;loop=1;rotg4=1"; }
+#elif YSKN_WITH_INK2
 extern "C" YSKN_API const char* yskn_build_info(void) { return "cuda=" YSKN_STR(CUDART_VERSION) ";wide=1;loop=1;rotg4=1;ink2=1"; }
 #else
 extern "C" YSKN_API const char* yskn_build_info(void) { return "cuda=" YSKN_STR(CUDART_VERSION) ";wide=1;loop=1;rotg4=1"; }

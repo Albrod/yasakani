@@ -59,7 +59,13 @@ __device__ __forceinline__ void lno_mma(int* d, const unsigned* a, uint2 b) {
 #endif
 }
 __device__ __forceinline__ float lno_madd(float acc, float a, float b) { return __fadd_rn(acc, __fmul_rn(a, b)); }   
-__device__ __forceinline__ void lno_touch(const uint4* p) { unsigned x; asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(x) : "l"(p)); asm volatile("" :: "r"(x)); }   
+__device__ __forceinline__ void lno_touch(const uint4* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)p;
+#else
+  unsigned x; asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(x) : "l"(p)); asm volatile("" :: "r"(x));
+#endif
+}   
 
 __device__ __forceinline__ float lno_xsm_rm(const float* __restrict__ al, int G) { float m = 0.f; for (int k = 0; k < G; ++k) m = fmaxf(m, __ldg(al + k)); return m > 0.f ? __fdiv_rn(16777216.f, m) : 0.f; }
 __device__ __forceinline__ float lno_xsm_us(const float* __restrict__ al, int G) { float m = 0.f; for (int k = 0; k < G; ++k) m = fmaxf(m, __ldg(al + k)); return ldexpf(m, -24); }
@@ -186,7 +192,7 @@ __device__ __forceinline__ void lno_fin_res_norm(const GemvLaunch& P, long long*
 
 
 template <int K, int MT, bool XSM, int LOOK, int NR = 1, bool FIN = false, int UWX = 0, int MBX = 0, bool LO = false>   
-__global__ void __launch_bounds__((NR > 1 ? NR : (UWX ? UWX : lno_uw<MT>())) * 32, NR > 1 ? lno_nr_minb<MT, NR>() : (MBX ? MBX : lno_minb<K, MT, XSM, LOOK>())) lnord_kernel(GemvLaunch P) {   
+__global__ void __launch_bounds__((NR > 1 ? NR : (UWX ? UWX : lno_uw<MT>())) * 32, (NR > 1 ? (lno_nr_minb<MT, NR>()) : (MBX ? MBX : (lno_minb<K, MT, XSM, LOOK>())))) lnord_kernel(GemvLaunch P) {   
   static_assert(NR == 1 || XSM, "NR > 1: XSUM only");
   static_assert(!FIN || (XSM && NR == 1 && MT == 8), "FIN: XSUM, M = 1");
   static_assert(!LO || (MT == 8 && NR == 1 && !FIN), "LO: M <= 8");

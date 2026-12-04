@@ -503,22 +503,54 @@ __global__ void kk_tp_p2p_pull_add(float* __restrict__ dst, const float* __restr
   for (size_t i = tid; i < n4; i += stride) {
     const float4 vl = l4[i];
     const float4 vp = p4[i];
-    d4[i] = make_float4(vl.x + vp.x, vl.y + vp.y, vl.z + vp.z, vl.w + vp.w);
+    d4[i] = make_float4(__fadd_rn(vl.x, vp.x), __fadd_rn(vl.y, vp.y), __fadd_rn(vl.z, vp.z), __fadd_rn(vl.w, vp.w));
   }
   for (size_t i = (n4 << 2) + tid; i < n; i += stride) {
-    dst[i] = local_src[i] + peer_src[i];
+    dst[i] = __fadd_rn(local_src[i], peer_src[i]);
   }
+}
+
+__global__ void kk_tp_add_inplace(float* __restrict__ dst_inout, const float* __restrict__ peer_src, size_t n) {
+  const size_t n4 = n >> 2;
+  const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  float4* d4 = reinterpret_cast<float4*>(dst_inout);
+  const float4* p4 = reinterpret_cast<const float4*>(peer_src);
+  for (size_t i = tid; i < n4; i += stride) {
+    const float4 vl = d4[i];
+    const float4 vp = p4[i];
+    d4[i] = make_float4(__fadd_rn(vl.x, vp.x), __fadd_rn(vl.y, vp.y), __fadd_rn(vl.z, vp.z), __fadd_rn(vl.w, vp.w));
+  }
+  for (size_t i = (n4 << 2) + tid; i < n; i += stride) {
+    dst_inout[i] = __fadd_rn(dst_inout[i], peer_src[i]);
+  }
+}
+
+__global__ void kk_tp_copy_f32(float* __restrict__ dst, const float* __restrict__ src, size_t n) {
+  const size_t n4 = n >> 2;
+  const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  float4* d4 = reinterpret_cast<float4*>(dst);
+  const float4* s4 = reinterpret_cast<const float4*>(src);
+  for (size_t i = tid; i < n4; i += stride) d4[i] = s4[i];
+  for (size_t i = (n4 << 2) + tid; i < n; i += stride) dst[i] = src[i];
 }
 
 }  // namespace
 
 struct Ink2TpComm {
+  static constexpr int kChunks = 8;
   int dev0 = 0, dev1 = 0;
   int mode = 3;  // 1 = same-GPU zero-copy, 2 = physical P2P pull-add, 3 = pinned-host fallback
+  bool legacy_host = false;
+  bool mapped_zc = false;
   cudaStream_t s0 = nullptr, s1 = nullptr;
+  cudaStream_t s0_d2h = nullptr, s0_h2d = nullptr, s1_d2h = nullptr, s1_h2d = nullptr;
   cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev0_b = nullptr, ev1_b = nullptr;
+  cudaEvent_t ev0_d2h[kChunks]{}, ev0_h2d[kChunks]{}, ev1_d2h[kChunks]{}, ev1_h2d[kChunks]{};
   float *tmp0 = nullptr, *tmp1 = nullptr;
   float *h0 = nullptr, *h1 = nullptr;
+  float *d_h0_r0 = nullptr, *d_h1_r0 = nullptr, *d_h0_r1 = nullptr, *d_h1_r1 = nullptr;
   size_t cap_floats = 0;
 };
 
@@ -530,6 +562,10 @@ Ink2TpComm* ink2_tp_comm_create(int dev0, void* stream0, int dev1, void* stream1
   c->s0 = reinterpret_cast<cudaStream_t>(stream0);
   c->s1 = reinterpret_cast<cudaStream_t>(stream1);
   c->cap_floats = max_floats > 256 ? max_floats : 256;
+  {
+    const char* le = std::getenv("YASAKANI_INK2_TP_HOST_LEGACY");
+    c->legacy_host = (le && le[0] && std::atoi(le) != 0);
+  }
 
   cudaError_t e = cudaSuccess;
   cudaSetDevice(dev0);
@@ -568,7 +604,7 @@ Ink2TpComm* ink2_tp_comm_create(int dev0, void* stream0, int dev1, void* stream1
   }
 
   const size_t bytes = c->cap_floats * sizeof(float);
-  if (c->mode == 2) {
+  if (c->mode == 2 || c->mode == 3) {
     cudaSetDevice(dev0);
     e = cudaMalloc(&c->tmp0, bytes);
     if (e == cudaSuccess) {
@@ -579,17 +615,67 @@ Ink2TpComm* ink2_tp_comm_create(int dev0, void* stream0, int dev1, void* stream1
       cudaGetLastError();
       if (c->tmp0) { cudaSetDevice(dev0); cudaFree(c->tmp0); c->tmp0 = nullptr; }
       if (c->tmp1) { cudaSetDevice(dev1); cudaFree(c->tmp1); c->tmp1 = nullptr; }
-      c->mode = 3;
+      if (c->mode == 2) c->mode = 3;
     }
   }
   if (c->mode == 3) {
+    int m0 = 0, m1 = 0;
+    cudaDeviceGetAttribute(&m0, cudaDevAttrCanMapHostMemory, dev0);
+    cudaDeviceGetAttribute(&m1, cudaDevAttrCanMapHostMemory, dev1);
     cudaSetDevice(dev0);
-    e = cudaMallocHost(&c->h0, bytes);
-    if (e == cudaSuccess) e = cudaMallocHost(&c->h1, bytes);
-    if (e != cudaSuccess) {
-      snprintf(err, err_cap, "tp comm: cudaMallocHost (%s)", cudaGetErrorString(e));
-      ink2_tp_comm_destroy(c);
-      return nullptr;
+    bool want_zc = (m0 && m1);
+    {
+      const char* ze = std::getenv("YASAKANI_INK2_TP_HOST_ZC");
+      if (ze && ze[0] && std::atoi(ze) == 0) want_zc = false;
+    }
+    if (want_zc) {
+      e = cudaHostAlloc(&c->h0, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+      if (e == cudaSuccess) e = cudaHostAlloc(&c->h1, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+      if (e == cudaSuccess) {
+        cudaError_t g0 = cudaHostGetDevicePointer(&c->d_h0_r0, c->h0, 0);
+        cudaError_t g1 = cudaHostGetDevicePointer(&c->d_h1_r0, c->h1, 0);
+        cudaSetDevice(dev1);
+        cudaError_t g2 = cudaHostGetDevicePointer(&c->d_h0_r1, c->h0, 0);
+        cudaError_t g3 = cudaHostGetDevicePointer(&c->d_h1_r1, c->h1, 0);
+        c->mapped_zc = (g0 == cudaSuccess && g1 == cudaSuccess && g2 == cudaSuccess && g3 == cudaSuccess);
+        if (!c->mapped_zc) cudaGetLastError();
+      } else {
+        cudaGetLastError();
+        if (c->h0) { cudaFreeHost(c->h0); c->h0 = nullptr; }
+        if (c->h1) { cudaFreeHost(c->h1); c->h1 = nullptr; }
+      }
+    }
+    if (!c->h0) {
+      cudaSetDevice(dev0);
+      e = cudaMallocHost(&c->h0, bytes);
+      if (e == cudaSuccess) e = cudaMallocHost(&c->h1, bytes);
+      if (e != cudaSuccess) {
+        snprintf(err, err_cap, "tp comm: cudaMallocHost (%s)", cudaGetErrorString(e));
+        ink2_tp_comm_destroy(c);
+        return nullptr;
+      }
+    }
+    if (!c->legacy_host && c->tmp0 && c->tmp1) {
+      cudaSetDevice(dev0);
+      cudaError_t se = cudaStreamCreateWithFlags(&c->s0_d2h, cudaStreamNonBlocking);
+      if (se == cudaSuccess) se = cudaStreamCreateWithFlags(&c->s0_h2d, cudaStreamNonBlocking);
+      for (int k = 0; k < Ink2TpComm::kChunks && se == cudaSuccess; ++k) {
+        se = cudaEventCreateWithFlags(&c->ev0_d2h[k], cudaEventDisableTiming);
+        if (se == cudaSuccess) se = cudaEventCreateWithFlags(&c->ev0_h2d[k], cudaEventDisableTiming);
+      }
+      if (se == cudaSuccess) {
+        cudaSetDevice(dev1);
+        se = cudaStreamCreateWithFlags(&c->s1_d2h, cudaStreamNonBlocking);
+        if (se == cudaSuccess) se = cudaStreamCreateWithFlags(&c->s1_h2d, cudaStreamNonBlocking);
+        for (int k = 0; k < Ink2TpComm::kChunks && se == cudaSuccess; ++k) {
+          se = cudaEventCreateWithFlags(&c->ev1_d2h[k], cudaEventDisableTiming);
+          if (se == cudaSuccess) se = cudaEventCreateWithFlags(&c->ev1_h2d[k], cudaEventDisableTiming);
+        }
+      }
+      if (se != cudaSuccess) {
+        cudaGetLastError();
+        c->legacy_host = true;
+      }
     }
   }
   if (mode_out) *mode_out = c->mode;
@@ -599,12 +685,24 @@ Ink2TpComm* ink2_tp_comm_create(int dev0, void* stream0, int dev1, void* stream1
 void ink2_tp_comm_destroy(Ink2TpComm* c) {
   if (!c) return;
   cudaSetDevice(c->dev0);
+  if (c->s0_d2h) { cudaStreamSynchronize(c->s0_d2h); cudaStreamDestroy(c->s0_d2h); }
+  if (c->s0_h2d) { cudaStreamSynchronize(c->s0_h2d); cudaStreamDestroy(c->s0_h2d); }
+  for (int k = 0; k < Ink2TpComm::kChunks; ++k) {
+    if (c->ev0_d2h[k]) cudaEventDestroy(c->ev0_d2h[k]);
+    if (c->ev0_h2d[k]) cudaEventDestroy(c->ev0_h2d[k]);
+  }
   if (c->ev0) cudaEventDestroy(c->ev0);
   if (c->ev0_b) cudaEventDestroy(c->ev0_b);
   if (c->tmp0) cudaFree(c->tmp0);
   if (c->h0) cudaFreeHost(c->h0);
   if (c->h1) cudaFreeHost(c->h1);
   cudaSetDevice(c->dev1);
+  if (c->s1_d2h) { cudaStreamSynchronize(c->s1_d2h); cudaStreamDestroy(c->s1_d2h); }
+  if (c->s1_h2d) { cudaStreamSynchronize(c->s1_h2d); cudaStreamDestroy(c->s1_h2d); }
+  for (int k = 0; k < Ink2TpComm::kChunks; ++k) {
+    if (c->ev1_d2h[k]) cudaEventDestroy(c->ev1_d2h[k]);
+    if (c->ev1_h2d[k]) cudaEventDestroy(c->ev1_h2d[k]);
+  }
   if (c->ev1) cudaEventDestroy(c->ev1);
   if (c->ev1_b) cudaEventDestroy(c->ev1_b);
   if (c->tmp1) cudaFree(c->tmp1);
@@ -653,8 +751,85 @@ int ink2_tp_comm_allreduce_sum(Ink2TpComm* c, float* buf0, float* buf1, size_t n
     cudaMemcpyAsync(buf1, c->tmp1, n * sizeof(float), cudaMemcpyDeviceToDevice, c->s1);
     return (int)cudaGetLastError();
   }
-  // Mode 3: pinned-host fallback (separate h0 / h1 buffers per stream -> 100% race-free).
+  // Mode 3: pinned-host fallback (zero CPU arithmetic, zero CPU sync unless legacy_host).
   const size_t bytes = n * sizeof(float);
+  if (!c->legacy_host && c->mapped_zc && bytes <= (64u << 10)) {
+    // Small decode/verify buffer: zero-copy mapped host write + GPU pull-add (0 CPU sync, 0 DMA overhead).
+    cudaSetDevice(c->dev0);
+    kk_tp_copy_f32<<<grid, threads, 0, c->s0>>>(c->d_h0_r0, buf0, n);
+    cudaEventRecord(c->ev0, c->s0);
+
+    cudaSetDevice(c->dev1);
+    kk_tp_copy_f32<<<grid, threads, 0, c->s1>>>(c->d_h1_r1, buf1, n);
+    cudaEventRecord(c->ev1, c->s1);
+    cudaStreamWaitEvent(c->s1, c->ev0, 0);
+    kk_tp_add_inplace<<<grid, threads, 0, c->s1>>>(buf1, c->d_h0_r1, n);
+    cudaEventRecord(c->ev1_b, c->s1);
+
+    cudaSetDevice(c->dev0);
+    cudaStreamWaitEvent(c->s0, c->ev1, 0);
+    kk_tp_add_inplace<<<grid, threads, 0, c->s0>>>(buf0, c->d_h1_r0, n);
+    cudaEventRecord(c->ev0_b, c->s0);
+    cudaStreamWaitEvent(c->s0, c->ev1_b, 0);
+
+    cudaSetDevice(c->dev1);
+    cudaStreamWaitEvent(c->s1, c->ev0_b, 0);
+    return (int)cudaGetLastError();
+  }
+  if (!c->legacy_host && c->tmp0 && c->tmp1 && c->s0_d2h && c->s1_d2h) {
+    // Chunked full-duplex async DMA + GPU-side IEEE-754 add (0 CPU arithmetic, 0 CPU sync).
+    const int K = (bytes >= (1u << 20)) ? Ink2TpComm::kChunks : 1;
+    const size_t chunk = (((n + (size_t)K - 1) / (size_t)K) + 3u) & ~size_t(3);
+    cudaSetDevice(c->dev0);
+    cudaEventRecord(c->ev0, c->s0);
+    cudaStreamWaitEvent(c->s0_d2h, c->ev0, 0);
+    cudaStreamWaitEvent(c->s0_h2d, c->ev0, 0);
+    cudaSetDevice(c->dev1);
+    cudaEventRecord(c->ev1, c->s1);
+    cudaStreamWaitEvent(c->s1_d2h, c->ev1, 0);
+    cudaStreamWaitEvent(c->s1_h2d, c->ev1, 0);
+
+    int last_k = 0;
+    for (int k = 0; k < K; ++k) {
+      const size_t off = (size_t)k * chunk;
+      if (off >= n) break;
+      const size_t cnt = (off + chunk <= n) ? chunk : (n - off);
+      const size_t cb = cnt * sizeof(float);
+      const size_t cn4 = (cnt + 3) >> 2;
+      int cg = (int)((cn4 + threads - 1) / threads);
+      if (cg < 1) cg = 1;
+      if (cg > 1024) cg = 1024;
+      last_k = k;
+
+      cudaSetDevice(c->dev0);
+      cudaMemcpyAsync(c->h0 + off, buf0 + off, cb, cudaMemcpyDeviceToHost, c->s0_d2h);
+      cudaEventRecord(c->ev0_d2h[k], c->s0_d2h);
+
+      cudaSetDevice(c->dev1);
+      cudaMemcpyAsync(c->h1 + off, buf1 + off, cb, cudaMemcpyDeviceToHost, c->s1_d2h);
+      cudaEventRecord(c->ev1_d2h[k], c->s1_d2h);
+
+      cudaStreamWaitEvent(c->s1_h2d, c->ev0_d2h[k], 0);
+      cudaMemcpyAsync(c->tmp1 + off, c->h0 + off, cb, cudaMemcpyHostToDevice, c->s1_h2d);
+      cudaEventRecord(c->ev1_h2d[k], c->s1_h2d);
+      cudaStreamWaitEvent(c->s1, c->ev1_h2d[k], 0);
+      kk_tp_add_inplace<<<cg, threads, 0, c->s1>>>(buf1 + off, c->tmp1 + off, cnt);
+
+      cudaSetDevice(c->dev0);
+      cudaStreamWaitEvent(c->s0_h2d, c->ev1_d2h[k], 0);
+      cudaMemcpyAsync(c->tmp0 + off, c->h1 + off, cb, cudaMemcpyHostToDevice, c->s0_h2d);
+      cudaEventRecord(c->ev0_h2d[k], c->s0_h2d);
+      cudaStreamWaitEvent(c->s0, c->ev0_h2d[k], 0);
+      kk_tp_add_inplace<<<cg, threads, 0, c->s0>>>(buf0 + off, c->tmp0 + off, cnt);
+    }
+    // Ensure both host staging buffers are completely consumed before returning.
+    cudaSetDevice(c->dev0);
+    cudaStreamWaitEvent(c->s0, c->ev1_h2d[last_k], 0);
+    cudaSetDevice(c->dev1);
+    cudaStreamWaitEvent(c->s1, c->ev0_h2d[last_k], 0);
+    return (int)cudaGetLastError();
+  }
+  // Legacy CPU fallback (opt-in via YASAKANI_INK2_TP_HOST_LEGACY=1 or OOM fallback).
   cudaSetDevice(c->dev0);
   cudaError_t e = cudaMemcpyAsync(c->h0, buf0, bytes, cudaMemcpyDeviceToHost, c->s0);
   if (e != cudaSuccess) return (int)e;

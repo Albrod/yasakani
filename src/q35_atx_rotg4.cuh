@@ -82,7 +82,11 @@ __host__ __device__ constexpr size_t r4_static_smem() {
 }
 
 __device__ __forceinline__ void r4_bar(int id, int nthreads) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)id; (void)nthreads; __syncthreads();
+#else
   asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(nthreads) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void r4_init_plut(uint32_t* plut) {

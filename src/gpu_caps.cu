@@ -34,10 +34,19 @@ std::string cuda_error(cudaError_t e) { return std::string(cudaGetErrorName(e)) 
 
 void select_gpu(int device) {
   cudaError_t e = cudaSetDevice(device);
-  if (e != cudaSuccess) throw std::runtime_error("CUDA device " + std::to_string(device) + " cannot be used (" + cuda_error(e) + ")");
+  if (e != cudaSuccess) throw std::runtime_error("GPU device " + std::to_string(device) + " cannot be used (" + cuda_error(e) + ")");
   cudaDeviceProp p{};
   e = cudaGetDeviceProperties(&p, device);
-  if (e != cudaSuccess) throw std::runtime_error("CUDA device " + std::to_string(device) + " cannot be used (" + cuda_error(e) + ")");
+  if (e != cudaSuccess) throw std::runtime_error("GPU device " + std::to_string(device) + " cannot be used (" + cuda_error(e) + ")");
+#if defined(__HIP_PLATFORM_AMD__)
+  if (p.warpSize != 32) {
+    throw std::runtime_error("this AMD GPU (" + std::string(p.name) + ", warpSize=" + std::to_string(p.warpSize) +
+                             ") is not Wave32; YASAKANI HIP requires RDNA 3/4 (gfx11xx/gfx12xx) Wave32.");
+  }
+  g_sm90.store(0, std::memory_order_relaxed);
+  g_volta.store(1, std::memory_order_relaxed);
+  return;
+#else
   const std::string gpu = std::string(p.name) + " (compute capability " + std::to_string(p.major) + "." + std::to_string(p.minor) + ")";
   if (p.major * 10 + p.minor < 70)
     throw std::runtime_error("this GPU is not supported: " + gpu + ". YASAKANI needs compute capability 7.0 (Volta V100) or newer.");
@@ -55,11 +64,21 @@ void select_gpu(int device) {
   while (!g_sm90.compare_exchange_weak(cur, cur == 0 ? 0 : sm90)) {}
   int vcur = g_volta.load();
   while (!g_volta.compare_exchange_weak(vcur, vcur == 1 ? 1 : volta)) {}
+#endif
 }
 
-bool gpu_sm90_features() { return g_sm90.load(std::memory_order_relaxed) == 1; }
+bool gpu_sm90_features() {
+#if defined(__HIP_PLATFORM_AMD__)
+  return false;
+#else
+  return g_sm90.load(std::memory_order_relaxed) == 1;
+#endif
+}
 
 bool gpu_volta_path() {
+#if defined(__HIP_PLATFORM_AMD__)
+  return true;
+#else
   if (volta_env_forced()) return true;
   const int v = g_volta.load(std::memory_order_relaxed);
   if (v >= 0) return v == 1;
@@ -69,13 +88,19 @@ bool gpu_volta_path() {
   }
   (void)cudaGetLastError();
   return false;
+#endif
 }
 
 void gpu_code_arch(int* ptx, int* sass) {
+#if defined(__HIP_PLATFORM_AMD__)
+  if (ptx) *ptx = 70;
+  if (sass) *sass = 70;
+#else
   cudaFuncAttributes fa{};
   const cudaError_t e = cudaFuncGetAttributes(&fa, gpu_caps_probe_kernel);
   if (e != cudaSuccess) { (void)cudaGetLastError(); throw std::runtime_error("gpu_code_arch: " + cuda_error(e)); }
   if (ptx) *ptx = fa.ptxVersion;
   if (sass) *sass = fa.binaryVersion;
+#endif
 }
 }  // namespace yskn

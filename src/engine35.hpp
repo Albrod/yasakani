@@ -427,6 +427,8 @@ private:
   int V_ = 0, H_ = 0, F_ = 0, nlayers_ = 0, max_ctx_ = 0, splits_ = 32, want_ = 0, pos_ = 0, last_M_ = 0, flags_ = 0;
   int tp_size_ = 1, tp_rank_ = 0, dev_id_ = 0, peer_dev_id_ = -1;
   bool tp_same_gpu_ = false, tp_p2p_ = false, tp_p2p_opt_ = true, tp_head_shard_ = true;
+  static constexpr int kTpChunks = 8;
+  bool tp_host_legacy_ = false, tp_host_zc_ = true, tp_host_bf16_ = false, tp_host_mapped_ = false;
   int nh_ = Q35_NH, kvh_ = Q35_KVH, ngk_ = Q35_GK, ngv_ = Q35_GV, conv_dim_ = Q35_CONV, z_dim_ = Q35_Z, ab_dim_ = 96;
   int V_local_ = 0, V_offset_ = 0;
   std::unique_ptr<Engine35> peer_;
@@ -435,8 +437,12 @@ private:
   float *amax_buf_ = nullptr, *amax_tmp_ = nullptr;
   const float* amax_in_ = nullptr;
   float *h_ar0_ = nullptr, *h_ar1_ = nullptr;
+  float *d_h_ar0_ = nullptr, *d_h_ar1_ = nullptr;
+  uint16_t *bf16_tx_ = nullptr, *bf16_rx_ = nullptr;
   uint8_t* h_tp_tmp_ = nullptr;
+  cudaStream_t st_tp_d2h_{}, st_tp_h2d_{};
   cudaEvent_t ev_tp0_{}, ev_tp1_{}, ev_ar_done0_{}, ev_ar_done1_{};
+  cudaEvent_t ev_tp_d2h_[kTpChunks]{}, ev_tp_h2d_[kTpChunks]{};
   float *tp_val_ = nullptr, *tp_val1_ = nullptr;
   int   *tp_idx_ = nullptr, *tp_idx1_ = nullptr;
   float *tp_tv1_ = nullptr; int *tp_ti1_ = nullptr;

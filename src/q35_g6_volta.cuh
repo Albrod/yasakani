@@ -225,6 +225,8 @@ g6_volta_kernel(const __grid_constant__ Q35G6Args P, int row_tiles, int col_tile
         __syncwarp();
       }
     }
+    // All warps must finish reading s_al / s_ag before group g+1 overwrites them (tid < BM).
+    __syncthreads();
   }
 
   // 5. Epilogue: apply unscale & RMSNorm reciprocal and write output float32

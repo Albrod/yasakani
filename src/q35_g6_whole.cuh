@@ -16,7 +16,7 @@ template <int RowFragments, int RowWarps, int ColWarps, int Capacity = G6_GP> st
 };
 
 template <int RM, int WM, int WN, int Capacity = G6_GP>
-__global__ void __launch_bounds__(G6WholeTile<RM, WM, WN, Capacity>::Threads)
+__global__ void __launch_bounds__((G6WholeTile<RM, WM, WN, Capacity>::Threads))
 g6_whole_kernel(const __grid_constant__ Q35G6Args P, int row_tiles, int groups) {
   using Tile = G6WholeTile<RM, WM, WN, Capacity>;
   extern __shared__ __align__(128) unsigned char storage[];
@@ -128,10 +128,14 @@ g6_whole_kernel(const __grid_constant__ Q35G6Args P, int row_tiles, int groups) 
     for (int half = 0; half < 2; ++half) {
       uint4 first, second;
       const unsigned b = b_warp + slot * Tile::BBytes + 512 * half;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];\n"
                    : "=r"(first.x), "=r"(first.y), "=r"(first.z), "=r"(first.w) : "r"(b));
       asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];\n"
                    : "=r"(second.x), "=r"(second.y), "=r"(second.z), "=r"(second.w) : "r"(b + 1024));
+#else
+      (void)b; first = make_uint4(0u, 0u, 0u, 0u); second = make_uint4(0u, 0u, 0u, 0u);
+#endif
       const uint2 weights[4] = {make_uint2(first.x, first.y), make_uint2(first.z, first.w),
                                make_uint2(second.x, second.y), make_uint2(second.z, second.w)};
       #pragma unroll

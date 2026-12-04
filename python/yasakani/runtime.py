@@ -131,7 +131,8 @@ class RuntimeProfile:
                   "YSKN_LOOP_THINK_ONLY", "YSKN_LOOP_THINK_START", "YSKN_LOOP_THINK_END",
                   "YSKN_Q35_PF_FA2", "YSKN_Q35_PF_FA3", "YSKN_Q35_PF_FP8", "YSKN_Q35_PF_FAST_GEMM", "YSKN_Q35_PF_CHUNK_GDN",
                   "YSKN_Q35_HEAD_G6", "YSKN_Q35_HEAD_STRIPE", "YSKN_Q35_G6_TILE", "YSKN_Q35_ATX_PF32",
-                  "YSKN_DEVICES", "YSKN_TP", "YSKN_TP_HEAD_SHARD", "YSKN_TP_P2P", "YSKN_VOLTA_PATH"):
+                  "YSKN_DEVICES", "YSKN_TP", "YSKN_TP_HEAD_SHARD", "YSKN_TP_P2P",
+                  "YSKN_TP_HOST_LEGACY", "YSKN_TP_HOST_ZC", "YSKN_TP_HOST_BF16", "YSKN_VOLTA_PATH"):
             if k in os.environ:      # experimental getenv() knobs of the engine library: the shell value passes through
                 env[k] = os.environ[k]
         for k, v in (overrides or {}).items():

@@ -99,20 +99,36 @@ __device__ __forceinline__ float g4_blk_ss_256(float x0, float x1, float* s_red8
 }
 
 __device__ __forceinline__ void g4_st_cg_f32(float* p, float v) {
+#if defined(__HIP_PLATFORM_AMD__)
+  __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
   asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ float g4_ld_cg_f32(const float* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+  return __hip_atomic_load(const_cast<float*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
   float v;
   asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
   return v;
+#endif
 }
 __device__ __forceinline__ unsigned g4_ld_acq_u32(const unsigned* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+  return __hip_atomic_load(const_cast<unsigned*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
   unsigned v;
   asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
+#endif
 }
 __device__ __forceinline__ void g4_st_rel_u32(unsigned* p, unsigned v) {
+#if defined(__HIP_PLATFORM_AMD__)
+  __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#else
   asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#endif
 }
 
 // Lock-step 11-CTA RMSNorm reduction using double-buffered per-token ss_tok[32] (parity = ep & 1).

@@ -89,7 +89,7 @@ __device__ __forceinline__ void pfa10_dec(const unsigned* w, int m, unsigned q0,
 }
 __device__ __forceinline__ float pfa_fold(bool first, float total, float p) { return first ? p : __fadd_rn(total, p); }
 __device__ __forceinline__ void pfa_mad_wide(long long& acc, int a, int b) {   
-#ifdef PFA_EMU
+#if defined(PFA_EMU) || defined(__HIP_PLATFORM_AMD__)
   acc += (long long)a * (long long)b;
 #else
   asm("mad.wide.s32 %0, %1, %2, %0;" : "+l"(acc) : "r"(a), "r"(b));

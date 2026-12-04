@@ -9,17 +9,23 @@ namespace yskn {
 
 // Synchronize exact-sum row activation maxima across TP=2 ranks (M <= 64).
 void launch_tp2_amax_local(const float* alpha, float* out_amax, int M, int G, cudaStream_t st);
+void launch_tp2_amax_local_dual(const float* alpha, float* out_local, float* out_mapped, int M, int G, cudaStream_t st);
 void launch_tp2_amax_same_gpu(const float* alpha0, const float* alpha1,
                               float* dst0, float* dst1, int M, int G, cudaStream_t st);
 void launch_tp2_amax_merge(const float* a0, const float* a1, float* dst, int M, cudaStream_t st);
 
-// Exact int64 partial copy + zero, same-GPU exact int64 AllReduce, and P2P int64 Pull-Add.
+// Exact int64 partial copy + zero, same-GPU exact int64 AllReduce, and P2P/host int64 Pull-Add.
 void launch_tp2_copy_zero_i64(const float* part, long long* dst, int M, int H, cudaStream_t st);
+void launch_tp2_copy_zero_i64_dual(const float* part, long long* dst_local, long long* dst_mapped, int M, int H, cudaStream_t st);
 void launch_tp2_allreduce_same_gpu_i64_exact(const float* part0, const float* part1,
                                              float* dst0, float* dst1,
                                              int M, int H, cudaStream_t st);
 void launch_tp2_allreduce_p2p_pull_i64(const long long* local_src, const long long* peer_src,
                                        long long* dst, int total_elems, cudaStream_t st);
+void launch_tp2_add_inplace_i64(const long long* local_src, long long* dst_inout, int total_elems, cudaStream_t st);
+void launch_tp2_add_inplace_f32(const float* local_src, float* dst_inout, int total_floats, cudaStream_t st);
+void launch_tp2_f32_to_bf16(const float* src, uint16_t* dst, int total_floats, cudaStream_t st);
+void launch_tp2_add_bf16_to_f32(const float* local_src, const uint16_t* peer_bf16, float* dst, int total_floats, cudaStream_t st);
 
 // Convert exact-sum int64 partials (scaled by us[row]) into float32 ybuf[M, H],
 // atomically/cached-globally zeroing part[] in the same pass (100% Volta sm_70 safe).

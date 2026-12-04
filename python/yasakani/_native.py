@@ -71,7 +71,8 @@ def _candidates(explicit: Optional[str]):
         return
     name = "yskn.dll" if sys.platform == "win32" else "libyskn.so"
     here = Path(__file__).resolve().parent
-    for d in (here / "bin", here.parent / "bin", here.parents[1] / "build" / "bin", here.parents[1] / "build" / "Release",
+    for d in (here / "bin", here.parent / "bin", here.parents[1] / "build" / "bin",
+              here.parents[1] / "build_hip" / "bin", here.parents[1] / "build" / "Release",
               here.parents[1] / "bin"):
         yield d / name
 

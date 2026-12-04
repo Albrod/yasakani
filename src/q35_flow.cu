@@ -57,8 +57,20 @@ __device__ __forceinline__ float f_xsm_r(const float* S, float eps) {
   for (int b = 0; b < Q35_H / 512; ++b) s = __fadd_rn(s, __ldcg(S + b));
   const float a = __fadd_rn(__fdiv_rn(s, (float)Q35_H), eps); return flow_pm_on ? pm_rsqrt(a) : rsqrtf(a); }
 __device__ __forceinline__ float f_xsm_us(const float* al, int G) { float m = 0.f; for (int k = 0; k < G; ++k) m = fmaxf(m, __ldcg(al + k)); return ldexpf(m, -24); }   
-__device__ __forceinline__ unsigned long long f_gt() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
-__device__ __forceinline__ unsigned f_ld_acq(const unsigned* p) { unsigned v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ unsigned long long f_gt() {
+#if defined(__HIP_PLATFORM_AMD__)
+  return static_cast<unsigned long long>(wall_clock64());
+#else
+  unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t;
+#endif
+}
+__device__ __forceinline__ unsigned f_ld_acq(const unsigned* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+  return __hip_atomic_load(const_cast<unsigned*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+  unsigned v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+#endif
+}
 
 __device__ __forceinline__ void f_fwht(float (&v)[8], float* xs) {
   const int tid = threadIdx.x, lane = tid & 31;

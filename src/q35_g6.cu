@@ -52,7 +52,13 @@ __device__ __forceinline__ void mt_cp16s(unsigned saddr, const void* gmem_src) {
   (void)saddr; (void)gmem_src;
 #endif
 }
-__device__ __forceinline__ void mt_mad_wide(long long& acc, int a, int b) { asm("mad.wide.s32 %0, %1, %2, %0;" : "+l"(acc) : "r"(a), "r"(b)); }
+__device__ __forceinline__ void mt_mad_wide(long long& acc, int a, int b) {
+#if defined(__HIP_PLATFORM_AMD__)
+  acc += static_cast<long long>(a) * static_cast<long long>(b);
+#else
+  asm("mad.wide.s32 %0, %1, %2, %0;" : "+l"(acc) : "r"(a), "r"(b));
+#endif
+}
 template <int K> __global__ void __launch_bounds__(256) mt_predecode2_kernel(TensorDev t, uint4* w8) {
   constexpr int NU = K / 2, T = 12 - K, TS = 3 * K - 12, SS = 8;
   constexpr unsigned PM = (1u << (2 * K)) - 1u, TM = (1u << T) - 1u;
@@ -223,11 +229,12 @@ __global__ void __launch_bounds__(G6_NT, 1) mt_gemm6_kernel(Q35G6Args P, int MT,
     for (int s = 0; s < 2; ++s) {
       uint4 ba, bc; unsigned a[2][4];
       const unsigned bb = bw + slot * SB, as = aw + slot * SA + (s ? a1off : a0off);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];\n" : "=r"(ba.x), "=r"(ba.y), "=r"(ba.z), "=r"(ba.w) : "r"(bb + s * 512));
       asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];\n" : "=r"(bc.x), "=r"(bc.y), "=r"(bc.z), "=r"(bc.w) : "r"(bb + 1024 + s * 512));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(a[0][0]), "=r"(a[0][1]), "=r"(a[0][2]), "=r"(a[0][3]) : "r"(as));
 #else
+      (void)bb; (void)as; ba = make_uint4(0u, 0u, 0u, 0u); bc = make_uint4(0u, 0u, 0u, 0u);
       a[0][0] = a[0][1] = a[0][2] = a[0][3] = 0u;
 #endif
       const uint2 b0 = make_uint2(ba.x, ba.y), b1 = make_uint2(ba.z, ba.w), b2 = make_uint2(bc.x, bc.y), b3 = make_uint2(bc.z, bc.w);

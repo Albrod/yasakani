@@ -15,9 +15,15 @@ Linux では CUDA Toolkit 13、GCC、CMake を入れ、下の「Linux (building 
 | Build tools | CMake (3.24 or newer is required) and Ninja |
 | Target | one DLL with machine code for compute capability 8.6 (`sm_86`, RTX 30 series), 8.9 (`sm_89`, RTX 40 series) and 12.0 (`sm_120`, RTX 50 series), plus PTX for `compute_120`. Tested on the RTX 5090 only |
 
-The `yskn.dll` on the release page is the build of 0.6.0 (SHA-256 `a89a8a33e88d6ac1aa5a06ec0675f3eaa94020d9f6c1bd469f20a0dc755755fd`,
+The `yskn.dll` on the release page is the build of 0.6.1 (SHA-256 `7126d37cc2d635cb50ff4cab0da1d194138c26ac758770461c9224f0f57c78f5`,
+101,825,536 bytes), compiled cleanly from the 0.6.1 source for all three consumer GPU generations (`86-real;89-real;120`) with the tool versions of
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It merges PR #41 (physical 2× V100 `TP=2` event ownership, Volta `M=1..64` width
+invariance, and 2-GPU VRAM planning), fixes the Volta/AMD `M >= 65` block synchronization bug (`src/q35_g6_volta.cuh`), upgrades non-P2P `TP=2`
+pinned-host fallback to zero-copy mapped / 8-slice full-duplex async DMA with GPU-side reductions (`YSKN_TP_HOST_BF16=1` opt-in), and integrates the
+full AMD Radeon RDNA 3 / RDNA 4 ROCm HIP engine build (`-DYSKN_HIP=ON`, Linux source build).
+Earlier, the `yskn.dll` of 0.6.0 (SHA-256 `a89a8a33e88d6ac1aa5a06ec0675f3eaa94020d9f6c1bd469f20a0dc755755fd`,
 101,763,584 bytes), compiled cleanly from the 0.6.0 source for all three consumer GPU generations (`86-real;89-real;120`) with the tool versions of
-the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It adds Prefill Turbo (`src/q35_g6_fast.cuh`, `src/q35_gdn_chunk.cuh`,
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja), added Prefill Turbo (`src/q35_g6_fast.cuh`, `src/q35_gdn_chunk.cuh`,
 `src/q35_atx_rotg4_fa2.cuh`), 2-GPU Tensor Parallelism (`TP=2`, `src/q35_tp.cu`, `yskn_open_tp`), and Volta V100 (`sm_70`, CUDA 12.x source build)
 kernel paths (`src/volta_compat.cuh`, `src/lnord_volta.cuh`, `src/q35_g6_volta.cuh`, `src/q35_atx_rotg4_volta.cuh`, runtime-testable via `YSKN_VOLTA_PATH=1`).
 Earlier, the `yskn.dll` of 0.5.0 to 0.5.2 (SHA-256 `92b8bcaa3847ecba3adc6ccd9f349047f4c39fae5b8d658e87812a549bce2cc9`,
@@ -165,9 +171,12 @@ What is in `src/inkling2/`:
   `ink2_feed_many_img`; `ink2_capabilities()` bit 32). `build.cmd cuda` builds it in; the host build has no image tower.
 * `build.cmd`: the build. There is no CMake file for this library.
 
-The released `yskn_inkling2.dll` of 0.6.0 has SHA-256 `a33f50a793f3563d90ab989d6a6152b12ad5e302c2c4c8384b3846d6963f817f` (27,850,752 bytes),
+The released `yskn_inkling2.dll` of 0.6.1 has SHA-256 `24f1367bf028def03d55a856f5d5e7c4ac0b680c3edd32db043fc1c6c828e6f5` (27,884,544 bytes),
+adding zero-copy mapped and 8-slice full-duplex async DMA GPU-side reductions for non-P2P `TP=2` host fallback (`src/inkling2/ink2_cuda.cu`)
+while keeping interface version 4, capabilities 63, and bit-exact `--fast off` compatibility.
+Earlier, the released `yskn_inkling2.dll` of 0.6.0 had SHA-256 `a33f50a793f3563d90ab989d6a6152b12ad5e302c2c4c8384b3846d6963f817f` (27,850,752 bytes),
 adding wide-batch BF16 TC / NVFP4 prefill speedups, 2-GPU Tensor Parallelism (`TP=2`, `ink2_tp_info`), and Volta V100 (`sm_70`, CUDA 12.x source build)
-support (`src/inkling2/ink2_volta.cuh`, `YSKN_VOLTA_PATH=1`) while keeping 4-bit RotG4-128 KV, interface version 4, capabilities 63, and bit-exact `--fast off` compatibility.
+support (`src/inkling2/ink2_volta.cuh`, `YSKN_VOLTA_PATH=1`).
 Earlier, the released `yskn_inkling2.dll` of 0.5.0 to 0.5.2 had SHA-256 `0d4e9067d218135480aae181c500d892d8f812a162773680f5c1fba9a5f68144` (26,212,864 bytes),
 upgrading the fast path from 8-bit MXFP8 to 4-bit **RotG4-128** (`ink2_kv_rotg4.inc`) while keeping interface version 4, capabilities 63
 (packed dense matrices, drafter, converted drafter files, fast path, image tower), and bit-exact `--fast off` standard path compatibility.
@@ -490,7 +499,7 @@ yasakani chat      --model-dir ~/models/inkling2-mini
 
 ## GPUs
 
-By default the prebuilt release DLL makes machine code for three consumer GPU generations in one library: `sm_86` (RTX 30 series), `sm_89` (RTX 40 series) and `sm_120` (RTX 50 series), compiled with CUDA Toolkit 13.2. Since 0.6.0, the source also natively supports **NVIDIA V100 (`sm_70`, Volta)** when compiled with CUDA Toolkit 12.x (CUDA 13 dropped `sm_70`), **2-GPU Tensor Parallelism (`TP=2`)**, and includes an experimental **AMD Radeon RDNA 3 / RDNA 4 HIP core kernel library** (`src/hip/`). Two features need compute capability 9.0 or newer: programmatic dependent launch and the bulk L2 prefetch; the `sm_70`, `sm_86` and `sm_89` builds omit them automatically. Intel GPUs and Macs are not supported.
+By default the prebuilt release DLL makes machine code for three consumer GPU generations in one library: `sm_86` (RTX 30 series), `sm_89` (RTX 40 series) and `sm_120` (RTX 50 series), compiled with CUDA Toolkit 13.2. Since 0.6.0, the source also natively supports **NVIDIA V100 (`sm_70`, Volta)** when compiled with CUDA Toolkit 12.x (CUDA 13 dropped `sm_70`) and **2-GPU Tensor Parallelism (`TP=2`)**; since 0.6.1, `-DYSKN_HIP=ON` builds the full runnable **AMD Radeon RDNA 3 / RDNA 4** engine shared library (`build_hip/bin/libyskn.so`) directly with ROCm Clang/HIP. Two features need compute capability 9.0 or newer: programmatic dependent launch and the bulk L2 prefetch; the `sm_70`, `sm_86` and `sm_89` builds omit them automatically. Intel GPUs and Macs are not supported.
 
 Only the RTX 5090 has been physically tested by the developer. Other RTX cards, physical V100 cards, physical 2-GPU systems, and physical Radeon GPUs have not been physically tested yet.
 
@@ -521,7 +530,7 @@ CUDA_HOME=/usr/local/cuda-12.8 INK2_NVFP4_TC=0 \
 
 On newer NVIDIA GPUs, set `YSKN_VOLTA_PATH=1` to exercise the exact Volta FP16 WMMA / DP4A kernel path virtually.
 
-### Multi-GPU 2-Card Tensor Parallelism (`TP=2`, since 0.6.0)
+### Multi-GPU 2-Card Tensor Parallelism (`TP=2`, since 0.6.0; Host-Fallback Turbo in 0.6.1)
 
 By default one process uses one GPU (`--device N` or `CUDA_VISIBLE_DEVICES`, [#20](https://github.com/yasakani-dev/yasakani/issues/20)). Since 0.6.0, both **Qwen3.8-27B** and **Inkling-2 Mini** also support **2-GPU Tensor Parallelism (`TP=2`)**, splitting weights and KV cache 50% / 50% across two GPUs (P2P with automatic host fallback):
 
@@ -533,15 +542,28 @@ YSKN_DEVICES=0,1 yasakani serve     --model-dir ~/models/qwen38-quality
 
 On Windows PowerShell: `$env:YSKN_DEVICES="0,1"; yasakani serve --model-dir D:\models\qwen38`.
 
-### Experimental AMD Radeon RDNA 3 / RDNA 4 HIP Kernel Library (`src/hip/`, since 0.6.0)
+In **0.6.1**, the non-P2P pinned-host fallback (used on heterogeneous GPUs or motherboards without peer-to-peer DMA) removes all single-threaded CPU reduction loops and per-layer CPU stream synchronizations in both Qwen3.8-27B and Inkling-2 Mini—using zero-copy mapped host memory (`cudaHostAllocMapped`) for decode/amax and 8-slice full-duplex pipelined DMA with GPU-side IEEE-754 addition for prefill (`0`-ULP exact by default). For heterogeneous PCIe links where wire bandwidth is still the bottleneck, set `YSKN_TP_HOST_BF16=1` to halve prefill transfer bytes (`FP32 → BF16` on wire, `selfcheck` PASS).
 
-An experimental dual-architecture HIP core kernel library (`src/gpu_compat.hpp`, `src/hip/yskn_rdna_kernels.hpp`, `src/hip/yskn_rdna_lib.hip`) compiles Wave32 kernels (LNORD WMMA/DP4A, G6 GEMM, RotG4 decode & FA2, exact `int64` `TP=2` AllReduce, Inkling-2 DP4A) for **RDNA 3 (`gfx1100`, RX 7900 XTX)** and **RDNA 4 (`gfx1201`, RX 9070 XT)** with ROCm 6.4.1 `hipcc`:
+### AMD Radeon RDNA 3 / RDNA 4 Full Engine Build with ROCm HIP (`-DYSKN_HIP=ON`, since 0.6.1)
+
+Since **0.6.1**, `CMakeLists.txt` builds the **complete runnable engine shared library (`build_hip/bin/libyskn.so`)** directly with AMD ROCm Clang/HIP (`-DYSKN_HIP=ON`)—no NVIDIA CUDA Toolkit required. It routes through the clean Wave32/Volta path (`src/hip/compat/`, `nvcuda::wmma` backed by native RDNA 3 `v_wmma_f32_16x16x16_f16` and RDNA 4 `v_wmma_f32_16x16x16_f16` gfx12 layouts verified against AMD's `amd_matrix_instruction_calculator`, plus native `v_dot4_i32_iu8` DP4A and `-ffp-contract=off`), and `yasakani` discovers `build_hip/bin/libyskn.so` and `rocm-smi` VRAM automatically:
 
 ```sh
-bash src/hip/build_hip.sh   # outputs build_amd_hip/libyskn_rdna_hip.so (40/40 Wave32 kernels, 0 B spills)
+# Build full libyskn.so for RDNA 3 (gfx1100/1101/1102: RX 7900 XTX etc.)
+# and RDNA 4 (gfx1200/1201: RX 9070 XT / Radeon AI PRO R9700 32 GB)
+cmake -S . -B build_hip -G Ninja -DYSKN_HIP=ON
+cmake --build build_hip -j
+
+# Or target a single Radeon card for a faster build (e.g. Radeon AI PRO R9700 / RX 9070 XT = gfx1201):
+cmake -S . -B build_hip -G Ninja -DYSKN_HIP=ON -DYSKN_HIP_ARCHITECTURES=gfx1201
+cmake --build build_hip -j
+
+# Run directly (yasakani automatically searches build_hip/bin/libyskn.so and queries rocm-smi)
+yasakani selfcheck --model-dir ~/models/qwen38-quality
 ```
 
-Full `engine35` host-runtime HIP integration is planned for a follow-up release; physical Radeon hardware has not been tested yet.
+* Compiled and audited with ROCm 6.4.1 (`libyskn.so` exports all 95 `yskn_*` C ABI symbols, links only `libamdhip64.so` with zero CUDA dependencies, emits native `v_wmma_f32_16x16x16_f16` and `v_dot4_i32_iu8` on `gfx1100` & `gfx1201`, and keeps 0 B scratch spills on core GEMM/GEMV/Attention/TP=2 kernels). Physical Radeon hardware has not been tested directly by the developer; community feedback is welcome!
+* The standalone Wave32 kernel library (`bash src/hip/build_hip.sh`) also remains available for isolated kernel experiments.
 
 ## Measurement builds: a plain 8-bit or an FP16 key-value cache
 

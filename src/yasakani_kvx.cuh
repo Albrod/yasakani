@@ -15,7 +15,7 @@
 #include <math.h>
 #include <string.h>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #define KVX_HD __host__ __device__ __forceinline__
@@ -333,7 +333,7 @@ KVX_HD void kvx_e8_encode8_b6(
 //     cooperatively produce the exact same packed E8 word in ~35 cycles with
 //     ZERO loops and 100% deterministic tie-breaking matching `kvx_e8_encode8`!
 // ----------------------------------------------------------------------------
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 template <int B>
 KVX_D uint32_t kvx_warp8_e8_encode(float x_lane, float inv_scale, float* out_p_lane = nullptr) {
   static_assert(B == 2 || B == 4, "B must be 2 or 4");
@@ -886,7 +886,7 @@ KVX_HD float rotg4_decode_single_elem(
   return rotg4_eval_poly_scaled(nib, a_s, b_s, d_s, e_s);
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 // Zero-SHFL, Zero-LUT, Zero-I2F, single-LDS.64 8-dim decoder running 100% on FP32 FFMA pipe!
 KVX_D uint4 rotg4_decode_chunk8_bf16_u4_poly(
     uint32_t w32, const uint16_t scl[4], int grp32) {
