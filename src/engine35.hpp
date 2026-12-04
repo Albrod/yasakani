@@ -262,6 +262,12 @@ public:
   int ms_info(int64_t* out, int max_out) const;
   int  ms_slot_hash(int slot, uint64_t* out, int max_out);               // the values state_hash gives for an engine in that state
   int  ms_slot_pos(int slot);
+  // The stream of a light slot to a host buffer and back into a light slot (the conversation cache of serve --parallel).  It copies
+  // what ms_load / ms_unload move: the recurrent states and histories, the KV rows [0, pos) with their scales, the drafter rings, the
+  // sampling, the position, the frontier and the token record.  The buffer is host memory (pinned, so the copies run as DMA).
+  size_t ms_save_bytes(int slot);
+  size_t ms_save(int slot, uint8_t* host, size_t cap);
+  void   ms_restore(int slot, const uint8_t* host, size_t n);
   // The drafter for the streams (needs the drafter loaded before ms_bind, and ms_opt(1, 1)): ms_draft takes the rows of the NEXT pass
   // (toks: the last token of every stream at its first row; for a stream with dev == 0 at its first row also the caller's own drafts)
   // and fills the other rows of the streams with dev != 0 on the device.  ms_step with toks == nullptr then runs that pass; out_toks
@@ -291,6 +297,7 @@ private:
                  uint16_t* ksink = nullptr; uint16_t* vsink = nullptr;
                  uint16_t* kring = nullptr; uint16_t* vring = nullptr;
                  int8_t* k8 = nullptr; float* ks = nullptr; int8_t* v8 = nullptr; float* vs = nullptr; };   // the state containers of one layer of a stream
+  size_t ms_layer_bytes(const MsLay& Z, size_t pos) const;   // one attention layer of a saved slot (ms_save)
   // the sampling of a stream slot, as set_opt keeps it for this engine (smp_, smp_p_): on = temperature > 0 (else the argmax)
   struct MsSmp { int on = 0; Q35SmpParams p{0.6, 0.95, 20, 0, 0ull}; };
   // a stream slot without an engine.  out: moved to this engine by ms_unload (no pass takes it until ms_load).  What ms_load knew

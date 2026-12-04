@@ -3307,6 +3307,141 @@ int Engine35::ms_slot_hash(int slot, uint64_t* out, int max_out) {
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("ms_slot_hash: ") + cudaGetErrorString(e));
   return n;
 }
+// ---- saved light slots (the conversation cache of serve --parallel) ------------------------------------------------------------
+// Layout: a fixed header, the source tokens (src_ids), the tokens of the passes (tail), then per layer: recurrent S + hist; for an
+// attention layer, per KV head: the RotG4 K rows [0, pos) and their bf16 scales, the V rows and their scales; then the layer's sink and
+// local ring (whole); last the drafter rings.  The same ranges ms_load copies from an engine into a slot.
+namespace { struct MsSaveHdr { uint32_t magic, version; int32_t max_ctx, nlayers, kvx_stride, sink_cap, ring_cap, pos, load_pos, front,
+                               src_known, ring, smp_on, n_src, n_tail, has_ring; Q35SmpParams smp; };
+            constexpr uint32_t MS_SAVE_MAGIC = 0x5653534Bu, MS_SAVE_VERSION = 2; }
+// the bytes of one attention layer of a light slot at position pos (the ranges of ms_load), and its sink / ring bytes
+size_t Engine35::ms_layer_bytes(const MsLay& Z, size_t pos) const {
+  const size_t sink = (rotg4_sink_ > 0 && Z.ksink) ? (size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD * 2 : 0;
+  const size_t ring = (rotg4_ring_cap_ > 0 && Z.kring) ? (size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD * 2 : 0;
+  return (size_t)Q35_KVH * pos * 2 * ((size_t)kvx_stride_ + 8) + 2 * sink + 2 * ring;
+}
+size_t Engine35::ms_save_bytes(int slot) {
+  const int ne = (int)ms_eng_.size();
+  if (ms_ns_ < 1) throw std::runtime_error("ms_save: ms_bind first");
+  if (slot < ne || slot >= ms_ns_) throw std::runtime_error("ms_save: not a light stream slot of the current binding");
+  const MsLight& X = ms_light_[(size_t)(slot - ne)];
+  if (!X.filled || X.out) throw std::runtime_error("ms_save: the slot holds no stream");
+  const size_t pos = (size_t)X.pos;                    // ms_settle (run by ms_save) updates the recurrent states only, not pos
+  size_t n = sizeof(MsSaveHdr) + 4 * (X.src_ids.size() + X.tail.size());
+  for (int l = 0; l < nlayers_; ++l) { const MsLay& Z = X.L[(size_t)l];
+    if (!L_[l].full) { n += (size_t)Q35_GV * Q35_GD * Q35_GD * 4 + (size_t)3 * Q35_CONV * 2; continue; }
+    n += ms_layer_bytes(Z, pos); }
+  if (bdr_.on && (size_t)(slot - ne) < ms_dring_.size()) n += (size_t)10 * 8 * 2048 * 128 * 2;
+  return n;
+}
+size_t Engine35::ms_save(int slot, uint8_t* host, size_t cap) {
+  const int ne = (int)ms_eng_.size();
+  if (ms_ns_ < 1) throw std::runtime_error("ms_save: ms_bind first");
+  if (slot < ne || slot >= ms_ns_) throw std::runtime_error("ms_save: not a light stream slot of the current binding");
+  MsLight& X = ms_light_[(size_t)(slot - ne)];
+  if (!X.filled || X.out) throw std::runtime_error("ms_save: the slot holds no stream");
+  if (ms_open_) throw std::runtime_error("ms_save: the last pass is not committed (call ms_commit first)");
+  if (ms_ctx_pending_) { ms_ctx_push(ms_last_graph_); ms_ctx_pending_ = false; }
+  if (ms_pend_[(size_t)slot].n > 0) ms_settle(std::vector<int>(1, slot));
+  replay_fence(); cudaStreamSynchronize(st_);
+  const size_t need = ms_save_bytes(slot);
+  if (!host || cap < need) throw std::runtime_error("ms_save: the buffer needs " + std::to_string(need) + " bytes");
+  for (int l = 0; l < nlayers_; ++l) { const MsLay& Z = X.L[(size_t)l];             // every container before the first copy
+    if (L_[l].full ? (!Z.kp || !Z.vp || !Z.kps_bf16 || !Z.vps_bf16) : (!Z.S || !Z.hist))
+      throw std::runtime_error("ms_save: the slot has no state containers for layer " + std::to_string(l)); }
+  const bool ring = bdr_.on && (size_t)(slot - ne) < ms_dring_.size();
+  MsSaveHdr H{MS_SAVE_MAGIC, MS_SAVE_VERSION, max_ctx_, nlayers_, kvx_stride_, rotg4_sink_ > 0 ? rotg4_sink_cap_ : 0, rotg4_ring_cap_,
+              X.pos, X.load_pos, X.front, X.src_known ? 1 : 0, X.ring ? 1 : 0, X.smp.on, (int32_t)X.src_ids.size(), (int32_t)X.tail.size(),
+              ring ? 1 : 0, X.smp.p};
+  uint8_t* w = host; std::memcpy(w, &H, sizeof H); w += sizeof H;
+  std::memcpy(w, X.src_ids.data(), 4 * X.src_ids.size()); w += 4 * X.src_ids.size();
+  std::memcpy(w, X.tail.data(), 4 * X.tail.size()); w += 4 * X.tail.size();
+  const size_t pos = (size_t)X.pos, ks = (size_t)kvx_stride_;
+  const size_t sinkb = rotg4_sink_ > 0 ? (size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD * 2 : 0;
+  const size_t ringb = rotg4_ring_cap_ > 0 ? (size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD * 2 : 0;
+  cudaError_t ce = cudaSuccess;                       // the first failed enqueue; later copies are skipped
+  auto cp = [&](const void* s, size_t bytes) {
+    if (bytes && ce == cudaSuccess) ce = cudaMemcpyAsync(w, s, bytes, cudaMemcpyDeviceToHost, st_);
+    w += bytes; };
+  for (int l = 0; l < nlayers_; ++l) { const MsLay& Z = X.L[(size_t)l];
+    if (!L_[l].full) { cp(Z.S, (size_t)Q35_GV * Q35_GD * Q35_GD * 4); cp(Z.hist, (size_t)3 * Q35_CONV * 2); continue; }
+    for (int kh = 0; kh < Q35_KVH; ++kh) { const size_t r = (size_t)kh * max_ctx_;
+      cp(Z.kp + r * ks, pos * ks); cp(Z.kps_bf16 + r * 4, pos * 8);
+      cp(Z.vp + r * ks, pos * ks); cp(Z.vps_bf16 + r * 4, pos * 8); }
+    if (sinkb && Z.ksink) { cp(Z.ksink, sinkb); cp(Z.vsink, sinkb); }
+    if (ringb && Z.kring) { cp(Z.kring, ringb); cp(Z.vring, ringb); } }
+  if (ring) { const size_t RB = (size_t)8 * 2048 * 128 * 2; const MsRing& R = ms_dring_[(size_t)(slot - ne)];
+    for (int i = 0; i < 5; ++i) { cp(R.rk[i], RB); cp(R.rv[i], RB); } }
+  const cudaError_t se = cudaStreamSynchronize(st_);  // the copies already queued are over before the buffer goes back to the caller
+  if (ce == cudaSuccess) ce = se;
+  if (ce == cudaSuccess) ce = cudaGetLastError();
+  if (ce != cudaSuccess) throw std::runtime_error(std::string("ms_save: ") + cudaGetErrorString(ce));
+  if ((size_t)(w - host) != need) throw std::runtime_error("ms_save: size mismatch");
+  return need;
+}
+void Engine35::ms_restore(int slot, const uint8_t* host, size_t n) {
+  const int ne = (int)ms_eng_.size();
+  if (ms_ns_ < 1) throw std::runtime_error("ms_restore: ms_bind first");
+  if (slot < ne || slot >= ms_ns_) throw std::runtime_error("ms_restore: not a light stream slot of the current binding");
+  if (ms_open_) throw std::runtime_error("ms_restore: the last pass is not committed (call ms_commit first)");
+  if (!host || n < sizeof(MsSaveHdr)) throw std::runtime_error("ms_restore: no saved state");
+  MsSaveHdr H; std::memcpy(&H, host, sizeof H);
+  if (H.magic != MS_SAVE_MAGIC || H.version != MS_SAVE_VERSION) throw std::runtime_error("ms_restore: not a saved stream of this version");
+  if (H.max_ctx != max_ctx_ || H.nlayers != nlayers_ || H.kvx_stride != kvx_stride_ || H.sink_cap != (rotg4_sink_ > 0 ? rotg4_sink_cap_ : 0) ||
+      H.ring_cap != rotg4_ring_cap_) throw std::runtime_error("ms_restore: saved with other engine settings");
+  if (H.pos < 1 || H.pos > max_ctx_ || H.load_pos < 0 || H.load_pos > H.pos || H.n_tail != H.pos - H.load_pos ||
+      H.n_src != (H.src_known ? H.load_pos : 0)) throw std::runtime_error("ms_restore: bad header");   // src_ids: the load_pos tokens ms_load saw
+  const bool ring = bdr_.on && (size_t)(slot - ne) < ms_dring_.size();
+  if (ring != (H.has_ring != 0)) throw std::runtime_error("ms_restore: drafter memory does not match");
+  MsLight& X = ms_light_[(size_t)(slot - ne)];
+  {                                                    // the whole size, before anything is read past the header or overwritten
+    size_t need = sizeof H + 4 * ((size_t)H.n_src + (size_t)H.n_tail);
+    for (int l = 0; l < nlayers_; ++l) { const MsLay& Z = X.L[(size_t)l];
+      if (!L_[l].full) { if (!Z.S || !Z.hist) throw std::runtime_error("ms_restore: the slot has no state containers");
+                         need += (size_t)Q35_GV * Q35_GD * Q35_GD * 4 + (size_t)3 * Q35_CONV * 2; continue; }
+      if (!Z.kp || !Z.vp || !Z.kps_bf16 || !Z.vps_bf16) throw std::runtime_error("ms_restore: the slot has no RotG4 KV containers");
+      need += ms_layer_bytes(Z, (size_t)H.pos); }
+    if (ring) need += (size_t)10 * 8 * 2048 * 128 * 2;
+    if (n != need) throw std::runtime_error("ms_restore: the saved state has " + std::to_string(n) + " bytes, expected " + std::to_string(need));
+  }
+  // rows of this slot still pending belong to the conversation that leaves: dropped as in ms_load
+  if (ms_dtoks_ && std::find(ms_dlay_.begin(), ms_dlay_.end(), slot) != ms_dlay_.end()) { cudaStreamSynchronize(st_); ms_dtoks_ = false; ms_dlay_.clear(); }
+  if (ms_ctx_pending_) { ms_ctx_push(ms_last_graph_); ms_ctx_pending_ = false; }
+  if (ms_pend_[(size_t)slot].n > 0) ms_settle(std::vector<int>(1, slot));
+  replay_fence(); cudaStreamSynchronize(st_);
+  const uint8_t* r = host + sizeof H;
+  std::vector<int32_t> src((size_t)H.n_src), tail((size_t)H.n_tail);
+  std::memcpy(src.data(), r, 4 * src.size()); r += 4 * src.size();
+  std::memcpy(tail.data(), r, 4 * tail.size()); r += 4 * tail.size();
+  const size_t pos = (size_t)H.pos, ks = (size_t)kvx_stride_;
+  // from here on the slot's rows are overwritten: it holds no stream until the copy is complete, so that a failure below leaves an
+  // empty slot (ms_load one into it), never the old stream with part of the new rows
+  X.filled = false; X.pos = 0; X.load_pos = 0; X.front = -1; X.src_known = false; X.src_ids.clear(); X.tail.clear();
+  const size_t sinkb = rotg4_sink_ > 0 ? (size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD * 2 : 0;
+  const size_t ringb = rotg4_ring_cap_ > 0 ? (size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD * 2 : 0;
+  cudaError_t ce = cudaSuccess;
+  auto cp = [&](void* d, size_t bytes) { if (bytes && ce == cudaSuccess) ce = cudaMemcpyAsync(d, r, bytes, cudaMemcpyHostToDevice, st_); r += bytes; };
+  for (int l = 0; l < nlayers_; ++l) { MsLay& Z = X.L[(size_t)l];
+    if (!L_[l].full) { cp(Z.S, (size_t)Q35_GV * Q35_GD * Q35_GD * 4); cp(Z.hist, (size_t)3 * Q35_CONV * 2); continue; }
+    for (int kh = 0; kh < Q35_KVH; ++kh) { const size_t o = (size_t)kh * max_ctx_;
+      cp(Z.kp + o * ks, pos * ks); cp(Z.kps_bf16 + o * 4, pos * 8);
+      cp(Z.vp + o * ks, pos * ks); cp(Z.vps_bf16 + o * 4, pos * 8); }
+    if (sinkb && Z.ksink) { cp(Z.ksink, sinkb); cp(Z.vsink, sinkb); }
+    if (ringb && Z.kring) { cp(Z.kring, ringb); cp(Z.vring, ringb); } }
+  if (ring) { const size_t RB = (size_t)8 * 2048 * 128 * 2; MsRing& R = ms_dring_[(size_t)(slot - ne)];
+    for (int i = 0; i < 5; ++i) { cp(R.rk[i], RB); cp(R.rv[i], RB); } }
+  const cudaError_t se = cudaStreamSynchronize(st_);  // the copies already queued are over before the caller may reuse the buffer
+  if (ce == cudaSuccess) ce = se;
+  if (ce == cudaSuccess) ce = cudaGetLastError();
+  if (ce != cudaSuccess) throw std::runtime_error(std::string("ms_restore: ") + cudaGetErrorString(ce));   // the slot stays empty
+  X.pos = H.pos; X.load_pos = H.load_pos; X.front = H.front; X.src_known = H.src_known != 0; X.ring = H.ring != 0;
+  X.src_ids.swap(src); X.tail.swap(tail); X.smp = MsSmp{H.smp_on, H.smp};
+  X.src_self = false; X.src_tick = 0;                 // the carrier's saved states are not kept for it when it goes back (ms_unload)
+  X.out = false; X.filled = true;
+  ms_pend_[(size_t)slot] = MsPend{};
+  if ((size_t)slot < ms_last_r0_.size()) { ms_last_r0_[(size_t)slot] = -1; ms_last_len_[(size_t)slot] = 0; }
+  if ((size_t)slot < ms_last_acc_.size()) ms_last_acc_[(size_t)slot] = 0;
+}
 // the seed of every slot (the rest of each slot's sampling stays)
 void Engine35::ms_seeds(const uint32_t* seeds, int n) {
   if (ms_ns_ < 1 || n != ms_ns_ || !seeds) throw std::runtime_error("ms_seeds: one seed per bound stream");

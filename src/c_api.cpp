@@ -383,6 +383,26 @@ extern "C" YSKN_API int yskn_ms_slot_pos(yskn_engine* e, int slot, int* pos) {
     *pos = e->q->ms_slot_pos(slot); return 0;
   } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
 }
+// Multi-stream pass: save the stream of a light slot to host memory and restore it into a light slot (the conversation cache of serve --parallel).
+// Experimental, as the other yskn_ms_* entries: not in include/yskn_abi.h; the package looks them up at run time.
+extern "C" YSKN_API int yskn_ms_save_bytes(yskn_engine* e, int slot, uint64_t* n) {
+  try { on_gpu(e); if (!e->q || !n) throw std::runtime_error("ms_save_bytes: bad arguments"); *n = e->q->ms_save_bytes(slot); return 0;
+  } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
+}
+extern "C" YSKN_API int yskn_ms_save(yskn_engine* e, int slot, uint8_t* host, uint64_t cap, uint64_t* n) {
+  try { on_gpu(e); if (!e->q || !n) throw std::runtime_error("ms_save: bad arguments"); *n = e->q->ms_save(slot, host, (size_t)cap); return 0;
+  } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
+}
+extern "C" YSKN_API int yskn_ms_restore(yskn_engine* e, int slot, const uint8_t* host, uint64_t n) {
+  try { on_gpu(e); if (!e->q) throw std::runtime_error("ms_restore: qwen3_5 engine only"); e->q->ms_restore(slot, host, (size_t)n); return 0;
+  } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
+}
+extern "C" YSKN_API int yskn_host_pinned(uint64_t bytes, void** out) {
+  try { if (!out) throw std::runtime_error("host_pinned: no output"); *out = nullptr;
+    const cudaError_t r = cudaHostAlloc(out, (size_t)bytes, cudaHostAllocPortable); if (r != cudaSuccess) throw std::runtime_error(cudaGetErrorString(r)); return 0;
+  } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
+}
+extern "C" YSKN_API int yskn_host_pinned_free(void* p) { return cudaFreeHost(p) == cudaSuccess ? 0 : -1; }
 extern "C" YSKN_API int yskn_ms_commit(yskn_engine* e, int n, const int32_t* slots, const int32_t* n_accept) {
   try { on_gpu(e); if (!e->q) throw std::runtime_error("ms_commit: qwen3_5 engine only"); e->q->ms_commit(n, slots, n_accept); return 0;
   } catch (const std::exception& ex) { g_err = ex.what(); return -1; }
