@@ -28,6 +28,13 @@ GEMMA4_EOS_IDS = (106, 1)          # <turn|>, <eos>
 GEMMA4_TURN_START = 105            # <|turn>
 GEMMA4_VOCAB_SIZE = 262144
 GEMMA4_HIDDEN = 5632               # physical H512-padded width (logical hidden_size = 5376)
+
+# ---- Qwen4-35B-A3B MoE ids used by EngineQwen4 ------------------------------------------------------------------------------------
+QWEN4_ARCH = "qwen4_moe"
+QWEN4_EOS_IDS = (248046, 248044)   # <|im_end|>, <|endoftext|>
+QWEN4_VOCAB_SIZE = 248320
+QWEN4_HIDDEN = 2048
+QWEN4_CONTAINER_MAGICS = (b"YQK4", b"YQ4\x00")  # main Qwen4 container magic (`.yskn` unified or legacy `.yq4`; distinct from `YSKN`)
 MIN_UNSUPPRESSED_TOKENS = 20       # sampler top-k cap (Q35_SMP_K): fewer leaves placeholder entries in candidate lists
 PROTECTED_CONTROL_TOKENS = (       # special: false in Qwen3.8 tokenizer.json, but suppressing them breaks thinking or tool calls
     "<think>",
@@ -356,6 +363,60 @@ def is_gemma4_folder(root, meta: Optional[dict] = None) -> bool:
                 meta = None
     if isinstance(meta, dict) and str(meta.get("architecture") or meta.get("arch") or "").lower() == GEMMA4_ARCH:
         return True
+    return False
+
+
+def _read_magic4(path: Path) -> bytes:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4)
+    except OSError:
+        return b""
+
+
+def is_qwen4_weights_file(path) -> bool:
+    """True when ``path`` is a Qwen4 weights container (``.yskn`` or ``.yq4`` starting with ``YQK4`` or ``YQ4\\0``)."""
+    p = Path(path)
+    return p.is_file() and _read_magic4(p) in QWEN4_CONTAINER_MAGICS
+
+
+def is_qwen4_folder(root, meta: Optional[dict] = None) -> bool:
+    """True when ``root`` is a Qwen4-35B-A3B (``qwen4_moe``) model pack, HF folder, or holds a ``YQK4``/``YQ4\\0`` container."""
+    root = Path(root)
+    if meta is None:
+        mf = root / "yasakani.json"
+        if mf.is_file():
+            try:
+                meta = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                meta = None
+    if isinstance(meta, dict):
+        arch = str(meta.get("architecture") or meta.get("arch") or "").lower()
+        if arch == QWEN4_ARCH:
+            return True
+        if arch:
+            return False
+    cf = root / "config.json"
+    if cf.is_file():
+        try:
+            cfg = json.loads(cf.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            cfg = None
+        if isinstance(cfg, dict):
+            mt = str(cfg.get("model_type") or "").lower()
+            tcfg = cfg.get("text_config")
+            tmt = str(tcfg.get("model_type") or "").lower() if isinstance(tcfg, dict) else ""
+            if mt in (QWEN4_ARCH, "qwen4_moe_text") or tmt in (QWEN4_ARCH, "qwen4_moe_text"):
+                return True
+    # Binary magic auto-detection: supports unified `.yskn` (and `.yq4`) containers carrying `YQK4` / `YQ4\0` magic.
+    # Never matches existing `YSKN` models (Qwen3.8 / Gemma 4 / Inkling-2) or sidecars (`YQD2` / `YQV4`).
+    if root.is_dir():
+        try:
+            for p in sorted(root.iterdir()):
+                if p.is_file() and p.suffix.lower() in (".yskn", ".yq4") and _read_magic4(p) in QWEN4_CONTAINER_MAGICS:
+                    return True
+        except OSError:
+            pass
     return False
 
 

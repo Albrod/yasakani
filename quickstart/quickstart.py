@@ -54,10 +54,10 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.6.1"
-ENGINE_ZIP = "yasakani-0.6.1-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.1/" + ENGINE_ZIP
-ENGINE_SHA256 = "71943b3b650a0a606b5c2b72269c0e56194bcbceb3d612f960ac0ceb314900f6"
+QS_VERSION = "0.6.2"
+ENGINE_ZIP = "yasakani-0.6.2-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.2/" + ENGINE_ZIP
+ENGINE_SHA256 = "88dccdfbffcd57a6e1cd99132b90db3ef2302c54be67492c752b98a3f5996dc6"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
 # library_has_vision() answers for the server it starts; the context note counts the image part only when it is True.  It changes
@@ -229,6 +229,54 @@ GEMMA4_FILES_BYTES = (12640305152, 1653302784)
 GEMMA4_KV_BYTES_PER_TOKEN = 22016
 GEMMA4_OVERHEAD_MIB = 4300
 GEMMA4_DEFAULT_CONTEXT = 65536
+
+# Qwen4-35B-A3B MoE (4 production LNORD profiles + Host-RAM PLE + DFlash2 Q8 + Vision Q8; mirrors yasakani/qwen4_gpu_plan.py).
+QWEN4_ARCH = "qwen4_moe"
+QWEN4_HF_REPO = "yasakani-dev/Qwen4-35B-A3B-YASAKANI"
+QWEN4_ADDON_FILES = {
+    "ple4": "qwen4.ple4",
+    "ple8": "qwen4.ple8",
+    "dflash2": "q4_dflash2_q8.yskn",
+    "vision": "qwen4_vision_q8.yskn",
+}
+QWEN4_CONTAINER_MAGICS = (b"YQK4", b"YQ4\x00")
+QWEN4_DFLASH2_MAGIC = b"YQD2"
+QWEN4_VISION_MAGIC = b"YQV4"
+QWEN4_PROFILES = {
+    "p1_max32": {"code": "P1", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-max-quality-32gb.yskn",
+                 "weights_gib": 17.89, "base_vram_gib": 18.53, "vram_1m_df_gib": 24.49,
+                 "target_vram_gb": 32, "min_vram_mib": 30000, "target_ctx": 1048576,
+                 "moe": "LNORD K=8", "core": "Q8_32"},
+    "p2_lnord4": {"code": "P2", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-high-quality-24gb.yskn",
+                  "weights_gib": 16.44, "base_vram_gib": 17.09, "vram_1m_df_gib": 23.05,
+                  "target_vram_gb": 24, "min_vram_mib": 23000, "target_ctx": 1048576,
+                  "moe": "LNORD K=8", "core": "LNORD K=8"},
+    "p3_lnord3": {"code": "P3", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-quality-16gb.yskn",
+                  "weights_gib": 12.64, "base_vram_gib": 13.28, "vram_1m_df_gib": None,
+                  "target_vram_gb": 16, "min_vram_mib": 15000, "target_ctx": 262144,
+                  "moe": "LNORD K=6", "core": "LNORD K=8"},
+    "p4_lnord2": {"code": "P4", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-speed-light-12gb.yskn",
+                  "weights_gib": 8.72, "base_vram_gib": 9.36, "vram_1m_df_gib": None,
+                  "target_vram_gb": 12, "min_vram_mib": 11500, "target_ctx": 131072,
+                  "moe": "LNORD K=4", "core": "LNORD K=6"},
+}
+QWEN4_PROFILE_ORDER = ("p1_max32", "p2_lnord4", "p3_lnord3", "p4_lnord2")
+QWEN4_ROTG4_BYTES_PER_TOKEN = 5760
+QWEN4_BF16_BYTES_PER_TOKEN = 21120
+QWEN4_FIXED_STATE_MIB = 61.55
+QWEN4_ROTG4_SIDECAR_MIB = 11.8
+QWEN4_OVERHEAD_MIB = 1229
+QWEN4_TIGHT_12GB_OVERHEAD_MIB = 973
+QWEN4_TIGHT_12GB_MARGIN_MIB = 358
+QWEN4_PLE_FP8_GIB = 19.07
+QWEN4_PLE_Q4_GIB = 9.84
+QWEN4_PLE_MMAP_GIB = 1.50
+QWEN4_PLE_FP8_MIN_AVAIL_GIB = 22.0
+QWEN4_PLE_Q4_MIN_AVAIL_GIB = 12.0
+QWEN4_DFLASH2_GIB = 0.43
+QWEN4_VISION_Q8_DISK_GIB = 0.45
+QWEN4_VISION_Q8_GIB = 0.59
+QWEN4_CONTEXT_TIERS = (1048576, 524288, 262144, 131072, 32768)
 
 # ---- the NVIDIA driver (0.1.4).  yskn.dll carries the CUDA 13.2 runtime (linked in, there is no separate runtime DLL).  Under CUDA minor
 # version compatibility a program built with any CUDA 13.x toolkit runs on a driver of the R580 branch or newer, which reports CUDA 13.0
@@ -1637,6 +1685,409 @@ def estimate_ink2_context(free_mib, fast=False, vision=False):
     return n if n >= INK2_MIN_CONTEXT else 0
 
 
+def detect_host_ram():
+    """Detect total and available physical Host RAM in MiB without external packages (Windows + Linux/POSIX)."""
+    mib = 1 << 20
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return {"total_mib": int(st.ullTotalPhys // mib), "available_mib": int(st.ullAvailPhys // mib)}
+        except Exception:
+            pass
+    if os.path.isfile("/proc/meminfo"):
+        try:
+            vals = {}
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0].endswith(":"):
+                        k = parts[0][:-1]
+                        if k in ("MemTotal", "MemAvailable", "MemFree"):
+                            vals[k] = int(parts[1])
+            if "MemTotal" in vals:
+                tot = vals["MemTotal"] // 1024
+                avail = vals.get("MemAvailable", vals.get("MemFree", vals["MemTotal"] // 2)) // 1024
+                return {"total_mib": tot, "available_mib": avail}
+        except Exception:
+            pass
+    try:
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            psz = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and psz > 0:
+                tot = int((pages * psz) // mib)
+                return {"total_mib": tot, "available_mib": int(tot * 0.72)}
+    except Exception:
+        pass
+    return None
+
+
+def plan_qwen4_ple(ram=None, available_ple_files=None):
+    """Select Layer-1 PLE N-gram Host RAM tier (.ple8 19.07 GiB / .ple4 9.84 GiB / NVMe mmap)."""
+    r = detect_host_ram() if ram is None else ram
+    tot_gib = (r["total_mib"] / 1024.0) if (isinstance(r, dict) and r.get("total_mib") is not None) else None
+    avail_gib = (r["available_mib"] / 1024.0) if (isinstance(r, dict) and r.get("available_mib") is not None) else None
+    if avail_gib is None and tot_gib is not None:
+        avail_gib = tot_gib * 0.72
+    has_ple8 = available_ple_files is None or any(str(f).endswith(".ple8") for f in available_ple_files)
+    has_ple4 = available_ple_files is None or any(str(f).endswith(".ple4") for f in available_ple_files)
+    if avail_gib is None:
+        return {"mode": "q4_pinned" if has_ple4 else "mmap",
+                "file": ".ple4" if has_ple4 else ".ple8",
+                "host_gib": QWEN4_PLE_Q4_GIB if has_ple4 else QWEN4_PLE_MMAP_GIB,
+                "pinned": bool(has_ple4)}
+    if has_ple8 and avail_gib >= QWEN4_PLE_FP8_MIN_AVAIL_GIB and (tot_gib is None or tot_gib >= 30.0):
+        return {"mode": "fp8_pinned", "file": ".ple8", "host_gib": QWEN4_PLE_FP8_GIB, "pinned": True}
+    if has_ple4 and avail_gib >= QWEN4_PLE_Q4_MIN_AVAIL_GIB:
+        return {"mode": "q4_pinned", "file": ".ple4", "host_gib": QWEN4_PLE_Q4_GIB, "pinned": True}
+    return {"mode": "mmap", "file": ".ple8" if has_ple8 else ".ple4", "host_gib": QWEN4_PLE_MMAP_GIB, "pinned": False}
+
+
+def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False, vision_q8=False, kv_mode="rotg4"):
+    """Estimate largest Qwen4 RotG4/BF16 context tier fitting ``free_mib`` (mirrors yasakani/qwen4_gpu_plan.py)."""
+    prof = QWEN4_PROFILES.get(profile_key)
+    if prof is None:
+        return 0
+    tight = total_mib is not None and total_mib < 14500
+    overhead = QWEN4_TIGHT_12GB_OVERHEAD_MIB if tight else QWEN4_OVERHEAD_MIB
+    margin = QWEN4_TIGHT_12GB_MARGIN_MIB if tight else MARGIN_MIB
+    is_rotg4 = str(kv_mode or "rotg4").strip().lower() != "bf16"
+    per_tok = QWEN4_ROTG4_BYTES_PER_TOKEN if is_rotg4 else QWEN4_BF16_BYTES_PER_TOKEN
+    sidecar = QWEN4_ROTG4_SIDECAR_MIB if is_rotg4 else 0.0
+    addon_mib = ((QWEN4_DFLASH2_GIB if dflash2 else 0.0) + (QWEN4_VISION_Q8_GIB if vision_q8 else 0.0)) * 1024.0
+    fixed = prof["weights_gib"] * 1024.0 + QWEN4_FIXED_STATE_MIB + sidecar + addon_mib + overhead + margin
+    room_mib = float(free_mib) - fixed
+    if room_mib <= 0:
+        return 0
+    raw = int((room_mib * float(1 << 20)) // per_tok)
+    if raw < MIN_CONTEXT:
+        return 0
+    for tier in QWEN4_CONTEXT_TIERS:
+        if tier <= raw:
+            return tier
+    return (raw // CONTEXT_STEP) * CONTEXT_STEP
+
+
+def recommend_qwen4_profile(total_mib, free_mib=None, dflash2=False, vision_q8=False):
+    """Auto-select best Qwen4 production profile (p1_max32 / p2_lnord4 / p3_lnord3 / p4_lnord2) for this GPU."""
+    if total_mib is None and free_mib is None:
+        return "p1_max32"
+    free = float(free_mib) if free_mib is not None else float(total_mib) * 0.94
+    ctxs = {k: estimate_qwen4_context(free, k, total_mib=total_mib, dflash2=dflash2, vision_q8=vision_q8)
+            for k in QWEN4_PROFILE_ORDER}
+    if ctxs["p1_max32"] >= 1048576:
+        return "p1_max32"
+    if ctxs["p2_lnord4"] >= 524288:
+        return "p2_lnord4"
+    if ctxs["p3_lnord3"] >= 131072:
+        return "p3_lnord3"
+    if ctxs["p4_lnord2"] >= 131072:
+        return "p4_lnord2"
+    best = max(QWEN4_PROFILE_ORDER, key=lambda k: ctxs[k])
+    return best if ctxs[best] >= MIN_CONTEXT else None
+
+
+def _read_magic4(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4)
+    except OSError:
+        return b""
+
+
+def is_qwen4_model_dir(path):
+    """True when ``path`` is a Qwen4-35B-A3B model folder (yasakani.json, config.json, or ``YQK4``/``YQ4\\0`` container)."""
+    if not path or not os.path.isdir(path):
+        return False
+    mf = os.path.join(path, "yasakani.json")
+    if os.path.isfile(mf):
+        try:
+            with open(mf, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if isinstance(meta, dict):
+                arch = str(meta.get("architecture") or meta.get("arch") or "").lower()
+                if arch == QWEN4_ARCH:
+                    return True
+                if arch:
+                    return False
+        except (OSError, ValueError):
+            pass
+    cf = os.path.join(path, "config.json")
+    if os.path.isfile(cf):
+        try:
+            with open(cf, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                mt = str(cfg.get("model_type") or "").lower()
+                tcfg = cfg.get("text_config")
+                tmt = str(tcfg.get("model_type") or "").lower() if isinstance(tcfg, dict) else ""
+                if mt in (QWEN4_ARCH, "qwen4_moe_text") or tmt in (QWEN4_ARCH, "qwen4_moe_text"):
+                    return True
+        except (OSError, ValueError):
+            pass
+    # Magic-header auto-detection for unified `.yskn` (and `.yq4`) containers carrying `YQK4` / `YQ4\0` magic.
+    # Never matches existing `YSKN` models (Qwen3.8 / Gemma 4 / Inkling-2) or sidecars (`YQD2` / `YQV4`).
+    try:
+        for fn in sorted(os.listdir(path)):
+            low = fn.lower()
+            if low.endswith(".yskn") or low.endswith(".yq4"):
+                full = os.path.join(path, fn)
+                if os.path.isfile(full) and _read_magic4(full) in QWEN4_CONTAINER_MAGICS:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _infer_qwen4_profile_key(meta, weights_path):
+    raw = str((meta or {}).get("profile") or "").strip().lower()
+    aliases = {
+        "p1": "p1_max32", "p1_max32": "p1_max32", "max32": "p1_max32",
+        "max-quality": "p1_max32", "max-quality-32gb": "p1_max32", "32gb": "p1_max32",
+        "p2": "p2_lnord4", "p2_lnord4": "p2_lnord4", "lnord4": "p2_lnord4",
+        "high-quality": "p2_lnord4", "high-quality-24gb": "p2_lnord4", "24gb": "p2_lnord4",
+        "p3": "p3_lnord3", "p3_lnord3": "p3_lnord3", "lnord3": "p3_lnord3",
+        "quality": "p3_lnord3", "quality-16gb": "p3_lnord3", "16gb": "p3_lnord3",
+        "p4": "p4_lnord2", "p4_lnord2": "p4_lnord2", "lnord2": "p4_lnord2",
+        "speed-light": "p4_lnord2", "speed-light-12gb": "p4_lnord2", "12gb": "p4_lnord2",
+    }
+    if raw in aliases:
+        return aliases[raw]
+    if weights_path and os.path.isfile(weights_path):
+        name = os.path.basename(weights_path).lower()
+        for k in QWEN4_PROFILE_ORDER:
+            if k in name:
+                return k
+        for hint, k in (
+            ("max-quality", "p1_max32"), ("max32", "p1_max32"), ("32gb", "p1_max32"),
+            ("high-quality", "p2_lnord4"), ("24gb", "p2_lnord4"),
+            ("quality", "p3_lnord3"), ("16gb", "p3_lnord3"),
+            ("speed-light", "p4_lnord2"), ("12gb", "p4_lnord2"),
+        ):
+            if hint in name:
+                return k
+        try:
+            gib = os.path.getsize(weights_path) / float(1 << 30)
+            return min(QWEN4_PROFILE_ORDER, key=lambda k: abs(QWEN4_PROFILES[k]["weights_gib"] - gib))
+        except OSError:
+            pass
+    return None
+
+
+def inspect_qwen4_folder(path):
+    """Inspect a local Qwen4-35B-A3B model folder (weights profile, .ple8/.ple4, DFlash2, Vision YQV4, tokenizer)."""
+    if not is_qwen4_model_dir(path):
+        return None
+    meta = {}
+    mf = os.path.join(path, "yasakani.json")
+    if os.path.isfile(mf):
+        try:
+            with open(mf, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict):
+                meta = d
+        except (OSError, ValueError):
+            pass
+    files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+
+    def _find_file(key, suffix, exclude=()):
+        if files.get(key):
+            cand = os.path.join(path, str(files[key]))
+            if os.path.isfile(cand):
+                return cand
+        try:
+            for fn in sorted(os.listdir(path)):
+                low = fn.lower()
+                if low.endswith(suffix) and not any(ex in low for ex in exclude):
+                    full = os.path.join(path, fn)
+                    if os.path.isfile(full):
+                        return full
+        except OSError:
+            pass
+        return None
+
+    weights = None
+    if files.get("weights"):
+        cand = os.path.join(path, str(files["weights"]))
+        if os.path.isfile(cand):
+            weights = cand
+    if weights is None:
+        try:
+            for fn in sorted(os.listdir(path)):
+                low = fn.lower()
+                if low.endswith(".yskn") or low.endswith(".yq4"):
+                    full = os.path.join(path, fn)
+                    if os.path.isfile(full) and _read_magic4(full) in QWEN4_CONTAINER_MAGICS:
+                        weights = full
+                        break
+        except OSError:
+            pass
+    if weights is None:
+        weights = _find_file("weights", ".yq4", exclude=("dflash", "draft", "mtp", "vision"))
+    ple8 = _find_file("ple8", ".ple8")
+    ple4 = _find_file("ple4", ".ple4")
+    draft = None
+    if files.get("draft"):
+        cand = os.path.join(path, str(files["draft"]))
+        if os.path.isfile(cand):
+            draft = cand
+    if draft is None:
+        try:
+            for fn in sorted(os.listdir(path)):
+                low = fn.lower()
+                if low.endswith(".yq4") or low.endswith(".yskn"):
+                    full = os.path.join(path, fn)
+                    if os.path.isfile(full) and _read_magic4(full) == QWEN4_DFLASH2_MAGIC:
+                        draft = full
+                        break
+            if draft is None:
+                for fn in sorted(os.listdir(path)):
+                    low = fn.lower()
+                    if ("dflash" in low or "draft" in low) and (low.endswith(".yq4") or low.endswith(".yskn")):
+                        full = os.path.join(path, fn)
+                        if os.path.isfile(full):
+                            draft = full
+                            break
+        except OSError:
+            pass
+    vision = None
+    if files.get("vision"):
+        cand = os.path.join(path, str(files["vision"]))
+        if os.path.isfile(cand):
+            vision = cand
+    if vision is None:
+        try:
+            for fn in sorted(os.listdir(path)):
+                low = fn.lower()
+                if low.endswith(".yskn"):
+                    full = os.path.join(path, fn)
+                    if os.path.isfile(full) and _read_magic4(full) == QWEN4_VISION_MAGIC:
+                        vision = full
+                        break
+            if vision is None:
+                for fn in sorted(os.listdir(path)):
+                    low = fn.lower()
+                    if "vision" in low and low.endswith(".yskn"):
+                        full = os.path.join(path, fn)
+                        if os.path.isfile(full):
+                            vision = full
+                            break
+        except OSError:
+            pass
+
+    prof_key = _infer_qwen4_profile_key(meta, weights)
+    w_gib = round(os.path.getsize(weights) / float(1 << 30), 2) if (weights and os.path.isfile(weights)) else None
+    avail_ple = [os.path.basename(p) for p in (ple8, ple4) if p]
+    ple_plan = plan_qwen4_ple(available_ple_files=avail_ple or None)
+    return {
+        "path": os.path.abspath(path),
+        "name": os.path.basename(os.path.abspath(path)),
+        "model_id": str(meta.get("model_id") or os.path.basename(os.path.abspath(path)) or "qwen4-35b-a3b"),
+        "profile": prof_key,
+        "weights": os.path.basename(weights) if weights else None,
+        "weights_gib": w_gib,
+        "ple8": os.path.basename(ple8) if ple8 else None,
+        "ple4": os.path.basename(ple4) if ple4 else None,
+        "ple_plan": ple_plan,
+        "draft": os.path.basename(draft) if draft else None,
+        "vision": os.path.basename(vision) if vision else None,
+        "has_tokenizer": os.path.isfile(os.path.join(path, "tiktoken.model")),
+    }
+
+
+def discover_qwen4_folders(home):
+    """Scan ``<home>/models/*`` for locally present Qwen4-35B-A3B model folders."""
+    out = []
+    if not home:
+        return out
+    models_dir = os.path.join(home, "models")
+    if not os.path.isdir(models_dir):
+        return out
+    try:
+        for fn in sorted(os.listdir(models_dir)):
+            full = os.path.join(models_dir, fn)
+            info = inspect_qwen4_folder(full)
+            if info is not None:
+                out.append(info)
+    except OSError:
+        pass
+    return out
+
+
+def build_qwen4_profiles(home=None, gpu=None, ram=None):
+    """Build the 4 production Qwen4-35B-A3B profiles (32/24/16/12 GB) with VRAM+Host RAM auto-planning & folder detection."""
+    g = dict(gpu or {})
+    total = g.get("total") if g.get("total") is not None else g.get("total_mib")
+    used = g.get("used") if g.get("used") is not None else g.get("used_mib")
+    free = max(0, int(total) - (int(used) if used is not None else 800)) if total is not None else None
+    r = detect_host_ram() if ram is None else ram
+    ple = plan_qwen4_ple(r)
+    rec = recommend_qwen4_profile(total, free)
+    detected = discover_qwen4_folders(home)
+    by_prof = {}
+    for d in detected:
+        if d.get("profile") and d["profile"] not in by_prof:
+            by_prof[d["profile"]] = d
+    out = []
+    for key in QWEN4_PROFILE_ORDER:
+        p = QWEN4_PROFILES[key]
+        if free is not None:
+            est_ctx = estimate_qwen4_context(free, key, total_mib=total)
+            addons_ctx = estimate_qwen4_context(free, key, total_mib=total, dflash2=True, vision_q8=True)
+            fits = est_ctx >= MIN_CONTEXT
+        else:
+            est_ctx = p["target_ctx"]
+            addons_ctx = p["target_ctx"]
+            fits = True
+        local = by_prof.get(key)
+        out.append({
+            "key": key,
+            "code": p["code"],
+            "repo": p["repo"],
+            "file": p["file"],
+            "addon_files": dict(QWEN4_ADDON_FILES),
+            "weights_gib": p["weights_gib"],
+            "base_vram_gib": p["base_vram_gib"],
+            "vram_1m_df_gib": p["vram_1m_df_gib"],
+            "target_vram_gb": p["target_vram_gb"],
+            "moe": p["moe"],
+            "core": p["core"],
+            "fits": fits,
+            "recommended": (key == rec),
+            "est_context": est_ctx if fits else 0,
+            "addons_context": addons_ctx if fits else 0,
+            "addons_fit": addons_ctx >= MIN_CONTEXT,
+            "ple_mode": ple["mode"],
+            "ple_file": ple["file"],
+            "ple_host_gib": ple["host_gib"],
+            "dflash2_gib": QWEN4_DFLASH2_GIB,
+            "vision_q8_disk_gib": QWEN4_VISION_Q8_DISK_GIB,
+            "vision_q8_gib": QWEN4_VISION_Q8_GIB,
+            "installed": local is not None,
+            "local_dir": local["name"] if local is not None else None,
+            "has_dflash2": bool(local and local.get("draft")),
+            "has_vision": bool(local and local.get("vision")),
+        })
+    return out
+
+
 def driver_major(text):
     """616 from nvidia-smi's driver_version "616.92" (580 from "580.65.06"); None when there is no usable value."""
     m = re.fullmatch(r"\s*(\d+)(?:\.\d+)*\s*", text or "")
@@ -2433,6 +2884,8 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
         disk_free_gb = round(shutil.disk_usage(home or os.path.dirname(os.path.abspath(__file__))).free / 1e9, 1)
     except OSError:
         disk_free_gb = None
+    ram = detect_host_ram()
+    ple = plan_qwen4_ple(ram)
     return {
         "os": "linux" if is_linux() else "windows",
         "platform": sys.platform,
@@ -2447,6 +2900,15 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
             "used_mib": used,
             "driver": driver,
             "verdict": verdict,
+        },
+        "ram": {
+            "total_mib": ram["total_mib"] if ram else None,
+            "available_mib": ram["available_mib"] if ram else None,
+            "total_gb": round(ram["total_mib"] / 1024.0, 1) if ram else None,
+            "available_gb": round(ram["available_mib"] / 1024.0, 1) if ram else None,
+            "ple_mode": ple["mode"],
+            "ple_file": ple["file"],
+            "ple_host_gib": ple["host_gib"],
         },
     }
 
@@ -2576,10 +3038,13 @@ class SetupManager:
         with self._lock:
             task = dict(self._task)
             task["checks"] = dict(self._task["checks"])
+        hw = build_hardware_info(g, self.cuda, self.home, self.ui.lang)
         return {
             "needs_setup": self.needs_setup(),
-            "hardware": build_hardware_info(g, self.cuda, self.home, self.ui.lang),
+            "hardware": hw,
             "models": build_setup_models(self.home, g, self.st, session=session),
+            "qwen4_profiles": build_qwen4_profiles(self.home, g, hw.get("ram")),
+            "qwen4_detected": discover_qwen4_folders(self.home),
             "loop_installed": loop_adapter_ready(self.home),
             "loop_size_mb": 251,
             "loop_max": LOOP_MAX,
@@ -3435,10 +3900,13 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
         if setup is not None:
             return json.dumps(setup.state(session=session)).encode("utf-8")
         g = gpu.get() if gpu is not None else {}
+        hw = build_hardware_info(g, None, None, conf.get("lang") or "en")
         payload = {
             "needs_setup": False,
-            "hardware": build_hardware_info(g, None, None, conf.get("lang") or "en"),
+            "hardware": hw,
             "models": build_setup_models(None, g, None, session=session),
+            "qwen4_profiles": build_qwen4_profiles(None, g, hw.get("ram")),
+            "qwen4_detected": [],
             "loop_installed": bool(session.loop_installed) if session is not None else False,
             "loop_size_mb": 251,
             "loop_max": LOOP_MAX,
@@ -4142,8 +4610,9 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
     checknow = UpdateCheckNow(check_now, update) if check_now and control else None
     before = gpu.get(fresh=True)["used_mib"] if gpu is not None else None     # the GPU memory in use before this model is loaded
     ui.say("web_boot")
+    q4_info = inspect_qwen4_folder(mdir) if mdir else None
     serve_cmd = [vpy, "-m", "yasakani", "serve", "--model-dir", mdir, "--dll", dll, "--port", str(eport)]
-    eff_loop = int(loop_passes or 1) if (model in LOOP_MODELS and loop_adapter) else 1
+    eff_loop = int(loop_passes or 1) if (model in LOOP_MODELS and loop_adapter and q4_info is None) else 1
     if eff_loop > 1:
         serve_cmd += ["--loop", str(eff_loop), "--loop-adapter", loop_adapter]
     proc = subprocess.Popen(serve_cmd, env=env)
@@ -4153,6 +4622,12 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
                          available=() if a.model_dir else available,
                          loop_passes=eff_loop, loop_installed=bool(loop_installed))
     conf = page_settings(ui, name)
+    if q4_info is not None:
+        conf["qwen4"] = q4_info
+        conf["model_id"] = q4_info["model_id"]
+        ram_now = detect_host_ram()
+        if ram_now:
+            conf["ram"] = ram_now
     qs_dir = os.path.dirname(os.path.abspath(__file__))
     dsh_home = os.path.abspath(a.home) if getattr(a, "home", None) else qs_dir
     dsh_mgr = None if a.web_test else DshManager(

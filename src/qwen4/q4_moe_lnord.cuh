@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+// ============================================================================
+// q4_moe_lnord.cuh — H512 LNORD Trellis MoE Kernels (K=4, K=6, K=8) for Qwen4-35B-A3B
+//
+// Targets low-VRAM killer profiles:
+//   - P4 (12 GB GPU, 8.68 GiB):      LNORD K=4 (2.0 bit/weight, 6.0 MiB/layer active @ M=1)
+//   - P3 (16 GB GPU, 12.64 GiB):     LNORD K=6 (3.0 bit/weight, 9.0 MiB/layer active @ M=1)
+//   - P2 (24 GB 1M ctx, 16.45 GiB):  LNORD K=8 (4.0 bit/weight, 12.0 MiB/layer active @ M=1)
+//
+// Key Architectural Optimizations:
+//   1. Input H512 Hadamard rotation + INT8 group-512 quantization is executed
+//      STRICTLY ONCE per token and shared across all 8 active experts!
+//   2. Exact YASAKANI `lnord.cu` trellis code layout (`lno` uint4 tiles) decoded
+//      on-the-fly through 8 KiB SMEM `s_lut[4096]` directly into INT8 Tensor Core
+//      `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` via `eid` indirection!
+//   3. Zero-SMEM in-warp 512-pt FWHT fuses W13 output inv-H512 + SwiGLU + W2 input
+//      H512 rotation + INT8 quantization into a single register-only kernel.
+//   4. W2 output inv-H512 exploits linearity: weighted sum over 8 experts in rotated
+//      space first, then inv-H512 ONCE per token!
+//   5. Supports M=1 direct decode, M=2..31 (esp. M=8 DFlash2 verify) single-tile
+//      expert-grouped execution (1x weight read!), and M>=32 Prefill grouped TC GEMM.
+// ============================================================================
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace yskn_q4 {
+
+// Optional LNORD Shared Expert (slot 8) fused directly into MoE W13 / SwiGLU / W2 / Combine!
+// Works for BOTH same-K (p2: 8+8) AND mixed-K (p3: 6+8, p4: 4+6) in 1 single 144/170-CTA wave!
+struct Q4MoeLnordShared {
+  bool enabled = false;
+  int K_sh = 0;                        // 6 or 8
+  const uint4*    gu_lno    = nullptr; // [1024, 2048] LNORD lno
+  const uint16_t* gu_lut8   = nullptr; // [4096]
+  const float*    gu_tau    = nullptr; // [1024]
+  const uint4*    down_lno  = nullptr; // [2048, 512] LNORD lno
+  const uint16_t* down_lut8 = nullptr; // [4096]
+  const float*    down_tau  = nullptr; // [2048]
+  const float*    sh_g      = nullptr; // [T] precomputed sigmoid(dot(x, sh_gate))
+};
+
+// Optional Fused MLP HC Combine + Next Attn HC Norm (eliminates d_y_ round-trip + mlp HC_comb launch!)
+struct Q4MoeLnordHcDesc {
+  float*       H           = nullptr;  // [T, 4, 2048] updated in-place: H += inj4 * y
+  const float* inj4        = nullptr;  // [T, 4]
+  const float* next_w1p    = nullptr;  // [4, 2048] (nullptr -> skip next norm)
+  float*       Hn_next     = nullptr;  // [T, 4, 2048]
+  __half*      Hn_h_next   = nullptr;  // optional
+  int32_t*     Hn_qx_next  = nullptr;  // optional
+  float*       Hn_xsc_next = nullptr;  // optional
+  float        eps         = 1e-6f;
+};
+
+// Byte size of one LNORD matrix [N, Kc] at trellis width K in {4, 6, 8}
+inline size_t q4_lnord_matrix_bytes(int N, int Kc, int K) {
+  return static_cast<size_t>(N) * static_cast<size_t>(Kc) * static_cast<size_t>(K) / 16u;
+}
+
+// Pack row-major trellis code stream `words[rows, Kc/256, 4*K]` (FORMAT.md layout="row")
+// directly into YASAKANI LNORD `lno` uint4 layout matching `lnord.cu::lnord_build_kernel`.
+// Works for a single matrix [N, Kc] or an expert stack [E, N, Kc] (call per expert or batched).
+void launch_q4_lnord_pack_from_row(
+    const uint32_t* d_row_words,  // [E, N, Kc/256, 4*K]
+    int E, int N, int Kc, int K,
+    uint4* d_lno_out,             // [E, (N/16) * (Kc/512) * 2 * (K/2) * 32]
+    cudaStream_t s);
+
+struct Q4MoeLnordWeights {
+  int K = 6;        // 4 (2-bit), 6 (3-bit), or 8 (4-bit)
+  int E = 256;
+  int H = 2048;     // multiple of 512
+  int I = 512;      // multiple of 512
+
+  // W13 per expert: [E, 2*I, H] where rows [0..I-1]=gate, rows [I..2*I-1]=up
+  const uint4*    w13_lno  = nullptr; // E * q4_lnord_matrix_bytes(2*I, H, K)
+  const uint16_t* w13_lut8 = nullptr; // [4096] shared (w13_lut_stride=0) or [E, 4096] (stride=4096)
+  int             w13_lut_stride = 0;
+  const float*    w13_tau  = nullptr; // [E, 2*I] = row_scale * lut_gamma
+
+  // W2 per expert: [E, H, I]
+  const uint4*    w2_lno   = nullptr; // E * q4_lnord_matrix_bytes(H, I, K)
+  const uint16_t* w2_lut8  = nullptr; // [4096] shared (w2_lut_stride=0) or [E, 4096] (stride=4096)
+  int             w2_lut_stride = 0;
+  const float*    w2_tau   = nullptr; // [E, H] = row_scale * lut_gamma
+
+  // Shared H512 rotation signs (+1 / -1 as int8_t)
+  const int8_t* sg_in_w13  = nullptr; // [H=2048] REQUIRED (input rotation shared by all 8 experts!)
+  const int8_t* sg_out_g   = nullptr; // [I=512]  OPTIONAL (nullptr -> no W13 gate output rotation)
+  const int8_t* sg_out_u   = nullptr; // [I=512]  OPTIONAL (nullptr -> no W13 up output rotation)
+  const int8_t* sg_in_w2   = nullptr; // [I=512]  REQUIRED (input rotation for W2)
+  const int8_t* sg_out_w2  = nullptr; // [H=2048] OPTIONAL (nullptr -> no W2 output rotation; shared!)
+};
+
+struct Q4MoeLnordWorkspace {
+  static constexpr int kE = 256;
+  static constexpr int kTopK = 8;
+
+  int max_T = 0;
+
+  // Grouping metadata
+  int32_t* d_gcount = nullptr;
+  int32_t* d_gexp   = nullptr;
+  int32_t* d_goff   = nullptr;
+  int32_t* d_gpairs = nullptr;
+  int32_t* d_cnt    = nullptr;
+  int32_t* d_wpos   = nullptr;
+
+  // Rotated & quantized activations
+  int8_t* d_qx_in     = nullptr; // [max_T, H]
+  float*  d_alpha_in  = nullptr; // [max_T, H/512]
+  float*  d_gu_rot    = nullptr; // [max_T * 8, 2*I]
+  int8_t* d_qx_act    = nullptr; // [max_T * 8, I]
+  float*  d_alpha_act = nullptr; // [max_T * 8, I/512]
+  float*  d_pair_out  = nullptr; // [max_T * 8, H]
+
+  cudaError_t allocate(int max_tokens, int H = 2048, int I = 512);
+  void free_all();
+};
+
+void launch_q4_moe_lnord(
+    const float* x,                // [T, H]
+    const uint32_t* d_eid,         // [T, 8]
+    const float* d_ew,             // [T, 8]
+    const Q4MoeLnordWeights& W,
+    float* out,                    // [T, H]
+    int T, int K_top,
+    Q4MoeLnordWorkspace& ws,
+    cudaStream_t s);
+
+// Ultra-Fast Fused-9 Single-Wave M=1 & 170-CTA Persistent M=2..32 LNORD MoE + Shared + MLP HC_combine_norm!
+//   - If `pre_rotated_in == true`, consumes ws.d_qx_in / ws.d_alpha_in directly (skips rot_in_a8!).
+//   - If `sh_opt && sh_opt->enabled && T <= 32`, fuses Shared Expert (slot 8) into W13/SwiGLU/W2/Combine!
+//   - If `hc_opt != nullptr`, fuses Combine + inv-H512 + MLP HC_combine + next Attn HC_norm (skips `out`!).
+void launch_q4_moe_lnord_fused9(
+    const float* x,                // [T, H]
+    const uint32_t* d_eid,         // [T, 8]
+    const float* d_ew,             // [T, 8]
+    const Q4MoeLnordWeights& W,
+    const Q4MoeLnordShared* sh_opt,
+    const Q4MoeLnordHcDesc* hc_opt,
+    float* out_opt,                // [T, H] (required when hc_opt == nullptr)
+    int T, int K_top,
+    bool pre_rotated_in,
+    Q4MoeLnordWorkspace& ws,
+    cudaStream_t s);
+
+}  // namespace yskn_q4

@@ -25,7 +25,7 @@ from . import gpu as gpus
 from . import loop_adapter
 from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
-from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, lib_has_hf_inkling2, lib_has_loop, suppress_fingerprint
+from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, is_qwen4_folder, lib_has_hf_inkling2, lib_has_loop, suppress_fingerprint
 from .selfcheck import FORMAT as SELFCHECK_FORMAT
 from .selfcheck import cases as _selfcheck_cases, ids_sha as _ids_sha, run as _selfcheck_run    # noqa: F401  (names of 0.1.3: bench scripts use them)
 
@@ -158,6 +158,24 @@ def _add_engine_args(sp: argparse.ArgumentParser) -> None:
                         "not change.  auto: used when a long match exists and it pays; off.  Default: $YASAKANI_INK2_COPY or off")
     g.add_argument("--copy-min", type=int, default=None, metavar="N",
                    help="shortest match (ids) that copy decoding uses, 4 to 64 (default: $YASAKANI_INK2_COPY_MIN or 8)")
+    _add_qwen4_args(sp)
+
+
+def _add_qwen4_args(sp: argparse.ArgumentParser) -> None:
+    g = sp.add_argument_group("Qwen4-35B-A3B (model folders with architecture qwen4_moe; other models do not use these)")
+    g.add_argument("--ple-mode", choices=("auto", "fp8_pinned", "q4_pinned", "mmap"), default=None,
+                   help="Layer-1 20.5B PLE N-gram table Host RAM tier: auto (default: fp8_pinned on >=32 GB RAM, "
+                        "q4_pinned on 16-32 GB, else mmap), fp8_pinned (19.07 GiB), q4_pinned (9.83 GiB), or mmap.  "
+                        "Default: $YASAKANI_Q4_PLE_MODE or auto")
+    g.add_argument("--kv-mode", choices=("rotg4", "bf16"), default=None,
+                   help="QSA full-attention KV cache representation: rotg4 (default, 5,760 B/tok with FP8 Indexer) "
+                        "or bf16 (21,120 B/tok).  Default: $YASAKANI_Q4_KV_MODE or rotg4")
+    g.add_argument("--dflash2", default=None, metavar="PATH",
+                   help="path to a Qwen4 DFlash2 speculative drafter weights file (.yq4 / .yskn; default: "
+                        "$YASAKANI_Q4_DFLASH2 or files.draft in yasakani.json)")
+    g.add_argument("--vision-file", default=None, metavar="PATH",
+                   help="path to a Qwen4 Vision Tower YQV4 sidecar (.yskn; default: $YASAKANI_Q4_VISION_FILE "
+                        "or files.vision in yasakani.json)")
 
 
 def _add_suppress_args(sp: argparse.ArgumentParser) -> None:
@@ -1389,6 +1407,709 @@ def _selfcheck_one(args, pack, eng, fmt) -> int:
     return 1
 
 
+# ---- Qwen4-35B-A3B dispatch -------------------------------------------------------------------------------------------------------
+QWEN4_SELFCHECK_FORMAT = "yasakani-qwen4-selfcheck-v1"
+QWEN4_SELFCHECK_CASES = (
+    ("short-answer", [{"role": "user", "content": "What is 2 + 2? Answer in one short sentence."}], {"enable_thinking": False}, 32),
+    ("thinking", [{"role": "user", "content": "Compute 17 * 23 step by step."}], {"reasoning_effort": "low"}, 32),
+    ("plain-text", [{"role": "user", "content": "List the first five prime numbers."}], {"enable_thinking": False}, 32),
+)
+QWEN4_CHAT_HELP = """commands:  /exit  quit      /reset  forget the conversation      /think on|off  thinking on or off (default on)
+           /effort off|low|medium|high|xhigh  how long the model thinks      /help  this text      Ctrl+C while it writes: stop"""
+
+
+def _qwen4_ple_mode(args) -> str:
+    raw = getattr(args, "ple_mode", None)
+    if raw is None:
+        raw = (os.environ.get("YASAKANI_Q4_PLE_MODE") or "").strip() or "auto"
+    val = str(raw).strip().lower()
+    if val not in ("auto", "fp8_pinned", "q4_pinned", "mmap"):
+        raise YasakaniError("--ple-mode (or YASAKANI_Q4_PLE_MODE) must be one of auto, fp8_pinned, q4_pinned, mmap (got %r)" % raw)
+    return val
+
+
+def _qwen4_kv_mode(args) -> str:
+    raw = getattr(args, "kv_mode", None)
+    if raw is None:
+        raw = (os.environ.get("YASAKANI_Q4_KV_MODE") or "").strip() or "rotg4"
+    val = str(raw).strip().lower()
+    if val not in ("rotg4", "bf16"):
+        raise YasakaniError("--kv-mode (or YASAKANI_Q4_KV_MODE) must be one of rotg4, bf16 (got %r)" % raw)
+    return val
+
+
+def _qwen4_folder_meta(root: Path) -> dict:
+    mf = root / "yasakani.json"
+    if not mf.is_file():
+        return {}
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, UnicodeDecodeError, ValueError) as ex:
+        raise YasakaniError("cannot read %s: %s" % (mf, ex)) from ex
+
+
+def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
+    from .qwen4_native import (
+        QWEN4_CONTAINER_MAGICS,
+        is_qwen4_dflash2_file,
+        is_qwen4_vision_file,
+        read_file_magic,
+    )
+
+    files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    containers = sorted(
+        p for p in root.iterdir() if p.is_file() and p.suffix.lower() in (".yskn", ".yq4")
+    ) if root.is_dir() else []
+
+    weights = None
+    if files.get("weights"):
+        cand = root / str(files["weights"])
+        if cand.is_file():
+            weights = cand
+    if weights is None:
+        # Pass 1: binary magic header match (`YQK4` / `YQ4\0`) across both `.yskn` and `.yq4`.
+        for p in containers:
+            if read_file_magic(p, 4) in QWEN4_CONTAINER_MAGICS:
+                weights = p
+                break
+    if weights is None:
+        # Pass 2: backward-compatible `.yq4` filename scan (for dummy/mock `.yq4` files without binary headers).
+        for p in containers:
+            if p.suffix.lower() != ".yq4":
+                continue
+            low = p.name.lower()
+            if "dflash" not in low and "draft" not in low and "mtp" not in low and "vision" not in low:
+                weights = p
+                break
+
+    ple_by_suffix: dict = {}
+    for key, suf in (("ple8", ".ple8"), ("ple4", ".ple4")):
+        if files.get(key):
+            cand = root / str(files[key])
+            if cand.is_file():
+                ple_by_suffix[suf] = cand
+    if files.get("ple"):
+        cand = root / str(files["ple"])
+        if cand.is_file():
+            ple_by_suffix.setdefault(cand.suffix.lower() or ".ple8", cand)
+    for suf in (".ple8", ".ple4"):
+        if suf not in ple_by_suffix:
+            found = sorted(root.glob("*" + suf))
+            if found:
+                ple_by_suffix[suf] = found[0]
+
+    explicit_draft = getattr(args, "dflash2", None) or (os.environ.get("YASAKANI_Q4_DFLASH2") or "").strip() or None
+    draft_path: Optional[Path] = None
+    if explicit_draft:
+        draft_path = Path(explicit_draft)
+        if not draft_path.is_file():
+            raise YasakaniError("DFlash2 drafter file not found: %s" % draft_path)
+    elif getattr(args, "draft", None) != "off":
+        if files.get("draft"):
+            cand = root / str(files["draft"])
+            if cand.is_file():
+                draft_path = cand
+        if draft_path is None:
+            for p in containers:
+                if is_qwen4_dflash2_file(p):
+                    draft_path = p
+                    break
+
+    explicit_vision = getattr(args, "vision_file", None) or (os.environ.get("YASAKANI_Q4_VISION_FILE") or "").strip() or None
+    vision_path: Optional[Path] = None
+    if explicit_vision:
+        vision_path = Path(explicit_vision)
+        if not vision_path.is_file():
+            raise YasakaniError("Qwen4 vision sidecar not found: %s" % vision_path)
+    elif getattr(args, "vision", None) != "off":
+        if files.get("vision"):
+            cand = root / str(files["vision"])
+            if cand.is_file():
+                vision_path = cand
+        if vision_path is None:
+            for p in containers:
+                if is_qwen4_vision_file(p):
+                    vision_path = p
+                    break
+
+    return {
+        "root": root,
+        "meta": meta,
+        "model_id": str(meta.get("model_id") or root.name or "qwen4-35b-a3b"),
+        "profile": meta.get("profile"),
+        "max_ctx": int(meta.get("max_ctx") or 1048576),
+        "sha256": dict(meta.get("sha256") or {}),
+        "weights": weights,
+        "ple_by_suffix": ple_by_suffix,
+        "draft": draft_path,
+        "vision": vision_path,
+    }
+
+
+def _qwen4_drafter_key(draft_path: Optional[Path]) -> str:
+    if draft_path is None or not draft_path.is_file():
+        return "off"
+    low = draft_path.name.lower()
+    if "q8" in low:
+        return "dflash2_q8"
+    if "mxfp8" in low:
+        return "dflash2_mxfp8"
+    if "k8" in low:
+        return "dflash2_k8"
+    sz_mib = draft_path.stat().st_size / (1024.0 * 1024.0)
+    if sz_mib <= 280.0:
+        return "dflash2_k8"
+    if sz_mib <= 520.0:
+        return "dflash2_q8"
+    return "dflash2"
+
+
+def _qwen4_vision_key(vision_path: Optional[Path]) -> str:
+    if vision_path is None or not vision_path.is_file():
+        return "off"
+    low = vision_path.name.lower()
+    if "mxfp8" in low:
+        return "mxfp8"
+    if "q8" in low:
+        return "q8"
+    sz_mib = vision_path.stat().st_size / (1024.0 * 1024.0)
+    if sz_mib >= 650.0:
+        return "bf16"
+    return "q8"
+
+
+def _qwen4_plan(info: dict, args, det=None):
+    from . import qwen4_gpu_plan as qplan
+    ple_mode = _qwen4_ple_mode(args)
+    kv_mode = _qwen4_kv_mode(args)
+    if det is None:
+        det = gpus.detect(getattr(args, "device", 0) or 0)
+    g = det.worst()
+    vram_total = g.total_mib if g is not None else None
+    vram_free = g.free_mib if g is not None else None
+    weights: Optional[Path] = info["weights"]
+    weights_bytes = weights.stat().st_size if (weights is not None and weights.is_file()) else None
+    avail_ple = [p.name for p in info["ple_by_suffix"].values()] or None
+    req_ctx = getattr(args, "max_ctx", None)
+    plan = qplan.plan_qwen4(
+        vram_total_mib=vram_total,
+        vram_free_mib=vram_free,
+        profile=info["profile"],
+        weights_bytes=weights_bytes,
+        max_ctx=req_ctx,
+        kv_mode=kv_mode,
+        ple_mode=ple_mode,
+        drafter=_qwen4_drafter_key(info["draft"]),
+        vision=_qwen4_vision_key(info["vision"]),
+        available_ple_files=avail_ple,
+    )
+    if req_ctx is None and info["max_ctx"] > 0 and plan.max_ctx > info["max_ctx"]:
+        plan.max_ctx = info["max_ctx"]
+    return plan, ple_mode, kv_mode, det
+
+
+def _qwen4_open_stack(args, *, warm: bool = True):
+    from .qwen4_native import Qwen4Engine
+    from .qwen4_runner import Qwen4Runner
+    from .qwen4_tokenizer import Qwen4ChatFormatter
+
+    root = Path(args.qwen4_model_dir)
+    meta = _qwen4_folder_meta(root)
+    info = _qwen4_resolve_files(root, meta, args)
+    if info["weights"] is None:
+        raise YasakaniError(
+            "Qwen4 model folder %s has no Qwen4 weights file (.yskn with YQK4/YQ4 magic or .yq4; "
+            "convert with tools/convert/qwen4_lnord_convert.py)" % root
+        )
+    if not info["ple_by_suffix"]:
+        raise YasakaniError("Qwen4 model folder %s is missing a PLE sidecar (.ple8 or .ple4)" % root)
+
+    plan, ple_mode, _, det = _qwen4_plan(info, args)
+    ple_path = info["ple_by_suffix"].get(plan.ple.file_suffix)
+    if ple_path is None:
+        if ple_mode in ("fp8_pinned", "q4_pinned"):
+            raise YasakaniError("Qwen4 --ple-mode %s requires a %s file in %s" % (ple_mode, plan.ple.file_suffix, root))
+        ple_path = next(iter(info["ple_by_suffix"].values()))
+
+    fmt = Qwen4ChatFormatter(root)
+    device = _visible_gpu(det, getattr(args, "device", 0) or 0)
+    _say(plan.summary())
+    for line in plan.notes:
+        _say(line)
+    if info["draft"] is not None:
+        _say("drafter: DFlash2 (%s, %s)" % (info["draft"].name, _human(info["draft"].stat().st_size)))
+    if info["vision"] is not None:
+        _say("vision:  YQV4 sidecar %s (%s)" % (info["vision"].name, _human(info["vision"].stat().st_size)))
+
+    _say("loading Qwen4-35B-A3B (%s weights, %s PLE) ..." % (
+        _human(info["weights"].stat().st_size), _human(ple_path.stat().st_size)))
+    t0 = time.time()
+    eng = Qwen4Engine(
+        info["weights"],
+        ple_path,
+        max_ctx=plan.max_ctx,
+        device=device,
+        kv_mode=plan.kv_mode,
+        ple_mode=plan.ple_mode,
+        draft_path=info["draft"],
+        draft_mode=plan.draft_mode_code,
+        use_graph=True,
+        dll=getattr(args, "dll", None),
+    )
+    eng.vision_file = info["vision"]
+    eng.plan = plan
+    try:
+        runner = Qwen4Runner(
+            eng,
+            fmt,
+            seed0=getattr(args, "seed0", 1),
+            vision_path=info["vision"],
+            vision_allow_local_files=getattr(args, "vision_allow_local_files", None) or False,
+            vision_max_image_tokens=getattr(args, "vision_max_image_tokens", None),
+            vision_max_request_image_tokens=getattr(args, "vision_max_request_image_tokens", None),
+            model_id=info["model_id"],
+        )
+        if warm:
+            runner.warmup(say=_say)
+    except BaseException:
+        eng.close()
+        raise
+    _say("model ready in %.1f s (context %d tokens, KV=%s %d B/tok, PLE=%s)" % (
+        time.time() - t0, eng.max_ctx, plan.kv_mode_name, eng.kv_bytes_per_tok, eng.ple_mode_name))
+    return info, eng, fmt, runner, plan
+
+
+def _qwen4_cmd_info(args) -> int:
+    from .qwen4_native import Qwen4NativeLib, find_qwen4_library
+    from .qwen4_tokenizer import Qwen4ChatFormatter
+
+    ok = True
+    print("yasakani", __version__, "(%s)" % BUILD_NOTE if BUILD_NOTE else "")
+    print("python  ", platform.python_version(), platform.system(), platform.machine())
+    for mod in ("numpy", "tokenizers", "jinja2", "tiktoken"):
+        try:
+            m = importlib.import_module(mod)
+            print("%-8s %s" % (mod, getattr(m, "__version__", "?")))
+        except ImportError:
+            print("%-8s MISSING  (pip install %s)" % (mod, mod))
+            ok = False
+    try:
+        dll = find_qwen4_library(getattr(args, "dll", None))
+        h = hashlib.sha256(dll.read_bytes()).hexdigest()
+        binfo = ""
+        try:
+            binfo = Qwen4NativeLib(dll).build_info()
+        except Exception:
+            binfo = ""
+        print("engine   %s  %s  sha256 %s%s" % (
+            dll.name, _human(dll.stat().st_size), h[:16], "  (%s)" % binfo if binfo else ""))
+    except YasakaniError as ex:
+        print("engine   NOT FOUND:", ex)
+        ok = False
+    for ln in _gpu_lines():
+        print("gpu      " + ln)
+    try:
+        root = Path(args.qwen4_model_dir)
+        meta = _qwen4_folder_meta(root)
+        info = _qwen4_resolve_files(root, meta, args)
+        print("model    %s  (id %s, architecture qwen4_moe, context up to %d tokens)" % (
+            root.name, info["model_id"], info["max_ctx"]))
+        if info["weights"] is not None:
+            print("  %-10s %-30s %s" % ("weights", info["weights"].name, _human(info["weights"].stat().st_size)))
+        else:
+            print("  %-10s MISSING (.yq4 weights file)" % "weights")
+            ok = False
+        if info["ple_by_suffix"]:
+            for suf, p in sorted(info["ple_by_suffix"].items()):
+                print("  %-10s %-30s %s" % ("ple" + suf.lstrip("."), p.name, _human(p.stat().st_size)))
+        else:
+            print("  %-10s MISSING (.ple8 or .ple4 sidecar)" % "ple")
+            ok = False
+        if info["draft"] is not None:
+            print("  %-10s %-30s %s" % ("dflash2", info["draft"].name, _human(info["draft"].stat().st_size)))
+        if info["vision"] is not None:
+            print("  %-10s %-30s %s" % ("vision", info["vision"].name, _human(info["vision"].stat().st_size)))
+        print("  checksums  %s" % ("%d files listed in yasakani.json" % len(info["sha256"]) if info["sha256"] else "none listed"))
+        fmt = Qwen4ChatFormatter(root)
+        ids, _ = fmt.prompt([{"role": "user", "content": "hello"}])
+        print("  tokenizer  ok (tiktoken vocab %d, sample prompt %d ids)" % (fmt.vocab_size, len(ids)))
+        try:
+            plan, _, _, _ = _qwen4_plan(info, args)
+            print("  plan       %s" % plan.summary())
+        except Exception as ex:
+            print("  plan       PROBLEM:", ex)
+            ok = False
+    except (YasakaniError, ImportError, OSError, ValueError) as ex:
+        print("model    PROBLEM:", ex)
+        ok = False
+    return 0 if ok else 1
+
+
+def _qwen4_cmd_verify(args) -> int:
+    root = Path(args.qwen4_model_dir)
+    meta = _qwen4_folder_meta(root)
+    sums = dict(meta.get("sha256") or {})
+    if not sums:
+        print("no checksums are listed for this folder (yasakani.json missing or without \"sha256\").")
+        return 2
+    total = sum((root / n).stat().st_size for n in sums if (root / n).is_file())
+    print("checking %d files (reads about %s) ..." % (len(sums), _human(total)))
+    bad = []
+    for name, want in sorted(sums.items()):
+        p = root / name
+        if not p.is_file():
+            print("  %-34s MISSING" % name, flush=True)
+            bad.append(name)
+            continue
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for b in iter(lambda: f.read(1 << 24), b""):
+                h.update(b)
+        match = h.hexdigest() == want
+        print("  %-34s %s" % (name, "OK" if match else "DIFFERENT"), flush=True)
+        if not match:
+            bad.append(name)
+    print("all files match." if not bad else "%d file(s) differ or missing: %s" % (len(bad), ", ".join(bad)))
+    return 0 if not bad else 1
+
+
+def _qwen4_cmd_serve(args) -> int:
+    from . import qwen4_runner as qrun
+    from .server import ApiState, ServerConfig, bind
+
+    local = args.host in ("127.0.0.1", "localhost", "::1")
+    if not local and not args.api_key:
+        raise YasakaniError("refusing to listen on %s without --api-key: anyone who can reach this computer could use the GPU" % args.host)
+    prefix_cache_mb = int(getattr(args, "prefix_cache_mb", 512))
+    if prefix_cache_mb < 0:
+        raise YasakaniError("--prefix-cache-mb must be 0 or more")
+    if _parallel_count(getattr(args, "parallel", None), env=True) >= 2:
+        _say("note: --parallel is not supported for Qwen4-35B-A3B yet: serving one request at a time")
+
+    cfg = ServerConfig(
+        host=args.host,
+        port=args.port,
+        api_key=args.api_key,
+        model_id="qwen4-35b-a3b",
+        default_max_tokens=args.default_max_tokens,
+        max_tokens_cap=args.max_tokens_cap,
+        prefix_cache_mb=prefix_cache_mb,
+        qwen4=True,
+    )
+    qrun.configure_server_config(cfg)
+    state = ApiState(cfg)
+    state.version = __version__
+    try:
+        httpd = bind(state)
+    except OSError as ex:
+        raise YasakaniError("cannot listen on %s:%d (%s).  Is another server already using this port?  Use --port to pick another."
+                            % (args.host, args.port, ex.strerror or type(ex).__name__))
+    cfg.port = httpd.server_address[1]
+    _stop_on_signals()
+    threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.2), name="yasakani-http", daemon=True).start()
+    base = "http://%s:%d" % ("[%s]" % args.host if ":" in args.host else args.host, cfg.port)
+    _say("listening on %s  (answers /health while the model loads)" % base)
+    eng = None
+    try:
+        info, eng, fmt, runner, plan = _qwen4_open_stack(args, warm=not args.no_warmup)
+        cfg.model_id = info["model_id"]
+        qrun.configure_server_config(cfg)
+        state.runner = runner
+        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s, KV=%s, PLE=%s)" % (
+            base, cfg.model_id,
+            ", API key required" if cfg.api_key else "",
+            plan.kv_mode_name, eng.ple_mode_name,
+        ))
+        _say("stop with Ctrl+C")
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        _say("stopping ...")
+        return 0
+    finally:
+        runner_ = state.runner
+        state.runner = None
+        httpd.shutdown()
+        if eng is not None:
+            eng.cancel()
+            with state.gen_lock:
+                if runner_ is not None:
+                    runner_.close()
+                eng.close()
+        httpd.server_close()
+
+
+def _qwen4_cmd_chat(args) -> int:
+    from .chat import ChatParams, RequestError
+    from .qwen4_runner import QWEN4_DEFAULT_TEMPERATURE, QWEN4_DEFAULT_TOP_K, QWEN4_DEFAULT_TOP_P
+
+    temp = QWEN4_DEFAULT_TEMPERATURE if args.temperature is None else args.temperature
+    top_p = QWEN4_DEFAULT_TOP_P if args.top_p is None else args.top_p
+    top_k = QWEN4_DEFAULT_TOP_K if args.top_k is None else args.top_k
+    info, eng, fmt, runner, plan = _qwen4_open_stack(args, warm=True)
+    color = _use_color()
+    dim = (lambda s: "\x1b[2m%s\x1b[0m" % s) if color else (lambda s: s)
+    kw: dict = {}
+    if args.no_think:
+        kw["enable_thinking"] = False
+    if args.effort:
+        kw["reasoning_effort"] = args.effort
+    base: List[dict] = [{"role": "system", "content": args.system}] if args.system else []
+    messages = list(base)
+    one_shot = getattr(args, "ask", None)
+    if not one_shot:
+        print("YASAKANI chat (%s) - type /help for commands, /exit to quit." % info["model_id"])
+    try:
+        while True:
+            if one_shot is not None:
+                line = one_shot
+            else:
+                try:
+                    line = input("\n> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return 0
+                if not line:
+                    continue
+                if line.startswith("/"):
+                    cmd, _, rest = line[1:].partition(" ")
+                    rest = rest.strip().lower()
+                    if cmd in ("exit", "quit", "q"):
+                        return 0
+                    if cmd == "reset":
+                        messages = list(base)
+                        eng.reset()
+                        print("(conversation cleared)")
+                    elif cmd == "think" and rest in ("on", "off"):
+                        kw["enable_thinking"] = rest == "on"
+                        if rest == "off":
+                            kw.pop("reasoning_effort", None)
+                        print("(thinking %s)" % rest)
+                    elif cmd == "effort" and rest in ("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                        kw.pop("enable_thinking", None)
+                        kw["reasoning_effort"] = rest
+                        print("(reasoning effort %s)" % rest)
+                    else:
+                        print(QWEN4_CHAT_HELP)
+                    continue
+            messages.append({"role": "user", "content": line})
+            params = ChatParams(
+                messages=[dict(m) for m in messages],
+                max_tokens=args.max_tokens,
+                temperature=temp,
+                top_p=top_p,
+                top_k=top_k,
+                seed=args.seed,
+                loop_guard=not args.no_loop_guard,
+                template_kwargs=dict(kw),
+            )
+            parts: dict = {"reasoning": [], "content": []}
+            last = [None]
+
+            def emit(kind: str, text: str) -> None:
+                if kind not in parts:
+                    return
+                parts[kind].append(text)
+                if kind == "reasoning" and args.hide_thinking:
+                    return
+                if last[0] != kind:
+                    if kind == "reasoning":
+                        print(dim("[thinking]"), flush=True)
+                    elif last[0] == "reasoning":
+                        print(dim("\n[/thinking]\n"), flush=True)
+                    last[0] = kind
+                print(dim(text) if kind == "reasoning" else text, end="", flush=True)
+
+            try:
+                u = runner.run(params, emit)
+            except KeyboardInterrupt:
+                print("\n[stopped]")
+                messages.pop()
+                eng.reset()
+                if one_shot is not None:
+                    return 130
+                continue
+            except RequestError as ex:
+                print("cannot do that: %s" % ex)
+                messages.pop()
+                if one_shot is not None:
+                    return 1
+                continue
+            except YasakaniError as ex:
+                print("\nengine error: %s" % ex)
+                messages.pop()
+                eng.reset()
+                if one_shot is not None:
+                    return 1
+                continue
+            tps = (u.completion_tokens / (u.gen_ms / 1000.0)) if u.gen_ms > 0 else 0.0
+            print(dim("\n\n[%d tokens, %.1f tokens/s, prompt %d (%d cached), %s]" % (
+                u.completion_tokens, tps, u.prompt_tokens, u.cached_tokens,
+                "complete" if u.finish == "stop" else "hit the length limit")))
+            if one_shot is not None:
+                return 0
+            msg: dict = {"role": "assistant", "content": "".join(parts["content"]).strip()}
+            if parts["reasoning"]:
+                msg["reasoning_content"] = "".join(parts["reasoning"]).strip()
+            messages.append(msg)
+    finally:
+        eng.close()
+
+
+def _qwen4_cmd_bench(args) -> int:
+    from .chat import ChatParams
+
+    if getattr(args, "edit", False):
+        raise YasakaniError("--edit is not supported for Qwen4-35B-A3B yet")
+    if _parallel_count(getattr(args, "concurrency", None)) >= 2:
+        raise YasakaniError("--concurrency is not supported for Qwen4-35B-A3B yet")
+    n_tokens = 512 if args.n is None else args.n
+    prompts = _load_prompts(args.prompts_file)
+    info, eng, fmt, runner, plan = _qwen4_open_stack(args, warm=True)
+    rows = []
+    try:
+        _say("GPU: " + "; ".join(_gpu_lines()))
+        kw = {} if args.think else {"enable_thinking": False}
+        for name, text in prompts:
+            for run in range(args.runs):
+                eng.reset()
+                p = ChatParams(
+                    messages=[{"role": "user", "content": text}],
+                    max_tokens=n_tokens,
+                    temperature=0.0,
+                    ignore_eos=True,
+                    loop_guard=False,
+                    template_kwargs=dict(kw),
+                )
+                u = runner.run(p, lambda kind, t: None)
+                tps = u.completion_tokens / (u.gen_ms / 1000.0) if u.gen_ms > 0 else 0.0
+                row = dict(
+                    test=name,
+                    run=run + 1,
+                    prompt_tokens=u.prompt_tokens,
+                    tokens=u.completion_tokens,
+                    seconds=round(u.gen_ms / 1000.0, 3),
+                    prompt_seconds=round(u.prompt_ms / 1000.0, 3),
+                    tokens_per_s=round(tps, 1),
+                    tokens_per_pass=round(u.completion_tokens / max(1, u.passes), 2),
+                )
+                if u.draft_n > 0:
+                    row.update(draft_n=u.draft_n, draft_n_accepted=u.draft_n_accepted)
+                rows.append(row)
+                if not args.json:
+                    print("%-12s run %d  prompt %5d (%.2f s)  generated %5d  %7.1f tokens/s  %.2f tokens/pass" % (
+                        name, row["run"], row["prompt_tokens"], row["prompt_seconds"], row["tokens"],
+                        row["tokens_per_s"], row["tokens_per_pass"]), flush=True)
+    finally:
+        eng.close()
+    mean = sum(r["tokens_per_s"] for r in rows) / len(rows)
+    if args.json:
+        print(json.dumps(dict(
+            version=__version__,
+            model=info["model_id"],
+            architecture="qwen4_moe",
+            profile=plan.profile.code,
+            kv_mode=plan.kv_mode_name,
+            ple_mode=plan.ple_mode_name,
+            gpu=_gpu_lines(),
+            tokens_per_test=n_tokens,
+            runs=rows,
+            mean_tokens_per_s=round(mean, 1),
+        ), indent=1))
+    else:
+        print("mean over %d run(s): %.1f tokens/s   (Qwen4-35B-A3B %s, greedy, thinking %s, %d tokens each)" % (
+            len(rows), mean, plan.profile.code, "on" if args.think else "off", n_tokens))
+    return 0
+
+
+def _qwen4_cmd_selfcheck(args) -> int:
+    info, eng, fmt, _, plan = _qwen4_open_stack(args, warm=False)
+    got = []
+    try:
+        for name, messages, kw, n_steps in QWEN4_SELFCHECK_CASES:
+            p_ids, _ = fmt.prompt(messages, **kw)
+            gen_ids, chks = eng.selfcheck(p_ids, n_steps=n_steps)
+            got.append({
+                "name": name,
+                "prompt_tokens": int(len(p_ids)),
+                "prompt_sha256": _ids_sha(p_ids),
+                "tokens": int(len(gen_ids)),
+                "sha256": _ids_sha(gen_ids),
+                "head": [int(x) for x in gen_ids[:16]],
+                "checksums": chks,
+            })
+    finally:
+        eng.close()
+
+    if args.write:
+        rec = {
+            "format": QWEN4_SELFCHECK_FORMAT,
+            "yasakani": __version__,
+            "model": info["model_id"],
+            "architecture": "qwen4_moe",
+            "kv_mode": plan.kv_mode_name,
+            "cases": got,
+        }
+        Path(args.write).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        print("wrote %d Qwen4 self-check reference record(s) to %s" % (len(got), args.write))
+        return 0
+
+    ref_path = Path(args.reference) if args.reference else info["root"] / "selfcheck.json"
+    if not ref_path.is_file():
+        print("no reference file (%s).  Pass --reference FILE or generate one with --write FILE." % ref_path)
+        return 2
+    ref = json.loads(ref_path.read_text(encoding="utf-8"))
+    if ref.get("format") != QWEN4_SELFCHECK_FORMAT:
+        print("the reference file has an unknown format (%r)" % ref.get("format"))
+        return 2
+    want = {c["name"]: c for c in ref.get("cases", [])}
+    bad = 0
+    for g in got:
+        w = want.get(g["name"])
+        if w is None:
+            print("  %-14s FAIL  not in the reference file" % g["name"])
+            bad += 1
+        elif w["prompt_sha256"] != g["prompt_sha256"]:
+            print("  %-14s FAIL  the prompt ids differ" % g["name"])
+            bad += 1
+        elif w["sha256"] != g["sha256"] or w["tokens"] != g["tokens"]:
+            n = next((i for i, (a, b) in enumerate(zip(w.get("head", []), g["head"])) if a != b), None)
+            print("  %-14s FAIL  the output differs%s" % (
+                g["name"], "" if n is None else " (first different token: #%d)" % (n + 1)))
+            bad += 1
+        else:
+            print("  %-14s PASS  (%d tokens, %d layer checksums)" % (g["name"], g["tokens"], len(g["checksums"])))
+    if bad:
+        print("self-check FAILED for %d case(s)." % bad)
+        return 1
+    print("self-check passed: Qwen4-35B-A3B reproduces the reference output.")
+    return 0
+
+
+_QWEN4_COMMANDS = {
+    "info": _qwen4_cmd_info,
+    "verify": _qwen4_cmd_verify,
+    "selfcheck": _qwen4_cmd_selfcheck,
+    "chat": _qwen4_cmd_chat,
+    "serve": _qwen4_cmd_serve,
+    "bench": _qwen4_cmd_bench,
+}
+
+
+def _qwen4_command(args):
+    """The Qwen4-35B-A3B command when the model folder is a Qwen4 folder (``is_qwen4_folder``), else None."""
+    names = {cmd_info: "info", cmd_verify: "verify", cmd_selfcheck: "selfcheck", cmd_chat: "chat", cmd_serve: "serve", cmd_bench: "bench"}
+    name = names.get(getattr(args, "func", None))
+    if name is None:
+        return None
+    d = getattr(args, "model_dir", None) or os.environ.get("YASAKANI_MODEL_DIR")
+    if not d or not is_qwen4_folder(d):
+        return None
+    args.qwen4_model_dir = Path(d)
+    return _QWEN4_COMMANDS[name]
+
+
 # ---- entry point ------------------------------------------------------------------------------------------------------------------
 def _inkling2_command(args):
     """The command of yasakani/inkling2_cli.py when the model folder is an Inkling-2 folder ("architecture": "inkling2" in its
@@ -1555,7 +2276,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pci_bus_order()                              # 0.1.5: --device N is nvidia-smi's GPU N; set before anything can start CUDA
     args = build_parser().parse_args(argv)
     try:
-        func = _inkling2_command(args) or args.func
+        func = _inkling2_command(args) or _qwen4_command(args) or args.func
         return int(func(args) or 0)
     except YasakaniError as ex:
         _say("error: %s" % ex)

@@ -236,7 +236,8 @@ class ServerMetrics:
 
 class ServerConfig:
     def __init__(self, host="127.0.0.1", port=8765, api_key=None, model_id="qwen3.8-27b", default_max_tokens=32768,
-                 max_tokens_cap=None, default_thinking_budget=None, hf_inkling2=False, prefix_cache_mb=DEFAULT_PREFIX_CACHE_MB):
+                 max_tokens_cap=None, default_thinking_budget=None, hf_inkling2=False, prefix_cache_mb=DEFAULT_PREFIX_CACHE_MB,
+                 qwen4=False):
         self.host, self.port, self.api_key, self.model_id = host, int(port), api_key, model_id
         self.default_max_tokens, self.max_tokens_cap = int(default_max_tokens), max_tokens_cap
         self.hf_inkling2 = bool(hf_inkling2)               # the Inkling-2 engine of #28 (a folder without yasakani.json)
@@ -255,6 +256,9 @@ class ServerConfig:
         self.loop_passes = 1                              # Looped Qwen3.8 passes (1 = off, 2..3 = active)
         self.loop_omega = 0.0                             # LoopCD-Hidden weight
         self.loop_think_only = True                       # LoopCD gated to <think>...</think> only
+        if qwen4:
+            from .qwen4_runner import configure_server_config
+            configure_server_config(self)
 
 
 class ApiState:

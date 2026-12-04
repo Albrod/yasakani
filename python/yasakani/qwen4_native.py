@@ -1,0 +1,1122 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 the YASAKANI authors
+"""ctypes binding and high-level wrapper for ``yskn_qwen4.dll`` (or ``yskn.dll`` Qwen4 extension).
+
+Matches ``qwen4_capi.h`` byte-for-byte. Supports both real shared libraries
+(``ctypes.CDLL``) and injected ctypes/mock libraries for offline testing.
+"""
+from __future__ import annotations
+
+import ctypes as C
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    from ._native import YasakaniError as _BaseError
+except ImportError:
+    try:
+        from yasakani._native import YasakaniError as _BaseError  # type: ignore[import-not-found]
+    except Exception:
+        _BaseError = RuntimeError  # type: ignore[assignment,misc]
+
+
+class Qwen4Error(_BaseError):
+    """Engine or C ABI error raised by the Qwen4 native runtime."""
+
+
+# ---- Constants matching qwen4_capi.h --------------------------------------------------------------------------------
+ABI_VERSION = 1
+VOCAB_SIZE = 248320
+HIDDEN_SIZE = 2048
+NUM_LAYERS = 40
+MAX_NATIVE_CTX = 1048576
+
+ROTG4_KV_BYTES_PER_TOK = 5440
+FP8_IDX_BYTES_PER_TOK = 320
+ROTG4_TOTAL_BYTES_PER_TOK = 5760
+BF16_KV_BYTES_PER_TOK = 20480
+BF16_IDX_BYTES_PER_TOK = 640
+BF16_TOTAL_BYTES_PER_TOK = 21120
+FIXED_STATE_BYTES = 64_536_576  # 61.55 MiB (30L GDN FP32 S + 30L GDN conv + 1L PLE conv)
+
+# Native Vision Tower & 3D MRoPE geometry matching q4_vision.hpp / yskn_qwen4_abi.h
+VISION_PATCH_SIZE = 16
+VISION_SPATIAL_MERGE = 2
+VISION_STRIDE_PX = VISION_PATCH_SIZE * VISION_SPATIAL_MERGE  # 32 px
+VISION_PATCH_DIM = 1536  # 3 * 2 * 16 * 16
+VISION_OUT_DIM = HIDDEN_SIZE  # 2048
+VISION_IMAGE_PAD_ID = 248056
+VISION_VIDEO_PAD_ID = 248057
+
+# Container 4-byte binary magic headers:
+#   - Main Qwen4 weights (`.yskn` or legacy `.yq4`): `YQK4` (q4_format.hpp) / `YQ4\0`
+#   - Legacy non-Qwen4 YASAKANI weights (Qwen3.8 / Gemma 4 / Inkling-2): `YSKN` (never matched as Qwen4!)
+#   - Qwen4 sidecars: `YQD2` (DFlash2 drafter), `YQV4` (Vision Tower), `PLE8` / `PLE4` (Layer-1 PLE)
+QWEN4_CONTAINER_MAGICS: Tuple[bytes, ...] = (b"YQK4", b"YQ4\x00")
+QWEN4_DFLASH2_MAGIC = b"YQD2"
+QWEN4_VISION_MAGIC = b"YQV4"
+QWEN4_PLE_MAGICS: Tuple[bytes, ...] = (b"PLE8", b"PLE4")
+LEGACY_YSKN_MAGIC = b"YSKN"
+_NON_WEIGHTS_MAGICS: Tuple[bytes, ...] = (
+    LEGACY_YSKN_MAGIC,
+    QWEN4_DFLASH2_MAGIC,
+    QWEN4_VISION_MAGIC,
+    *QWEN4_PLE_MAGICS,
+)
+
+
+def read_file_magic(path: str | os.PathLike[str], n: int = 4) -> bytes:
+    """Read the leading ``n`` magic bytes of a file (returns ``b""`` on error)."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(n)
+    except OSError:
+        return b""
+
+
+def is_qwen4_weights_file(path: str | os.PathLike[str], *, allow_yq4_ext: bool = True) -> bool:
+    """True when ``path`` is a Qwen4 main weights container (``.yskn`` or ``.yq4`` with ``YQK4``/``YQ4\\0`` magic).
+
+    Existing YASAKANI ``.yskn`` models (magic ``YSKN``) and Qwen4 sidecars (``YQD2``/``YQV4``/``PLE8``/``PLE4``)
+    always return ``False``.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return False
+    magic = read_file_magic(p, 4)
+    if magic in QWEN4_CONTAINER_MAGICS:
+        return True
+    if magic in _NON_WEIGHTS_MAGICS:
+        return False
+    if allow_yq4_ext and p.suffix.lower() == ".yq4":
+        low = p.name.lower()
+        return not any(k in low for k in ("dflash", "draft", "mtp", "vision"))
+    return False
+
+
+def is_qwen4_dflash2_file(path: str | os.PathLike[str]) -> bool:
+    """True when ``path`` is a Qwen4 DFlash2 drafter container (magic ``YQD2``)."""
+    p = Path(path)
+    return p.is_file() and read_file_magic(p, 4) == QWEN4_DFLASH2_MAGIC
+
+
+def is_qwen4_vision_file(path: str | os.PathLike[str]) -> bool:
+    """True when ``path`` is a Qwen4 Vision Tower sidecar container (magic ``YQV4``)."""
+    p = Path(path)
+    return p.is_file() and read_file_magic(p, 4) == QWEN4_VISION_MAGIC
+
+# Status codes
+STATUS_OK = 0
+STATUS_ERR_INVALID_ARG = -1
+STATUS_ERR_IO = -2
+STATUS_ERR_FORMAT = -3
+STATUS_ERR_OOM_VRAM = -4
+STATUS_ERR_OOM_HOST = -5
+STATUS_ERR_CUDA = -6
+STATUS_ERR_CTX_FULL = -7
+STATUS_ERR_CANCELLED = -8
+STATUS_ERR_UNSUPPORTED = -9
+STATUS_ERR_INTERNAL = -10
+
+# KV cache modes
+KV_ROTG4 = 0
+KV_BF16 = 1
+KV_MODE_NAMES: Dict[int, str] = {KV_ROTG4: "rotg4", KV_BF16: "bf16"}
+
+# PLE Host RAM modes
+PLE_AUTO = 0
+PLE_FP8_PINNED = 1
+PLE_Q4_PINNED = 2
+PLE_MMAP = 3
+PLE_VRAM = 4
+PLE_MODE_NAMES: Dict[int, str] = {
+    PLE_AUTO: "auto",
+    PLE_FP8_PINNED: "fp8_pinned",
+    PLE_Q4_PINNED: "q4_pinned",
+    PLE_MMAP: "mmap",
+    PLE_VRAM: "vram",
+}
+PLE_MODE_BY_NAME: Dict[str, int] = {v: k for k, v in PLE_MODE_NAMES.items()}
+
+# Drafter modes
+DRAFT_NONE = 0
+DRAFT_DFLASH2 = 1
+DRAFT_MTP = 2
+DRAFT_MODE_NAMES: Dict[int, str] = {
+    DRAFT_NONE: "none",
+    DRAFT_DFLASH2: "dflash2",
+    DRAFT_MTP: "mtp",
+}
+DRAFT_MODE_BY_NAME: Dict[str, int] = {v: k for k, v in DRAFT_MODE_NAMES.items()}
+
+
+# ---- ctypes Structures matching qwen4_capi.h ------------------------------------------------------------------------
+class Qwen4CreateParams(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("flags", C.c_int32),
+        ("yq4_path", C.c_char_p),
+        ("ple_path", C.c_char_p),
+        ("draft_path", C.c_char_p),
+        ("max_ctx", C.c_int32),
+        ("device", C.c_int32),
+        ("kv_mode", C.c_int32),
+        ("ple_mode", C.c_int32),
+        ("draft_mode", C.c_int32),
+        ("use_graph", C.c_int32),
+    ]
+
+
+class Qwen4LayerChecksum(C.Structure):
+    _fields_ = [
+        ("layer", C.c_int32),
+        ("rms", C.c_float),
+        ("sum", C.c_float),
+        ("head4", C.c_float * 4),
+    ]
+
+
+class Qwen4DraftOut(C.Structure):
+    _fields_ = [
+        ("n_tokens", C.c_int32),
+        ("n_drafted", C.c_int32),
+        ("n_accepted", C.c_int32),
+        ("stopped", C.c_int32),
+    ]
+
+
+class Qwen4Info(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("abi_version", C.c_int32),
+        ("vocab_size", C.c_int32),
+        ("hidden_size", C.c_int32),
+        ("num_layers", C.c_int32),
+        ("max_ctx", C.c_int32),
+        ("kv_mode", C.c_int32),
+        ("ple_mode", C.c_int32),
+        ("draft_mode", C.c_int32),
+        ("draft_block_size", C.c_int32),
+        ("vram_bytes", C.c_uint64),
+        ("host_ple_bytes", C.c_uint64),
+        ("fixed_state_bytes", C.c_uint64),
+    ]
+
+
+# ---- Function signatures --------------------------------------------------------------------------------------------
+P = C.c_void_p
+U8 = C.c_uint8
+U16 = C.c_uint16
+I32 = C.c_int32
+I64 = C.c_int64
+U64 = C.c_uint64
+F32 = C.c_float
+
+REQUIRED_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_create": ([C.POINTER(Qwen4CreateParams)], P),
+    "yskn_q4_free": ([P], None),
+    "yskn_q4_reset": ([P], I32),
+    "yskn_q4_prefill": ([P, C.POINTER(I32), I32, C.POINTER(I32)], I32),
+    "yskn_q4_step": ([P, I32, I32, C.POINTER(I32)], I32),
+    "yskn_q4_step_draft": (
+        [P, I32, I32, C.POINTER(I32), I32, C.POINTER(I32), I32, C.POINTER(Qwen4DraftOut)],
+        I32,
+    ),
+    "yskn_q4_get_logits": ([P, C.POINTER(F32), I32], I32),
+    "yskn_q4_selfcheck": (
+        [
+            P,
+            C.POINTER(I32),
+            I32,
+            I32,
+            C.POINTER(I32),
+            C.POINTER(Qwen4LayerChecksum),
+            I32,
+            C.POINTER(I32),
+        ],
+        I32,
+    ),
+    "yskn_q4_kv_bytes_per_tok": ([P], I64),
+    "yskn_q4_ple_mode": ([P], I32),
+}
+
+VISION_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_load_vision": ([P, C.c_char_p], I32),
+    "yskn_q4_unload_vision": ([P], I32),
+    "yskn_q4_vision_loaded": ([P], I32),
+    "yskn_q4_vision_vram_bytes": ([P], U64),
+    "yskn_q4_encode_image_patches": (
+        [P, C.POINTER(F32), I32, I32, I32, C.POINTER(U16), I32, C.POINTER(I32)],
+        I32,
+    ),
+    "yskn_q4_encode_rgb_u8": (
+        [P, C.POINTER(U8), I32, I32, I32, C.POINTER(U16), I32, C.POINTER(I32)],
+        I32,
+    ),
+    "yskn_q4_prefill_multimodal": (
+        [
+            P,
+            C.POINTER(I32),
+            I32,
+            C.POINTER(U16),
+            I32,
+            C.POINTER(I32),
+            I32,
+            C.POINTER(I32),
+            I32,
+            C.POINTER(I32),
+        ],
+        I32,
+    ),
+}
+
+OPTIONAL_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_position": ([P], I32),
+    "yskn_q4_vocab_size": ([P], I32),
+    "yskn_q4_info_get": ([P, C.POINTER(Qwen4Info)], I32),
+    "yskn_q4_cancel": ([P], I32),
+    "yskn_q4_truncate": ([P, I32], I32),
+    "yskn_q4_set_sampling": ([P, F32, F32, I32, F32, U64], I32),
+    "yskn_q4_last_error": ([], C.c_char_p),
+    "yskn_q4_build_info": ([], C.c_char_p),
+    **VISION_SIGNATURES,
+}
+
+
+MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so")
+QWEN4_LIBRARY_NAME = "yskn_qwen4.dll" if sys.platform == "win32" else "libyskn_qwen4.so"
+MAIN_LIBRARY_NAME = "yskn.dll" if sys.platform == "win32" else "libyskn.so"
+
+
+def _candidate_paths(explicit: Optional[str]) -> List[Path]:
+    out: List[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = os.path.normcase(os.path.abspath(str(p)))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+
+    def _add_hint(raw: str) -> None:
+        p = Path(raw)
+        if p.is_dir():
+            _add(p / QWEN4_LIBRARY_NAME)
+            _add(p / MAIN_LIBRARY_NAME)
+        elif p.name.lower() in MAIN_LIBRARY_NAMES:
+            # Launcher/CLI often passes --dll engine/yskn.dll; prefer sibling yskn_qwen4.dll first!
+            _add(p.parent / QWEN4_LIBRARY_NAME)
+            _add(p)
+        else:
+            _add(p)
+
+    if explicit:
+        _add_hint(explicit)
+        return out
+
+    q4_env = (os.environ.get("YASAKANI_QWEN4_DLL") or "").strip()
+    if q4_env:
+        _add_hint(q4_env)
+    main_env = (os.environ.get("YASAKANI_DLL") or "").strip()
+    if main_env:
+        _add_hint(main_env)
+
+    here = Path(__file__).resolve().parent
+    search_dirs: List[Path] = [
+        here,
+        here / "bin",
+        here / "engine",
+        here.parent,
+        here.parent / "bin",
+        here.parent / "engine",
+    ]
+    if len(here.parents) >= 2:
+        root = here.parents[1]
+        search_dirs.extend(
+            [
+                root / "engine",
+                root / "bin",
+                root / "build" / "bin",
+                root / "build" / "bin" / "Release",
+                root / "build" / "Release",
+                root / "build_qwen4" / "bin",
+                root / "build_qwen4" / "Release",
+            ]
+        )
+    # Also walk up ancestor folders (e.g. quickstart <home>/venv/Lib/site-packages/yasakani -> <home>/engine/)
+    for anc in list(here.parents)[:5]:
+        search_dirs.append(anc / "engine")
+    search_dirs.extend(
+        [
+            here.parent / "work" / "engine" / "build" / "Release",
+            here.parent / "work" / "engine" / "build",
+            Path.cwd() / "engine",
+            Path.cwd() / "bin",
+        ]
+    )
+
+    # Prefer dedicated yskn_qwen4.{dll,so} across all search dirs before falling back to yskn.{dll,so}.
+    for d in search_dirs:
+        _add(d / QWEN4_LIBRARY_NAME)
+    for d in search_dirs:
+        _add(d / MAIN_LIBRARY_NAME)
+    return out
+
+
+def find_qwen4_library(explicit: Optional[str] = None) -> Path:
+    """Locate ``yskn_qwen4.dll`` (or ``yskn.dll`` carrying Qwen4 exports)."""
+    tried: List[str] = []
+    for p in _candidate_paths(explicit):
+        tried.append(str(p))
+        if p.is_file():
+            return p.resolve()
+    raise Qwen4Error(
+        "Qwen4 engine library (yskn_qwen4.dll / libyskn_qwen4.so) not found; "
+        "set YASAKANI_QWEN4_DLL or pass dll=. Looked in: " + "; ".join(tried)
+    )
+
+
+class Qwen4NativeLib:
+    """Loaded Qwen4 native C ABI library with typed ctypes bindings.
+
+    Can either load a shared library from ``path`` via ``ctypes.CDLL``, or wrap
+    an already-loaded ``cdll`` / ctypes-compatible mock library object (used by
+    offline unit tests).
+    """
+
+    def __init__(self, path: Optional[str | os.PathLike[str]] = None, *, cdll: Any = None):
+        if cdll is not None:
+            self.path = Path(str(path)) if path is not None else Path("<in-memory-mock>")
+            self.dll = cdll
+        else:
+            self.path = find_qwen4_library(str(path) if path is not None else None)
+            os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+            try:
+                self.dll = C.CDLL(str(self.path))
+            except OSError as ex:
+                raise Qwen4Error(f"failed to load Qwen4 library {self.path}: {ex}") from ex
+
+        self.fn: Dict[str, Any] = {}
+        missing: List[str] = []
+        for name, (argtypes, restype) in REQUIRED_SIGNATURES.items():
+            f = getattr(self.dll, name, None)
+            if f is None:
+                missing.append(name)
+                continue
+            if hasattr(f, "argtypes") and not isinstance(f, C._CFuncPtr):
+                f.argtypes = argtypes
+                f.restype = restype
+            elif isinstance(f, C._CFuncPtr) and not getattr(f, "_mock_fixed_sig", False):
+                try:
+                    f.argtypes = argtypes
+                    f.restype = restype
+                except (AttributeError, TypeError):
+                    pass
+            self.fn[name] = f
+        if missing:
+            raise Qwen4Error("Qwen4 library is missing required C ABI exports: " + ", ".join(missing))
+
+        for name, (argtypes, restype) in OPTIONAL_SIGNATURES.items():
+            f = getattr(self.dll, name, None)
+            if f is None:
+                continue
+            if hasattr(f, "argtypes") and not isinstance(f, C._CFuncPtr):
+                f.argtypes = argtypes
+                f.restype = restype
+            elif isinstance(f, C._CFuncPtr) and not getattr(f, "_mock_fixed_sig", False):
+                try:
+                    f.argtypes = argtypes
+                    f.restype = restype
+                except (AttributeError, TypeError):
+                    pass
+            self.fn[name] = f
+
+    @property
+    def supports_truncate(self) -> bool:
+        return "yskn_q4_truncate" in self.fn
+
+    @property
+    def supports_cancel(self) -> bool:
+        return "yskn_q4_cancel" in self.fn
+
+    @property
+    def supports_set_sampling(self) -> bool:
+        return "yskn_q4_set_sampling" in self.fn
+
+    @property
+    def supports_vision(self) -> bool:
+        return all(name in self.fn for name in VISION_SIGNATURES)
+
+    def last_error(self) -> str:
+        f = self.fn.get("yskn_q4_last_error")
+        if f is None:
+            return ""
+        raw = f()
+        if not raw:
+            return ""
+        if isinstance(raw, int):
+            raw = C.string_at(raw)
+        return raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+    def build_info(self) -> str:
+        f = self.fn.get("yskn_q4_build_info")
+        if f is None:
+            return ""
+        raw = f()
+        if not raw:
+            return ""
+        if isinstance(raw, int):
+            raw = C.string_at(raw)
+        return raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+
+def _i32_ptr(arr: np.ndarray) -> Any:
+    return arr.ctypes.data_as(C.POINTER(C.c_int32))
+
+
+def _f32_ptr(arr: np.ndarray) -> Any:
+    return arr.ctypes.data_as(C.POINTER(C.c_float))
+
+
+def _u8_ptr(arr: np.ndarray) -> Any:
+    return arr.ctypes.data_as(C.POINTER(C.c_uint8))
+
+
+def _u16_ptr(arr: np.ndarray) -> Any:
+    return arr.ctypes.data_as(C.POINTER(C.c_uint16))
+
+
+class Qwen4Engine:
+    """High-level thread-safe Python wrapper over ``yskn_q4_*`` C ABI.
+
+    Maintains an exact mirror (``_fed_ids``) of the token sequence currently
+    committed inside the engine's GDN + PLE + QSA caches so multi-turn prompts
+    automatically reuse live prefix state without redundant prefill.
+    """
+
+    supports_logits: bool = True
+
+    def __init__(
+        self,
+        yq4_path: str | os.PathLike[str],
+        ple_path: str | os.PathLike[str],
+        *,
+        max_ctx: int = 32768,
+        device: int = 0,
+        kv_mode: int | str = KV_ROTG4,
+        ple_mode: int | str = PLE_AUTO,
+        draft_path: Optional[str | os.PathLike[str]] = None,
+        draft_mode: int | str = DRAFT_NONE,
+        use_graph: bool = True,
+        flags: int = 0,
+        dll: Optional[str | os.PathLike[str]] = None,
+        lib: Optional[Qwen4NativeLib] = None,
+    ):
+        self.lib = lib if lib is not None else Qwen4NativeLib(dll)
+        self._f = self.lib.fn
+        self._lock = threading.RLock()
+        self._cancelled = False
+        self._handle: Any = None
+
+        kv_code = KV_ROTG4 if kv_mode in (KV_ROTG4, "rotg4") else (KV_BF16 if kv_mode in (KV_BF16, "bf16") else int(kv_mode))
+        ple_code = PLE_MODE_BY_NAME[ple_mode] if isinstance(ple_mode, str) else int(ple_mode)
+        draft_code = DRAFT_MODE_BY_NAME[draft_mode] if isinstance(draft_mode, str) else int(draft_mode)
+        if draft_path is not None and draft_code == DRAFT_NONE:
+            draft_code = DRAFT_DFLASH2
+
+        self._yq4_bytes = str(yq4_path).encode("utf-8")
+        self._ple_bytes = str(ple_path).encode("utf-8")
+        self._draft_bytes = str(draft_path).encode("utf-8") if draft_path is not None else None
+
+        params = Qwen4CreateParams(
+            struct_size=C.sizeof(Qwen4CreateParams),
+            flags=int(flags),
+            yq4_path=self._yq4_bytes,
+            ple_path=self._ple_bytes,
+            draft_path=self._draft_bytes,
+            max_ctx=int(max_ctx),
+            device=int(device),
+            kv_mode=int(kv_code),
+            ple_mode=int(ple_code),
+            draft_mode=int(draft_code),
+            use_graph=1 if use_graph else 0,
+        )
+        handle = self._f["yskn_q4_create"](C.byref(params))
+        if not handle:
+            msg = self.lib.last_error() or "yskn_q4_create returned NULL"
+            raise Qwen4Error(f"failed to initialize Qwen4 engine: {msg}")
+        self._handle = handle
+
+        self.max_ctx = int(max_ctx)
+        self.kv_mode = kv_code
+        self.use_graph = bool(use_graph)
+        self.draft_mode = draft_code
+        self.draft_block_size = 8 if draft_code == DRAFT_DFLASH2 else (2 if draft_code == DRAFT_MTP else 0)
+        self.vram_bytes = 0
+        self.host_ple_bytes = 0
+        self.fixed_state_bytes = FIXED_STATE_BYTES
+        self.vocab_size = VOCAB_SIZE
+
+        if "yskn_q4_vocab_size" in self._f:
+            v = int(self._f["yskn_q4_vocab_size"](self._handle))
+            if v > 0:
+                self.vocab_size = v
+        if "yskn_q4_info_get" in self._f:
+            info = Qwen4Info(struct_size=C.sizeof(Qwen4Info))
+            rc = int(self._f["yskn_q4_info_get"](self._handle, C.byref(info)))
+            if rc == STATUS_OK:
+                if info.vocab_size > 0:
+                    self.vocab_size = int(info.vocab_size)
+                if info.max_ctx > 0:
+                    self.max_ctx = int(info.max_ctx)
+                self.kv_mode = int(info.kv_mode)
+                self.draft_mode = int(info.draft_mode)
+                self.draft_block_size = int(info.draft_block_size)
+                self.vram_bytes = int(info.vram_bytes)
+                self.host_ple_bytes = int(info.host_ple_bytes)
+                if info.fixed_state_bytes > 0:
+                    self.fixed_state_bytes = int(info.fixed_state_bytes)
+
+        self._logits_buf = np.empty(self.vocab_size, dtype=np.float32)
+        self._fed_ids: List[int] = []
+        self._fed_mm_sig: Optional[Tuple[Any, ...]] = None
+        self._last_pred: Optional[int] = None
+        self._vision_path: Optional[str] = None
+
+    def _need_open(self) -> None:
+        if not self._handle:
+            raise Qwen4Error("Qwen4Engine is closed")
+
+    def _check(self, rc: int, op: str) -> None:
+        if rc != STATUS_OK:
+            detail = self.lib.last_error()
+            msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
+            raise Qwen4Error(msg)
+
+    @property
+    def kv_bytes_per_tok(self) -> int:
+        with self._lock:
+            self._need_open()
+            return int(self._f["yskn_q4_kv_bytes_per_tok"](self._handle))
+
+    @property
+    def ple_mode(self) -> int:
+        with self._lock:
+            self._need_open()
+            return int(self._f["yskn_q4_ple_mode"](self._handle))
+
+    @property
+    def ple_mode_name(self) -> str:
+        return PLE_MODE_NAMES.get(self.ple_mode, f"unknown({self.ple_mode})")
+
+    @property
+    def supports_draft(self) -> bool:
+        return self.draft_mode != DRAFT_NONE and self.draft_block_size > 0
+
+    @property
+    def supports_vision(self) -> bool:
+        return self.lib.supports_vision
+
+    @property
+    def vision_loaded(self) -> bool:
+        with self._lock:
+            if not self._handle or "yskn_q4_vision_loaded" not in self._f:
+                return False
+            return bool(int(self._f["yskn_q4_vision_loaded"](self._handle)))
+
+    @property
+    def has_vision(self) -> bool:
+        return self.vision_loaded
+
+    @property
+    def vision_vram_bytes(self) -> int:
+        with self._lock:
+            if not self._handle or "yskn_q4_vision_vram_bytes" not in self._f:
+                return 0
+            return int(self._f["yskn_q4_vision_vram_bytes"](self._handle))
+
+    def load_vision(self, vision_yskn_path: str | os.PathLike[str]) -> None:
+        """Load the Qwen4 Vision Tower YQV4 sidecar on demand into GPU VRAM."""
+        path_str = os.fspath(vision_yskn_path)
+        if not path_str:
+            raise ValueError("load_vision requires a non-empty YQV4 sidecar path")
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_load_vision" not in self._f:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export Vision Tower APIs (yskn_q4_load_vision)")
+            raw_path = str(path_str).encode("utf-8")
+            rc = int(self._f["yskn_q4_load_vision"](self._handle, raw_path))
+            self._check(rc, "yskn_q4_load_vision")
+            self._vision_path = str(path_str)
+
+    def unload_vision(self) -> None:
+        """Release all Vision Tower GPU VRAM immediately."""
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_unload_vision" not in self._f:
+                return
+            rc = int(self._f["yskn_q4_unload_vision"](self._handle))
+            self._check(rc, "yskn_q4_unload_vision")
+            self._vision_path = None
+
+    def encode_image_patches(
+        self,
+        patches_f32: np.ndarray,
+        grid_t: int,
+        grid_h: int,
+        grid_w: int,
+    ) -> np.ndarray:
+        """Encode pre-patchified float32 patches ``[S, 1536]`` -> host BF16 ``[S//4, 2048]`` (``uint16``)."""
+        gt, gh, gw = int(grid_t), int(grid_h), int(grid_w)
+        if gt <= 0 or gh <= 0 or gw <= 0 or (gh % VISION_SPATIAL_MERGE) != 0 or (gw % VISION_SPATIAL_MERGE) != 0:
+            raise ValueError(f"invalid vision grid_thw=({gt}, {gh}, {gw}): grid_h and grid_w must be positive even ints")
+        n_patches = gt * gh * gw
+        expected_toks = n_patches // (VISION_SPATIAL_MERGE * VISION_SPATIAL_MERGE)
+        arr = np.ascontiguousarray(np.asarray(patches_f32, dtype=np.float32))
+        if arr.size != n_patches * VISION_PATCH_DIM:
+            raise ValueError(
+                f"patches_f32 size {arr.size} does not match grid ({gt},{gh},{gw}) * {VISION_PATCH_DIM}"
+            )
+        out = np.empty((expected_toks, VISION_OUT_DIM), dtype=np.uint16)
+        n_toks = C.c_int32(0)
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_encode_image_patches" not in self._f:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export yskn_q4_encode_image_patches")
+            rc = int(
+                self._f["yskn_q4_encode_image_patches"](
+                    self._handle,
+                    _f32_ptr(arr),
+                    gt,
+                    gh,
+                    gw,
+                    _u16_ptr(out),
+                    expected_toks,
+                    C.byref(n_toks),
+                )
+            )
+            self._check(rc, "yskn_q4_encode_image_patches")
+            got = int(n_toks.value) if n_toks.value > 0 else expected_toks
+            return out[:got]
+
+    def encode_rgb_u8(self, rgb_u8: np.ndarray) -> np.ndarray:
+        """Encode raw ``uint8`` RGB image ``[H, W, 3]`` or frames ``[n_frames, H, W, 3]`` -> BF16 ``[n_toks, 2048]``."""
+        arr = np.ascontiguousarray(np.asarray(rgb_u8, dtype=np.uint8))
+        if arr.ndim == 3:
+            arr = arr[None, ...]
+        if arr.ndim != 4 or arr.shape[3] != 3:
+            raise ValueError(f"encode_rgb_u8 expects [H, W, 3] or [n_frames, H, W, 3] uint8, got {arr.shape}")
+        n_frames, h_px, w_px, _ = (int(x) for x in arr.shape)
+        if (
+            n_frames <= 0
+            or h_px <= 0
+            or w_px <= 0
+            or (h_px % VISION_STRIDE_PX) != 0
+            or (w_px % VISION_STRIDE_PX) != 0
+        ):
+            raise ValueError(
+                f"encode_rgb_u8 requires positive n_frames and H, W multiples of {VISION_STRIDE_PX}, "
+                f"got ({n_frames}, {h_px}, {w_px})"
+            )
+        grid_t = (n_frames + 1) // 2
+        grid_h = h_px // VISION_PATCH_SIZE
+        grid_w = w_px // VISION_PATCH_SIZE
+        expected_toks = (grid_t * grid_h * grid_w) // (VISION_SPATIAL_MERGE * VISION_SPATIAL_MERGE)
+        out = np.empty((expected_toks, VISION_OUT_DIM), dtype=np.uint16)
+        n_toks = C.c_int32(0)
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_encode_rgb_u8" not in self._f:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export yskn_q4_encode_rgb_u8")
+            rc = int(
+                self._f["yskn_q4_encode_rgb_u8"](
+                    self._handle,
+                    _u8_ptr(arr),
+                    n_frames,
+                    h_px,
+                    w_px,
+                    _u16_ptr(out),
+                    expected_toks,
+                    C.byref(n_toks),
+                )
+            )
+            self._check(rc, "yskn_q4_encode_rgb_u8")
+            got = int(n_toks.value) if n_toks.value > 0 else expected_toks
+            return out[:got]
+
+    def prefill_multimodal(
+        self,
+        ids: Sequence[int] | np.ndarray,
+        vis_embeds_bf16: Optional[np.ndarray],
+        image_grids_thw: Sequence[Tuple[int, int, int]] = (),
+        video_grids_thw: Sequence[Tuple[int, int, int]] = (),
+    ) -> int:
+        """Prefill interleaved text + vision embeddings using exact Qwen4 3D Interleaved MRoPE."""
+        img_list = [tuple(int(v) for v in g) for g in image_grids_thw]
+        vid_list = [tuple(int(v) for v in g) for g in video_grids_thw]
+        if vis_embeds_bf16 is None and not img_list and not vid_list:
+            return self.prefill(ids)
+
+        id_arr = np.ascontiguousarray(np.asarray(ids, dtype=np.int32).ravel())
+        if id_arr.size == 0:
+            raise ValueError("prefill_multimodal requires at least one token ID")
+
+        if vis_embeds_bf16 is not None:
+            vis_arr = np.ascontiguousarray(np.asarray(vis_embeds_bf16, dtype=np.uint16))
+            if vis_arr.ndim == 1:
+                if vis_arr.size % VISION_OUT_DIM != 0:
+                    raise ValueError(f"vis_embeds_bf16 size {vis_arr.size} is not divisible by {VISION_OUT_DIM}")
+                vis_arr = vis_arr.reshape(-1, VISION_OUT_DIM)
+            elif vis_arr.ndim != 2 or vis_arr.shape[1] != VISION_OUT_DIM:
+                raise ValueError(f"vis_embeds_bf16 must have shape [n_vis_toks, {VISION_OUT_DIM}], got {vis_arr.shape}")
+            n_vis_toks = int(vis_arr.shape[0])
+            vis_ptr = _u16_ptr(vis_arr) if n_vis_toks > 0 else C.POINTER(C.c_uint16)()
+        else:
+            n_vis_toks = 0
+            vis_ptr = C.POINTER(C.c_uint16)()
+
+        if img_list:
+            img_arr = np.ascontiguousarray(np.asarray(img_list, dtype=np.int32).reshape(-1, 3))
+            img_ptr = _i32_ptr(img_arr)
+        else:
+            img_arr = None
+            img_ptr = C.POINTER(C.c_int32)()
+
+        if vid_list:
+            vid_arr = np.ascontiguousarray(np.asarray(vid_list, dtype=np.int32).reshape(-1, 3))
+            vid_ptr = _i32_ptr(vid_arr)
+        else:
+            vid_arr = None
+            vid_ptr = C.POINTER(C.c_int32)()
+
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_prefill_multimodal" not in self._f:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export yskn_q4_prefill_multimodal")
+            if len(self._fed_ids) + int(id_arr.size) > self.max_ctx:
+                raise Qwen4Error(
+                    f"prefill_multimodal overflow: pos={len(self._fed_ids)} + {id_arr.size} > max_ctx={self.max_ctx}"
+                )
+            nxt = C.c_int32(0)
+            rc = int(
+                self._f["yskn_q4_prefill_multimodal"](
+                    self._handle,
+                    _i32_ptr(id_arr),
+                    int(id_arr.size),
+                    vis_ptr,
+                    n_vis_toks,
+                    img_ptr,
+                    len(img_list),
+                    vid_ptr,
+                    len(vid_list),
+                    C.byref(nxt),
+                )
+            )
+            self._check(rc, "yskn_q4_prefill_multimodal")
+            self._fed_ids.extend(int(x) for x in id_arr.tolist())
+            self._last_pred = int(nxt.value)
+            return self._last_pred
+
+    @property
+    def fed_ids(self) -> Tuple[int, ...]:
+        return tuple(self._fed_ids)
+
+    def position(self) -> int:
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_position" in self._f:
+                return int(self._f["yskn_q4_position"](self._handle))
+            return len(self._fed_ids)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._need_open()
+            self._check(int(self._f["yskn_q4_reset"](self._handle)), "yskn_q4_reset")
+            self._fed_ids.clear()
+            self._fed_mm_sig = None
+            self._last_pred = None
+            self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        h = self._handle
+        if h and "yskn_q4_cancel" in self._f:
+            self._f["yskn_q4_cancel"](h)
+
+    def clear_cancel(self) -> None:
+        self._cancelled = False
+
+    def set_sampling(
+        self,
+        *,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        min_p: float = 0.0,
+        seed: int = 0,
+    ) -> None:
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_set_sampling" in self._f:
+                rc = int(
+                    self._f["yskn_q4_set_sampling"](
+                        self._handle,
+                        C.c_float(float(temperature)),
+                        C.c_float(float(top_p)),
+                        C.c_int32(int(top_k)),
+                        C.c_float(float(min_p)),
+                        C.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+                    )
+                )
+                if rc not in (STATUS_OK, STATUS_ERR_UNSUPPORTED):
+                    self._check(rc, "yskn_q4_set_sampling")
+
+    def prefill(self, ids: Sequence[int] | np.ndarray) -> int:
+        """Feed ``ids`` into the engine starting from the current position; return greedy next token."""
+        arr = np.ascontiguousarray(np.asarray(ids, dtype=np.int32).ravel())
+        if arr.size == 0:
+            raise ValueError("prefill requires at least one token ID")
+        with self._lock:
+            self._need_open()
+            if len(self._fed_ids) + int(arr.size) > self.max_ctx:
+                raise Qwen4Error(
+                    f"prefill overflow: pos={len(self._fed_ids)} + {arr.size} > max_ctx={self.max_ctx}"
+                )
+            nxt = C.c_int32(0)
+            rc = int(self._f["yskn_q4_prefill"](self._handle, _i32_ptr(arr), int(arr.size), C.byref(nxt)))
+            self._check(rc, "yskn_q4_prefill")
+            self._fed_ids.extend(int(x) for x in arr.tolist())
+            self._last_pred = int(nxt.value)
+            return self._last_pred
+
+    def step(self, tok_id: int, *, use_graph: Optional[bool] = None) -> int:
+        """Feed a single token ``tok_id`` and return the next greedy token."""
+        ug = self.use_graph if use_graph is None else bool(use_graph)
+        with self._lock:
+            self._need_open()
+            if len(self._fed_ids) >= self.max_ctx:
+                raise Qwen4Error(f"context full at max_ctx={self.max_ctx}")
+            nxt = C.c_int32(0)
+            rc = int(self._f["yskn_q4_step"](self._handle, int(tok_id), 1 if ug else 0, C.byref(nxt)))
+            self._check(rc, "yskn_q4_step")
+            self._fed_ids.append(int(tok_id))
+            self._last_pred = int(nxt.value)
+            return self._last_pred
+
+    def step_draft(
+        self,
+        frontier_tok: int,
+        *,
+        max_draft: int = 8,
+        stop_ids: Sequence[int] = (),
+    ) -> Tuple[List[int], int, int, bool]:
+        """Run one speculative round from ``frontier_tok`` -> ``(emitted_tokens, n_drafted, n_accepted, stopped)``.
+
+        Invariant matching ``qwen4_capi.h``: ``frontier_tok`` and all accepted drafts
+        except the final returned token are committed into the engine state (the final
+        emitted token becomes the next round's frontier, or terminates if stopped).
+        """
+        max_out = max(2, int(max_draft) + 1)
+        out_arr = np.zeros(max_out, dtype=np.int32)
+        stop_arr = np.ascontiguousarray(np.asarray(list(stop_ids), dtype=np.int32).ravel())
+        stop_ptr = _i32_ptr(stop_arr) if stop_arr.size > 0 else C.POINTER(C.c_int32)()
+        info = Qwen4DraftOut()
+        with self._lock:
+            self._need_open()
+            rc = int(
+                self._f["yskn_q4_step_draft"](
+                    self._handle,
+                    int(frontier_tok),
+                    int(max_draft),
+                    stop_ptr,
+                    int(stop_arr.size),
+                    _i32_ptr(out_arr),
+                    int(max_out),
+                    C.byref(info),
+                )
+            )
+            self._check(rc, "yskn_q4_step_draft")
+            n_tok = int(info.n_tokens)
+            emitted = [int(out_arr[i]) for i in range(max(0, min(n_tok, max_out)))]
+            # Engine committed frontier_tok plus any accepted drafts preceding the final emitted token.
+            # When stopped on an accepted draft, emitted[-1] is the stop token (not fed).
+            self._fed_ids.append(int(frontier_tok))
+            if len(emitted) > 1:
+                self._fed_ids.extend(emitted[:-1])
+            self._last_pred = emitted[-1] if emitted else None
+            return emitted, int(info.n_drafted), int(info.n_accepted), bool(info.stopped)
+
+    def get_logits(self, *, copy: bool = True) -> np.ndarray:
+        """Retrieve FP32 logits ``[vocab_size]`` for the most recent prefill/step."""
+        with self._lock:
+            self._need_open()
+            rc = int(self._f["yskn_q4_get_logits"](self._handle, _f32_ptr(self._logits_buf), int(self.vocab_size)))
+            self._check(rc, "yskn_q4_get_logits")
+            return self._logits_buf.copy() if copy else self._logits_buf
+
+    def read_prompt(self, prompt_ids: Sequence[int] | np.ndarray) -> Tuple[int, int]:
+        """Load ``prompt_ids`` into the engine, reusing live prefix state whenever possible.
+
+        Returns ``(first_next_tok, cached_tokens)``.
+        """
+        ids = [int(x) for x in np.asarray(prompt_ids, dtype=np.int32).ravel().tolist()]
+        if not ids:
+            raise ValueError("read_prompt requires at least one token ID")
+        with self._lock:
+            self._need_open()
+            if self._fed_mm_sig is not None:
+                # Never alias a pure-text prompt onto a live multimodal state with non-zero MRoPE delta / injected embeds.
+                self.reset()
+                nxt = self.prefill(ids)
+                return nxt, 0
+            fed = self._fed_ids
+            lcp = 0
+            lim = min(len(fed), len(ids))
+            while lcp < lim and fed[lcp] == ids[lcp]:
+                lcp += 1
+
+            # Case 1: Exact match with live state — reuse cached prediction directly (0 prefill work!)
+            if lcp == len(fed) == len(ids) and self._last_pred is not None:
+                return int(self._last_pred), len(ids)
+
+            # Case 2: Prompt strictly extends live state — prefill only the suffix!
+            if lcp == len(fed) and len(ids) > len(fed) and lcp > 0:
+                nxt = self.prefill(ids[lcp:])
+                return nxt, lcp
+
+            # Case 3: Shorter common prefix — try optional native snapshot rollback (`yskn_q4_truncate`)
+            if lcp > 0 and "yskn_q4_truncate" in self._f:
+                target_pos = lcp if lcp < len(ids) else lcp - 1
+                if target_pos > 0:
+                    rc = int(self._f["yskn_q4_truncate"](self._handle, int(target_pos)))
+                    if rc == STATUS_OK:
+                        self._fed_ids = self._fed_ids[:target_pos]
+                        self._last_pred = None
+                        nxt = self.prefill(ids[target_pos:])
+                        return nxt, target_pos
+
+            # Case 4: Full reset + fresh prefill
+            self.reset()
+            nxt = self.prefill(ids)
+            return nxt, 0
+
+    def read_prompt_multimodal(
+        self,
+        prompt_ids: Sequence[int] | np.ndarray,
+        vis_embeds_bf16: Optional[np.ndarray],
+        image_grids_thw: Sequence[Tuple[int, int, int]] = (),
+        video_grids_thw: Sequence[Tuple[int, int, int]] = (),
+        *,
+        mm_sig: Optional[Tuple[Any, ...]] = None,
+    ) -> Tuple[int, int]:
+        """Load a multimodal prompt into the engine, reusing live KV/GDN prefix when images match."""
+        ids = [int(x) for x in np.asarray(prompt_ids, dtype=np.int32).ravel().tolist()]
+        if not ids:
+            raise ValueError("read_prompt_multimodal requires at least one token ID")
+        if vis_embeds_bf16 is None and not image_grids_thw and not video_grids_thw:
+            return self.read_prompt(ids)
+        with self._lock:
+            self._need_open()
+            if mm_sig is not None and self._fed_mm_sig == mm_sig:
+                fed = self._fed_ids
+                lcp = 0
+                lim = min(len(fed), len(ids))
+                while lcp < lim and fed[lcp] == ids[lcp]:
+                    lcp += 1
+                if lcp == len(fed) == len(ids) and self._last_pred is not None:
+                    return int(self._last_pred), len(ids)
+                if (
+                    lcp == len(fed)
+                    and len(ids) > len(fed)
+                    and lcp > 0
+                    and all(t not in (VISION_IMAGE_PAD_ID, VISION_VIDEO_PAD_ID) for t in ids[lcp:])
+                ):
+                    nxt = self.prefill(ids[lcp:])
+                    return nxt, lcp
+            self.reset()
+            nxt = self.prefill_multimodal(
+                ids,
+                vis_embeds_bf16,
+                image_grids_thw=image_grids_thw,
+                video_grids_thw=video_grids_thw,
+            )
+            self._fed_mm_sig = mm_sig if mm_sig is not None else ("mm", len(ids), tuple(image_grids_thw), tuple(video_grids_thw))
+            return nxt, 0
+
+    def prefill_logits(self, ids: Sequence[int] | np.ndarray, *, reset: bool = True) -> np.ndarray:
+        """Prefill ``ids`` and return FP32 logits ``[vocab_size]`` (compatible with YASAKANI constrained runner)."""
+        with self._lock:
+            if reset:
+                self.read_prompt(ids)
+            else:
+                self.prefill(ids)
+            return self.get_logits(copy=True)
+
+    def step_logits(self, tok_id: int, *, use_graph: Optional[bool] = None) -> np.ndarray:
+        """Advance 1 token and return FP32 logits ``[vocab_size]``."""
+        with self._lock:
+            self.step(tok_id, use_graph=use_graph)
+            return self.get_logits(copy=True)
+
+    def selfcheck(
+        self,
+        prompt_ids: Sequence[int] | np.ndarray,
+        *,
+        n_steps: int = 32,
+        max_chks: int = 16,
+    ) -> Tuple[List[int], List[Dict[str, Any]]]:
+        """Run C ABI parity self-check -> ``(generated_ids, layer_checksums)``."""
+        p_arr = np.ascontiguousarray(np.asarray(prompt_ids, dtype=np.int32).ravel())
+        if p_arr.size == 0 or n_steps <= 0:
+            raise ValueError("selfcheck requires non-empty prompt_ids and n_steps > 0")
+        gen_arr = np.zeros(int(n_steps), dtype=np.int32)
+        chk_arr = (Qwen4LayerChecksum * int(max_chks))()
+        n_chks = C.c_int32(0)
+        with self._lock:
+            self._need_open()
+            rc = int(
+                self._f["yskn_q4_selfcheck"](
+                    self._handle,
+                    _i32_ptr(p_arr),
+                    int(p_arr.size),
+                    int(n_steps),
+                    _i32_ptr(gen_arr),
+                    chk_arr,
+                    int(max_chks),
+                    C.byref(n_chks),
+                )
+            )
+            self._check(rc, "yskn_q4_selfcheck")
+            # selfcheck mutates/resets engine state; clear our mirror to stay safe.
+            self._fed_ids.clear()
+            self._fed_mm_sig = None
+            self._last_pred = None
+            chks = [
+                {
+                    "layer": int(chk_arr[i].layer),
+                    "rms": float(chk_arr[i].rms),
+                    "sum": float(chk_arr[i].sum),
+                    "head4": [float(chk_arr[i].head4[k]) for k in range(4)],
+                }
+                for i in range(max(0, min(int(n_chks.value), int(max_chks))))
+            ]
+            return [int(x) for x in gen_arr.tolist()], chks
+
+    def close(self) -> None:
+        with self._lock:
+            if self._handle:
+                self._f["yskn_q4_free"](self._handle)
+                self._handle = None
+                self._fed_ids.clear()
+                self._last_pred = None
+
+    def __enter__(self) -> "Qwen4Engine":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()

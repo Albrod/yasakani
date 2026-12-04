@@ -18,7 +18,7 @@ body:
     id: version
     attributes:
       label: YASAKANI version or commit / バージョンまたはコミット
-      placeholder: "e.g. v0.6.1 (win-x64 zip) or source build commit SHA"
+      placeholder: "e.g. v0.6.2 (win-x64 zip) or source build commit SHA"
     validations:
       required: true
   - type: textarea

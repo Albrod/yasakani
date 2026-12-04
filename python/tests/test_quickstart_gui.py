@@ -110,9 +110,9 @@ class PackagingAndSafetyTests(unittest.TestCase):
                 self.assertLess(p.stat().st_size, QS.MAX_START_FILE, p.name)
 
     def test_version_constants(self):
-        self.assertEqual(QS.QS_VERSION, "0.6.1")
-        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.6.1-win-x64.zip")
-        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.1/" + QS.ENGINE_ZIP)
+        self.assertEqual(QS.QS_VERSION, "0.6.2")
+        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.6.2-win-x64.zip")
+        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.2/" + QS.ENGINE_ZIP)
         self.assertRegex(QS.ENGINE_SHA256, r"^[0-9a-f]{64}$")
         self.assertEqual(QS.LOOP_MAX, 3)
 

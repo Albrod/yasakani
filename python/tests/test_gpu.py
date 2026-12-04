@@ -745,8 +745,8 @@ class QuickstartTests(unittest.TestCase):
             raise unittest.SkipTest("quickstart/quickstart.py not found (set YASAKANI_QUICKSTART)")
 
     def test_version(self):
-        self.assertEqual(self.qs.QS_VERSION, "0.6.1")
-        self.assertIn("/v0.6.1/", self.qs.ENGINE_URL)
+        self.assertEqual(self.qs.QS_VERSION, "0.6.2")
+        self.assertIn("/v0.6.2/", self.qs.ENGINE_URL)
 
     def test_decision_table(self):
         for name, cc, total, qs, quality in CARDS:
