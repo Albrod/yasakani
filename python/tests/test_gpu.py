@@ -1586,5 +1586,63 @@ class Issue37Rtx5080Tests(unittest.TestCase):
                          G.plan_context(FakePack(QUALITY), det4090, os_name="nt").max_ctx)
 
 
+
+class Tp2MultiGpuTests(unittest.TestCase):
+    """0.6.0: physical 2-GPU TP=2 device visibility and VRAM planning."""
+
+    def test_tp_devices_parsing(self):
+        self.assertIsNone(G.tp_devices({}))
+        self.assertIsNone(G.tp_devices({"YSKN_DEVICES": "0"}))
+        self.assertIsNone(G.tp_devices({"YSKN_TP": "1"}))
+        self.assertEqual(G.tp_devices({"YSKN_DEVICES": "0,1"}), (0, 1))
+        self.assertEqual(G.tp_devices({"YSKN_DEVICES": "1; 2"}), (1, 2))
+        self.assertEqual(G.tp_devices({"YSKN_DEVICES": "0,0"}), (0, 0))
+        self.assertEqual(G.tp_devices({"YSKN_TP": "2"}), (0, 1))
+        self.assertEqual(G.tp_multi_gpu({"YSKN_DEVICES": "0,1"}), (0, 1))
+        self.assertEqual(G.tp_multi_gpu({"YSKN_TP": "2"}), (0, 1))
+        self.assertIsNone(G.tp_multi_gpu({"YSKN_DEVICES": "0,0"}))
+
+    def test_visible_only_skips_isolation_for_distinct_tp2_gpus(self):
+        r0 = smi_line(0, "Tesla V100-SXM2-16GB", "7.0", 16384, 228, uuid="GPU-aaaa-0000")
+        r1 = smi_line(1, "Tesla V100-SXM2-16GB", "7.0", 16384, 5, uuid="GPU-bbbb-1111")
+        det = det_of(r0, r1, environ={"CUDA_DEVICE_ORDER": "PCI_BUS_ID"})
+        g_single = G.visible_only(det, {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"})
+        self.assertIsNotNone(g_single)
+        self.assertEqual(g_single.uuid, "GPU-aaaa-0000")
+        g_same = G.visible_only(det, {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "YSKN_DEVICES": "0,0"})
+        self.assertIsNotNone(g_same)
+        self.assertEqual(g_same.uuid, "GPU-aaaa-0000")
+        self.assertIsNone(G.visible_only(det, {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "YSKN_DEVICES": "0,1"}))
+        self.assertIsNone(G.visible_only(det, {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "YSKN_TP": "2"}))
+
+    def test_v100x2_quality_keeps_shead_and_full_262k_context(self):
+        r0 = smi_line(0, "Tesla V100-SXM2-16GB", "7.0", 16384, 228, uuid="GPU-aaaa-0000")
+        r1 = smi_line(1, "Tesla V100-SXM2-16GB", "7.0", 16384, 5, uuid="GPU-bbbb-1111")
+        env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "YSKN_DEVICES": "0,1"}
+        det = det_of(r0, r1, environ=env)
+        pack = FakePack(QUALITY)
+        plan = G.plan_context(pack, det, os_name="posix", environ=env)
+        self.assertIsNone(plan.max_ctx)
+        self.assertNotIn("YSKN_BDR_SHEAD", plan.env)
+        self.assertNotIn("YSKN_TP_HEAD_SHARD", plan.env)
+        for ctx in (32768, 262144):
+            p = G.plan_given_context(pack, det, ctx, os_name="posix", environ=env)
+            self.assertNotIn("YSKN_BDR_SHEAD", p.env)
+            self.assertNotIn("YSKN_TP_HEAD_SHARD", p.env)
+
+    def test_tp2_head_off_disables_head_shard_when_shead_does_not_fit(self):
+        r0 = smi_line(0, "NVIDIA GeForce RTX 3060", "8.6", 12288, 1200, uuid="GPU-aaaa-0000")
+        r1 = smi_line(1, "NVIDIA GeForce RTX 3060", "8.6", 12288, 1200, uuid="GPU-bbbb-1111")
+        env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "YSKN_DEVICES": "0,1"}
+        det = det_of(r0, r1, environ=env)
+        p = G.plan_given_context(FakePack(QUALITY), det, 32768, os_name="nt", environ=env)
+        self.assertEqual(p.env.get("YSKN_BDR_SHEAD"), "0")
+        self.assertEqual(p.env.get("YSKN_TP_HEAD_SHARD"), "0")
+        env_exp = dict(env, YSKN_TP_HEAD_SHARD="1")
+        p_exp = G.plan_given_context(FakePack(QUALITY), det, 32768, os_name="nt", environ=env_exp)
+        self.assertEqual(p_exp.env.get("YSKN_BDR_SHEAD"), "0")
+        self.assertNotIn("YSKN_TP_HEAD_SHARD", p_exp.env)
+
+
 if __name__ == "__main__":
     unittest.main()

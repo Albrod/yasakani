@@ -473,6 +473,16 @@ class StubTests(unittest.TestCase):
             self.assertEqual((r.status, r.mask), ("measured", 6))
             self.assertIn("32 1.75>1.60", r.line)
 
+    def test_all_widths_slow_but_exact_stays_measured(self):
+        with self.open(86, "on", STUB_WIDE_R32=1.75, STUB_WIDE_R48=2.60, STUB_WIDE_R64=3.30) as eng:
+            r = self.setup(eng)
+            self.assertEqual((r.status, r.mask), ("measured", 0))
+            self.assertTrue(r.gate.ok)
+            self.assertEqual(r.gate.bad, {})
+            self.assertEqual(r.reason, "")
+            self.assertIn("32 1.75>1.60", r.line)
+            self.assertEqual(self.cache.load()[0]["result"]["status"], "measured")
+
     def test_mismatch_closes_everything(self):
         with self.open(86, "on", STUB_TF_WIDE_NLL_SHIFT=0.001) as eng:
             r = self.setup(eng)
