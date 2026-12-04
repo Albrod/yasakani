@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: GitHub Discussions（雑談・質問・実機ベンチ共有 / General Q&A & Chat）
+    url: https://github.com/yasakani-dev/yasakani/discussions
+    about: 使い方・質問・アイデア・GPU 実機報告・雑談はこちらへどうぞ / Ask questions, share GPU results, or chat with the community.

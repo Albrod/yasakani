@@ -1,0 +1,43 @@
+name: GPU report / 実機動作・ベンチマーク報告
+description: Report test results on NVIDIA RTX 30/40/50, V100, AMD Radeon (HIP), or 2-GPU TP=2 / 実機での動作確認・速度報告
+title: "[GPU] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing hardware results! Reports from GPUs other than the RTX 5090 (RTX 30/40/50, V100, AMD Radeon HIP, or 2-GPU setups) are especially helpful.
+        RTX 5090 以外の GPU や Linux・2 枚 GPU 構成での動作報告は大変助かります。パスにユーザー名が含まれる場合は `~` に置き換えてください。
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, OS, and driver / GPU・OS・ドライバー
+      placeholder: "e.g. RTX 4090 24 GB / Windows 11 / Driver 580.xx (or Radeon AI PRO R9700 32 GB / Ubuntu 24.04 / ROCm 6.4)"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: YASAKANI version or commit / バージョンまたはコミット
+      placeholder: "e.g. v0.6.1 (win-x64 zip) or source build commit SHA"
+    validations:
+      required: true
+  - type: textarea
+    id: info
+    attributes:
+      label: Output of `yasakani info` (or `yasakani report`)
+      placeholder: "Paste the output here (replace your username in paths with ~)"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: `yasakani selfcheck` & `yasakani bench` results / 自己点検と速度結果
+      placeholder: "PASS/FAIL, tok/s, VRAM usage, flags used (--max-ctx, YSKN_DEVICES, etc.)"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes / 補足（任意）
+      placeholder: "Errors, observations, or suggestions"

@@ -1689,5 +1689,30 @@ class AmdRocmDetectionTests(unittest.TestCase):
         self.assertIsNone(G.query(environ={"YASAKANI_NVIDIA_SMI": "none"}, run=lambda *a, **kw: fake))
 
 
+class LoopContextPlanTests(unittest.TestCase):
+    """0.6.1: --loop 2|3 auto-context VRAM accounting (adapter + +25% KV per extra recurrent pass)."""
+
+    def test_kv_bytes_scales_with_loop_passes(self):
+        b1 = G.kv_bytes_per_token(False, loop_passes=1)
+        b2 = G.kv_bytes_per_token(False, loop_passes=2)
+        b3 = G.kv_bytes_per_token(False, loop_passes=3)
+        self.assertEqual(b1, G.KV_BYTES_PER_TOKEN)
+        self.assertEqual(b2, int(round(b1 * 1.25)))
+        self.assertEqual(b3, int(round(b1 * 1.50)))
+
+    def test_loop_reduces_auto_context_on_24gb_card(self):
+        det = det_of(PrefillModeTests.CARDS["24 GB"])
+        p1 = G.plan_context(FakePack(QUALITY), det, os_name="nt", loop_passes=1)
+        p2 = G.plan_context(FakePack(QUALITY), det, os_name="nt", loop_passes=2)
+        p3 = G.plan_context(FakePack(QUALITY), det, os_name="nt", loop_passes=3)
+        c1 = p1.max_ctx or FakePack(QUALITY).max_ctx
+        c2 = p2.max_ctx or FakePack(QUALITY).max_ctx
+        c3 = p3.max_ctx or FakePack(QUALITY).max_ctx
+        self.assertEqual(p1.max_ctx, G.plan_context(FakePack(QUALITY), det, os_name="nt").max_ctx)
+        self.assertLessEqual(c2, c1)
+        self.assertLess(c3, c1)
+        self.assertGreaterEqual(c3, G.MIN_CONTEXT)
+
+
 if __name__ == "__main__":
     unittest.main()

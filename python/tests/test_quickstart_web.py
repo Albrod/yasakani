@@ -2085,7 +2085,8 @@ class LauncherTests(RunWebBase):
         h = self.home(checked=("inkling2",), downloaded=("inkling2",), model="inkling2")
         (h / "models" / "inkling2" / "yasakani.json").write_text('{"architecture": "inkling2"}', encoding="utf-8")
         calls = []
-        with mock.patch.object(QS.subprocess, "call", lambda *a, **k: calls.append(a) or 0):
+        with mock.patch.object(QS, "offer_image_part", lambda *a, **k: False), \
+                mock.patch.object(QS.subprocess, "call", lambda *a, **k: calls.append(a) or 0):
             self.assertEqual(self.run_main(h, "--action", "compare"), 0)
         self.assertEqual(calls, [])
         self.assertIn("The look-ahead comparison works with the Qwen3.8 models only.", self.out.getvalue())

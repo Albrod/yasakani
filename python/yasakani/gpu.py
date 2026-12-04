@@ -633,9 +633,17 @@ def use_edit_copy(plan: "ContextPlan", mode: str) -> "ContextPlan":
     return plan
 
 
-def kv_bytes_per_token(tight: bool = False) -> int:
-    """Bytes reserved per token of context for one request at a time: KV5 on the 12 GB tight profile, else the default 8-bit KV."""
-    return KV5_BYTES_PER_TOKEN if tight else KV_BYTES_PER_TOKEN
+def kv_bytes_per_token(tight: bool = False, loop_passes: int = 1) -> int:
+    """Bytes reserved per token of context for one request at a time: KV5 on the 12 GB tight profile, else the default 8-bit KV.
+    With ``loop_passes > 1`` (--loop 2|3), recurrent middle layers (16 of 64) add +25% KV per extra pass."""
+    base = KV5_BYTES_PER_TOKEN if tight else KV_BYTES_PER_TOKEN
+    lp = max(1, int(loop_passes))
+    if lp > 1:
+        return int(round(base * (1.0 + 0.25 * (lp - 1))))
+    return base
+
+
+LOOP_ADAPTER_MIB = 260
 
 
 def _overflow_sentence(os_name: Optional[str] = None) -> str:
@@ -668,13 +676,13 @@ def fit_tokens(free_mib: float, files_bytes: int, overhead: int, tight: bool = F
 
 
 def choose(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int, tight: bool = False, *,
-           extra_margin_mib: int = 0, tp: int = 1) -> Tuple[int, bool]:
+           extra_margin_mib: int = 0, tp: int = 1, loop_passes: int = 1) -> Tuple[int, bool]:
     """The rule: (context, head_off).  context is ``model_max`` when it fits, else a multiple of CONTEXT_STEP, 0 when even
     MIN_CONTEXT does not fit.  Under HEAD_OFF_BELOW the draft model's output head is left out when that gives more room.
     With ``tp=2`` (two distinct GPUs), weights and KV cache are split 50% / 50% while the drafter stays on rank 0."""
     over = overhead_mib(weights_bytes, tight=tight)
     w_rank = weights_bytes // tp
-    kv_b = kv_bytes_per_token(tight) // tp
+    kv_b = kv_bytes_per_token(tight, loop_passes=loop_passes) // tp
 
     def ctx(files):
         n = fit_tokens(free_mib, files, over, tight=tight, extra_margin_mib=extra_margin_mib, kv_bytes=kv_b)
@@ -719,7 +727,8 @@ def gemma4_context(free_mib: float, files_bytes: int, model_max: int = 65536, *,
 
 
 def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optional[int] = None,
-                 os_name: Optional[str] = None, environ: Optional[Mapping[str, str]] = None) -> ContextPlan:
+                 os_name: Optional[str] = None, environ: Optional[Mapping[str, str]] = None,
+                 loop_passes: int = 1) -> ContextPlan:
     """The context for ``pack`` on the detected GPU.  Unchanged (None) on cards with FULL_CONTEXT_MIN_TOTAL_MIB or more (unless
     ``--yarn2`` asks for a longer context), and when nvidia-smi gave no answer (even with ``--yarn2``, so a card with 24 GB or less
     cannot silently spill into shared memory).  When free memory is known and ``max_ctx_limit`` exceeds ``pack.max_ctx`` (e.g.
@@ -770,12 +779,14 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
         return plan
     plan.free_mib = g.free_mib
     plat_margin = platform_margin_mib(os_name, g.total_mib)
-    extra = BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0
+    lp = max(1, int(loop_passes))
+    loop_extra = LOOP_ADAPTER_MIB if lp > 1 else 0
+    extra = (BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
     n, head_off = choose(g.free_mib - reserve_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
-                         extra_margin_mib=plat_margin, tp=tp)
+                         extra_margin_mib=plat_margin, tp=tp, loop_passes=lp)
     if reserve_mib:                              # not at the cost of more than half of the context: then the plan of the other
         plain = choose(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
-                       extra_margin_mib=plat_margin, tp=tp)                                     # readings, and the engine decides
+                       extra_margin_mib=plat_margin, tp=tp, loop_passes=lp)                     # readings, and the engine decides
         if n < MIN_CONTEXT or 2 * n < plain[0]:
             n, head_off = plain
             if n >= MIN_CONTEXT:
@@ -785,12 +796,12 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
         plan.notes.append("note: this PC has %d GPUs and CUDA's device %d cannot be matched with nvidia-smi's list, so the context is "
                           "chosen for the smallest of them (set CUDA_DEVICE_ORDER=PCI_BUS_ID to match them)" % (len(det.candidates), det.device))
     if n < MIN_CONTEXT:
-        kv_b = kv_bytes_per_token(plan.tight) // tp
+        kv_b = kv_bytes_per_token(plan.tight, loop_passes=lp) // tp
         raise YasakaniError(
             "the model does not fit in the free GPU memory (%d of %d MiB free; it needs about %d MiB with a context of %d tokens).  "
             "%sClose other programs that use the GPU%s, or give --max-ctx to try anyway."
             % (g.free_mib, g.total_mib, int((sizes[0] // tp + sizes[1]) / MIB + overhead_mib(sizes[0], tight=plan.tight) + MARGIN_MIB
-                                            + plat_margin + MIN_CONTEXT * kv_b / MIB),
+                                            + plat_margin + loop_extra + MIN_CONTEXT * kv_b / MIB),
                MIN_CONTEXT, _which_gpu(det, sizes, limit, os_name=os_name),
                "" if sizes[0] / MIB <= QUALITY_WEIGHTS_MIB else ", or use the fastest model"))
     if head_off:
@@ -820,7 +831,8 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
 
 
 def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
-                       os_name: Optional[str] = None, environ: Optional[Mapping[str, str]] = None) -> ContextPlan:
+                       os_name: Optional[str] = None, environ: Optional[Mapping[str, str]] = None,
+                       loop_passes: int = 1) -> ContextPlan:
     """The plan for a context given with --max-ctx.  The context stays as given (it is tried even where the rule says it does not fit),
     but on a card with less than FULL_CONTEXT_MIN_TOTAL_MIB (or when ``max_ctx`` exceeds ``pack.max_ctx``, e.g. ``--yarn2``) the draft
     model's output head is left out when it does not fit beside that context.  Without this the head is always loaded: the package names
@@ -840,10 +852,12 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
         return plan
     plan.free_mib = g.free_mib
     plat_margin = platform_margin_mib(os_name, g.total_mib)
-    extra = BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0
+    lp = max(1, int(loop_passes))
+    loop_extra = LOOP_ADAPTER_MIB if lp > 1 else 0
+    extra = (BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
     _reserve_note(plan, reserve_mib, False)
     over = overhead_mib(sizes[0], tight=plan.tight)
-    kv_b = kv_bytes_per_token(plan.tight) // tp
+    kv_b = kv_bytes_per_token(plan.tight, loop_passes=lp) // tp
     w_rank = sizes[0] // tp
     head = fit_tokens(g.free_mib - reserve_mib - extra, w_rank + sizes[1] + sizes[2], over, tight=plan.tight,
                       extra_margin_mib=plat_margin, kv_bytes=kv_b) >= plan.max_ctx

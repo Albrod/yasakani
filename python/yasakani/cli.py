@@ -467,9 +467,11 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
                 _say(line)
             n, plan = 1, None
     if plan is None and args.max_ctx is None:    # 0.1.3: a context that fits the free GPU memory (unchanged on the RTX 5090)
-        plan = gpus.plan_context(pack, det, reserve, max_ctx_limit=ctx_limit)
+        plan = (gpus.plan_context(pack, det, reserve, max_ctx_limit=ctx_limit, loop_passes=loop_passes)
+                if loop_passes > 1 else gpus.plan_context(pack, det, reserve, max_ctx_limit=ctx_limit))
     elif plan is None:                           # a given context is used as it is; the draft model's output head only where it fits
-        plan = gpus.plan_given_context(pack, det, args.max_ctx, reserve)
+        plan = (gpus.plan_given_context(pack, det, args.max_ctx, reserve, loop_passes=loop_passes)
+                if loop_passes > 1 else gpus.plan_given_context(pack, det, args.max_ctx, reserve))
     gpus.use_prefill(plan, prefill, det)
     gpus.use_edit_copy(plan, edit_copy)
     args.parallel_planned, args.context_plan = n, plan
