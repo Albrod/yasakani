@@ -579,6 +579,8 @@ def make_handler(state: ApiState):
                     if sched is not None:                          # --parallel N: the context above is that of every request
                         st = sched.status()
                         body.update(parallel=st["parallel"], slots_busy=st["slots_busy"], slots_idle=st["slots_idle"], queued=st["queued"])
+                        if st.get("conv_cache") is not None:       # --conv-cache-mib: what the cache holds and did
+                            body["conv_cache"] = dict(st["conv_cache"], saved=st["saved"], saved_mib=st["saved_mib"])
                         if st["state"] != "ok":
                             code, body["status"] = 503, st["state"]
                             if st["error"]:

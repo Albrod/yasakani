@@ -85,6 +85,10 @@ class Stub:
         for name in ("stub_visual_on", "stub_visual_sets"):
             getattr(d, name).argtypes = [C.c_void_p]
             getattr(d, name).restype = C.c_int
+        for name in ("stub_saves", "stub_restores"):                     # absent in the -DSTUB_NO_SAVE / -DSTUB_NO_MS builds
+            f = getattr(d, name, None)
+            if f is not None:
+                f.argtypes, f.restype = [], C.c_int
         d.stub_set_visual.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_int]
         d.stub_set_visual.restype = C.c_int
         self.d = d

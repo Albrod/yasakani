@@ -387,6 +387,7 @@ class ParallelServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual({k: h[k] for k in ("status", "parallel", "slots_busy", "slots_idle", "queued", "max_context_tokens")},
                          dict(status="ok", parallel=3, slots_busy=0, slots_idle=0, queued=0, max_context_tokens=20000))
+        self.assertNotIn("conv_cache", h)                                      # --conv-cache-mib 0 (the default): not shown
         status, _, d = par.chat(dict(self.REQUESTS[0]))
         t = d["timings"]
         self.assertEqual(t["parallel_avg"], 1.0)                                # alone: on the carrier, no shared pass

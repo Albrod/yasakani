@@ -580,6 +580,20 @@ def _turn_settings(args) -> dict:
                 max_wait=_seconds_option(getattr(args, "max_wait", None), "YASAKANI_MAX_WAIT", "--max-wait"))
 
 
+def _conv_cache_mib(args) -> int:
+    """--conv-cache-mib (or $YASAKANI_CONV_CACHE_MIB): the pinned host memory of the conversation cache of the scheduler (0: off)."""
+    raw = getattr(args, "conv_cache_mib", None)
+    if raw is None:
+        raw = (os.environ.get("YASAKANI_CONV_CACHE_MIB") or "").strip() or "0"
+    try:
+        mib = int(raw)
+    except (TypeError, ValueError):
+        mib = -1
+    if mib < 0:
+        raise YasakaniError("--conv-cache-mib (or YASAKANI_CONV_CACHE_MIB) must be 0 (off) or MiB of host memory, not %r" % raw)
+    return mib
+
+
 def _turn_line(sched) -> str:
     """What the server says at start about the stream kept for the next turn after tool calls."""
     from .sched import KEEP_TURN_MAX_S, KEEP_TURN_MIN_S, WAIT_FLOOR_S
@@ -594,7 +608,12 @@ def _turn_line(sched) -> str:
     else:
         wait = "%g s" % sched.max_wait
     return ("after tool calls a request's place is kept for its next turn %s; a new request waits for next turns at most %s"
-            % (keep, wait))
+            % (keep, wait)) + (_cache_line(sched) if getattr(sched, "save_bytes", 0) else "")
+
+
+def _cache_line(sched) -> str:
+    return ("; up to %d MiB of host memory keep the conversations that lose their place (%d tokens or more), for their next turns"
+            % (sched.save_bytes >> 20, sched.save_min_tokens))
 
 
 def _cache_dir() -> Path:
@@ -700,6 +719,7 @@ def _start_parallel(args, pack, eng, fmt, *, check: bool = True):
         args.parallel_planned = 1
         return None
     turn = _turn_settings(args)
+    turn["save_mib"] = _conv_cache_mib(args)
     try:
         sched = Scheduler(eng, m, rows=getattr(args, "parallel_rows", 16), max_queue=getattr(args, "max_queue", DEFAULT_MAX_QUEUE),
                           reuse=not getattr(args, "no_slot_reuse", False), **turn)
@@ -1447,6 +1467,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "that came after it and are read first); then it takes the next kept place, and that conversation's next turn "
                          "reads it again.  auto (the default, or $YASAKANI_MAX_WAIT): as long as reading the kept conversation again "
                          "takes, and 0.25 seconds.  Only the time in which next turns alone stood in its way counts")
+    sp.add_argument("--conv-cache-mib", type=int, default=None, metavar="MIB",
+                    help="with --parallel (experimental): host memory (pinned) that keeps the conversations which lose their place "
+                         "to other requests, so that their next turn continues them instead of reading them again (a conversation "
+                         "of 32K tokens takes about 0.8 GiB).  0 (the default, or $YASAKANI_CONV_CACHE_MIB): off")
     _add_parallel_hidden(sp)
     _add_vision_args(sp)
     sp.set_defaults(func=cmd_serve)

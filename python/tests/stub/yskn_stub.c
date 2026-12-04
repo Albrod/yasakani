@@ -661,6 +661,82 @@ EXPORT int yskn_ms_slot_pos(yskn_engine *e, int slot, int *pos) {
     *pos = e->ms[slot].nkv;
     return 0;
 }
+#ifndef STUB_NO_SAVE
+/* saved streams (the conversation cache): what the engine's ms_save / ms_restore keep of a light slot.  Layout: a header of 16 int32 (magic, version,
+   max_ctx, nkv, load_pos, front, src_known, nsrc, the 6 sampling values, 0, 0), then kv[nkv], then src_ids[nsrc].  As the engine:
+   the slot keeps its stream; a restore refuses another max_ctx or a wrong size, and the restored slot does not continue the
+   carrier's saved prompt states when it goes back (src_self = 0).  STUB_SAVE_FAIL=1: every save fails (an engine fault). */
+#define SAVE_MAGIC 0x4B345356
+static int g_saves = 0, g_restores = 0;
+EXPORT int stub_saves(void) { return g_saves; }
+EXPORT int stub_restores(void) { return g_restores; }
+static uint64_t save_need(const ms_slot_t *X) { return 4ull * (16 + X->nkv + (X->src_known ? X->nsrc : 0)); }
+static const ms_slot_t *save_slot(yskn_engine *e, int slot, const char *what) {
+    if (e->ms_ns < 1) { snprintf(g_err, sizeof g_err, "%s: ms_bind first", what); return 0; }
+    if (slot < 0 || slot >= e->ms_ns) { snprintf(g_err, sizeof g_err, "%s: not a light stream slot of the current binding", what); return 0; }
+    const ms_slot_t *X = &e->ms[slot];
+    if (!X->filled || X->out || X->nkv < 1) { snprintf(g_err, sizeof g_err, "%s: the slot holds no stream", what); return 0; }
+    if (e->ms_open) { snprintf(g_err, sizeof g_err, "%s: the last pass is not committed (call ms_commit first)", what); return 0; }
+    return X;
+}
+EXPORT int yskn_ms_save_bytes(yskn_engine *e, int slot, uint64_t *n) {
+    const ms_slot_t *X = save_slot(e, slot, "ms_save_bytes");
+    if (!X) return -1;
+    if (!n) return ms_err("ms_save_bytes: bad arguments");
+    *n = save_need(X);
+    return 0;
+}
+EXPORT int yskn_ms_save(yskn_engine *e, int slot, uint8_t *host, uint64_t cap, uint64_t *n) {
+    const ms_slot_t *X = save_slot(e, slot, "ms_save");
+    if (!X) return -1;
+    if (env_i("STUB_SAVE_FAIL", 0)) return ms_err("ms_save: stub: STUB_SAVE_FAIL");
+    uint64_t need = save_need(X);
+    if (!host || !n || cap < need) { snprintf(g_err, sizeof g_err, "ms_save: the buffer needs %llu bytes", (unsigned long long)need); return -1; }
+    int32_t *w = (int32_t *)host;
+    int ns = X->src_known ? X->nsrc : 0;
+    int32_t h[16] = {SAVE_MAGIC, 1, e->max_ctx, X->nkv, X->load_pos, X->front, X->src_known, ns,
+                     X->smp.temp, X->smp.top_p, X->smp.top_k, X->smp.min_p, X->smp.sampler, (int32_t)X->smp.seed, 0, 0};
+    memcpy(w, h, sizeof h); w += 16;
+    memcpy(w, X->kv, 4ull * X->nkv); w += X->nkv;
+    if (ns) memcpy(w, X->src_ids, 4ull * ns);
+    *n = need; g_saves++;
+    return 0;
+}
+EXPORT int yskn_ms_restore(yskn_engine *e, int slot, const uint8_t *host, uint64_t n) {
+    if (e->ms_ns < 1) return ms_err("ms_restore: ms_bind first");
+    if (slot < 0 || slot >= e->ms_ns) return ms_err("ms_restore: not a light stream slot of the current binding");
+    if (e->ms_open) return ms_err("ms_restore: the last pass is not committed (call ms_commit first)");
+    if (!host || n < 64) return ms_err("ms_restore: no saved state");
+    int32_t h[16]; memcpy(h, host, sizeof h);
+    if (h[0] != SAVE_MAGIC || h[1] != 1) return ms_err("ms_restore: not a saved stream");
+    if (h[2] != e->max_ctx) return ms_err("ms_restore: saved with other engine settings");
+    int nkv = h[3], ns = h[7];
+    if (nkv < 1 || nkv > e->max_ctx || ns < 0 || ns > e->max_ctx || h[4] < 0 || h[4] > nkv) return ms_err("ms_restore: bad header");
+    if (n != 4ull * (16 + (uint64_t)nkv + (uint64_t)ns)) return ms_err("ms_restore: the saved state has another size");   /* before the slot is touched */
+    ms_slot_t *X = &e->ms[slot];
+    drop_drafts_of(e, slot);
+    X->filled = 0; X->nkv = 0; X->h = hash_ids(X->kv, 0);   /* as the engine: no stream until the copy is complete */
+    if (env_i("STUB_RESTORE_FAIL", 0)) return ms_err("ms_restore: stub: STUB_RESTORE_FAIL (after the slot was cleared)");
+    const int32_t *r = (const int32_t *)host + 16;
+    slot_reserve(X, nkv); memcpy(X->kv, r, 4ull * nkv); X->nkv = nkv; X->h = hash_ids(X->kv, nkv); r += nkv;
+    free(X->src_ids); X->src_ids = 0; X->nsrc = 0;
+    X->src_known = h[6];
+    if (X->src_known) { X->src_ids = malloc(4ull * (ns > 0 ? ns : 1)); if (ns) memcpy(X->src_ids, r, 4ull * ns); X->nsrc = ns; }
+    X->load_pos = h[4]; X->front = h[5];
+    X->smp.temp = h[8]; X->smp.top_p = h[9]; X->smp.top_k = h[10]; X->smp.min_p = h[11]; X->smp.sampler = h[12]; X->smp.seed = (uint32_t)h[13];
+    X->src_self = 0; X->src_tick = 0; X->out = 0; X->filled = 1;
+    e->ms_last_r0[slot] = -1; e->ms_last_len[slot] = 0;
+    g_restores++;
+    return 0;
+}
+EXPORT int yskn_host_pinned(uint64_t bytes, void **out) {
+    if (!out || !bytes) return ms_err("host_pinned: bad arguments");
+    if ((long long)bytes > env_ll("STUB_PINNED_MAX", 1LL << 40)) return ms_err("host_pinned: out of pinned memory (stub)");
+    *out = malloc(bytes);
+    return *out ? 0 : ms_err("host_pinned: out of memory");
+}
+EXPORT int yskn_host_pinned_free(void *p) { free(p); return 0; }
+#endif
 /* the values yskn_state_hash gives for the carrier holding the slot's tokens */
 EXPORT int yskn_ms_slot_hash(yskn_engine *e, int slot, uint64_t *out, int max_out, int *n_out) {
     if (slot < 0 || slot >= e->ms_ns) return ms_err("ms_slot_hash: no such stream slot");
