@@ -57,7 +57,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 QS_VERSION = "0.6.2"
 ENGINE_ZIP = "yasakani-0.6.2-win-x64.zip"
 ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.2/" + ENGINE_ZIP
-ENGINE_SHA256 = "88dccdfbffcd57a6e1cd99132b90db3ef2302c54be67492c752b98a3f5996dc6"
+ENGINE_SHA256 = "913e487b1ad320487169dc22e56aeecb8a137496b3a50d2994e90e679f734dcb"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
 # library_has_vision() answers for the server it starts; the context note counts the image part only when it is True.  It changes
