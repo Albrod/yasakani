@@ -9,6 +9,9 @@
 #include "volta_compat.cuh"
 #include <cuda_bf16.h>
 #include <mma.h>
+#if defined(YSKN_HIP_RDNA4)
+#include "hip/rdna4/rdna4_helpers.cuh"
+#endif
 #include "a8_prologue.cuh"
 namespace yskn {
 
@@ -82,6 +85,20 @@ __global__ void lnord_build_kernel(const uint4* __restrict__ frag, int N, int Kc
   const int G = Kc / 512, KS = Kc / 256; const long long total = (long long)(N / 16) * G * 2 * 32;
   if (id >= total) return;
   const int lane = (int)(id & 31); long long t = id >> 5; const int blk = (int)(t & 1); t >>= 1;
+#if defined(YSKN_HIP_RDNA4)
+  const int g = (int)(t % G), tile16 = (int)(t / G), ks = 2 * g + blk;
+  unsigned w[2 * K];
+  // WMMA-native lane order: lane (r = lane & 15, h = lane >> 4) owns row r, segments tig = h and tig = 2 + h.
+  const int row = tile16 * 16 + (lane & 15), h = lane >> 4;
+  const uint4* base = frag + (size_t)(row >> 6) * KS * 8 * K * 8 + ((size_t)ks * 8 + ((row >> 3) & 7)) * K * 8 + (row & 7);
+  #pragma unroll
+  for (int ss = 0; ss < 2; ++ss) {
+    const int tig = 2 * ss + h;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) { const int wi = K * tig + k; const uint4 q = base[(size_t)(wi >> 2) * 8]; const int c = wi & 3;
+      w[ss * K + k] = c == 0 ? q.x : c == 1 ? q.y : c == 2 ? q.z : q.w; }
+  }
+#else
   const int g = (int)(t % G), tile16 = (int)(t / G), gi = lane >> 2, tig = lane & 3, ks = 2 * g + blk;
   unsigned w[2 * K];
   #pragma unroll
@@ -92,6 +109,7 @@ __global__ void lnord_build_kernel(const uint4* __restrict__ frag, int N, int Kc
     for (int k = 0; k < K; ++k) { const int wi = K * tig + k; const uint4 q = base[(size_t)(wi >> 2) * 8]; const int c = wi & 3;
       w[rr * K + k] = c == 0 ? q.x : c == 1 ? q.y : c == 2 ? q.z : q.w; }
   }
+#endif
   uint4* o = out + (((size_t)tile16 * G + g) * 2 + blk) * NU * 32 + lane;
   #pragma unroll
   for (int u = 0; u < NU; ++u) o[32 * u] = make_uint4(w[4 * u], w[4 * u + 1], w[4 * u + 2], w[4 * u + 3]);

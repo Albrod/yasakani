@@ -9,6 +9,9 @@
 #include "prefill_mode.hpp"
 #include "pm_math.cuh"
 #include <mma.h>
+#if defined(YSKN_HIP_RDNA4)
+#include "hip/rdna4/rdna4_helpers.cuh"
+#endif
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
@@ -74,6 +77,38 @@ template <int K> __global__ void __launch_bounds__(256) mt_predecode2_kernel(Ten
   unsigned w[4 * NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) { const uint4 x = __ldg(sp + 32 * u); w[4 * u] = x.x; w[4 * u + 1] = x.y; w[4 * u + 2] = x.z; w[4 * u + 3] = x.w; }
+#if defined(YSKN_HIP_RDNA4)
+  // RDNA 4: one lane per (row, half) in the gfx12 WMMA order, the order src/hip/rdna4/q35_g6_volta.cuh reads
+  auto pair_b = [&](unsigned p, unsigned q) -> unsigned {
+    const unsigned W = q | (p << T); return unsigned(s_lut[W & 0xFFFu]) | (unsigned(s_lut[(W >> K) & 0xFFFu]) << 16); };
+  const int r_col = lane & 15, h_half = lane >> 4;
+  const unsigned e = (w[K - 1] >> (32 - T)) | ((w[2 * K - 1] >> (32 - T)) << T);
+  const unsigned nbv = __shfl_xor_sync(0xffffffffu, e, 16);
+  unsigned q0 = h_half ? (nbv & TM) : 0u;
+  unsigned q1 = h_half ? (nbv >> T) : (nbv & TM);
+  if constexpr (K == 10) {
+    const unsigned* r1 = w + K;
+    #pragma unroll
+    for (int m = 0; m < SS; ++m) {
+      const unsigned a0 = m ? g6_win10(w, 40 * m - 2) : (q0 | ((w[0] & 0x3FFu) << 2)), b0 = m ? g6_win10(r1, 40 * m - 2) : (q1 | ((r1[0] & 0x3FFu) << 2));
+      s_t[warp][r_col][16 * h_half + 2 * m] = unsigned(s_lut[a0]) | (unsigned(s_lut[g6_win10(w, 40 * m + 8)]) << 16);
+      s_t[warp][r_col][16 * h_half + 2 * m + 1] = unsigned(s_lut[g6_win10(w, 40 * m + 18)]) | (unsigned(s_lut[g6_win10(w, 40 * m + 28)]) << 16);
+      s_t[warp][r_col][32 + 16 * h_half + 2 * m] = unsigned(s_lut[b0]) | (unsigned(s_lut[g6_win10(r1, 40 * m + 8)]) << 16);
+      s_t[warp][r_col][32 + 16 * h_half + 2 * m + 1] = unsigned(s_lut[g6_win10(r1, 40 * m + 18)]) | (unsigned(s_lut[g6_win10(r1, 40 * m + 28)]) << 16);
+    }
+  } else {
+    #pragma unroll
+    for (int m = 0; m < SS; ++m) {
+      const unsigned f0 = g6_field<K>(w, m), f1 = g6_field<K>(w + K, m);
+      const unsigned p10 = f0 & PM, p20 = f0 >> (2 * K), p11 = f1 & PM, p21 = f1 >> (2 * K);
+      s_t[warp][r_col][16 * h_half + 2 * m] = pair_b(p10, q0);
+      s_t[warp][r_col][16 * h_half + 2 * m + 1] = pair_b(p20, p10 >> TS);
+      s_t[warp][r_col][32 + 16 * h_half + 2 * m] = pair_b(p11, q1);
+      s_t[warp][r_col][32 + 16 * h_half + 2 * m + 1] = pair_b(p21, p11 >> TS);
+      q0 = p20 >> TS; q1 = p21 >> TS;
+    }
+  }
+#else
   const int src = (lane & ~3) | ((tig + 3) & 3);
   const unsigned e = (w[K - 1] >> (32 - T)) | ((w[2 * K - 1] >> (32 - T)) << T);
   const unsigned nbv = __shfl_sync(0xffffffffu, e, src);
@@ -100,11 +135,26 @@ template <int K> __global__ void __launch_bounds__(256) mt_predecode2_kernel(Ten
     q0 = p20 >> TS; q1 = p21 >> TS;
   }
   }
+#endif
   __syncwarp();
   uint4* const dst = w8 + ((size_t)tile * nblk + bi) * (SS * 32) + lane;
+#if defined(YSKN_HIP_RDNA4)
+  // RDNA 4 g6_volta_kernel (src/hip/rdna4): store each 64-K block as contiguous [16 cols][4 uint4s] (128-bit coalesced load + 128-bit LDS store)
+  const int r_lo = lane >> 2;  // 0..7
+  const int k16  = lane & 3;   // 0..3
+  #pragma unroll
+  for (int k64 = 0; k64 < 4; ++k64) {
+    const int base_k = 16 * k64 + 4 * k16;
+    dst[64 * k64 + 0]  = make_uint4(s_t[warp][r_lo][base_k + 0], s_t[warp][r_lo][base_k + 1],
+                                    s_t[warp][r_lo][base_k + 2], s_t[warp][r_lo][base_k + 3]);
+    dst[64 * k64 + 32] = make_uint4(s_t[warp][r_lo + 8][base_k + 0], s_t[warp][r_lo + 8][base_k + 1],
+                                    s_t[warp][r_lo + 8][base_k + 2], s_t[warp][r_lo + 8][base_k + 3]);
+  }
+#else
   #pragma unroll
   for (int m = 0; m < SS; ++m)
     dst[32 * m] = make_uint4(s_t[warp][gid][8 * m + tig], s_t[warp][gid][8 * m + 4 + tig], s_t[warp][gid + 8][8 * m + tig], s_t[warp][gid + 8][8 * m + 4 + tig]);
+#endif
 }
 constexpr int G6_BN = 128, G6_BK = 64, G6_S = 4, G6_GP = 12, G6_NT = 256;
 template <int MB> struct G6C {
@@ -439,7 +489,11 @@ bool launch_q35_g6(const GemvLaunch& P, Q35G6Workspace& W, int pm, cudaStream_t 
   const int groups = Kc / 512;
 
   if (volta) {
+#if defined(YSKN_HIP_RDNA4)
+    const int tile_cols = ((!allow_fast) || (fast_env == 0)) ? g6_volta::BN_EXACT : g6_volta::BN_FAST;
+#else
     constexpr int tile_cols = g6_volta::BN; // 128
+#endif
     Q35G6Args Q{}; Q.n_seg = P.n_seg; Q.R = P.M; Q.eps = P.xsm_eps; Q.us_out = P.us_out;
     Q.xsm_sst = P.xsm_sst; Q.xsm_nb = P.xsm_nb; Q.xsm_n = P.xsm_n; Q.pm = pm;
     for (int s = 0; s < P.n_seg; ++s) {

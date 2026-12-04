@@ -553,7 +553,11 @@ __global__ void __launch_bounds__(128) q35_state_pf_kernel(Q35StateArgs A) {
 
 
 
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int Q35_NB_TS = 16, Q35_NB_KQ = 4 * 36;   // AMD: 64 KiB of LDS per workgroup (80,256 -> 53,504 B); per-token math unchanged
+#else
 constexpr int Q35_NB_TS = 24, Q35_NB_KQ = 4 * 36;
+#endif
 constexpr size_t Q35_NB_SMEM = sizeof(float) * (2 * Q35_NB_TS * Q35_NB_KQ * 2 + 2 * Q35_NB_TS * 128 + 4 * Q35_NB_TS);
 __global__ void __launch_bounds__(512, 1) q35_state_nb_kernel(Q35StateArgs A) {
   constexpr int TS = Q35_NB_TS, KQ = Q35_NB_KQ;
@@ -849,7 +853,11 @@ __global__ void __launch_bounds__(128) q35_ab_kernel(Q35AbArgs A) {
 }
 void launch_q35_ab(const Q35AbArgs& A, cudaStream_t st) {
   const int ab_dim = 2 * ((A.tp == 2) ? (Q35_GV / 2) : Q35_GV);
+#if defined(__HIP_PLATFORM_AMD__)   // 6 rows spill 75 registers on gfx1201; the sums of a row do not depend on the rows per block
+  if (q35_pf_launch(A.M)) { launch_k(q35_ab_pf_kernel<3>, dim3(ab_dim / 3, (A.M + 15) / 16), dim3(128), 0, st, A); return; } launch_k(q35_ab_kernel, dim3(ab_dim, (A.M + 31) / 32), dim3(128), 0, st, A); }
+#else
   if (q35_pf_launch(A.M)) { launch_k(q35_ab_pf_kernel<6>, dim3(ab_dim / 6, (A.M + 15) / 16), dim3(128), 0, st, A); return; } launch_k(q35_ab_kernel, dim3(ab_dim, (A.M + 31) / 32), dim3(128), 0, st, A); }
+#endif
 
 template <int AR = 32> __device__ __forceinline__ void q35_ab_row1(const Q35AbArgs& A, int r) {
   

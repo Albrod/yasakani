@@ -563,6 +563,15 @@ yasakani selfcheck --model-dir ~/models/qwen38-quality
 ```
 
 * Compiled and audited with ROCm 6.4.1 (`libyskn.so` exports all 95 `yskn_*` C ABI symbols, links only `libamdhip64.so` with zero CUDA dependencies, emits native `v_wmma_f32_16x16x16_f16` and `v_dot4_i32_iu8` on `gfx1100` & `gfx1201`, and keeps 0 B scratch spills on core GEMM/GEMV/Attention/TP=2 kernels). Physical Radeon hardware has not been tested directly by the developer; community feedback is welcome!
+* **RDNA 4 only builds** (`-DYSKN_HIP_ARCHITECTURES=gfx1201`, or `"gfx1200;gfx1201"`) define `YSKN_HIP_RDNA4` and use the kernels in
+  `src/hip/rdna4/` in place of the three Volta-path kernel files (`lnord_volta.cuh`, `q35_atx_rotg4_volta.cuh`, `q35_g6_volta.cuh`)
+  and the gfx12 `nvcuda::wmma` of `src/hip/rdna4/mma_rdna4.h`. RDNA GPUs have 64 KiB of LDS per workgroup, and the Volta prefill
+  attention asks for 88,080 B, so the portable build stops while loading the model (`repack failed (invalid argument)`: the failed
+  `hipFuncSetAttribute` is reported by the next error check). The RDNA 4 kernels fit 64 KiB and use the gfx12 integer and FP16 WMMA
+  directly. Tested on a Radeon AI PRO R9700 (gfx1201, ROCm 7.14, Qwen3.8-27B quality): `yasakani selfcheck` passes 3/3 with the
+  same NLL differences as the reference, prefill logits are bit-identical run to run, decode about 156 tokens/s (`yasakani bench --n 256`),
+  cold prefill about 1,950 tokens/s at 8K and 1,540 tokens/s at 32K. Builds that include RDNA 3 targets keep the portable kernels.
+* ROCm 7 builds: the shim turns off ROCm's own warp-sync builtins (`HIP_DISABLE_WARP_SYNC_BUILTINS`), which ROCm 7 enables by default.
 * The standalone Wave32 kernel library (`bash src/hip/build_hip.sh`) also remains available for isolated kernel experiments.
 
 ## Measurement builds: a plain 8-bit or an FP16 key-value cache

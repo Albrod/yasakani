@@ -1,3 +1,6 @@
+#if defined(YSKN_HIP_RDNA4)   // AMD RDNA 4 (gfx1200 / gfx1201): the version written for its 64 KiB LDS and WMMA layout
+#include "hip/rdna4/lnord_volta.cuh"
+#else
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
 //
@@ -476,3 +479,4 @@ static void launch_volta_k(const GemvLaunch& P0, cudaStream_t st) {
 }
 
 } // namespace lnord_volta
+#endif  // YSKN_HIP_RDNA4

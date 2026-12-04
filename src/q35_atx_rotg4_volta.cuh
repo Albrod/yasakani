@@ -1,3 +1,6 @@
+#if defined(YSKN_HIP_RDNA4)   // AMD RDNA 4 (gfx1200 / gfx1201): the version written for its 64 KiB LDS and WMMA layout
+#include "hip/rdna4/q35_atx_rotg4_volta.cuh"
+#else
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
 // ============================================================================
@@ -1343,3 +1346,4 @@ static bool launch_q35_pf_fa2_rotg4_volta(const Q35PfFa2Args& A, cudaStream_t st
 }
 
 #endif // KVX_ROTG4 && !YSKN_ROTG4_MS_TU
+#endif  // YSKN_HIP_RDNA4

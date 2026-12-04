@@ -92,9 +92,19 @@ if(YSKN_HIP)
   target_include_directories(yskn PRIVATE "${ROCM_ROOT}/include")
   target_compile_definitions(yskn PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
   set(_HIP_ARCH_FLAGS "")
+  set(_YSKN_HIP_ALL_GFX12 ON)
   foreach(arch IN LISTS YSKN_HIP_ARCHITECTURES)
     list(APPEND _HIP_ARCH_FLAGS "--offload-arch=${arch}")
+    if(NOT arch MATCHES "^gfx120[01]$")
+      set(_YSKN_HIP_ALL_GFX12 OFF)
+    endif()
   endforeach()
+  # RDNA 4 only (-DYSKN_HIP_ARCHITECTURES="gfx1201", or "gfx1200;gfx1201"): the Volta-path kernels are replaced by the versions in
+  # src/hip/rdna4, written for 64 KiB of LDS per workgroup and the gfx12 WMMA register layout (tested on a Radeon AI PRO R9700).
+  if(_YSKN_HIP_ALL_GFX12)
+    target_compile_definitions(yskn PRIVATE YSKN_HIP_RDNA4=1)
+    message(STATUS "YSKN_HIP: RDNA 4 kernels (src/hip/rdna4)")
+  endif()
   set_source_files_properties(${YSKN_GPU_SRCS} PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
