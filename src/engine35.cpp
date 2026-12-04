@@ -4940,7 +4940,12 @@ void Engine35::load_shead(const char* path) {
   DevMemScope dm_scope(this);
   std::FILE* f = std::fopen(path, "rb");
   if (!f) throw std::runtime_error(std::string("SHEAD: cannot open ") + path);
+  // RTX Spark: drop the file (1.4 GB) from the page cache once it is on the GPU (devmem.hpp, drop_file_cache).
+#if defined(_WIN32)
   struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+#else
+  struct Closer { std::FILE* f; ~Closer() { drop_file_cache(fileno(f)); std::fclose(f); } } closer{f};
+#endif
   char magic[8]; int32_t hd[4];
   if (std::fread(magic, 1, 8, f) != 8 || std::memcmp(magic, "SHEAD001", 8) != 0 || std::fread(hd, 4, 4, f) != 4) throw std::runtime_error("SHEAD: bad header");
   if (hd[0] != V_ || hd[1] != 5120 || hd[2] != BDR_SHEAD_R) throw std::runtime_error("SHEAD: (V, H, r) of the file do not match the engine");

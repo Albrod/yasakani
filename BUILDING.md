@@ -2,6 +2,7 @@
 
 The release page has a prebuilt `yskn.dll`. You can also build it yourself. You do not need a GPU to build it, only to run it.
 On Linux the same source builds `libyskn.so`, from source only: see [Linux](#linux-building-from-source).
+On the NVIDIA RTX Spark / DGX Spark (GB10, N1X, Arm64, `sm_121`) see [docs/RTX_SPARK.md](docs/RTX_SPARK.md) ([日本語](docs/RTX_SPARK.ja.md)): a build script that needs no sudo, and the WSL2 memory setting it needs.
 日本語：Visual Studio 2022 Build Tools（C++）・CUDA Toolkit・CMake・Ninja を入れ、「x64 Native Tools Command Prompt for VS 2022」で下の 2 つのコマンドを実行します。Visual Studio 2026（MSVC 19.51）と CUDA Toolkit 13.2 でもビルドできたという利用者の方の報告があります（[#31](https://github.com/yasakani-dev/yasakani/issues/31)）。
 Linux では CUDA Toolkit 13、GCC、CMake を入れ、下の「Linux (building from source)」の節の手順でソースからビルドします。寄稿者が確かめた方法で、公式の対応ではありません。ビルド済みの Linux 版はクラウドファンディングの目標の 1 つです。
 
@@ -509,7 +510,7 @@ To build for one generation only (a faster build and a smaller file), name it wh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
 ```
 
-Use `120` for the RTX 50 series, `89` for the RTX 40 series, `86` for the RTX 30 series, or `70` for NVIDIA V100 (Volta, with CUDA Toolkit 12.x). Values below 70 are refused.
+Use `120` for the RTX 50 series, `89` for the RTX 40 series, `86` for the RTX 30 series, `121` for the RTX Spark / DGX Spark (GB10; the default on an Arm64 host, see [docs/RTX_SPARK.md](docs/RTX_SPARK.md)), or `70` for NVIDIA V100 (Volta, with CUDA Toolkit 12.x). Values below 70 are refused.
 
 ### Building for NVIDIA V100 (`sm_70`, Volta, CUDA 12.x)
 

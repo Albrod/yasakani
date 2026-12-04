@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-# GPU code for Volta (sm_70), RTX 30 (sm_86), RTX 40 (sm_89) and RTX 50 (sm_120). To build one architecture, pass e.g.
-# -DCMAKE_CUDA_ARCHITECTURES=70 (or 86, 89, 120).
+# GPU code for Volta (sm_70), RTX 30 (sm_86), RTX 40 (sm_89), RTX 50 (sm_120) and RTX Spark / GB10 (sm_121). To build one
+# architecture, pass e.g. -DCMAKE_CUDA_ARCHITECTURES=70 (or 86, 89, 120, 121).
+# On an Arm64 (aarch64) Linux host the only NVIDIA RTX GPU is the integrated one of the RTX Spark / DGX Spark (GB10, N1X,
+# compute capability 12.1), so the default there is sm_121 alone.
 # For AMD Radeon RDNA 3 / RDNA 4 (ROCm HIP, Wave32), pass -DYSKN_HIP=ON (no NVIDIA CUDA Toolkit required).
 option(YSKN_HIP "Build full engine library with AMD ROCm HIP for Radeon RDNA 3/4 (gfx1100;gfx1201)" OFF)
 set(ROCM_ROOT "/opt/rocm" CACHE PATH "ROCm installation root when YSKN_HIP=ON")
@@ -18,7 +20,12 @@ if(YSKN_HIP)
   endif()
   project(yasakani_engine LANGUAGES CXX)
 else()
-  set(CMAKE_CUDA_ARCHITECTURES "86-real;89-real;120" CACHE STRING "CUDA architectures to build (supports 70, 86, 89, 120)")
+  if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(_yskn_default_archs "121")
+  else()
+    set(_yskn_default_archs "86-real;89-real;120")
+  endif()
+  set(CMAKE_CUDA_ARCHITECTURES "${_yskn_default_archs}" CACHE STRING "CUDA architectures to build (supports 70, 86, 89, 120, 121)")
   project(yasakani_engine LANGUAGES CXX CUDA)
 endif()
 
@@ -32,7 +39,7 @@ if(NOT YSKN_HIP)
   set(CMAKE_CUDA_STANDARD 17)
   foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
     if(arch MATCHES "^([0-9]+)" AND CMAKE_MATCH_1 LESS 70)
-      message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES contains ${arch}: the engine needs compute capability 7.0 or newer (70, 86, 89, 120).")
+      message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES contains ${arch}: the engine needs compute capability 7.0 or newer (70, 86, 89, 120, 121).")
     endif()
   endforeach()
   find_package(CUDAToolkit REQUIRED)

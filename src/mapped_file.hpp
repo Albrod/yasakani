@@ -21,9 +21,43 @@
 #  include <sys/stat.h>
 #  include <fcntl.h>
 #  include <unistd.h>
+#  include <mutex>
+#  include <vector>
 #endif
 
 namespace ysknio {
+
+#if !defined(_WIN32)
+// The read-only file mappings of this process, so that the pages of a file region that has been copied to the GPU can be
+// dropped from the page cache (release_file_pages). Needed on the RTX Spark under WSL2: there the page cache of a 12-16 GB
+// model is memory Windows does not get back, and Windows itself has only about 30 GB beside the GPU's share (devmem.cpp).
+struct MappingRec { const uint8_t* data; size_t size; int fd; };
+inline std::mutex& mapping_mu() { static std::mutex m; return m; }
+inline std::vector<MappingRec>& mappings() { static std::vector<MappingRec> v; return v; }
+
+// Drop the pages of [p, p + n) from this process and from the page cache, if the range lies in a file mapping of a MappedFile.
+// Later reads of the range read the file again (the mappings are read-only and private, so nothing is lost). Other memory is
+// left alone. Returns true when the range was in a file mapping.
+inline bool release_file_pages(const void* p, size_t n) {
+  if (!p || n == 0) return false;
+  const uint8_t* b = static_cast<const uint8_t*>(p);
+  std::lock_guard<std::mutex> l(mapping_mu());
+  for (const MappingRec& m : mappings()) {
+    if (b < m.data || b + n > m.data + m.size) continue;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t off = (size_t)(b - m.data);
+    const size_t lo = off / page * page;                              // whole pages that lie inside the range ...
+    const size_t hi = off + n == m.size ? m.size : (off + n) / page * page;
+    if (hi <= lo) return true;
+    madvise((void*)(m.data + lo), hi - lo, MADV_DONTNEED);            // ... unmapped here (a page still mapped is not dropped)
+#if defined(POSIX_FADV_DONTNEED)
+    posix_fadvise(m.fd, (off_t)lo, (off_t)(hi - lo), POSIX_FADV_DONTNEED);  // ... and dropped from the page cache
+#endif
+    return true;
+  }
+  return false;
+}
+#endif
 
 class MappedFile {
 public:
@@ -63,6 +97,7 @@ public:
     void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
     if (p == MAP_FAILED) { close(); throw std::runtime_error("mmap failed: " + path); }
     data_ = (const uint8_t*)p;
+    { std::lock_guard<std::mutex> l(mapping_mu()); mappings().push_back(MappingRec{data_, size_, fd_}); }
 #endif
   }
 
@@ -73,6 +108,11 @@ public:
     if (file_) CloseHandle(file_);
     map_ = nullptr; file_ = nullptr;
 #else
+    if (data_) {
+      std::lock_guard<std::mutex> l(mapping_mu());
+      auto& v = mappings();
+      for (size_t i = 0; i < v.size(); ++i) if (v[i].data == data_) { v.erase(v.begin() + (std::ptrdiff_t)i); break; }
+    }
     if (data_) munmap((void*)data_, size_);
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;

@@ -55,7 +55,7 @@ void select_gpu(int device) {
   if (e != cudaSuccess) {
     (void)cudaGetLastError();   // clear the (non-sticky) error
     throw std::runtime_error("this build of the engine has no GPU code for " + gpu + " (" + cuda_error(e) + "). Build with "
-                             "-DCMAKE_CUDA_ARCHITECTURES=70 for Volta V100 or 86;89;120 for RTX 30/40/50.");
+                             "-DCMAKE_CUDA_ARCHITECTURES=70 for Volta V100, 86;89;120 for RTX 30/40/50 or 121 for RTX Spark / GB10.");
   }
   const bool forced = volta_env_forced();
   const int volta = (forced || fa.ptxVersion < 80 || (p.major * 10 + p.minor) < 80) ? 1 : 0;
