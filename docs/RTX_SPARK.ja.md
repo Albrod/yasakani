@@ -20,6 +20,8 @@ NVIDIA RTX Spark（N1X）や DGX Spark（GB10）の内蔵 Blackwell GPU（comput
   自己一致（64 行パスと 16 行パスのビット一致）も合格。wide copy は 32・48・64 行が有効になりました。
 * `yasakani bench --max-ctx 32768`（思考なし、512 トークン×4 課題）: 平均 **88.5 tokens/s**（explain 79.1、code 128.7、story 47.1、proof 99.1）。
   RTX 5090 の約 2 割で、メモリ帯域の差によるものです。
+* GB10 向けの GEMV の調整（下の「この変更の内容」）を入れると、同じ bench が平均 **92.1 tokens/s**（調整前 86.8、交互に 3 回ずつ）。
+  1 パスあたりのトークン数は変わらず、selfcheck も合格のままです。
 * モデルの読み込みは約 10〜25 秒、GPU メモリの使用は selfcheck で最大約 24 GB。
 
 ## 手順
@@ -78,10 +80,16 @@ for p in sys.argv[1:]:
 * `quickstart/quickstart.py`: Linux のエンジン探索先に、CMake の出力先 `build/bin/libyskn.so` を追加。
 * `src/gpu_caps.cu`: GPU コードがないときのメッセージに `121` を追加。
 * `tools/spark/build_spark.sh`: 上の手順の自動化（確認・sudo 不要のツール一式・ビルド）。
+* `src/lnord.cu`, `src/engine35.cpp`: GB10 だけで有効になる GEMV の調整（ほかの GPU は変わりません）。
+  * 1〜8 行の検証パスで、K 方向の 4 ワーカーを 1 ブロックにまとめ、部分和を共有メモリで足してからアトミック加算する（`YSKN_LNO_NR8`、既定 4）。
+    LO（層の重ね合わせ）のパスでも使えるようにしました。48 SM の GB10 では、8 行のパスで部分和のアトミック加算まわりに 1〜2 ms かかっていました。
+  * K 方向の分割数の目安 `want` を SM 数 × 8 から × 32 に（48 SM で 384 → 1536）。SM 数に比例した既定値では、SM の少ない GB10 で並列度が足りません。
+  * 和は整数なので、足す順番が変わっても結果はビット単位で同じです。
+  * 8 行の検証パスは 53.6 → 51.2 ms、4 行は 49.4 → 47.6 ms。
 
 ## 分かっていないこと
 
 * 試したのは quality モデルだけです。fastest・max-quality・lightweight・Inkling-2 Mini・Gemma 4 は試していません。
 * `START.sh`（ブラウザー GUI）と `serve --parallel N` は試していません。
-* 速さの調整（sm_121 向けのタイル寸法など）はしていません。カーネルは sm_120 と同じ共有メモリ上限（99 KB）で、そのまま動きます。
+* 速さの調整は上の GEMV の 2 点だけです。カーネルは sm_120 と同じ共有メモリ上限（99 KB）で、そのまま動きます。
 * ネイティブ Linux の DGX Spark では試していません（WSL2 のメモリの問題は起きないはずですが、ページキャッシュを捨てる処理はそこでも働きます）。

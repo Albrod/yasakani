@@ -21,6 +21,8 @@ Results:
   copy passes of 32, 48 and 64 rows were enabled.
 * `yasakani bench --max-ctx 32768` (thinking off, 512 tokens x 4 tasks): **88.5 tokens/s** on average (explain 79.1, code 128.7,
   story 47.1, proof 99.1), about a fifth of the RTX 5090, as expected from the memory bandwidth.
+* With the GEMV tuning for GB10 (below), the same bench gives **92.1 tokens/s** on average (86.8 before, three runs of each,
+  alternating). Tokens per pass are unchanged and selfcheck still passes.
 * Loading the model takes about 10-25 s; GPU memory in use peaked at about 24 GB during selfcheck.
 
 ## Steps
@@ -82,11 +84,19 @@ for p in sys.argv[1:]:
 * `quickstart/quickstart.py`: the Linux engine search also looks at `build/bin/libyskn.so`, where CMake writes it.
 * `src/gpu_caps.cu`: the "no GPU code" message mentions `121`.
 * `tools/spark/build_spark.sh`: the steps above (check, toolchain without sudo, build).
+* `src/lnord.cu`, `src/engine35.cpp`: GEMV tuning that is on for GB10 only (other GPUs are unchanged).
+  * Verify passes of 1-8 rows put 4 K-workers of a tile in one block and sum them in shared memory before the atomics
+    (`YSKN_LNO_NR8`, default 4), now also in the LO (layer overlap) passes. On the 48-SM GB10 the partial-sum atomics of an
+    8-row pass took 1-2 ms.
+  * The K-worker target `want` is 32 x the SM count instead of 8 x (384 -> 1536 on 48 SMs): a default that scales with the SM count
+    leaves too little parallelism on a GPU with few SMs.
+  * The sums are integers, so the order does not change the result: bit-identical output.
+  * An 8-row verify pass goes from 53.6 to 51.2 ms, a 4-row pass from 49.4 to 47.6 ms.
 
 ## Not known yet
 
 * Only the quality model was tried; fastest, max-quality, lightweight, Inkling-2 Mini and Gemma 4 were not.
 * `START.sh` (the browser GUI) and `serve --parallel N` were not tried.
-* No tuning for speed (tile sizes for sm_121 and so on). The kernels fit sm_121 as they are: it has the same 99 KB of shared memory
+* The only speed tuning is the two GEMV points above. The kernels fit sm_121 as they are: it has the same 99 KB of shared memory
   per block as sm_120.
 * Not tried on a DGX Spark under native Linux (the WSL2 memory problem should not arise there; the page cache dropping works there too).

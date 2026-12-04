@@ -584,6 +584,7 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
   max_ctx_ = ((max_ctx + 63) / 64) * 64; m_.max_ctx = max_ctx_;
   { int dev = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&m_.sm_count, cudaDevAttrMultiProcessorCount, dev); }   // the GPU being opened, not device 0
   want_ = m_.sm_count * 8;
+  if (gb10_integrated_gpu()) want_ = m_.sm_count * 32;              // RTX Spark / DGX Spark (48 SMs): more K-workers for the 4..8-row verify passes
   { const char* e = std::getenv("YSKN_Q35_WANT"); if (e && std::atoi(e) > 0) want_ = std::atoi(e); }   
   shared_weights_ = (tp_size_ == 1) ? get_shared35(path, want_, xsm_ != 0) : std::shared_ptr<Shared35Weights>{};
   const json& J = m_.c.raw.at("model");
