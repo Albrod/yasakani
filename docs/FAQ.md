@@ -503,9 +503,31 @@ Comparison on one load: fastest model, `--parallel 4 --max-ctx 65536`, thinking 
 
 The last row was measured later the same day, after the wait limit was fixed to count all waiting caused by next turns. The agents got 5% slower and the chats faster. The chat p95 stays high in all settings because reading a long prompt pauses everything. In a second load (`--parallel 2 --max-ctx 32768`, agents that call a tool 30 times in a row and send each next turn 20 ms after the answer, plus new requests) the wait limit cut the longest wait of a new request from 7,977 ms to 1,529 ms (fastest model) and from 7,448 ms to 1,322 ms (quality model).
 
+### Can a conversation that lost its place keep it in host memory? (`--conv-cache-mib`)
+
+With more agents than places, a finished conversation loses its place when another request needs it, and its next turn reads the whole conversation again. `--conv-cache-mib N` (or `YASAKANI_CONV_CACHE_MIB=N`) keeps such conversations in N MiB of host memory (pinned) instead (Qwen3.8 only). When a request continues one of them, it is copied back into a free place and the turn goes on from where it stopped. The default is 0: off, nothing changes.
+
+```bat
+yasakani serve --model-dir D:\models\qwen38-quality --parallel 2 --conv-cache-mib 8192
+```
+
+* Only conversations of 1,024 tokens or more are kept (shorter ones are read again quickly). A conversation of 32,000 tokens takes about 0.8 GiB, one of 92,000 about 1.8 GiB. When the memory is full, the conversation kept longest ago is dropped.
+* Saving a conversation pauses the other places for a moment: up to 0.4 s for 32,000 tokens and 0.84 s for 87,000 in the test below, most of it getting pinned memory the first time (it is kept and reused). Bringing one back took at most 0.13 s.
+* If saving or bringing back fails, the turn is read from the start, as without the option.
+* `/health` shows `conv_cache` (memory limit and in use, saves, restores, misses, drops, failures and their seconds) only when the option is set.
+
+RTX 3090 (24 GB, Linux), quality model, 0.6.0, greedy: 3 conversations taking turns on `--parallel 2`, 11 turns. The prompts and output tokens were the same with and without the option.
+
+| Conversations of | | Total | A turn that came back | Peak VRAM |
+|---|---|---|---|---|
+| 32,768 tokens (`--max-ctx 40960`) | without the option | 134.3 s | 21.8 to 22.1 s (read again) | 19,950 MiB |
+| | `--conv-cache-mib 8192` | 70.8 s | 0.30 to 0.60 s | 19,938 MiB |
+| 87,040 tokens (`--max-ctx 95232`) | without the option | 498.3 s | 82.4 to 82.5 s (read again) | 22,888 MiB |
+| | `--conv-cache-mib 8192` | 254.5 s | 0.44 to 1.14 s | 22,872 MiB |
+
 ### What happens when every place is busy?
 
-New requests wait in a queue. When more than `--max-queue` requests wait (default 64), the server answers 503 with `Retry-After: 2`. `/health` shows `parallel`, `slots_busy`, `slots_idle` and `queued`. `timings` shows `queue_ms` (the time the request waited).
+New requests wait in a queue. When more than `--max-queue` requests wait (default 64), the server answers 503 with `Retry-After: 2`. `/health` shows `parallel`, `slots_busy`, `slots_idle` and `queued` (and `conv_cache` with `--conv-cache-mib`). `timings` shows `queue_ms` (the time the request waited).
 
 ### Can I send images?
 
