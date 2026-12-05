@@ -81,7 +81,7 @@ struct Q4DenseTurboWorkspace {
   __half*   d_hc_lo_h       = nullptr;  // [max_T * 256]
   int32_t*  d_hc_lo_qx      = nullptr;  // [max_T * 64]
   float*    d_hc_lo_xsc     = nullptr;  // [max_T * 8]
-  float*    d_hc_lo_part16  = nullptr;  // [16 * 8 * 256] (128 KiB L2-resident Split-K16 TC partial for M=2..8 HC_pre)
+  float*    d_hc_lo_part16  = nullptr;  // [4 * 2048] ring slots + [16 * 8 * 256] per-K-chunk partials (M=2..8 HC_pre)
   int32_t*  d_qx_tmp        = nullptr;  // [max_T * 2048] (up to K=8192 packed int8x4)
   float*    d_xsc_tmp       = nullptr;  // [max_T * 256]  (up to K=8192 per-32 scale)
   int8_t*   d_lno_qx        = nullptr;  // [max_T * 8192]
