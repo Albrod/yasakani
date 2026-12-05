@@ -44,7 +44,7 @@ matter too. Run `yasakani bench` to see your own numbers.
 ## How do I measure the edit speed on my PC?
 
 ```bat
-yasakani bench --edit --model-dir D:\models\qwen38-quality --dll D:\yasakani\yskn.dll
+yasakani bench --edit --model-dir ./models/qwen38-quality --dll D:\yasakani\yskn.dll
 ```
 
 After the quickstart, open a command prompt in its folder, run `yasakani_env.cmd` (it sets the model folder and the DLL), then type
@@ -432,7 +432,7 @@ All numbers in this section were measured on one RTX 5090 (32 GB) with a develop
 Start the server with `--parallel N` (or set `YASAKANI_PARALLEL=N`):
 
 ```bat
-yasakani serve --model-dir D:\models\qwen38-quality --parallel 4
+yasakani serve --model-dir ./models/qwen38-quality --parallel 4
 ```
 
 The default is 1: one request at a time, the same path as before. The first time the server starts with an engine library, a GPU and a driver, it runs N short requests at once and compares their tokens with the same requests sent one by one. If they differ, it serves one request at a time and says so. The result is saved, so later starts skip the check. `yasakani selfcheck --parallel N` runs the same check on demand. `yasakani bench --concurrency N` measures N requests at once on your GPU.
@@ -508,7 +508,7 @@ The last row was measured later the same day, after the wait limit was fixed to 
 With more agents than places, a finished conversation loses its place when another request needs it, and its next turn reads the whole conversation again. `--conv-cache-mib N` (or `YASAKANI_CONV_CACHE_MIB=N`) keeps such conversations in N MiB of host memory (pinned) instead (Qwen3.8 only). When a request continues one of them, it is copied back into a free place and the turn goes on from where it stopped. The default is 0: off, nothing changes.
 
 ```bat
-yasakani serve --model-dir D:\models\qwen38-quality --parallel 2 --conv-cache-mib 8192
+yasakani serve --model-dir ./models/qwen38-quality --parallel 2 --conv-cache-mib 8192
 ```
 
 * Only conversations of 1,024 tokens or more are kept (shorter ones are read again quickly). A conversation of 32,000 tokens takes about 0.8 GiB, one of 92,000 about 1.8 GiB. When the memory is full, the conversation kept longest ago is dropped.

@@ -35,7 +35,7 @@ RTX 5090 1 枚・Qwen3.8-27B で、YASAKANI の最速モデルは、同じパソ
 ## 編集の速さを自分のパソコンで測るには？
 
 ```bat
-yasakani bench --edit --model-dir D:\models\qwen38-quality --dll D:\yasakani\yskn.dll
+yasakani bench --edit --model-dir ./models/qwen38-quality --dll D:\yasakani\yskn.dll
 ```
 
 起動ファイル（クイックスタート）で入れたときは、そのフォルダーでコマンドプロンプトを開き、`yasakani_env.cmd` を実行してから（モデルのフォルダーと
@@ -320,7 +320,7 @@ OpenAI 互換のサーバーにつなげるアプリなら、接続先を `http:
 サーバーを `--parallel N` で起動します（環境変数 `YASAKANI_PARALLEL=N` でも同じ）。
 
 ```bat
-yasakani serve --model-dir D:\models\qwen38-quality --parallel 4
+yasakani serve --model-dir ./models/qwen38-quality --parallel 4
 ```
 
 既定は1で、今までと同じ1件ずつの道を通ります。エンジンのライブラリ・GPU・ドライバーの組で初めて起動したとき、サーバーは短い依頼を N 件同時に流し、1件ずつ流したときのトークンと比べます。違えば1件ずつで動き、そのことを表示します。結果は保存するので、次からは比べません。`yasakani selfcheck --parallel N` で同じ確認をいつでも流せます。`yasakani bench --concurrency N` で、自分の GPU で N 件同時の速さを測れます。
@@ -398,7 +398,7 @@ yasakani serve --model-dir D:\models\qwen38-quality --parallel 4
 枠より多いエージェントが使うと、終わった会話はほかの依頼に枠を譲り、次のターンで会話全体を読み直します。`--conv-cache-mib N`（環境変数 `YASAKANI_CONV_CACHE_MIB=N` でも同じ）を付けると、その会話をホストのメモリー（ピン留め）N MiB に取っておきます（Qwen3.8 のみ）。続きの依頼が来たら空いた枠に戻し、止まったところから進めます。既定は0で、何も変わりません。
 
 ```bat
-yasakani serve --model-dir D:\models\qwen38-quality --parallel 2 --conv-cache-mib 8192
+yasakani serve --model-dir ./models/qwen38-quality --parallel 2 --conv-cache-mib 8192
 ```
 
 * 取っておくのは1,024トークン以上の会話だけです（短い会話はすぐ読み直せます）。32,000トークンの会話で約0.8 GiB、92,000トークンで約1.8 GiB です。メモリーがいっぱいになると、いちばん前に取っておいた会話から捨てます。
