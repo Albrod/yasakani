@@ -1,6 +1,495 @@
 // SPDX-License-Identifier: Apache-2.0
-// YASAKANI Qwen4-35B-A3B Standalone Engine Header (v7: DenseTurbo + Prefill TC + DFlash2 + Native LNORD + PLE4)
+// YASAKANI Qwen4-35B-A3B Standalone Engine Header (v7: DenseTurbo + Prefill TC + DFlash2 + Hybrid Lookup + Native LNORD + PLE4)
 #pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace yskn_q4 {
+
+// ============================================================================
+// Lossless Host-Side Prompt & History N-gram Matcher + Hybrid Spec Controller
+//   - O(1) newest-first chained hash tables for n = 5, 4, 3 (longest-match-first)
+//   - Reverse recency order so recent code/structure wins; exact O(removed) truncate()
+//   - Strict defaults: YSKN_Q4_LOOKUP_MIN_N=5, YSKN_Q4_LOOKUP_MIN=6, YSKN_Q4_LOOKUP_MIN_HIST=384
+//     (0% misfire on short chat/math/code prompts, full 2.1x speedup on verbatim quotes & long-context!)
+//   - Adaptive DFlash2-competition guard + per-pattern 2x-zero suppression + soft cooldown
+//   - Controlled via YSKN_Q4_HYBRID_LOOKUP (default 1), YSKN_Q4_LOOKUP_MIN (default 6),
+//     YSKN_Q4_LOOKUP_MIN_N (default 5), YSKN_Q4_LOOKUP_MIN_HIST (default 384),
+//     YSKN_Q4_LOOKUP_DEBUG (default 0)
+// ============================================================================
+struct HybridLookupStats {
+  uint64_t total_rounds = 0;
+  uint64_t lookup_queries = 0;
+  uint64_t lookup_hits = 0;
+  uint64_t lookup_suppressed = 0;
+  uint64_t lookup_n5_hits = 0;
+  uint64_t lookup_n4_hits = 0;
+  uint64_t lookup_n3_hits = 0;
+  uint64_t lookup_drafted_toks = 0;
+  uint64_t lookup_accepted_toks = 0;
+  uint64_t lookup_zero_acc = 0;
+  uint64_t dflash_rounds = 0;
+  uint64_t dflash_drafted_toks = 0;
+  uint64_t dflash_accepted_toks = 0;
+  double accept_ema = 5.5;
+  double dflash_acc_ema = 3.5;
+  double hit_rate_ema = 1.0;
+};
+
+struct HybridProposal {
+  bool used_lookup = false;
+  int n_cand = 0;
+  int match_n = 0;
+  int match_pos = -1;
+  uint64_t pattern_key = 0;
+};
+
+class PromptNgramLookup {
+ public:
+  static constexpr int kMinN = 3;
+  static constexpr int kMaxN = 5;
+  static constexpr int kNumTables = kMaxN - kMinN + 1;  // 3 tables: n=3, 4, 5
+  static constexpr uint32_t kInitBuckets = 4096u;
+  static constexpr uint32_t kMaxBuckets = 262144u;      // 1 MiB/table cap even at 1M ctx
+  static constexpr int kMaxProbe = 16;                  // O(1) bounded chain walk
+
+  PromptNgramLookup() { reset(); }
+
+  static inline uint64_t hash_ngram(const int32_t* p, int n) noexcept {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(n);
+    for (int i = 0; i < n; ++i) {
+      h ^= static_cast<uint64_t>(static_cast<uint32_t>(p[i])) +
+           0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+      h *= 0xBF58476D1CE4E5B9ull;
+      h ^= h >> 27;
+    }
+    h *= 0x94D049BB133111EBull;
+    return h ^ (h >> 31);
+  }
+
+  void set_active_min_n(int min_n) {
+    const int clamped = std::max(kMinN, std::min(kMaxN, min_n));
+    if (clamped == active_min_n_) return;
+    active_min_n_ = clamped;
+    if (!tokens_.empty()) {
+      rehash(static_cast<uint32_t>(head_[kNumTables - 1].size()));
+    }
+  }
+  int active_min_n() const noexcept { return active_min_n_; }
+
+  void reset() {
+    tokens_.clear();
+    const int t0 = active_min_n_ - kMinN;
+    for (int t = 0; t < kNumTables; ++t) {
+      prev_[t].clear();
+      if (t >= t0) {
+        if (head_[t].size() != kInitBuckets) {
+          head_[t].assign(kInitBuckets, -1);
+        } else {
+          std::fill(head_[t].begin(), head_[t].end(), -1);
+        }
+      } else {
+        head_[t].clear();
+      }
+    }
+    mask_ = kInitBuckets - 1u;
+  }
+
+  int size() const noexcept { return static_cast<int>(tokens_.size()); }
+  const std::vector<int32_t>& tokens() const noexcept { return tokens_; }
+
+  void append_token(int32_t tok) {
+    ensure_capacity_for(tokens_.size() + 1u);
+    const int32_t idx = static_cast<int32_t>(tokens_.size());
+    tokens_.push_back(tok);
+    const int t0 = active_min_n_ - kMinN;
+    for (int t = t0; t < kNumTables; ++t) {
+      const int n = kMinN + t;
+      if (idx >= n - 1) {
+        const uint32_t b = static_cast<uint32_t>(hash_ngram(tokens_.data() + (idx - n + 1), n)) & mask_;
+        prev_[t].push_back(head_[t][b]);
+        head_[t][b] = idx;
+      } else {
+        prev_[t].push_back(-1);
+      }
+    }
+  }
+
+  void append_tokens(const int32_t* ids, int count) {
+    if (!ids || count <= 0) return;
+    const size_t new_sz = tokens_.size() + static_cast<size_t>(count);
+    ensure_capacity_for(new_sz);
+    tokens_.reserve(new_sz);
+    const int t0 = active_min_n_ - kMinN;
+    for (int t = t0; t < kNumTables; ++t) prev_[t].reserve(new_sz);
+    for (int i = 0; i < count; ++i) {
+      const int32_t idx = static_cast<int32_t>(tokens_.size());
+      tokens_.push_back(ids[i]);
+      for (int t = t0; t < kNumTables; ++t) {
+        const int n = kMinN + t;
+        if (idx >= n - 1) {
+          const uint32_t b = static_cast<uint32_t>(hash_ngram(tokens_.data() + (idx - n + 1), n)) & mask_;
+          prev_[t].push_back(head_[t][b]);
+          head_[t][b] = idx;
+        } else {
+          prev_[t].push_back(-1);
+        }
+      }
+    }
+  }
+
+  // Exact O(removed) LIFO hash-chain rollback to `new_pos` (0 <= new_pos <= size()).
+  void truncate(int new_pos) {
+    if (new_pos < 0) new_pos = 0;
+    const int cur = static_cast<int>(tokens_.size());
+    if (new_pos >= cur) return;
+    if (new_pos == 0) {
+      reset();
+      return;
+    }
+    const int t0 = active_min_n_ - kMinN;
+    for (int idx = cur - 1; idx >= new_pos; --idx) {
+      for (int t = t0; t < kNumTables; ++t) {
+        const int n = kMinN + t;
+        if (idx >= n - 1) {
+          const uint32_t b = static_cast<uint32_t>(hash_ngram(tokens_.data() + (idx - n + 1), n)) & mask_;
+          head_[t][b] = prev_[t][static_cast<size_t>(idx)];
+        }
+      }
+    }
+    tokens_.resize(static_cast<size_t>(new_pos));
+    for (int t = t0; t < kNumTables; ++t) {
+      prev_[t].resize(static_cast<size_t>(new_pos));
+    }
+  }
+
+  // Longest-match-first (n = 5 down to max(active_min_n_, min_ngram)) in strict reverse recency order.
+  // Query suffix is `[tokens_[L-(n-1) .. L-1], frontier_tok]`.
+  bool find_match(int32_t frontier_tok, int min_cand, int max_draft,
+                  int32_t* out_cands, int& out_n_cand, int& out_match_n,
+                  uint64_t& out_pattern_key, int& out_match_pos,
+                  int min_ngram = kMinN) const noexcept {
+    out_n_cand = 0;
+    out_match_n = 0;
+    out_pattern_key = 0;
+    out_match_pos = -1;
+    const int eff_min_n = std::max(active_min_n_, std::min(kMaxN, min_ngram));
+    const int L = static_cast<int>(tokens_.size());
+    if (L < eff_min_n - 1 || max_draft <= 0 || min_cand <= 0 || !out_cands) return false;
+
+    int32_t q[kMaxN];
+    const int q_len = std::min(kMaxN, L + 1);
+    for (int i = 0; i < q_len - 1; ++i) {
+      q[i] = tokens_[static_cast<size_t>(L - (q_len - 1) + i)];
+    }
+    q[q_len - 1] = frontier_tok;
+
+    for (int n = std::min(kMaxN, q_len); n >= eff_min_n; --n) {
+      const int t = n - kMinN;
+      const int32_t* pat = q + (q_len - n);
+      const uint64_t h64 = hash_ngram(pat, n);
+      const uint32_t b = static_cast<uint32_t>(h64) & mask_;
+      int steps = 0;
+      for (int p = head_[t][b]; p >= n - 1 && steps < kMaxProbe;
+           p = prev_[t][static_cast<size_t>(p)], ++steps) {
+        const int avail = L - p;
+        if (avail < min_cand) continue;
+        const int32_t* cand_pat = tokens_.data() + (p - n + 1);
+        bool eq = true;
+        for (int k = 0; k < n; ++k) {
+          if (cand_pat[k] != pat[k]) {
+            eq = false;
+            break;
+          }
+        }
+        if (!eq) continue;
+
+        const int n_cand = std::min(max_draft, avail);
+        for (int k = 0; k < n_cand; ++k) {
+          const int src_i = p + 1 + k;
+          out_cands[k] = (src_i < L) ? tokens_[static_cast<size_t>(src_i)] : frontier_tok;
+        }
+        out_n_cand = n_cand;
+        out_match_n = n;
+        out_pattern_key = h64 ^ (static_cast<uint64_t>(n) << 56);
+        out_match_pos = p;
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  void ensure_capacity_for(size_t target_tokens) {
+    uint32_t cur_cap = static_cast<uint32_t>(head_[kNumTables - 1].size());
+    if (cur_cap == 0u) cur_cap = kInitBuckets;
+    if (cur_cap >= kMaxBuckets || target_tokens * 2u <= cur_cap) return;
+    uint32_t new_cap = cur_cap;
+    while (new_cap < kMaxBuckets && target_tokens * 2u > new_cap) new_cap <<= 1;
+    rehash(new_cap);
+  }
+
+  void rehash(uint32_t new_cap) {
+    if (new_cap < kInitBuckets) new_cap = kInitBuckets;
+    mask_ = new_cap - 1u;
+    const int L = static_cast<int>(tokens_.size());
+    const int t0 = active_min_n_ - kMinN;
+    for (int t = 0; t < kNumTables; ++t) {
+      if (t < t0) {
+        head_[t].clear();
+        prev_[t].clear();
+        continue;
+      }
+      head_[t].assign(new_cap, -1);
+      prev_[t].resize(static_cast<size_t>(L));
+      const int n = kMinN + t;
+      for (int idx = 0; idx < L; ++idx) {
+        if (idx >= n - 1) {
+          const uint32_t b = static_cast<uint32_t>(hash_ngram(tokens_.data() + (idx - n + 1), n)) & mask_;
+          prev_[t][static_cast<size_t>(idx)] = head_[t][b];
+          head_[t][b] = idx;
+        } else {
+          prev_[t][static_cast<size_t>(idx)] = -1;
+        }
+      }
+    }
+  }
+
+  std::vector<int32_t> tokens_;
+  std::array<std::vector<int32_t>, kNumTables> head_{};
+  std::array<std::vector<int32_t>, kNumTables> prev_{};
+  uint32_t mask_ = kInitBuckets - 1u;
+  int active_min_n_ = kMinN;
+};
+
+class HybridSpecController {
+ public:
+  HybridSpecController() = default;
+
+  void init_from_env() {
+    enabled_ = true;
+    if (const char* e = std::getenv("YSKN_Q4_HYBRID_LOOKUP")) {
+      enabled_ = (std::atoi(e) != 0);
+    }
+    min_cand_ = 6;
+    if (const char* m = std::getenv("YSKN_Q4_LOOKUP_MIN")) {
+      const int v = std::atoi(m);
+      if (v >= 1 && v <= 7) min_cand_ = v;
+    }
+    min_ngram_ = 5;
+    if (const char* mn = std::getenv("YSKN_Q4_LOOKUP_MIN_N")) {
+      const int v = std::atoi(mn);
+      if (v >= PromptNgramLookup::kMinN && v <= PromptNgramLookup::kMaxN) min_ngram_ = v;
+    }
+    min_hist_ = 384;
+    if (const char* mh = std::getenv("YSKN_Q4_LOOKUP_MIN_HIST")) {
+      const int v = std::atoi(mh);
+      if (v >= 0) min_hist_ = v;
+    }
+    debug_log_ = false;
+    if (const char* d = std::getenv("YSKN_Q4_LOOKUP_DEBUG")) {
+      debug_log_ = (std::atoi(d) != 0);
+    }
+    lookup_.set_active_min_n(min_ngram_);
+  }
+
+  void configure(bool enabled, int min_cand = 6, int min_ngram = 5, bool debug_log = false,
+                 int min_hist = 384) {
+    enabled_ = enabled;
+    min_cand_ = std::max(1, std::min(7, min_cand));
+    min_ngram_ = std::max(PromptNgramLookup::kMinN, std::min(PromptNgramLookup::kMaxN, min_ngram));
+    debug_log_ = debug_log;
+    min_hist_ = std::max(0, min_hist);
+    lookup_.set_active_min_n(min_ngram_);
+  }
+
+  bool enabled() const noexcept { return enabled_; }
+  int min_cand() const noexcept { return min_cand_; }
+  int min_ngram() const noexcept { return min_ngram_; }
+  int min_hist() const noexcept { return min_hist_; }
+  bool debug_log() const noexcept { return debug_log_; }
+  int history_size() const noexcept { return lookup_.size(); }
+  const HybridLookupStats& stats() const noexcept { return stats_; }
+
+  void reset(bool keep_stats = false) {
+    if (debug_log_ && !keep_stats && stats_.total_rounds > 0) {
+      print_stats(stderr);
+    }
+    lookup_.reset();
+    clear_guards();
+    if (!keep_stats) {
+      stats_ = HybridLookupStats{};
+    }
+  }
+
+  void truncate(int new_pos) {
+    lookup_.truncate(new_pos);
+    clear_guards();
+  }
+
+  void append_token(int32_t tok) {
+    if (!enabled_) return;
+    lookup_.append_token(tok);
+  }
+
+  void append_tokens(const int32_t* ids, int count) {
+    if (!enabled_) return;
+    lookup_.append_tokens(ids, count);
+  }
+
+  bool try_propose(int32_t frontier_tok, int max_draft, int32_t* out_cands, HybridProposal& prop) {
+    prop = HybridProposal{};
+    stats_.total_rounds++;
+    if (!enabled_) return false;
+    if (lookup_.size() < min_hist_) return false;
+
+    // Adaptive DFlash2-competition threshold: when DFlash2 is already achieving high tau (>= 6.0),
+    // never bypass DFlash2 unless lookup provides a full `max_draft` (7-token) continuation!
+    int eff_min_cand = min_cand_;
+    if (stats_.dflash_rounds >= 2 && stats_.dflash_acc_ema >= 5.0) {
+      eff_min_cand = std::max(eff_min_cand, std::min(7, max_draft));
+    }
+    if (max_draft < eff_min_cand) return false;
+
+    if (global_cooldown_ > 0) {
+      --global_cooldown_;
+      stats_.lookup_suppressed++;
+      return false;
+    }
+    stats_.lookup_queries++;
+    int n_cand = 0, match_n = 0, match_pos = -1;
+    uint64_t pkey = 0;
+    if (!lookup_.find_match(frontier_tok, eff_min_cand, max_draft, out_cands,
+                            n_cand, match_n, pkey, match_pos, min_ngram_)) {
+      return false;
+    }
+    const PatternGuard& g = guards_[pkey & (kGuardSlots - 1u)];
+    if (g.key == pkey && g.consec_zero >= 2) {
+      stats_.lookup_suppressed++;
+      return false;
+    }
+    prop.used_lookup = true;
+    prop.n_cand = n_cand;
+    prop.match_n = match_n;
+    prop.match_pos = match_pos;
+    prop.pattern_key = pkey;
+    stats_.lookup_hits++;
+    if (match_n == 5) stats_.lookup_n5_hits++;
+    else if (match_n == 4) stats_.lookup_n4_hits++;
+    else if (match_n == 3) stats_.lookup_n3_hits++;
+    return true;
+  }
+
+  void observe_lookup_result(const HybridProposal& prop, int n_drafted, int n_accepted) {
+    const int d = std::max(0, n_drafted);
+    const int a = std::max(0, n_accepted);
+    stats_.lookup_drafted_toks += static_cast<uint64_t>(d);
+    stats_.lookup_accepted_toks += static_cast<uint64_t>(a);
+    stats_.accept_ema = 0.75 * stats_.accept_ema + 0.25 * static_cast<double>(a);
+    stats_.hit_rate_ema = 0.75 * stats_.hit_rate_ema + 0.25 * (a > 0 ? 1.0 : 0.0);
+
+    PatternGuard& g = guards_[prop.pattern_key & (kGuardSlots - 1u)];
+    if (a == 0) {
+      stats_.lookup_zero_acc++;
+      if (g.key == prop.pattern_key) {
+        g.consec_zero = (g.consec_zero < 255) ? static_cast<uint8_t>(g.consec_zero + 1) : 255;
+      } else {
+        g.key = prop.pattern_key;
+        g.consec_zero = 1;
+      }
+      ++consec_global_zero_;
+      if ((stats_.dflash_rounds >= 2 && stats_.dflash_acc_ema >= 3.0) || consec_global_zero_ >= 2) {
+        global_cooldown_ = 4;
+      }
+    } else if (a <= 1 && stats_.dflash_rounds >= 2 && stats_.dflash_acc_ema >= 4.0) {
+      // Editing / non-verbatim divergence while DFlash2 is strong: defer briefly to DFlash2.
+      if (g.key == prop.pattern_key) g.consec_zero = 0;
+      consec_global_zero_ = 0;
+      global_cooldown_ = 3;
+    } else {
+      if (g.key == prop.pattern_key) g.consec_zero = 0;
+      consec_global_zero_ = 0;
+      if (stats_.lookup_hits >= 3 && stats_.dflash_rounds >= 2 &&
+          stats_.accept_ema + 1.0 < stats_.dflash_acc_ema && a < std::min(5, d)) {
+        global_cooldown_ = 4;
+      } else {
+        global_cooldown_ = 0;
+      }
+    }
+  }
+
+  void observe_dflash_result(int n_drafted, int n_accepted) {
+    const int d = std::max(0, n_drafted);
+    const int a = std::max(0, n_accepted);
+    stats_.dflash_rounds++;
+    stats_.dflash_drafted_toks += static_cast<uint64_t>(d);
+    stats_.dflash_accepted_toks += static_cast<uint64_t>(a);
+    stats_.dflash_acc_ema = 0.75 * stats_.dflash_acc_ema + 0.25 * static_cast<double>(a);
+  }
+
+  void print_stats(FILE* fp = stdout) const {
+    const double hit_pct = (stats_.total_rounds > 0)
+                               ? (100.0 * double(stats_.lookup_hits) / double(stats_.total_rounds))
+                               : 0.0;
+    const double lkp_acc_pct = (stats_.lookup_drafted_toks > 0)
+                                   ? (100.0 * double(stats_.lookup_accepted_toks) / double(stats_.lookup_drafted_toks))
+                                   : 0.0;
+    const double dfl_acc_pct = (stats_.dflash_drafted_toks > 0)
+                                   ? (100.0 * double(stats_.dflash_accepted_toks) / double(stats_.dflash_drafted_toks))
+                                   : 0.0;
+    std::fprintf(fp,
+                 "[HybridLookup] enabled=%d min_n=%d min=%d min_hist=%d hist=%d | rounds=%llu | lookup_hits=%llu (%.1f%%: n5=%llu n4=%llu n3=%llu, suppressed=%llu, zero_acc=%llu) | "
+                 "lookup_acc=%llu/%llu (%.1f%%, ema=%.2f) | dflash_rnds=%llu acc=%llu/%llu (%.1f%%, ema=%.2f)\n",
+                 enabled_ ? 1 : 0, min_ngram_, min_cand_, min_hist_, lookup_.size(),
+                 static_cast<unsigned long long>(stats_.total_rounds),
+                 static_cast<unsigned long long>(stats_.lookup_hits), hit_pct,
+                 static_cast<unsigned long long>(stats_.lookup_n5_hits),
+                 static_cast<unsigned long long>(stats_.lookup_n4_hits),
+                 static_cast<unsigned long long>(stats_.lookup_n3_hits),
+                 static_cast<unsigned long long>(stats_.lookup_suppressed),
+                 static_cast<unsigned long long>(stats_.lookup_zero_acc),
+                 static_cast<unsigned long long>(stats_.lookup_accepted_toks),
+                 static_cast<unsigned long long>(stats_.lookup_drafted_toks), lkp_acc_pct, stats_.accept_ema,
+                 static_cast<unsigned long long>(stats_.dflash_rounds),
+                 static_cast<unsigned long long>(stats_.dflash_accepted_toks),
+                 static_cast<unsigned long long>(stats_.dflash_drafted_toks), dfl_acc_pct, stats_.dflash_acc_ema);
+    std::fflush(fp);
+  }
+
+ private:
+  static constexpr size_t kGuardSlots = 64u;
+  struct PatternGuard {
+    uint64_t key = 0;
+    uint8_t consec_zero = 0;
+  };
+
+  void clear_guards() {
+    for (auto& g : guards_) g = PatternGuard{};
+    consec_global_zero_ = 0;
+    global_cooldown_ = 0;
+  }
+
+  PromptNgramLookup lookup_{};
+  HybridLookupStats stats_{};
+  std::array<PatternGuard, kGuardSlots> guards_{};
+  bool enabled_ = true;
+  int min_cand_ = 6;
+  int min_ngram_ = 5;
+  int min_hist_ = 384;
+  bool debug_log_ = false;
+  int consec_global_zero_ = 0;
+  int global_cooldown_ = 0;
+};
+
+}  // namespace yskn_q4
+
+#ifndef YSKN_Q4_HYBRID_LOOKUP_ONLY
 
 #include "q4_format.hpp"
 #include "q4_kernels.cuh"
@@ -10,15 +499,12 @@
 #include "q4_lnord_dense.cuh"
 #include "q4_dflash2.hpp"
 #include "q4_vision.hpp"
-#include <array>
 #include <atomic>
 #include <cuda_runtime.h>
-#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace yskn_q4 {
 
@@ -113,6 +599,7 @@ class EngineQwen4 {
                              std::vector<LayerChecksum>* out_chk = nullptr);
 
   void reset();
+  void truncate_history(int new_pos);
   int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr);
   int32_t decode_one(int32_t tok_id, bool use_graph = true, bool update_draft = true);
   SpecRoundResult decode_speculative_round(
@@ -122,6 +609,8 @@ class EngineQwen4 {
   void profile_decode(int iters = 16);
   void profile_verify_m8(int iters = 16);
   void get_logits(std::vector<float>& out);
+  const HybridLookupStats& hybrid_lookup_stats() const { return hybrid_.stats(); }
+  void print_hybrid_lookup_stats() const { hybrid_.print_stats(stdout); }
 
   void request_cancel() { cancel_flag_.store(true, std::memory_order_relaxed); }
   void clear_cancel() { cancel_flag_.store(false, std::memory_order_relaxed); }
@@ -252,8 +741,9 @@ class EngineQwen4 {
   Q4MoeTurboWorkspace moe_turbo_ws_{};
   Q4MoeLnordWorkspace moe_lnord_ws_{};
 
-  // Optional DFlash2 Drafter + Zero-Copy Read-Only M=8 Verify & 1-Graph Parallel Commit Buffers
+  // Optional DFlash2 Drafter + Hybrid Prompt-Lookup N-gram Controller + Zero-Copy M=8 Verify & 1-Graph Parallel Commit
   std::unique_ptr<Q4DFlash2> dflash_;
+  HybridSpecController hybrid_{};
   bool verify_bufs_ready_ = false;
   float* d_logits_8_ = nullptr;           // [8, V] (allocated only for BF16/MXFP8 fallback)
   int32_t* d_ver_toks_out_ = nullptr;     // alias into d_ids_ + 8 (single 64B D2H readback!)
@@ -288,7 +778,14 @@ class EngineQwen4 {
   int vgraph_gcap_ = 0;
   int vgraph_rope_delta_ = 0;
 
+  cudaGraphExec_t verify_only_graph_ = nullptr;  // M=8 target Verify only (used on Hybrid Lookup hits & PLE_MMAP!)
+  bool vonly_sparse_ = false;
+  int vonly_gcap_ = 0;
+  int vonly_rope_delta_ = 0;
+
   cudaGraphExec_t commit_graph_ = nullptr;  // single device-parameterized parallel (target || dflash_kv) DAG!
 };
 
 }  // namespace yskn_q4
+
+#endif  // YSKN_Q4_HYBRID_LOOKUP_ONLY

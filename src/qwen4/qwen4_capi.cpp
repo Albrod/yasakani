@@ -283,8 +283,15 @@ YSKN_Q4_API int32_t yskn_q4_cancel(yskn_q4_engine* e) {
 YSKN_Q4_API int32_t yskn_q4_truncate(yskn_q4_engine* e, int32_t new_pos) {
   clear_err();
   if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
+  if (new_pos < 0 || new_pos > e->eng->position()) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid new_pos for yskn_q4_truncate");
+  }
   if (new_pos == 0) {
     return yskn_q4_reset(e);
+  }
+  if (new_pos == e->eng->position()) {
+    e->eng->truncate_history(new_pos);
+    return YSKN_Q4_OK;
   }
   return set_err(YSKN_Q4_ERR_UNSUPPORTED, "Snapshot truncate to arbitrary pos not enabled (use new_pos=0 for reset)");
 }
@@ -310,7 +317,7 @@ YSKN_Q4_API const char* yskn_q4_last_error(void) {
 }
 
 YSKN_Q4_API const char* yskn_q4_build_info(void) {
-  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1";
+  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1";
 }
 
 YSKN_Q4_API int32_t yskn_q4_load_vision(yskn_q4_engine* e, const char* vision_yskn_path) {

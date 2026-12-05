@@ -75,22 +75,27 @@ void launch_q4_lnord_pack_from_row(
     cudaStream_t s);
 
 struct Q4MoeLnordWeights {
-  int K = 6;        // 4 (2-bit), 6 (3-bit), or 8 (4-bit)
+  int K = 6;        // Legacy symmetric default: 4 (2-bit), 6 (3-bit), or 8 (4-bit)
+  int K_w13 = 0;    // Optional asymmetric W13 trellis width in {4, 6, 8}; 0 -> falls back to K
+  int K_w2 = 0;     // Optional asymmetric W2  trellis width in {4, 6, 8}; 0 -> falls back to K
   int E = 256;
   int H = 2048;     // multiple of 512
   int I = 512;      // multiple of 512
 
+  int effective_k_w13() const noexcept { return (K_w13 > 0) ? K_w13 : K; }
+  int effective_k_w2() const noexcept { return (K_w2 > 0) ? K_w2 : K; }
+
   // W13 per expert: [E, 2*I, H] where rows [0..I-1]=gate, rows [I..2*I-1]=up
-  const uint4*    w13_lno  = nullptr; // E * q4_lnord_matrix_bytes(2*I, H, K)
+  const uint4*    w13_lno  = nullptr; // E * q4_lnord_matrix_bytes(2*I, H, effective_k_w13())
   const uint16_t* w13_lut8 = nullptr; // [4096] shared (w13_lut_stride=0) or [E, 4096] (stride=4096)
   int             w13_lut_stride = 0;
-  const float*    w13_tau  = nullptr; // [E, 2*I] = row_scale * lut_gamma
+  const float*    w13_tau  = nullptr; // [E, 2*I] = row_scale * lut_gamma(K_w13)
 
   // W2 per expert: [E, H, I]
-  const uint4*    w2_lno   = nullptr; // E * q4_lnord_matrix_bytes(H, I, K)
+  const uint4*    w2_lno   = nullptr; // E * q4_lnord_matrix_bytes(H, I, effective_k_w2())
   const uint16_t* w2_lut8  = nullptr; // [4096] shared (w2_lut_stride=0) or [E, 4096] (stride=4096)
   int             w2_lut_stride = 0;
-  const float*    w2_tau   = nullptr; // [E, H] = row_scale * lut_gamma
+  const float*    w2_tau   = nullptr; // [E, H] = row_scale * lut_gamma(K_w2)
 
   // Shared H512 rotation signs (+1 / -1 as int8_t)
   const int8_t* sg_in_w13  = nullptr; // [H=2048] REQUIRED (input rotation shared by all 8 experts!)

@@ -267,6 +267,10 @@ Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& n
     w.dtype = e.dtype;
     w.rows = e.shape[0];
     w.cols = e.shape[1];
+    if (w.dtype == DT_BF16 &&
+        e.bytes != static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * sizeof(uint16_t)) {
+      throw std::runtime_error("Invalid BF16 byte size for linear weight: " + name);
+    }
     void* d = alloc_gpu(e.bytes);
     ck(cudaMemcpy(d, c.ptr(name), e.bytes, cudaMemcpyHostToDevice), name.c_str());
     w.data = d;
@@ -367,6 +371,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   if (const char* tm = std::getenv("Q4_DFLASH_TAP")) {
     dflash_tap_mode_ = std::atoi(tm);
   }
+  hybrid_.init_from_env();
 
   Yqk4Container c;
   c.open(yq4_path);
@@ -523,7 +528,8 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       lw.gdn_S = d_gdn_S_pool_ + size_t(lw.gdn_idx) * 32ull * 128 * 128;
     } else {
       const bool has_unified = c.has(p + "qsa.qkv_idx") || c.has(p + "qsa.qkv_idx.q") ||
-                               c.has(p + "qsa.qkv_idx.w") || c.has(p + "qsa.qkv_idx.lno");
+                               c.has(p + "qsa.qkv_idx.w") || c.has(p + "qsa.qkv_idx.m") ||
+                               c.has(p + "qsa.qkv_idx.lno");
       if (has_unified) {
         lw.qsa_split_qkv = false;
         lw.qsa_qkv_idx = upload_linear(c, p + "qsa.qkv_idx", false);
@@ -583,10 +589,18 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       const auto& e13 = c.entry(p + "moe.w13.lno");
       const int k13 = lnord_k_from_dtype(e13.dtype);
       const int ki13 = lnord_k_idx(k13);
+      if (!d_lnord_lut8_[ki13]) {
+        throw std::runtime_error("Missing lnord.lut8_k" + std::to_string(k13) + " for " + p + "moe.w13");
+      }
       const auto& e2 = c.entry(p + "moe.w2.lno");
       const int k2 = lnord_k_from_dtype(e2.dtype);
-      if (k13 != k2) throw std::runtime_error("Mismatched w13/w2 LNORD K in " + p);
+      const int ki2 = lnord_k_idx(k2);
+      if (!d_lnord_lut8_[ki2]) {
+        throw std::runtime_error("Missing lnord.lut8_k" + std::to_string(k2) + " for " + p + "moe.w2");
+      }
       lw.moe_lnord.K = k13;
+      lw.moe_lnord.K_w13 = k13;
+      lw.moe_lnord.K_w2 = k2;
       lw.moe_lnord.E = 256;
       lw.moe_lnord.H = H_;
       lw.moe_lnord.I = 512;
@@ -595,9 +609,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       lw.moe_lnord.w13_lut_stride = 0;
       lw.moe_lnord.w13_tau = upload_f16_as_tau(c, p + "moe.w13.sc", lnord_gamma_[ki13]);
       lw.moe_lnord.w2_lno = static_cast<const uint4*>(up_raw(p + "moe.w2.lno"));
-      lw.moe_lnord.w2_lut8 = d_lnord_lut8_[ki13];
+      lw.moe_lnord.w2_lut8 = d_lnord_lut8_[ki2];
       lw.moe_lnord.w2_lut_stride = 0;
-      lw.moe_lnord.w2_tau = upload_f16_as_tau(c, p + "moe.w2.sc", lnord_gamma_[ki13]);
+      lw.moe_lnord.w2_tau = upload_f16_as_tau(c, p + "moe.w2.sc", lnord_gamma_[ki2]);
       lw.moe_lnord.sg_in_w13 = get_lnord_sign(H_, 0);
       lw.moe_lnord.sg_out_g = get_lnord_sign(512, H_);
       lw.moe_lnord.sg_out_u = get_lnord_sign(512, H_ + 512);
@@ -704,16 +718,20 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   const char* ple_s = ple_is_mmap_
                           ? (ple_meta_.is_ple4 ? "PLE4-mmap" : "PLE8-mmap")
                           : (ple_meta_.is_ple4 ? "PLE4" : "PLE8");
-  std::printf("[EngineQwen4 v12-UltraFused-Tap4-LNORD-M8] Ready! VRAM=%.2f GiB | Host PLE=%.2f GiB (%s) | KV=%s | MoE=%s | HC=%s | Head=%s | DFlash2=%s | Vision=OnDemand | SMs=%d\n",
+  std::printf("[EngineQwen4 v12-UltraFused-Tap4-LNORD-M8] Ready! VRAM=%.2f GiB | Host PLE=%.2f GiB (%s) | KV=%s | MoE=%s | HC=%s | Head=%s | DFlash2=%s | HybridLookup=%s(n>=%d,min=%d,hist>=%d) | Vision=OnDemand | SMs=%d\n",
               double(vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
               double(host_ple_bytes_) / (1024.0 * 1024.0 * 1024.0),
               ple_s,
               use_rotg4_ ? "RotG4-256" : "BF16",
-              moe_s, hc_s, head_s, dflash_ ? "ON" : "OFF", num_sms_);
+              moe_s, hc_s, head_s, dflash_ ? "ON" : "OFF",
+              hybrid_.enabled() ? "ON" : "OFF", hybrid_.min_ngram(), hybrid_.min_cand(), hybrid_.min_hist(), num_sms_);
   std::fflush(stdout);
 }
 
 EngineQwen4::~EngineQwen4() {
+  if (hybrid_.debug_log() && hybrid_.stats().total_rounds > 0) {
+    hybrid_.print_stats(stderr);
+  }
   destroy_graph();
   vision_.reset();
   dflash_.reset();
@@ -746,6 +764,11 @@ void EngineQwen4::destroy_graph() {
     verify_graph_ = nullptr;
   }
   vgraph_gcap_ = 0;
+  if (verify_only_graph_) {
+    cudaGraphExecDestroy(verify_only_graph_);
+    verify_only_graph_ = nullptr;
+  }
+  vonly_gcap_ = 0;
   if (commit_graph_) {
     cudaGraphExecDestroy(commit_graph_);
     commit_graph_ = nullptr;
@@ -798,8 +821,8 @@ void EngineQwen4::ensure_verify_buffers() {
 void EngineQwen4::ensure_commit_graph() {
   if (commit_graph_) return;
   cudaGraph_t graph = nullptr;
-  // Single-stream unified commit graph (75.6 us vs 110 us with fork/join DRAM contention!):
-  // runs L2-hot k_gdn_commit_all30 + gdn_conv + qsa_restore + ple_commit + fused-all5 dflash commit_kv in 1 launch!
+  // Single-stream zero-fork unified commit graph (eliminates fork/join overhead & SM contention!):
+  // runs L2-hot k_gdn_commit_all30 + gdn_conv + qsa_restore + ple_commit -> INT8-TC PDL dflash commit_kv in 1 launch!
   ck(cudaStreamBeginCapture(st_, cudaStreamCaptureModeRelaxed), "commit beginCapture");
   if (n_gdn_ > 0) {
     launch_q4_gdn_commit_all(d_ver_gdn_q8_, d_ver_gdn_k8_, d_ver_gdn_v8_,
@@ -932,8 +955,14 @@ void EngineQwen4::reset() {
     }
   }
   if (dflash_) dflash_->reset();
+  hybrid_.reset();
   ck(cudaStreamSynchronize(st_), "reset sync");
+  if (st_ple_) ck(cudaStreamSynchronize(st_ple_), "reset ple sync");
   ple_stage_busy_ = false;
+}
+
+void EngineQwen4::truncate_history(int new_pos) {
+  hybrid_.truncate(new_pos);
 }
 
 void EngineQwen4::stage_ple_mmap_async(const int32_t* ids, int T) {
@@ -1730,6 +1759,8 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
   int32_t next_tok = 0;
   logits_dirty_ = false;
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "prefill tok_out");
+  // Overlap CPU N-gram index build behind GPU completion of final prefill chunk (0 ms TTFT overhead, zero chunk jitter!)
+  hybrid_.append_tokens(ids.data(), N);
   ck(cudaStreamSynchronize(st_), "prefill sync");
   ple_stage_busy_ = false;
   if (do_pf_prof) g_pf_prof.finish_and_print(N, st_);
@@ -1852,6 +1883,7 @@ int32_t EngineQwen4::prefill_multimodal(
   int32_t next_tok = 0;
   logits_dirty_ = false;
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "mm tok_out");
+  hybrid_.append_tokens(ids.data(), N);
   ck(cudaStreamSynchronize(st_), "mm sync");
   ple_stage_busy_ = false;
   return next_tok;
@@ -1894,6 +1926,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
   }
   ple_ctx2_h_[0] = ple_ctx2_h_[1];
   ple_ctx2_h_[1] = tok_id;
+  hybrid_.append_token(tok_id);
   pos_ += 1;
   int32_t next_tok = 0;
   logits_dirty_ = false;
@@ -1927,75 +1960,111 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
 
   ensure_verify_buffers();
   const int pos0 = pos_;
+  const int draft_cap_req = std::min(7, std::min(max_draft, max_out - 1));
 
-  // 1+2. Zero-Sync Unified Draft(7) + Batch-8 Read-Only Verify (1 GPU set + 1 CUDA Graph + 1 pinned 64B D2H + 1 sync!)
+  // Helper to lazily capture/launch the Verify-Only M=8 CUDA Graph (shared by Hybrid Lookup hits & PLE_MMAP!)
   const bool sparse_now = (pos0 + 8 > 2051);
   const int cur_groups = (pos0 + 8) / 4;
   const int max_groups_alloc = (max_ctx_ + 3) / 4;
   const int need_gcap = sparse_now ? std::min(max_groups_alloc, ((cur_groups + 4095) / 4096) * 4096) : 0;
 
-  Q4DFlash2::set_two_ints_async(d_ids_, frontier_tok, d_pos0_, pos0, st_);
-
-  if (ple_is_mmap_) {
-    // PLE_MMAP mode: draft 7 tokens first, read back the 8 candidate IDs (32 B), stage their PLE rows via OS page cache,
-    // then run the cached M=8 verify graph. Pinned PLE modes take the zero-overhead else branch below.
-    dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), /*use_graph=*/use_graph);
-    ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver mmap ids");
-    ck(cudaStreamSynchronize(st_), "ver mmap draft sync");
-    ple_stage_busy_ = false;
-    stage_ple_mmap_async(h_ver_pin_, 8);
+  auto run_verify_only_m8 = [&]() {
     if (use_graph) {
+      if (!verify_only_graph_ || vonly_sparse_ != sparse_now || (sparse_now && need_gcap > vonly_gcap_) ||
+          vonly_rope_delta_ != rope_delta_) {
+        if (verify_only_graph_) { cudaGraphExecDestroy(verify_only_graph_); verify_only_graph_ = nullptr; }
+        cudaGraph_t graph = nullptr;
+        ck(cudaStreamBeginCapture(st_, cudaStreamCaptureModeRelaxed), "ver_only beginCapture");
+        forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
+        ck(cudaStreamEndCapture(st_, &graph), "ver_only endCapture");
+        ck(cudaGraphInstantiate(&verify_only_graph_, graph, 0), "ver_only graphInstantiate");
+        cudaGraphDestroy(graph);
+        vonly_sparse_ = sparse_now;
+        vonly_gcap_ = need_gcap;
+        vonly_rope_delta_ = rope_delta_;
+      }
+      ck(cudaGraphLaunch(verify_only_graph_, st_), "ver_only graphLaunch");
+    } else {
+      forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
+      ck(cudaGetLastError(), "verify_only forward_tokens");
+    }
+  };
+
+  // 0. Lossless Hybrid Prompt-Lookup N-gram Controller (< 1 us host O(1) lookup!):
+  //    When prompt/history N-gram (n=5,4,3) yields >= YSKN_Q4_LOOKUP_MIN candidates (and passes miss guard),
+  //    BYPASS the entire DFlash2 GPU pass and feed candidates straight into exact M=8 target Verify!
+  int32_t lookup_cands[7] = {};
+  HybridProposal lprop{};
+  const bool use_lookup = hybrid_.try_propose(frontier_tok, draft_cap_req, lookup_cands, lprop);
+
+  if (use_lookup) {
+    int32_t ids8[8];
+    ids8[0] = frontier_tok;
+    for (int k = 0; k < lprop.n_cand; ++k) ids8[1 + k] = lookup_cands[k];
+    for (int k = lprop.n_cand; k < 7; ++k) ids8[1 + k] = lookup_cands[lprop.n_cand - 1];
+    std::memcpy(h_ver_pin_, ids8, 8 * sizeof(int32_t));
+    Q4DFlash2::set_verify_ids8_pos_async(d_ids_, ids8, d_pos0_, pos0, st_);
+    if (ple_is_mmap_) {
+      // Zero extra GPU sync in PLE_MMAP mode: all 8 IDs are already on CPU!
+      stage_ple_mmap_async(ids8, 8);
+    }
+    run_verify_only_m8();
+    // Only need 32B pinned D2H of ver_toks[0..7] (d_ids_[8..15]); ids8[0..7] already in h_ver_pin_[0..7]!
+    ck(cudaMemcpyAsync(h_ver_pin_ + 8, d_ver_toks_out_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver lookup d2h8");
+    ck(cudaStreamSynchronize(st_), "ver lookup sync");
+    ple_stage_busy_ = false;
+  } else {
+    // 1+2. Zero-Sync Unified DFlash2 Draft(7) + Batch-8 Read-Only Verify!
+    Q4DFlash2::set_two_ints_async(d_ids_, frontier_tok, d_pos0_, pos0, st_);
+
+    if (ple_is_mmap_) {
+      // PLE_MMAP mode: draft 7 tokens first, read back the 8 candidate IDs (32 B), stage their PLE rows via OS page cache,
+      // then run the cached M=8 verify_only_graph_. Pinned PLE modes take the zero-overhead else branch below.
+      dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), /*use_graph=*/use_graph);
+      ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver mmap ids");
+      ck(cudaStreamSynchronize(st_), "ver mmap draft sync");
+      ple_stage_busy_ = false;
+      stage_ple_mmap_async(h_ver_pin_, 8);
+      run_verify_only_m8();
+      ck(cudaMemcpyAsync(h_ver_pin_ + 8, d_ver_toks_out_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver mmap d2h8");
+      ck(cudaStreamSynchronize(st_), "ver mmap sync");
+      ple_stage_busy_ = false;
+    } else if (use_graph) {
       if (!verify_graph_ || vgraph_sparse_ != sparse_now || (sparse_now && need_gcap > vgraph_gcap_) ||
           vgraph_rope_delta_ != rope_delta_) {
         if (verify_graph_) { cudaGraphExecDestroy(verify_graph_); verify_graph_ = nullptr; }
         cudaGraph_t graph = nullptr;
-        ck(cudaStreamBeginCapture(st_, cudaStreamCaptureModeRelaxed), "ver mmap beginCapture");
+        ck(cudaStreamBeginCapture(st_, cudaStreamCaptureModeRelaxed), "ver beginCapture");
+        dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), /*use_graph=*/false);
         forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
-        ck(cudaStreamEndCapture(st_, &graph), "ver mmap endCapture");
-        ck(cudaGraphInstantiate(&verify_graph_, graph, 0), "ver mmap graphInstantiate");
+        ck(cudaStreamEndCapture(st_, &graph), "ver endCapture");
+        ck(cudaGraphInstantiate(&verify_graph_, graph, 0), "ver graphInstantiate");
         cudaGraphDestroy(graph);
         vgraph_sparse_ = sparse_now;
         vgraph_gcap_ = need_gcap;
         vgraph_rope_delta_ = rope_delta_;
       }
-      ck(cudaGraphLaunch(verify_graph_, st_), "ver mmap graphLaunch");
+      ck(cudaGraphLaunch(verify_graph_, st_), "ver graphLaunch");
+      // Single 64-byte pinned D2H readback of BOTH [frontier, drafted[0..6]] (d_ids_[0..7]) AND ver_toks[0..7] (d_ids_[8..15])!
+      ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver d2h16");
+      ck(cudaStreamSynchronize(st_), "ver sync");
+      ple_stage_busy_ = false;
     } else {
-      forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
-      ck(cudaGetLastError(), "verify mmap forward_tokens");
-    }
-  } else if (use_graph) {
-    if (!verify_graph_ || vgraph_sparse_ != sparse_now || (sparse_now && need_gcap > vgraph_gcap_) ||
-        vgraph_rope_delta_ != rope_delta_) {
-      if (verify_graph_) { cudaGraphExecDestroy(verify_graph_); verify_graph_ = nullptr; }
-      cudaGraph_t graph = nullptr;
-      ck(cudaStreamBeginCapture(st_, cudaStreamCaptureModeRelaxed), "ver beginCapture");
       dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), /*use_graph=*/false);
       forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
-      ck(cudaStreamEndCapture(st_, &graph), "ver endCapture");
-      ck(cudaGraphInstantiate(&verify_graph_, graph, 0), "ver graphInstantiate");
-      cudaGraphDestroy(graph);
-      vgraph_sparse_ = sparse_now;
-      vgraph_gcap_ = need_gcap;
-      vgraph_rope_delta_ = rope_delta_;
+      ck(cudaGetLastError(), "verify forward_tokens");
+      ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver d2h16");
+      ck(cudaStreamSynchronize(st_), "ver sync");
+      ple_stage_busy_ = false;
     }
-    ck(cudaGraphLaunch(verify_graph_, st_), "ver graphLaunch");
-  } else {
-    dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), /*use_graph=*/false);
-    forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
-    ck(cudaGetLastError(), "verify forward_tokens");
   }
-
-  // Single 64-byte pinned D2H readback of BOTH [frontier, drafted[0..6]] (d_ids_[0..7]) AND ver_toks[0..7] (d_ids_[8..15])!
-  ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver d2h16");
-  ck(cudaStreamSynchronize(st_), "ver sync");
-  ple_stage_busy_ = false;
 
   const int32_t* verify_ids = h_ver_pin_;      // [0..7]
   const int32_t* drafted    = h_ver_pin_ + 1;  // [0..6]
   const int32_t* ver_toks   = h_ver_pin_ + 8;  // [0..7]
 
-  // 3. Exact Greedy Verification + Stop-Token Handling
-  const int draft_cap = std::min(7, std::min(max_draft, max_out - 1));
+  // 3. Exact Greedy Verification + Stop-Token Handling (100% token-for-token identical regardless of drafter!)
+  const int draft_cap = use_lookup ? std::min(lprop.n_cand, draft_cap_req) : draft_cap_req;
   int n_draft_acc = 0;
   bool hit_stop = false;
   int n_emit = 0;
@@ -2018,16 +2087,20 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     if (is_stop(ver_toks[draft_cap])) hit_stop = true;
   }
 
-  // 4+5. Single Device-Parameterized Parallel Commit DAG: Target (GDN S/conv + QSA RotG4/Idx + PLE conv/ctx2) || DFlash2 KV Commit!
-  // Zero H2D for n_commit, zero k_copy_commit_logits, zero extra syncs, 1 cached graph for ALL n_commit=1..8!
+  if (use_lookup) {
+    hybrid_.observe_lookup_result(lprop, draft_cap, n_draft_acc);
+  } else {
+    hybrid_.observe_dflash_result(draft_cap, n_draft_acc);
+  }
+
+  // 4+5. Single-Stream Zero-Fork Device-Parameterized Commit Graph:
+  //      GDN S_pool + gdn_conv + qsa_restore + ple_commit -> INT8-TC PDL DFlash2 KV Commit!
   const int32_t n_commit = n_emit;
   Q4DFlash2::set_int_async(d_n_commit_, n_commit, st_);
   if (use_graph) {
     ensure_commit_graph();
     ck(cudaGraphLaunch(commit_graph_, st_), "commit graphLaunch");
   } else {
-    ck(cudaEventRecord(ev_ple_start_, st_), "commit fork rec");
-    ck(cudaStreamWaitEvent(st_ple_, ev_ple_start_, 0), "commit fork wait");
     if (n_gdn_ > 0) {
       launch_q4_gdn_commit_all(d_ver_gdn_q8_, d_ver_gdn_k8_, d_ver_gdn_v8_,
                                d_ver_gdn_b8_, d_ver_gdn_g8_, d_gdn_S_pool_, d_n_commit_, n_gdn_, st_);
@@ -2039,13 +2112,11 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     launch_q4_ple_commit_all(
         (ple_layer_idx_ >= 0) ? layers_[ple_layer_idx_].ple_conv_st : nullptr,
         d_ple_gvn_, d_ids_, d_ple_ctx2_, d_n_commit_, st_);
-    dflash_->record_commit_kv_dyn(d_n_commit_, d_pos0_, st_ple_);
-    ck(cudaEventRecord(ev_ple_done_, st_ple_), "commit join rec");
-    ck(cudaStreamWaitEvent(st_, ev_ple_done_, 0), "commit join wait");
+    dflash_->record_commit_kv_dyn(d_n_commit_, d_pos0_, st_);
   }
   dflash_->set_kv_pos(pos0 + n_commit);
 
-  // Keep host mirror of ple_ctx2_h_ in sync (GPU d_ple_ctx2_ already updated by k_ple_commit_all!)
+  // Keep host mirror of ple_ctx2_h_ and N-gram lookup history strictly synchronized!
   if (n_commit >= 2) {
     ple_ctx2_h_[0] = verify_ids[n_commit - 2];
     ple_ctx2_h_[1] = verify_ids[n_commit - 1];
@@ -2053,6 +2124,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     ple_ctx2_h_[0] = ple_ctx2_h_[1];
     ple_ctx2_h_[1] = verify_ids[0];
   }
+  hybrid_.append_tokens(verify_ids, n_commit);
 
   pos_ = pos0 + n_commit;
   logits_dirty_ = true;
@@ -2855,6 +2927,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
   }
   std::printf("  %-30s : est_sum = %.3f ms vs actual_verify = %.3f ms (+commit %.3f +draft %.3f = %.3f ms/rnd)\n",
               "TOTAL", proj_tot, avg_wall, avg_com, avg_dr, avg_wall + avg_com + avg_dr);
+  hybrid_.print_stats(stdout);
   std::fflush(stdout);
 
   cudaGraphExecDestroy(prof_exec);

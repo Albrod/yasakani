@@ -314,7 +314,7 @@ class _ScriptedQwen4Engine:
 # ---- 1. Version Bump Tests ------------------------------------------------------------------------------------------
 class VersionBumpTests(unittest.TestCase):
     def test_package_and_harness_version_064(self):
-        self.assertEqual(yasakani.__version__, "0.6.4")
+        self.assertEqual(yasakani.__version__, "0.6.5")
         toml_txt = PYPROJECT_TOML.read_text(encoding="utf-8")
         self.assertIn('version = { attr = "yasakani.__version__" }', toml_txt)
         H = _load_harness()
@@ -463,7 +463,7 @@ class Qwen4ErrorAndPlanDocstringTests(unittest.TestCase):
 
     def test_qwen4_gpu_plan_p1_docstring_matches_actual_profile(self):
         doc = qplan.__doc__ or ""
-        self.assertIn("17.89 GiB", doc)
+        self.assertIn("17.92 GiB", doc)
         self.assertIn("LNORD K=8 MoE + Q8_32 Dense/HC/Embed/Head", doc)
         self.assertNotIn("NVFP4 MoE", doc)
         self.assertNotIn("18.55 GiB", doc)
@@ -756,12 +756,12 @@ class Qwen4RunnerParityTests(unittest.TestCase):
 # ---- 6. CLI Vision Auto-Unload Plan & Relative yasakani.json Paths --------------------------------------------------
 class CliVisionVramAndRelativeSidecarTests(unittest.TestCase):
     def test_qwen4_plan_auto_unload_vision_avoids_double_deduction(self):
-        # 16 GB card (RTX 5060 Ti, 15.93 GiB free = 16311 MiB) with P3 + DFlash2 Q8 + Vision Q8 on-demand
+        # 16 GB card (RTX 5060 Ti, 15.93 GiB free = 16311 MiB) with v2 P3 (14.59 GiB) + DFlash2 Q8 + Vision Q8 on-demand
         p_resident = qplan.plan_qwen4(
             vram_total_mib=16311,
             vram_free_mib=16311,
             profile="P3",
-            max_ctx=262144,
+            max_ctx=32768,
             kv_mode="rotg4",
             ple_mode="q4_pinned",
             drafter="dflash2_q8",
@@ -773,7 +773,7 @@ class CliVisionVramAndRelativeSidecarTests(unittest.TestCase):
             vram_total_mib=16311,
             vram_free_mib=16311,
             profile="P3",
-            max_ctx=262144,
+            max_ctx=32768,
             kv_mode="rotg4",
             ple_mode="q4_pinned",
             drafter="dflash2_q8",

@@ -262,7 +262,8 @@ class CliTests(unittest.TestCase):
 
     def test_serve_end_to_end(self):
         port = free_port()
-        env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONUNBUFFERED="1", YSKN_STALE_SETTING="1")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("YSKN_")}
+        env.update(PYTHONPATH=str(ROOT), PYTHONUNBUFFERED="1", YSKN_STALE_SETTING="1")
         env.pop("YASAKANI_DLL", None)
         proc = subprocess.Popen([sys.executable, "-m", "yasakani", "serve", "--model-dir", str(self.folder), "--dll", self.dll, "--port", str(port),
                                  "--max-ctx", "4096", "--api-key", "k3y"], cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

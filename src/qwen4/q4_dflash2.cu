@@ -220,6 +220,13 @@ __global__ void k_set_two_ints(int32_t* d0, int32_t v0, int32_t* d1, int32_t v1)
   }
 }
 
+__global__ void k_set_ids8_pos(int32_t* __restrict__ d_ids8, Q4DFlash2::Int8Pack pack,
+                               int32_t* __restrict__ d_pos, int32_t pos) {
+  const int i = threadIdx.x;
+  if (i < 8) d_ids8[i] = pack.v[i];
+  else if (i == 8) *d_pos = pos;
+}
+
 __global__ void __launch_bounds__(256) k_dfl_capture_tap4(
     const float* h4, float* __restrict__ tap_buf, int slot, int row_off, int T) {
   const int t = blockIdx.y;
@@ -2490,6 +2497,13 @@ void Q4DFlash2::set_int_async(int32_t* d0, int32_t v0, cudaStream_t s) {
 
 void Q4DFlash2::set_two_ints_async(int32_t* d0, int32_t v0, int32_t* d1, int32_t v1, cudaStream_t s) {
   k_set_two_ints<<<1, 1, 0, s>>>(d0, v0, d1, v1);
+}
+
+void Q4DFlash2::set_verify_ids8_pos_async(int32_t* d_ids8, const int32_t ids8[8],
+                                          int32_t* d_pos, int32_t pos, cudaStream_t s) {
+  Int8Pack pack{};
+  for (int i = 0; i < 8; ++i) pack.v[i] = ids8[i];
+  k_set_ids8_pos<<<1, 9, 0, s>>>(d_ids8, pack, d_pos, pos);
 }
 
 void Q4DFlash2::run_commit_chunk(int row_off, int m, const int32_t* d_cpos, cudaStream_t s) {

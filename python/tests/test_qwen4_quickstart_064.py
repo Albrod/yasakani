@@ -123,8 +123,12 @@ class Qwen4ModelRegistrationTests(unittest.TestCase):
     def test_qwen4_overhead_and_context_tiers_synced_with_gpu_plan(self):
         self.assertEqual(QS.QWEN4_OVERHEAD_MIB, q4_plan.RUNTIME_OVERHEAD_MIB)
         self.assertEqual(QS.QWEN4_OVERHEAD_MIB, 460)
+        self.assertEqual(QS.QWEN4_TIGHT_16GB_OVERHEAD_MIB, q4_plan.TIGHT_16GB_OVERHEAD_MIB)
+        self.assertEqual(QS.QWEN4_TIGHT_16GB_MARGIN_MIB, q4_plan.TIGHT_16GB_MARGIN_MIB)
         self.assertEqual(QS.QWEN4_TIGHT_12GB_OVERHEAD_MIB, q4_plan.TIGHT_12GB_OVERHEAD_MIB)
-        self.assertEqual(QS.QWEN4_TIGHT_12GB_OVERHEAD_MIB, 430)
+        self.assertEqual(QS.QWEN4_TIGHT_12GB_MARGIN_MIB, q4_plan.TIGHT_12GB_MARGIN_MIB)
+        self.assertEqual(QS.QWEN4_MIN_CONTEXT, q4_plan.MIN_CONTEXT)
+        self.assertEqual(QS.QWEN4_CONTEXT_STEP, q4_plan.CONTEXT_STEP)
         self.assertEqual(tuple(QS.QWEN4_CONTEXT_TIERS), tuple(q4_plan.CONTEXT_TIERS))
         self.assertIn(65536, QS.QWEN4_CONTEXT_TIERS)
 
@@ -173,8 +177,10 @@ class SmartHostRamPleTests(unittest.TestCase):
 class SharedSidecarsAndManifestTests(unittest.TestCase):
     def _make_mini_specs(self):
         payloads = {
-            "qwen4-35b-a3b-quality-16gb.yskn": b"YSKN" + b"W" * 128,
-            "qwen4-35b-a3b-speed-light-12gb.yskn": b"YSKN" + b"L" * 96,
+            "qwen4-35b-a3b-quality-16gb-v2.yskn": b"YQK4" + b"W" * 128,
+            "qwen4-35b-a3b-speed-light-12gb-v2.yskn": b"YQK4" + b"L" * 96,
+            "qwen4-35b-a3b-quality-16gb.yskn": b"YQK4" + b"V" * 120,
+            "qwen4-35b-a3b-speed-light-12gb.yskn": b"YQK4" + b"U" * 88,
             "qwen4.ple4": b"PLE4" + b"P" * 256,
             "qwen4.ple8": b"PLE8" + b"Q" * 384,
             "q4_dflash2_q8.yskn": b"DFL2" + b"D" * 160,
@@ -242,10 +248,10 @@ class SharedSidecarsAndManifestTests(unittest.TestCase):
             # Also put a selfcheck.json in shared to verify auto-copy
             (shared / "selfcheck.json").write_text('{"prompts": []}\n', encoding="utf-8")
 
-            # Case A: Normal hardlink
+            # Case A: Normal hardlink (v2 weights file)
             mdir_hl = Path(td) / "models" / "qwen4-35b-a3b-balanced-16gb"
             mdir_hl.mkdir(parents=True)
-            (mdir_hl / "qwen4-35b-a3b-quality-16gb.yskn").write_bytes(payloads["qwen4-35b-a3b-quality-16gb.yskn"])
+            (mdir_hl / "qwen4-35b-a3b-quality-16gb-v2.yskn").write_bytes(payloads["qwen4-35b-a3b-quality-16gb-v2.yskn"])
             shared_list = list(QS.QWEN4_SHARED_BASE_FILES) + ["qwen4.ple4", "q4_dflash2_q8.yskn", "qwen4_vision_q8.yskn"]
 
             with mock.patch.object(QS, "QWEN4_HF_FILES", specs):
@@ -259,7 +265,7 @@ class SharedSidecarsAndManifestTests(unittest.TestCase):
             self.assertEqual(manifest_hl["format_version"], 1)
             self.assertEqual(manifest_hl["architecture"], "qwen4_moe")
             self.assertEqual(manifest_hl["arch"], "qwen4_moe")
-            self.assertEqual(manifest_hl["weights"], "qwen4-35b-a3b-quality-16gb.yskn")
+            self.assertEqual(manifest_hl["weights"], "qwen4-35b-a3b-quality-16gb-v2.yskn")
             self.assertEqual(manifest_hl["ple"], "qwen4.ple4")
             self.assertEqual(manifest_hl["dflash2"], "q4_dflash2_q8.yskn")
             self.assertEqual(manifest_hl["vision"], "qwen4_vision_q8.yskn")
@@ -268,7 +274,7 @@ class SharedSidecarsAndManifestTests(unittest.TestCase):
             # Case B: Simulated exFAT / cross-device OSError on os.link
             mdir_rel = Path(td) / "models" / "qwen4-35b-a3b-compact-12gb"
             mdir_rel.mkdir(parents=True)
-            (mdir_rel / "qwen4-35b-a3b-speed-light-12gb.yskn").write_bytes(payloads["qwen4-35b-a3b-speed-light-12gb.yskn"])
+            (mdir_rel / "qwen4-35b-a3b-speed-light-12gb-v2.yskn").write_bytes(payloads["qwen4-35b-a3b-speed-light-12gb-v2.yskn"])
 
             def _fail_link(_src, _dst):
                 raise OSError("EXDEV: cross-device link not permitted")
@@ -353,10 +359,10 @@ class SharedSidecarsAndManifestTests(unittest.TestCase):
             self.assertIn("eta_sec", dl_ev[-1])
             self.assertIn("verify_pct", ver_ev[-1])
 
-            # 3. Second tier (12gb) downloads ONLY weights (zero duplicate shared sidecars!)
+            # 3. Second tier (12gb) downloads ONLY v2 weights (zero duplicate shared sidecars!)
             with mock.patch.object(QS, "QWEN4_HF_FILES", specs):
                 plan2 = QS.plan_qwen4_download(td, "qwen4-35b-a3b-compact-12gb", ram=ram_16)
-            self.assertEqual([x["filename"] for x in plan2["files_to_download"]], ["qwen4-35b-a3b-speed-light-12gb.yskn"])
+            self.assertEqual([x["filename"] for x in plan2["files_to_download"]], ["qwen4-35b-a3b-speed-light-12gb-v2.yskn"])
             self.assertIn("already cached", plan2["shared_note"])
             self.assertIn("保存済み", plan2["shared_note_ja"])
 
@@ -373,7 +379,7 @@ class SharedSidecarsAndManifestTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx:
                     QS.fetch_qwen4_model(ui, td, "qwen4-35b-a3b-compact-12gb", mdir3, ram=ram_16, fetch=corrupt_fetch)
             self.assertIn("SHA-256 mismatch", str(ctx.exception))
-            self.assertFalse(os.path.exists(os.path.join(mdir3, "qwen4-35b-a3b-speed-light-12gb.yskn")))
+            self.assertFalse(os.path.exists(os.path.join(mdir3, "qwen4-35b-a3b-speed-light-12gb-v2.yskn")))
 
             # 5. Cancellation mid-flight raises SetupCancelled
             cancel = threading.Event()
@@ -426,7 +432,7 @@ class VramSelfStarvationAndPathsTests(unittest.TestCase):
             self.assertTrue(by_key["speed"]["fits"])
 
     def test_unfit_reason_en_and_ja_populated_on_small_gpu(self):
-        gpu_12 = {"name": "RTX 4070", "cc": (8, 9), "total": 12288, "used": 900}
+        gpu_12 = {"name": "RTX 4070", "cc": (8, 9), "total": 12288, "used": 488}
         models = QS.build_setup_models(None, gpu_12, None, ram={"total_mib": 16384, "available_mib": 10240})
         by_key = {m["key"]: m for m in models}
         self.assertFalse(by_key["qwen4-35b-a3b-max-quality-32gb"]["fits"])

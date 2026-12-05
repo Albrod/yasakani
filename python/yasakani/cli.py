@@ -1589,6 +1589,7 @@ def _resolve_q4_file(root: Path, raw: object) -> Optional[Path]:
 
 
 def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
+    from .qwen4_gpu_plan import is_v2_qwen4_weights_name
     from .qwen4_native import (
         QWEN4_CONTAINER_MAGICS,
         is_qwen4_dflash2_file,
@@ -1596,15 +1597,32 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
         read_file_magic,
     )
 
+    def _w_sort_key(p: Path):
+        return (
+            0 if is_v2_qwen4_weights_name(p.name) else 1,
+            0 if p.suffix.lower() == ".yskn" else 1,
+            p.name.lower(),
+        )
+
     files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
     containers = sorted(
-        p for p in root.iterdir() if p.is_file() and p.suffix.lower() in (".yskn", ".yq4")
+        (p for p in root.iterdir() if p.is_file() and p.suffix.lower() in (".yskn", ".yq4")),
+        key=_w_sort_key,
     ) if root.is_dir() else []
 
-    weights = _resolve_q4_file(root, files.get("weights"))
+    explicit_weights = getattr(args, "weights", None)
+    weights = _resolve_q4_file(root, explicit_weights) if explicit_weights else None
+    if weights is None:
+        weights = _resolve_q4_file(root, files.get("weights"))
+        if weights is not None and not is_v2_qwen4_weights_name(weights.name):
+            # When a v2 container (*-v2.yskn) coexists alongside a legacy v1 file in the same folder,
+            # automatically prefer v2 without breaking legacy v1-only folders.
+            v2_sib = weights.with_name(f"{weights.stem}-v2{weights.suffix}")
+            if v2_sib.is_file() and read_file_magic(v2_sib, 4) in QWEN4_CONTAINER_MAGICS:
+                weights = v2_sib
     weight_cands: List[Path] = []
     if weights is None:
-        # Pass 1: binary magic header match (`YQK4` / `YQ4\0`) across both `.yskn` and `.yq4`.
+        # Pass 1: binary magic header match (`YQK4` / `YQ4\0`) across both `.yskn` and `.yq4` (v2 preferred over v1).
         weight_cands = [p for p in containers if read_file_magic(p, 4) in QWEN4_CONTAINER_MAGICS]
         if weight_cands:
             weights = weight_cands[0]
@@ -1742,19 +1760,44 @@ def _qwen4_plan(info: dict, args, det=None):
     weights_bytes = weights.stat().st_size if (weights is not None and weights.is_file()) else None
     avail_ple = [p.name for p in info["ple_by_suffix"].values()] or None
     req_ctx = getattr(args, "max_ctx", None)
-    plan = qplan.plan_qwen4(
-        vram_total_mib=vram_total,
-        vram_free_mib=vram_free,
-        profile=info["profile"],
-        weights_bytes=weights_bytes,
-        max_ctx=req_ctx,
-        kv_mode=kv_mode,
-        ple_mode=ple_mode,
-        drafter=_qwen4_drafter_key(info["draft"]),
-        vision=_qwen4_vision_key(info["vision"]),
-        vision_auto_unload=True,
-        available_ple_files=avail_ple,
-    )
+    df_key = _qwen4_drafter_key(info["draft"])
+    cli_draft = _draft_mode_of(args)
+    try:
+        plan = qplan.plan_qwen4(
+            vram_total_mib=vram_total,
+            vram_free_mib=vram_free,
+            profile=info["profile"],
+            weights_bytes=weights_bytes,
+            max_ctx=req_ctx,
+            kv_mode=kv_mode,
+            ple_mode=ple_mode,
+            drafter=df_key,
+            vision=_qwen4_vision_key(info["vision"]),
+            vision_auto_unload=True,
+            available_ple_files=avail_ple,
+        )
+    except qplan.Qwen4PlanError:
+        # On tight 12/16 GB GPUs with v2 weights, auto-disable DFlash2 (+0.43 GiB) before failing when --draft is auto/omitted.
+        if cli_draft not in (None, "auto") or df_key == "off":
+            raise
+        plan = qplan.plan_qwen4(
+            vram_total_mib=vram_total,
+            vram_free_mib=vram_free,
+            profile=info["profile"],
+            weights_bytes=weights_bytes,
+            max_ctx=req_ctx,
+            kv_mode=kv_mode,
+            ple_mode=ple_mode,
+            drafter="off",
+            vision=_qwen4_vision_key(info["vision"]),
+            vision_auto_unload=True,
+            available_ple_files=avail_ple,
+        )
+        free_s = f"{vram_free / 1024.0:.2f} GiB" if vram_free is not None else "available"
+        df_name = info["draft"].name if info.get("draft") is not None else df_key
+        plan.notes.append(
+            f"note: disabled auto DFlash2 drafter ({df_name}) to fit in {free_s} free VRAM (pass --draft on to force)."
+        )
     if req_ctx is None and info["max_ctx"] > 0 and plan.max_ctx > info["max_ctx"]:
         old_c_mib = qplan.cache_vram_mib(plan.max_ctx, kv_mode=plan.kv_mode)
         new_c_mib = qplan.cache_vram_mib(info["max_ctx"], kv_mode=plan.kv_mode)
@@ -1765,7 +1808,7 @@ def _qwen4_plan(info: dict, args, det=None):
 
 
 def _qwen4_open_stack(args, *, warm: bool = True):
-    from .qwen4_native import Qwen4Engine
+    from .qwen4_native import DRAFT_NONE, Qwen4Engine
     from .qwen4_runner import Qwen4Runner
     from .qwen4_tokenizer import Qwen4ChatFormatter
 
@@ -1795,8 +1838,9 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     _say(plan.summary())
     for line in plan.notes:
         _say(line)
-    if info["draft"] is not None:
-        _say("drafter: DFlash2 (%s, %s)" % (info["draft"].name, _human(info["draft"].stat().st_size)))
+    active_draft = info["draft"] if plan.draft_mode_code != DRAFT_NONE else None
+    if active_draft is not None:
+        _say("drafter: DFlash2 (%s, %s)" % (active_draft.name, _human(active_draft.stat().st_size)))
     if info["vision"] is not None:
         _say("vision:  YQV4 sidecar %s (%s)" % (info["vision"].name, _human(info["vision"].stat().st_size)))
 
@@ -1810,7 +1854,7 @@ def _qwen4_open_stack(args, *, warm: bool = True):
         device=device,
         kv_mode=plan.kv_mode,
         ple_mode=plan.ple_mode,
-        draft_path=info["draft"],
+        draft_path=active_draft,
         draft_mode=plan.draft_mode_code,
         use_graph=True,
         dll=getattr(args, "dll", None),

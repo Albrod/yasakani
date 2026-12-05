@@ -8,13 +8,13 @@ to Host RAM / NVMe (0 GiB GPU VRAM, ~0.000 ms decode latency via async overlap
 with Layer 0).  Therefore an accurate startup plan must consider **both**:
 
 1. **GPU VRAM (12 GB / 16 GB / 24 GB / 32 GB)** ->
-   - Weight profile selection:
-     * ``P1`` (``17.89 GiB``): LNORD K=8 MoE + Q8_32 Dense/HC/Embed/Head
-     * ``P2`` (``16.44 GiB``): LNORD K=8 MoE + K=8 Dense + HC NVFP4 + K=8 Embed/Head
-     * ``P3`` (``12.64 GiB``): LNORD K=6 MoE + K=8 Dense + HC NVFP4 + K=6/K=8 Embed/Head
-     * ``P4`` (`` 8.72 GiB``): LNORD K=4 MoE + K=6 Dense + HC NVFP4 + K=6/K=8 Embed/Head
+   - Weight profile selection (v2 Unsloth-v3.1-grade asymmetric MoE + all Q8_32 Dense/HC/Head + BF16 Indexer/PLE; requires engine v0.6.5+):
+     * ``P1`` (``17.92 GiB``): LNORD K=8 MoE + Q8_32 Dense/HC/Embed/Head + BF16 Indexer/PLE
+     * ``P2`` (``16.59 GiB``): Asym MoE (W13 L0-15:K6/L16-39:K8, W2 L0-39:K8) + Q8_32 Core + BF16 Idx/PLE + K=6 Embed
+     * ``P3`` (``14.59 GiB``): Asym MoE (W13 K=6, W2 L0-15:K6/L16-39:K8) + Q8_32 Core + BF16 Idx/PLE + K=6 Embed
+     * ``P4`` (``10.84 GiB``): Asym MoE (W13 K=4, W2 L0-15:K4/L16-39:K6) + Q8_32 Core + BF16 Idx/PLE + K=6 Embed
    - RotG4 + FP8 Indexer context sizing across standard tiers
-     ``(1M, 512K, 256K, 128K, 32K)`` using exact Qwen4 cache math:
+     ``(1M, 512K, 256K, 128K, 64K, 32K)`` (stepping down to ``8K`` on tight 12/16 GB cards) using exact Qwen4 cache math:
      * ``5,440 B/tok`` RotG4 KV (10 QSA layers x 2 KV heads x 2 x 136 B)
      * ``  320 B/tok`` FP8 Indexer K cache (10 QSA layers x 128 B / 4-tok pool)
      * ``5,760 B/tok`` total variable cache + ``61.55 MiB`` fixed GDN/PLE state
@@ -108,14 +108,16 @@ PLE_CONV_BF16_BYTES = 1 * 8192 * 9 * 2             #    147,456 B =  0.141 MiB
 FIXED_GDN_PLE_MIB = FIXED_STATE_BYTES / MIB        # 61.546875 MiB (~61.55 MiB)
 ROTG4_SIDECAR_MIB = 11.8                           # Sink16 + Local512 exact BF16 ring across 10 QSA layers
 
-# Runtime scratch / CUDA graph / allocator overhead (calibrated against RTX 5090 v12c measurements:
-# EngineQwen4 scratch ~395 MiB + verify bufs ~15 MiB + CUDA graph/runtime ~50 MiB = ~460 MiB;
+# Runtime scratch / CUDA graph / allocator overhead (calibrated against RTX 5090 v0.6.5 measurements:
+# EngineQwen4 scratch ~331 MiB + LNORD tau expansion 60 MiB + idx_scores 12-32 MiB = ~407 MiB;
 # fixed GDN/PLE state 61.55 MiB + RotG4 sidecar 11.8 MiB are accounted for separately in cache_vram_mib).
-RUNTIME_OVERHEAD_MIB = 460                         # ~0.45 GiB measured runtime workspace
-TIGHT_12GB_OVERHEAD_MIB = 430                      # ~0.42 GiB tight runtime workspace on 12 GB cards
-VRAM_MARGIN_MIB = 512                              # 0.50 GiB desktop / driver safety margin
-TIGHT_12GB_MARGIN_MIB = 358                        # 0.35 GiB tight safety margin on 12 GB cards
-LINUX_16GB_EXTRA_MARGIN_MIB = 256                  # extra compositor safety margin on Linux <= 16 GB
+RUNTIME_OVERHEAD_MIB = 460                         # ~0.45 GiB workspace budget on 24/32 GB cards
+TIGHT_16GB_OVERHEAD_MIB = 410                      # ~0.40 GiB measured workspace on tight 16 GB cards
+TIGHT_12GB_OVERHEAD_MIB = 408                      # ~0.40 GiB measured workspace on tight 12 GB cards
+VRAM_MARGIN_MIB = 512                              # 0.50 GiB desktop / driver safety margin on 24/32 GB cards
+TIGHT_16GB_MARGIN_MIB = 64                         # tight CUDA margin on 16 GB cards (free_mib already excludes desktop)
+TIGHT_12GB_MARGIN_MIB = 44                         # tight CUDA margin on 12 GB cards (free_mib already excludes desktop)
+LINUX_16GB_EXTRA_MARGIN_MIB = 24                   # small extra CUDA-driver cushion on Linux 16 GB (free_mib already excludes compositor)
 
 # Optional resident add-on footprints (GiB, measured on RTX 5090 v12c)
 DFLASH2_VRAM_GIB: Dict[str, float] = {
@@ -159,8 +161,8 @@ CONTEXT_TIERS: Tuple[int, ...] = (
     65_536,     # 64K
     32_768,     # 32K
 )
-MIN_CONTEXT = 16_384
-CONTEXT_STEP = 16_384
+MIN_CONTEXT = 8_192
+CONTEXT_STEP = 8_192
 
 
 # ---- Weight Profiles (P1..P4) ---------------------------------------------------------------------------------------
@@ -180,6 +182,8 @@ class Qwen4WeightProfile:
     est_5090_tok_s: int         # estimated raw T=1 decode on RTX 5090 (no drafter)
     base_vram_gib: float = 0.0  # measured base GPU VRAM (weights + fixed states/scratch, GiB)
     vram_1m_df_gib: Optional[float] = None  # measured 1M ctx + DFlash2 Q8 VRAM (GiB)
+    default_weights_file: str = ""  # official v2 weights container filename on HF (*-v2.yskn)
+    legacy_weights_file: str = ""   # preserved v1 weights container filename on HF (*.yskn)
 
     @property
     def weights_mib(self) -> float:
@@ -194,64 +198,84 @@ PROFILES: Dict[str, Qwen4WeightProfile] = {
     "P1": Qwen4WeightProfile(
         code="P1",
         slug="p1_max32",
-        label="Max-Quality 32 GB (LNORD K=8 MoE + Q8_32 Dense/HC/Emb/Head)",
-        moe_scheme="LNORD K=8 (15.12 GiB)",
-        dense_scheme="Q8_32 + HC Q8_32 (1.60 GiB)",
-        embed_head_scheme="Q8_32 / Q8_32 (1.17 GiB)",
-        weights_gib=17.89,
-        active_read_gib=1.82,
+        label="Max-Quality 32 GB (1M ctx, K=8 MoE + Q8_32 Core + BF16 Idx/PLE)",
+        moe_scheme="LNORD K=8 W13/W2 (4.00 bpw)",
+        dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
+        embed_head_scheme="Q8_32 / Q8_32",
+        weights_gib=17.92,
+        active_read_gib=1.85,
         target_vram_gb=32,
         est_5090_tok_s=610,
-        base_vram_gib=18.53,
-        vram_1m_df_gib=24.49,
+        base_vram_gib=18.40,
+        vram_1m_df_gib=24.45,
+        default_weights_file="qwen4-35b-a3b-max-quality-32gb-v2.yskn",
+        legacy_weights_file="qwen4-35b-a3b-max-quality-32gb.yskn",
     ),
     "P2": Qwen4WeightProfile(
         code="P2",
         slug="p2_lnord4",
-        label="High-Quality 24 GB (1M ctx, K=8 MoE + K=8 Core)",
-        moe_scheme="LNORD K=8 (15.12 GiB)",
-        dense_scheme="K=8 + HC NVFP4 (0.84 GiB)",
-        embed_head_scheme="K=8 / K=8 (0.48 GiB)",
-        weights_gib=16.44,
-        active_read_gib=1.68,
+        label="High-Quality 24 GB (1M ctx, Asym MoE 3.73 bpw + Q8_32 Core + BF16 Idx/PLE)",
+        moe_scheme="Asym LNORD W13 L0-15:K6/L16-39:K8, W2 K8 (3.73 bpw)",
+        dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
+        embed_head_scheme="LNORD K=6 / Q8_32",
+        weights_gib=16.59,
+        active_read_gib=1.80,
         target_vram_gb=24,
-        est_5090_tok_s=659,
-        base_vram_gib=17.09,
-        vram_1m_df_gib=23.05,
+        est_5090_tok_s=630,
+        base_vram_gib=17.07,
+        vram_1m_df_gib=23.13,
+        default_weights_file="qwen4-35b-a3b-high-quality-24gb-v2.yskn",
+        legacy_weights_file="qwen4-35b-a3b-high-quality-24gb.yskn",
     ),
     "P3": Qwen4WeightProfile(
         code="P3",
         slug="p3_lnord3",
-        label="Quality 16 GB Recommended (256K ctx, K=6 MoE + K=8 Dense)",
-        moe_scheme="LNORD K=6 (11.38 GiB)",
-        dense_scheme="K=8 + HC NVFP4 (0.84 GiB)",
-        embed_head_scheme="K=6 / K=8 (0.42 GiB)",
-        weights_gib=12.64,
-        active_read_gib=1.56,
+        label="Quality 16 GB Recommended (64K ctx, Asym MoE 3.20 bpw + Q8_32 Core + BF16 Idx/PLE)",
+        moe_scheme="Asym LNORD W13 K6, W2 L0-15:K6/L16-39:K8 (3.20 bpw)",
+        dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
+        embed_head_scheme="LNORD K=6 / Q8_32",
+        weights_gib=14.59,
+        active_read_gib=1.72,
         target_vram_gb=16,
-        est_5090_tok_s=698,
-        base_vram_gib=13.28,
+        est_5090_tok_s=650,
+        base_vram_gib=15.07,
+        default_weights_file="qwen4-35b-a3b-quality-16gb-v2.yskn",
+        legacy_weights_file="qwen4-35b-a3b-quality-16gb.yskn",
     ),
     "P4": Qwen4WeightProfile(
         code="P4",
         slug="p4_lnord2",
-        label="Speed-Light 12 GB (128K ctx, K=4 MoE + K=6 Dense)",
-        moe_scheme="LNORD K=4 (7.63 GiB)",
-        dense_scheme="K=6 + HC NVFP4 (0.67 GiB)",
-        embed_head_scheme="K=6 / K=8 (0.42 GiB)",
-        weights_gib=8.72,
-        active_read_gib=1.23,
+        label="Speed-Light 12 GB (32K ctx, Asym MoE 2.20 bpw + Q8_32 Core + BF16 Idx/PLE)",
+        moe_scheme="Asym LNORD W13 K4, W2 L0-15:K4/L16-39:K6 (2.20 bpw)",
+        dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
+        embed_head_scheme="LNORD K=6 / Q8_32",
+        weights_gib=10.84,
+        active_read_gib=1.55,
         target_vram_gb=12,
-        est_5090_tok_s=838,
-        base_vram_gib=9.36,
+        est_5090_tok_s=670,
+        base_vram_gib=11.32,
+        default_weights_file="qwen4-35b-a3b-speed-light-12gb-v2.yskn",
+        legacy_weights_file="qwen4-35b-a3b-speed-light-12gb.yskn",
     ),
 }
 PROFILE_ORDER: Tuple[str, ...] = ("P1", "P2", "P3", "P4")
 PROFILE_BY_SLUG: Dict[str, str] = {
-    "p1": "P1", "p1_max32": "P1", "max32": "P1", "max-quality": "P1", "max-quality-32gb": "P1", "32gb": "P1", "yskn_quality_nvfp4": "P1",
-    "p2": "P2", "p2_lnord4": "P2", "lnord4": "P2", "high-quality": "P2", "high-quality-24gb": "P2", "24gb": "P2", "yskn_lnord4_k8": "P2",
-    "p3": "P3", "p3_lnord3": "P3", "lnord3": "P3", "quality": "P3", "quality-16gb": "P3", "16gb": "P3", "yskn_lnord3_k6": "P3",
-    "p4": "P4", "p4_lnord2": "P4", "lnord2": "P4", "speed-light": "P4", "speed-light-12gb": "P4", "12gb": "P4", "yskn_lnord2_k4": "P4",
+    "p1": "P1", "p1_max32": "P1", "v2_max32": "P1", "max32": "P1", "max-quality": "P1",
+    "max-quality-32gb": "P1", "max-quality-32gb-v2": "P1", "qwen4-35b-a3b-max-quality-32gb": "P1",
+    "qwen4-35b-a3b-max-quality-32gb.yskn": "P1", "qwen4-35b-a3b-max-quality-32gb-v2.yskn": "P1",
+    "32gb": "P1", "yskn_quality_nvfp4": "P1",
+    "p2": "P2", "p2_lnord4": "P2", "v2_hq24": "P2", "lnord4": "P2", "high-quality": "P2",
+    "high-quality-24gb": "P2", "high-quality-24gb-v2": "P2", "qwen4-35b-a3b-quality-24gb": "P2",
+    "qwen4-35b-a3b-high-quality-24gb.yskn": "P2", "qwen4-35b-a3b-high-quality-24gb-v2.yskn": "P2",
+    "24gb": "P2", "yskn_lnord4_k8": "P2",
+    "p3": "P3", "p3_lnord3": "P3", "v2_q16": "P3", "v2_16gb_asym": "P3", "lnord3": "P3", "quality": "P3",
+    "quality-16gb": "P3", "quality-16gb-v2": "P3", "qwen4-35b-a3b-balanced-16gb": "P3",
+    "qwen4-35b-a3b-quality-16gb.yskn": "P3", "qwen4-35b-a3b-quality-16gb-v2.yskn": "P3",
+    "16gb": "P3", "yskn_lnord3_k6": "P3",
+    "p4": "P4", "p4_lnord2": "P4", "v2_light12": "P4", "v2_12gb_asym_a": "P4", "v2_12gb_asym_b": "P4",
+    "lnord2": "P4", "speed-light": "P4", "speed-light-12gb": "P4", "speed-light-12gb-v2": "P4",
+    "qwen4-35b-a3b-compact-12gb": "P4", "qwen4-35b-a3b-speed-light-12gb.yskn": "P4",
+    "qwen4-35b-a3b-speed-light-12gb-v2.yskn": "P4", "12gb": "P4", "yskn_lnord2_k4": "P4",
 }
 
 
@@ -411,12 +435,18 @@ def _runtime_and_margin_mib(
 ) -> Tuple[int, int, bool]:
     """Return ``(runtime_overhead_mib, safety_margin_mib, is_tight_12gb)``."""
     plat = os.name if os_name is None else os_name
-    tight = total_vram_mib is not None and total_vram_mib < 14500
-    overhead = TIGHT_12GB_OVERHEAD_MIB if tight else RUNTIME_OVERHEAD_MIB
-    margin = TIGHT_12GB_MARGIN_MIB if tight else VRAM_MARGIN_MIB
-    if plat != "nt" and total_vram_mib is not None and 14500 <= total_vram_mib < 22000:
-        margin += LINUX_16GB_EXTRA_MARGIN_MIB
-    return overhead, margin, tight
+    tight_12 = total_vram_mib is not None and total_vram_mib < 14500
+    tight_16 = total_vram_mib is not None and 14500 <= total_vram_mib < 22000
+    if tight_12:
+        overhead = TIGHT_12GB_OVERHEAD_MIB
+        margin = TIGHT_12GB_MARGIN_MIB
+    elif tight_16:
+        overhead = TIGHT_16GB_OVERHEAD_MIB
+        margin = TIGHT_16GB_MARGIN_MIB + (LINUX_16GB_EXTRA_MARGIN_MIB if plat != "nt" else 0)
+    else:
+        overhead = RUNTIME_OVERHEAD_MIB
+        margin = VRAM_MARGIN_MIB
+    return overhead, margin, tight_12
 
 
 def estimate_total_vram_mib(
@@ -677,12 +707,29 @@ def infer_profile_from_weights_bytes(weights_bytes: int) -> Qwen4WeightProfile:
     return min(PROFILES.values(), key=lambda p: abs(p.weights_gib - gib))
 
 
+def is_v2_qwen4_weights_name(name: str) -> bool:
+    """True when ``name`` uses the v2 Qwen4 weights container naming (``*-v2.yskn`` / ``*-v2.yq4``)."""
+    low = os.path.basename(str(name or "")).lower()
+    return low.endswith(("-v2.yskn", "_v2.yskn", "-v2.yq4", "_v2.yq4"))
+
+
+def _qwen4_weights_sort_key(path: Path) -> Tuple[int, int, str]:
+    return (
+        0 if is_v2_qwen4_weights_name(path.name) else 1,
+        0 if path.suffix.lower() == ".yskn" else 1,
+        path.name.lower(),
+    )
+
+
 def find_qwen4_weights_in_folder(folder: str | os.PathLike[str]) -> Optional[Path]:
-    """Locate the main Qwen4 weights container (``.yskn`` with ``YQK4``/``YQ4\\0`` magic or ``.yq4``) in ``folder``."""
+    """Locate the main Qwen4 weights container (preferring ``*-v2.yskn`` when v1 & v2 coexist in ``folder``)."""
     root = Path(folder)
     if not root.is_dir():
         return None
-    cands = sorted(p for p in root.iterdir() if p.is_file() and p.suffix.lower() in (".yskn", ".yq4"))
+    cands = sorted(
+        (p for p in root.iterdir() if p.is_file() and p.suffix.lower() in (".yskn", ".yq4")),
+        key=_qwen4_weights_sort_key,
+    )
     for p in cands:
         if read_file_magic(p, 4) in QWEN4_CONTAINER_MAGICS:
             return p
@@ -812,19 +859,19 @@ def _choose_profile_and_ctx(
         prof, ctx = next((p, c) for p, c in candidates if c == best_ctx)
         return prof, ctx, prof.weights_mib, notes
 
-    # Default "balanced" strategy (matches 4 production LNORD profiles):
-    # - 32 GB GPU: P1 (p1_max32, 17.88 GiB) + 1M ctx (+ DFlash2 + Vision Q8)
-    # - 24 GB GPU: P2 (p2_lnord4, 16.44 GiB) + 512K-1M ctx
-    # - 16 GB GPU: P3 (p3_lnord3, 12.63 GiB) + 128K-256K ctx
-    # - 12 GB GPU: P4 (p4_lnord2,  8.71 GiB) + 128K-256K ctx
+    # Default "balanced" strategy (matches 4 production v2 LNORD profiles):
+    # - 32 GB GPU: P1 (v2_max32,   17.92 GiB) + 1M ctx (+ DFlash2 + Vision Q8)
+    # - 24 GB GPU: P2 (v2_hq24,    16.59 GiB) + 512K-1M ctx
+    # - 16 GB GPU: P3 (v2_q16,     14.59 GiB) + 16K-64K ctx (8K+ minimum)
+    # - 12 GB GPU: P4 (v2_light12, 10.84 GiB) + 8K-32K ctx
     by_code = {p.code: (p, c) for p, c in candidates}
     if "P1" in by_code and by_code["P1"][1] >= 1_048_576:
         prof, ctx = by_code["P1"]
     elif "P2" in by_code and by_code["P2"][1] >= 524_288:
         prof, ctx = by_code["P2"]
-    elif "P3" in by_code and by_code["P3"][1] >= 131_072:
+    elif "P3" in by_code and by_code["P3"][1] >= MIN_CONTEXT:
         prof, ctx = by_code["P3"]
-    elif "P4" in by_code and by_code["P4"][1] >= 131_072:
+    elif "P4" in by_code and by_code["P4"][1] >= MIN_CONTEXT:
         prof, ctx = by_code["P4"]
     else:
         # Fallback: best available context with highest quality tie-break

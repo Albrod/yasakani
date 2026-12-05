@@ -381,7 +381,6 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
   __shared__ uint32_t hist[256];
   __shared__ uint32_t s_prefix;
   __shared__ int s_rem;
-  __shared__ uint32_t s_wpos;
 
   const int t = blockIdx.x;
   const int tid = threadIdx.x;
@@ -394,7 +393,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
   if (complete_g <= 512) {
     for (int i = tid; i < 2048; i += 256) out[i] = (i < complete_g * 4) ? i : -1;
   } else {
-    if (tid == 0) { s_prefix = 0u; s_rem = 512; s_wpos = 0u; }
+    if (tid == 0) { s_prefix = 0u; s_rem = 512; }
     __syncthreads();
 
     uint32_t mask = 0u;
@@ -427,33 +426,66 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
       __syncthreads();
     }
 
+    // 100% bit-deterministic 1-pass ascending compaction (warp ballot + double-buffered 8-warp prefix sum):
+    // Emits all (u > thresh) and the lowest-index `need_eq` groups with (u == thresh) in strictly ascending `g` order.
     const uint32_t thresh = s_prefix;
-    for (int g = tid; g < complete_g; g += 256) {
-      const float sv = q4_ldca_f32(sc + g);
-      const uint32_t u = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
-      if (u > thresh) {
-        const uint32_t slot = atomicAdd(&s_wpos, 1u);
-        if (slot < 512u) {
-          out[4 * slot + 0] = 4 * g + 0;
-          out[4 * slot + 1] = 4 * g + 1;
-          out[4 * slot + 2] = 4 * g + 2;
-          out[4 * slot + 3] = 4 * g + 3;
+    const uint32_t need_eq = uint32_t(s_rem);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t lower_mask = (1u << lane) - 1u;
+    uint32_t written = 0u;
+    uint32_t eq_taken = 0u;
+    int buf = 0;
+
+    for (int g_base = 0; g_base < complete_g && written < 512u; g_base += 256) {
+      const int g = g_base + tid;
+      bool is_gt = false;
+      bool is_eq = false;
+      if (g < complete_g) {
+        const float sv = q4_ldca_f32(sc + g);
+        const uint32_t u = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
+        is_gt = (u > thresh);
+        is_eq = (u == thresh) && (eq_taken < need_eq);
+      }
+      const uint32_t mask_gt = __ballot_sync(0xffffffffu, is_gt);
+      const uint32_t mask_eq = __ballot_sync(0xffffffffu, is_eq);
+      const uint32_t w_gt = uint32_t(__popc(mask_gt));
+      const uint32_t w_eq = uint32_t(__popc(mask_eq));
+      const int h_off = buf * 8;
+      if (lane == 0) hist[h_off + warp] = (w_eq << 16) | w_gt;
+      __syncthreads();
+
+      uint32_t pref_pack = 0u;
+      uint32_t tot_pack = 0u;
+      #pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        const uint32_t v = hist[h_off + w];
+        if (w < warp) pref_pack += v;
+        tot_pack += v;
+      }
+
+      const uint32_t tile_gt = tot_pack & 0xFFFFu;
+      const uint32_t tile_eq = tot_pack >> 16;
+      const uint32_t eq_rem = need_eq - eq_taken;
+      const uint32_t take_eq = (tile_eq < eq_rem) ? tile_eq : eq_rem;
+
+      if (is_gt || is_eq) {
+        const uint32_t rank_gt = (pref_pack & 0xFFFFu) + uint32_t(__popc(mask_gt & lower_mask));
+        const uint32_t rank_eq = (pref_pack >> 16) + uint32_t(__popc(mask_eq & lower_mask));
+        if (is_gt || rank_eq < eq_rem) {
+          const uint32_t eq_before = (rank_eq < eq_rem) ? rank_eq : eq_rem;
+          const uint32_t slot = written + rank_gt + eq_before;
+          if (slot < 512u) {
+            out[4 * slot + 0] = 4 * g + 0;
+            out[4 * slot + 1] = 4 * g + 1;
+            out[4 * slot + 2] = 4 * g + 2;
+            out[4 * slot + 3] = 4 * g + 3;
+          }
         }
       }
-    }
-    __syncthreads();
-    for (int g = tid; g < complete_g; g += 256) {
-      const float sv = q4_ldca_f32(sc + g);
-      const uint32_t u = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
-      if (u == thresh) {
-        const uint32_t slot = atomicAdd(&s_wpos, 1u);
-        if (slot < 512u) {
-          out[4 * slot + 0] = 4 * g + 0;
-          out[4 * slot + 1] = 4 * g + 1;
-          out[4 * slot + 2] = 4 * g + 2;
-          out[4 * slot + 3] = 4 * g + 3;
-        }
-      }
+      written += tile_gt + take_eq;
+      eq_taken += take_eq;
+      buf ^= 1;
     }
     __syncthreads();
   }
@@ -1150,10 +1182,10 @@ void launch_q4_qsa_attn(
     return;
   }
   const int n_splits = (T <= 8) ? QSA_SPLITS_DECODE : QSA_SPLITS_PREFILL;
-  if (T == 1 && q4_pdl_enabled(4)) {
-    q4_launch_pdl<4>(dim3(2, n_splits, 1), dim3(256), 0, s, k_qsa_attn_gqa8_split_pdl<true>,
+  if (T <= 8 && q4_pdl_enabled(4)) {
+    q4_launch_pdl<4>(dim3(2, n_splits, T), dim3(256), 0, s, k_qsa_attn_gqa8_split_pdl<true>,
                      q, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0, max_ctx, n_splits, part_m, part_l, part_o);
-    q4_launch_pdl<4>(dim3(16, 1), dim3(256), 0, s, k_qsa_attn_combine_pdl<true>,
+    q4_launch_pdl<4>(dim3(16, T), dim3(256), 0, s, k_qsa_attn_combine_pdl<true>,
                      part_m, part_l, part_o, gate, rotg4.enabled, n_splits, out4096, out4096_h);
   } else {
     k_qsa_attn_gqa8_split_pdl<false><<<dim3(2, n_splits, T), 256, 0, s>>>(

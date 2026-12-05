@@ -108,6 +108,11 @@ class Q4DFlash2 {
   // Async 1-thread GPU write of int32 scalars (zero H2D staging overhead).
   static void set_int_async(int32_t* d0, int32_t v0, cudaStream_t s);
   static void set_two_ints_async(int32_t* d0, int32_t v0, int32_t* d1, int32_t v1, cudaStream_t s);
+  struct Int8Pack {
+    int32_t v[8];
+  };
+  static void set_verify_ids8_pos_async(int32_t* d_ids8, const int32_t ids8[8],
+                                        int32_t* d_pos, int32_t pos, cudaStream_t s);
 
   // Draft 7 parallel tokens from anchor `prev_tok` at position `pos` using shared target `d_lm_head`.
   // Copies the 7 drafted token IDs back to host `out_toks[7]` (synchronizes stream).

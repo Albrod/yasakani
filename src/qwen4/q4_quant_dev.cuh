@@ -23,7 +23,7 @@ __device__ __forceinline__ float q4_warp_max(float v) {
   return v;
 }
 
-// Cache-streaming PTX loads (L1::no_allocate + L2::256B prefetch for 1-use weights on Blackwell!)
+// Cache-streaming PTX loads (L1::no_allocate + L2::256B prefetch for reused/shared weights on Blackwell!)
 __device__ __forceinline__ uint4 q4_ldl2pf_u4(const uint4* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint4 r;
@@ -33,6 +33,105 @@ __device__ __forceinline__ uint4 q4_ldl2pf_u4(const uint4* p) {
 #else
   return __ldg(p);
 #endif
+}
+
+// L2 Evict-First streaming PTX loads for one-shot routed MoE weights (sm_90+ guarded!):
+// Bypasses L1 AND marks L2 cache lines evict-first so RTX 5090's 96 MB L2 keeps activations,
+// GDN states, shared/dense weights, router weights, and DFlash2 hot across all 40 layers!
+__device__ __forceinline__ uint4 q4_ld_evict_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint4 r;
+  asm volatile(
+      "{ .reg .b64 pol; "
+      "  createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+      "  ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], pol; }"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+  return r;
+#else
+  uint4 r;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+  return r;
+#endif
+}
+
+__device__ __forceinline__ uint2 q4_ld_evict_u2(const uint2* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint2 r;
+  asm volatile(
+      "{ .reg .b64 pol; "
+      "  createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+      "  ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], pol; }"
+      : "=r"(r.x), "=r"(r.y) : "l"(p));
+  return r;
+#else
+  uint2 r;
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+  return r;
+#endif
+}
+
+__device__ __forceinline__ uint32_t q4_ld_evict_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t r;
+  asm volatile(
+      "{ .reg .b64 pol; "
+      "  createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+      "  ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], pol; }"
+      : "=r"(r) : "l"(p));
+  return r;
+#else
+  uint32_t r;
+  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+#endif
+}
+
+// Non-hoistable read-only loads (`asm volatile ld.global.nc`) for static weights prefetched BEFORE q4_pdl_wait()!
+__device__ __forceinline__ float4 q4_ldro_f4(const float4* p) {
+  float4 r;
+  asm volatile("ld.global.nc.v4.f32 {%0,%1,%2,%3}, [%4];"
+               : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+  return r;
+}
+
+__device__ __forceinline__ int32_t q4_ldro_s8(const int8_t* p) {
+  int32_t r;
+  asm volatile("ld.global.nc.s8 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+}
+
+// Preload 16 H512 {+1,-1} signs into a 16-bit mask BEFORE q4_pdl_wait() (1 reg instead of 16 float regs!).
+__device__ __forceinline__ uint32_t q4_load_sign16_mask(const int8_t* __restrict__ sp, int lane) {
+  if (!sp) return 0u;
+  uint32_t mask = 0u;
+  #pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int32_t s = q4_ldro_s8(sp + lane + 32 * i);
+    mask |= (static_cast<uint32_t>(s) >> 31) << i;
+  }
+  return mask;
+}
+
+// IEEE-754 bit-exact multiply by +/-1 encoded in sign mask bit `i` (0 I2F, 0 FMUL!).
+__device__ __forceinline__ float q4_apply_sign_bit(float v, uint32_t mask, int i) {
+  const uint32_t flip = (mask << (31 - i)) & 0x80000000u;
+  return __uint_as_float(__float_as_uint(v) ^ flip);
+}
+
+// 4-SHFL in-warp 4x4 uint32 transpose across sub-group lanes `tig = lane & 3` (replaces 16-SHFL pick4!).
+__device__ __forceinline__ uint4 q4_transpose4x4_u4(uint4 v, int tig) {
+  const bool p = (tig & 1) != 0;
+  const uint32_t e0 = __shfl_xor_sync(0xffffffffu, p ? v.x : v.y, 1);
+  const uint32_t e1 = __shfl_xor_sync(0xffffffffu, p ? v.z : v.w, 1);
+  const uint32_t a = p ? e0 : v.x;
+  const uint32_t b = p ? v.y : e0;
+  const uint32_t c = p ? e1 : v.z;
+  const uint32_t d = p ? v.w : e1;
+  const bool q = (tig & 2) != 0;
+  const uint32_t f0 = __shfl_xor_sync(0xffffffffu, q ? a : c, 2);
+  const uint32_t f1 = __shfl_xor_sync(0xffffffffu, q ? b : d, 2);
+  return make_uint4(q ? f0 : a, q ? f1 : b, q ? c : f0, q ? d : f1);
 }
 
 __device__ __forceinline__ int4 q4_ldl2pf_i4(const int4* p) {
@@ -108,6 +207,12 @@ __device__ __forceinline__ float4 q4_ldca_f4(const float4* p) {
   float4 r;
   asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
                : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ float2 q4_ldca_f2(const float2* p) {
+  float2 r;
+  asm volatile("ld.global.ca.v2.f32 {%0,%1}, [%2];"
+               : "=f"(r.x), "=f"(r.y) : "l"(p));
   return r;
 }
 __device__ __forceinline__ float q4_ldca_f32(const float* p) {

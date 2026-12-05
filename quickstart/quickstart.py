@@ -54,10 +54,10 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.6.4"
-ENGINE_ZIP = "yasakani-0.6.4-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.4/" + ENGINE_ZIP
-ENGINE_SHA256 = "deeaa0734bdd8e95825bb32955f86dfbeda02e9da91d78dc82d1aed90257036e"
+QS_VERSION = "0.6.5"
+ENGINE_ZIP = "yasakani-0.6.5-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.5/" + ENGINE_ZIP
+ENGINE_SHA256 = "73fcba6bc1aafc2a014a344df7a2b67ac46d71b5155a32c76851d559927da094"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
 # library_has_vision() answers for the server it starts; the context note counts the image part only when it is True.  It changes
@@ -178,11 +178,18 @@ QWEN4_CONTAINER_MAGICS = (b"YQK4", b"YQ4\x00")
 QWEN4_DFLASH2_MAGIC = b"YQD2"
 QWEN4_VISION_MAGIC = b"YQV4"
 # Exact byte sizes and SHA-256 digests from yasakani-dev/Qwen4-35B-A3B-YASAKANI (SHA256SUMS.txt + HF tree).
-QWEN4_HF_FILES = {
+# New v2 weights coexist as *-v2.yskn alongside preserved legacy v1 (*.yskn) files for v0.6.2-v0.6.4 compatibility.
+QWEN4_LEGACY_V1_HF_FILES = {
     "qwen4-35b-a3b-max-quality-32gb.yskn": (19206526656, "084a903ea4a3607d26a20ed2fb0e04db0b7f7a87e99bbc3867133d4737e5fb39"),
     "qwen4-35b-a3b-high-quality-24gb.yskn": (17657362816, "b9b11cecd44f733b3c14b06ef0f600408880016dfbbfdc6a0af5793f9be6105e"),
     "qwen4-35b-a3b-quality-16gb.yskn": (13567261056, "ecf13fd7747135a328b6410b4c9337298f97171027bea65f0c633357420989bc"),
     "qwen4-35b-a3b-speed-light-12gb.yskn": (9360832896, "803f4ef5ef1c29cafc99161d4bdc08009eb2983dfff32f073a015867ba6e91bd"),
+}
+QWEN4_HF_FILES = {
+    "qwen4-35b-a3b-max-quality-32gb-v2.yskn": (19238475456, "5c9e1f4572e638e6c48c4d017bcd6e9df4915824d178de6333ce3c365ea0261e"),
+    "qwen4-35b-a3b-high-quality-24gb-v2.yskn": (17815595776, "d79b0f96d12288e92627f7bf186ad573a451997e14d8762d3d19d48b97b42e11"),
+    "qwen4-35b-a3b-quality-16gb-v2.yskn": (15668112128, "f699e478452198ce0f8fc5ac99672767996a05567ce91df563843c3162a6a552"),
+    "qwen4-35b-a3b-speed-light-12gb-v2.yskn": (11641580288, "8d33638bed9f7afe27557faa03d733d72260704ad09f397a8a831ddd3266ad26"),
     "qwen4.ple4": (10560237056, "76763c3b4f09ed2e1a29b4dfd83221a006fb7a747baf6da3dc489096ff9802a8"),
     "qwen4.ple8": (20480459264, "9a4b10e2c63b3e5ef2405c53e9c2b6f306d509e9352f58c31a0afe4009c8f3ba"),
     "q4_dflash2_q8.yskn": (420457088, "6acd12a6eb3d4b8c1d3c7dbec9fc54d99647d47348d2be569670193b85e94c89"),
@@ -199,6 +206,7 @@ QWEN4_HF_FILES = {
     "tokenization_qwen4.py": (14370, "e0c51e62841fe03a8b064d8057f0af17e8645c4329398ac40698d9778de65e70"),
     "LICENSE": (11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
 }
+QWEN4_HF_FILES.update(QWEN4_LEGACY_V1_HF_FILES)
 QWEN4_SHARED_BASE_FILES = (
     "tiktoken.model", "tokenizer_config.json", "config.json", "generation_config.json",
     "preprocessor_config.json", "processor_config.json", "encoding_qwen4.py",
@@ -235,38 +243,42 @@ MODELS = {
                  "revision": (INK2_IMAGE or {}).get("revision") or "8de37e9980397da63b050fe008493a35f1c483e9",
                  "need_gb": 17, "get_gb": "%.1f" % (ink2_download_bytes(INK2_IMAGE) / 1e9), "model_id": "inkling-2-mini-quality"},
     "gemma4": {"repo": "yasakani-dev/Gemma-4-31B-YASAKANI-3bit", "need_gb": 16, "model_id": "gemma-4-31b-it-3bit"},
-    # 0.6.4: Qwen4-35B-A3B 4 production LNORD tiers (1-click setup + zero-duplicate shared sidecars in <home>/qwen4_shared/).
+    # 0.6.5: Qwen4-35B-A3B 4 v2 asymmetric-MoE LNORD tiers (*-v2.yskn; legacy v1 *.yskn folders remain directly bootable).
     "qwen4-35b-a3b-max-quality-32gb": {
         "repo": QWEN4_HF_REPO, "arch": QWEN4_ARCH, "profile": "p1_max32",
-        "weights_file": "qwen4-35b-a3b-max-quality-32gb.yskn",
-        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-max-quality-32gb.yskn"][0],
-        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-max-quality-32gb.yskn"][1],
+        "weights_file": "qwen4-35b-a3b-max-quality-32gb-v2.yskn",
+        "legacy_weights_file": "qwen4-35b-a3b-max-quality-32gb.yskn",
+        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-max-quality-32gb-v2.yskn"][0],
+        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-max-quality-32gb-v2.yskn"][1],
         "min_vram_mib": 30000, "target_vram_gb": 32,
-        "need_gb": 32, "get_gb": "19.2", "model_id": "qwen4-35b-a3b-max-quality-32gb",
+        "need_gb": 33, "get_gb": "19.2", "model_id": "qwen4-35b-a3b-max-quality-32gb",
     },
     "qwen4-35b-a3b-quality-24gb": {
         "repo": QWEN4_HF_REPO, "arch": QWEN4_ARCH, "profile": "p2_lnord4",
-        "weights_file": "qwen4-35b-a3b-high-quality-24gb.yskn",
-        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-high-quality-24gb.yskn"][0],
-        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-high-quality-24gb.yskn"][1],
+        "weights_file": "qwen4-35b-a3b-high-quality-24gb-v2.yskn",
+        "legacy_weights_file": "qwen4-35b-a3b-high-quality-24gb.yskn",
+        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-high-quality-24gb-v2.yskn"][0],
+        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-high-quality-24gb-v2.yskn"][1],
         "min_vram_mib": 23000, "target_vram_gb": 24,
-        "need_gb": 30, "get_gb": "17.7", "model_id": "qwen4-35b-a3b-quality-24gb",
+        "need_gb": 31, "get_gb": "17.8", "model_id": "qwen4-35b-a3b-quality-24gb",
     },
     "qwen4-35b-a3b-balanced-16gb": {
         "repo": QWEN4_HF_REPO, "arch": QWEN4_ARCH, "profile": "p3_lnord3",
-        "weights_file": "qwen4-35b-a3b-quality-16gb.yskn",
-        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-quality-16gb.yskn"][0],
-        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-quality-16gb.yskn"][1],
+        "weights_file": "qwen4-35b-a3b-quality-16gb-v2.yskn",
+        "legacy_weights_file": "qwen4-35b-a3b-quality-16gb.yskn",
+        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-quality-16gb-v2.yskn"][0],
+        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-quality-16gb-v2.yskn"][1],
         "min_vram_mib": 15000, "target_vram_gb": 16,
-        "need_gb": 26, "get_gb": "13.6", "model_id": "qwen4-35b-a3b-balanced-16gb",
+        "need_gb": 29, "get_gb": "15.7", "model_id": "qwen4-35b-a3b-balanced-16gb",
     },
     "qwen4-35b-a3b-compact-12gb": {
         "repo": QWEN4_HF_REPO, "arch": QWEN4_ARCH, "profile": "p4_lnord2",
-        "weights_file": "qwen4-35b-a3b-speed-light-12gb.yskn",
-        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-speed-light-12gb.yskn"][0],
-        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-speed-light-12gb.yskn"][1],
+        "weights_file": "qwen4-35b-a3b-speed-light-12gb-v2.yskn",
+        "legacy_weights_file": "qwen4-35b-a3b-speed-light-12gb.yskn",
+        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-speed-light-12gb-v2.yskn"][0],
+        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-speed-light-12gb-v2.yskn"][1],
         "min_vram_mib": 11500, "target_vram_gb": 12,
-        "need_gb": 22, "get_gb": "9.4", "model_id": "qwen4-35b-a3b-compact-12gb",
+        "need_gb": 25, "get_gb": "11.6", "model_id": "qwen4-35b-a3b-compact-12gb",
     },
 }
 MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2", "gemma4") + QWEN4_MODEL_ORDER   # the order of the model question (1..10)
@@ -275,9 +287,9 @@ MODEL_FILE_GB = {
     "quality": "12.4", "speed": "10.3", "max": "15.7", "light": "8.4",
     "inkling2": MODELS["inkling2"]["get_gb"], "gemma4": "12.6",
     "qwen4-35b-a3b-max-quality-32gb": "19.2",
-    "qwen4-35b-a3b-quality-24gb": "17.7",
-    "qwen4-35b-a3b-balanced-16gb": "13.6",
-    "qwen4-35b-a3b-compact-12gb": "9.4",
+    "qwen4-35b-a3b-quality-24gb": "17.8",
+    "qwen4-35b-a3b-balanced-16gb": "15.7",
+    "qwen4-35b-a3b-compact-12gb": "11.6",
 }
 TEST_MODEL_SRC = "YASAKANI_QS_TEST_MODEL_SRC_"      # + the model's name in capitals: tests only, a folder instead of the download
 ACTIONS = ("auto", "menu", "bench", "compare", "web", "chat", "serve", "none", "update", "rollback")
@@ -327,28 +339,36 @@ GEMMA4_KV_BYTES_PER_TOKEN = 22016
 GEMMA4_OVERHEAD_MIB = 4300
 GEMMA4_DEFAULT_CONTEXT = 65536
 
-# Qwen4-35B-A3B MoE (4 production LNORD profiles + Host-RAM PLE + DFlash2 Q8 + Vision Q8; mirrors yasakani/qwen4_gpu_plan.py).
+# Qwen4-35B-A3B MoE (4 production v2 LNORD profiles + Host-RAM PLE + DFlash2 Q8 + Vision Q8; mirrors yasakani/qwen4_gpu_plan.py).
 QWEN4_PROFILES = {
-    "p1_max32": {"code": "P1", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-max-quality-32gb.yskn",
+    "p1_max32": {"code": "P1", "repo": QWEN4_HF_REPO,
+                 "file": "qwen4-35b-a3b-max-quality-32gb-v2.yskn",
+                 "legacy_file": "qwen4-35b-a3b-max-quality-32gb.yskn",
                  "model_key": "qwen4-35b-a3b-max-quality-32gb",
-                 "weights_gib": 17.89, "base_vram_gib": 18.53, "vram_1m_df_gib": 24.49,
+                 "weights_gib": 17.92, "base_vram_gib": 18.40, "vram_1m_df_gib": 24.45,
                  "target_vram_gb": 32, "min_vram_mib": 30000, "target_ctx": 1048576,
-                 "moe": "LNORD K=8", "core": "Q8_32"},
-    "p2_lnord4": {"code": "P2", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-high-quality-24gb.yskn",
+                 "moe": "LNORD K=8", "core": "Q8_32 + BF16 Idx/PLE"},
+    "p2_lnord4": {"code": "P2", "repo": QWEN4_HF_REPO,
+                  "file": "qwen4-35b-a3b-high-quality-24gb-v2.yskn",
+                  "legacy_file": "qwen4-35b-a3b-high-quality-24gb.yskn",
                   "model_key": "qwen4-35b-a3b-quality-24gb",
-                  "weights_gib": 16.44, "base_vram_gib": 17.09, "vram_1m_df_gib": 23.05,
+                  "weights_gib": 16.59, "base_vram_gib": 17.07, "vram_1m_df_gib": 23.13,
                   "target_vram_gb": 24, "min_vram_mib": 23000, "target_ctx": 1048576,
-                  "moe": "LNORD K=8", "core": "LNORD K=8"},
-    "p3_lnord3": {"code": "P3", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-quality-16gb.yskn",
+                  "moe": "Asym LNORD 3.73b", "core": "Q8_32 + BF16 Idx/PLE"},
+    "p3_lnord3": {"code": "P3", "repo": QWEN4_HF_REPO,
+                  "file": "qwen4-35b-a3b-quality-16gb-v2.yskn",
+                  "legacy_file": "qwen4-35b-a3b-quality-16gb.yskn",
                   "model_key": "qwen4-35b-a3b-balanced-16gb",
-                  "weights_gib": 12.64, "base_vram_gib": 13.28, "vram_1m_df_gib": None,
-                  "target_vram_gb": 16, "min_vram_mib": 15000, "target_ctx": 262144,
-                  "moe": "LNORD K=6", "core": "LNORD K=8"},
-    "p4_lnord2": {"code": "P4", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-speed-light-12gb.yskn",
+                  "weights_gib": 14.59, "base_vram_gib": 15.07, "vram_1m_df_gib": None,
+                  "target_vram_gb": 16, "min_vram_mib": 15000, "target_ctx": 65536,
+                  "moe": "Asym LNORD 3.20b", "core": "Q8_32 + BF16 Idx/PLE"},
+    "p4_lnord2": {"code": "P4", "repo": QWEN4_HF_REPO,
+                  "file": "qwen4-35b-a3b-speed-light-12gb-v2.yskn",
+                  "legacy_file": "qwen4-35b-a3b-speed-light-12gb.yskn",
                   "model_key": "qwen4-35b-a3b-compact-12gb",
-                  "weights_gib": 8.72, "base_vram_gib": 9.36, "vram_1m_df_gib": None,
-                  "target_vram_gb": 12, "min_vram_mib": 11500, "target_ctx": 131072,
-                  "moe": "LNORD K=4", "core": "LNORD K=6"},
+                  "weights_gib": 10.84, "base_vram_gib": 11.32, "vram_1m_df_gib": None,
+                  "target_vram_gb": 12, "min_vram_mib": 11500, "target_ctx": 32768,
+                  "moe": "Asym LNORD 2.20b", "core": "Q8_32 + BF16 Idx/PLE"},
 }
 QWEN4_PROFILE_ORDER = ("p1_max32", "p2_lnord4", "p3_lnord3", "p4_lnord2")
 QWEN4_ROTG4_BYTES_PER_TOKEN = 5760
@@ -356,8 +376,12 @@ QWEN4_BF16_BYTES_PER_TOKEN = 21120
 QWEN4_FIXED_STATE_MIB = 61.55
 QWEN4_ROTG4_SIDECAR_MIB = 11.8
 QWEN4_OVERHEAD_MIB = 460
-QWEN4_TIGHT_12GB_OVERHEAD_MIB = 430
-QWEN4_TIGHT_12GB_MARGIN_MIB = 358
+QWEN4_TIGHT_16GB_OVERHEAD_MIB = 410
+QWEN4_TIGHT_16GB_MARGIN_MIB = 64
+QWEN4_TIGHT_12GB_OVERHEAD_MIB = 408
+QWEN4_TIGHT_12GB_MARGIN_MIB = 44
+QWEN4_MIN_CONTEXT = 8192
+QWEN4_CONTEXT_STEP = 8192
 QWEN4_PLE_FP8_GIB = 19.07
 QWEN4_PLE_Q4_GIB = 9.84
 QWEN4_PLE_MMAP_GIB = 1.50
@@ -554,10 +578,10 @@ T = {
               "  5) Inkling-2 Mini〈試験的〉 " + ("文章と画像" if INK2_IMAGE else "文章だけ") + "。依頼は 1 件ずつ。GPU 24 GB 以上。"
               "ダウンロード約 " + MODELS["inkling2"]["get_gb"] + " GB\n"
               "  6) Gemma 4 31B〈3-bit・試験的〉 31B Dense・依頼は 1 件ずつ。GPU 24 GB 以上。ファイル 12.6 GB（ダウンロード約 14.3 GB）\n"
-              "  7) Qwen4-35B-A3B 最高品質 (32 GB · 1M)  LNORD MoE・重み 17.9 GiB（共通ファイル共有）\n"
-              "  8) Qwen4-35B-A3B 高品質 (24 GB · 1M)    LNORD MoE・重み 16.4 GiB（共通ファイル共有）\n"
-              "  9) Qwen4-35B-A3B バランス (16 GB · 256K) LNORD MoE・重み 12.6 GiB（共通ファイル共有）\n"
-              " 10) Qwen4-35B-A3B コンパクト (12 GB · 128K) LNORD MoE・重み 8.7 GiB（共通ファイル共有）\n"
+              "  7) Qwen4-35B-A3B 最高品質 (32 GB · 1M)  v2 Q8/BF16・重み 17.9 GiB（共通ファイル共有）\n"
+              "  8) Qwen4-35B-A3B 高品質 (24 GB · 1M)    v2 非対称MoE・重み 16.6 GiB（共通ファイル共有）\n"
+              "  9) Qwen4-35B-A3B バランス (16 GB · 64K) v2 非対称MoE・重み 14.6 GiB（共通ファイル共有）\n"
+              " 10) Qwen4-35B-A3B コンパクト (12 GB · 32K) v2 非対称MoE・重み 10.8 GiB（共通ファイル共有）\n"
               "番号を入れて Enter [{d}]: ",
         "en": "Which model?\n"
               "  1) quality model (recommended)  close to the original. 12.4 GB file\n"
@@ -569,10 +593,10 @@ T = {
               + ", one request at a time, a GPU with 24 GB or more;\n"
               "                                  about " + MODELS["inkling2"]["get_gb"] + " GB download\n"
               "  6) Gemma 4 31B (3-bit, experimental) 31B Dense, one request at a time, 24 GB+ GPU; 12.6 GB file (about 14.3 GB download)\n"
-              "  7) Qwen4-35B-A3B Max-Quality (32 GB, 1M)  LNORD MoE, 17.9 GiB weights (shared sidecars)\n"
-              "  8) Qwen4-35B-A3B Quality (24 GB, 1M)      LNORD MoE, 16.4 GiB weights (shared sidecars)\n"
-              "  9) Qwen4-35B-A3B Balanced (16 GB, 256K)   LNORD MoE, 12.6 GiB weights (shared sidecars)\n"
-              " 10) Qwen4-35B-A3B Compact (12 GB, 128K)    LNORD MoE, 8.7 GiB weights (shared sidecars)\n"
+              "  7) Qwen4-35B-A3B Max-Quality (32 GB, 1M)  v2 Q8/BF16, 17.9 GiB weights (shared sidecars)\n"
+              "  8) Qwen4-35B-A3B Quality (24 GB, 1M)      v2 Asym MoE, 16.6 GiB weights (shared sidecars)\n"
+              "  9) Qwen4-35B-A3B Balanced (16 GB, 64K)    v2 Asym MoE, 14.6 GiB weights (shared sidecars)\n"
+              " 10) Qwen4-35B-A3B Compact (12 GB, 32K)     v2 Asym MoE, 10.8 GiB weights (shared sidecars)\n"
               "Type the number and press Enter [{d}]: ",
     },
     "picked": {"ja": "モデル: {m}", "en": "Model: {m}"},
@@ -616,8 +640,8 @@ T = {
     "m_gemma4": {"ja": "Gemma 4 31B（3-bit・試験的）", "en": "Gemma 4 31B (3-bit, experimental)"},
     "m_qwen4-35b-a3b-max-quality-32gb": {"ja": "Qwen4-35B-A3B 最高品質 (32 GB · 1M)", "en": "Qwen4-35B-A3B Max-Quality (32 GB, 1M)"},
     "m_qwen4-35b-a3b-quality-24gb": {"ja": "Qwen4-35B-A3B 高品質 (24 GB · 1M)", "en": "Qwen4-35B-A3B Quality (24 GB, 1M)"},
-    "m_qwen4-35b-a3b-balanced-16gb": {"ja": "Qwen4-35B-A3B バランス (16 GB · 256K)", "en": "Qwen4-35B-A3B Balanced (16 GB, 256K)"},
-    "m_qwen4-35b-a3b-compact-12gb": {"ja": "Qwen4-35B-A3B コンパクト (12 GB · 128K)", "en": "Qwen4-35B-A3B Compact (12 GB, 128K)"},
+    "m_qwen4-35b-a3b-balanced-16gb": {"ja": "Qwen4-35B-A3B バランス (16 GB · 64K)", "en": "Qwen4-35B-A3B Balanced (16 GB, 64K)"},
+    "m_qwen4-35b-a3b-compact-12gb": {"ja": "Qwen4-35B-A3B コンパクト (12 GB · 32K)", "en": "Qwen4-35B-A3B Compact (12 GB, 32K)"},
     "checks_done": {"ja": "点検は済んでいます（飛ばします）。", "en": "The checks were done before (skipped)."},
     "checks_skipped": {"ja": "--skip-checks なので点検はしません（出力が正しいかは確かめていません）。",
                        "en": "The checks are not run (--skip-checks): the output has not been checked."},
@@ -1995,6 +2019,9 @@ def write_qwen4_manifest(mdir, model_key, rel_paths=None, sha256_map=None, ple_f
     """Write a complete ``yasakani.json`` manifest for a Qwen4-35B-A3B tier folder (and copy ``selfcheck.json`` if present)."""
     m = MODELS[model_key]
     weights_file = m["weights_file"]
+    legacy_wf = m.get("legacy_weights_file")
+    if legacy_wf and not os.path.isfile(os.path.join(mdir, weights_file)) and os.path.isfile(os.path.join(mdir, legacy_wf)):
+        weights_file = legacy_wf
     rels = dict(rel_paths or {})
     files_obj = {"weights": weights_file}
 
@@ -2838,9 +2865,17 @@ def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False,
     prof = QWEN4_PROFILES.get(profile_key)
     if prof is None:
         return 0
-    tight = total_mib is not None and total_mib < 14500
-    overhead = QWEN4_TIGHT_12GB_OVERHEAD_MIB if tight else QWEN4_OVERHEAD_MIB
-    margin = QWEN4_TIGHT_12GB_MARGIN_MIB if tight else MARGIN_MIB
+    tight_12 = total_mib is not None and total_mib < 14500
+    tight_16 = total_mib is not None and 14500 <= total_mib < 22000
+    if tight_12:
+        overhead = QWEN4_TIGHT_12GB_OVERHEAD_MIB
+        margin = QWEN4_TIGHT_12GB_MARGIN_MIB
+    elif tight_16:
+        overhead = QWEN4_TIGHT_16GB_OVERHEAD_MIB
+        margin = QWEN4_TIGHT_16GB_MARGIN_MIB
+    else:
+        overhead = QWEN4_OVERHEAD_MIB
+        margin = MARGIN_MIB
     is_rotg4 = str(kv_mode or "rotg4").strip().lower() != "bf16"
     per_tok = QWEN4_ROTG4_BYTES_PER_TOKEN if is_rotg4 else QWEN4_BF16_BYTES_PER_TOKEN
     sidecar = QWEN4_ROTG4_SIDECAR_MIB if is_rotg4 else 0.0
@@ -2850,31 +2885,31 @@ def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False,
     if room_mib <= 0:
         return 0
     raw = int((room_mib * float(1 << 20)) // per_tok)
-    if raw < MIN_CONTEXT:
+    if raw < QWEN4_MIN_CONTEXT:
         return 0
     for tier in QWEN4_CONTEXT_TIERS:
         if tier <= raw:
             return tier
-    return (raw // CONTEXT_STEP) * CONTEXT_STEP
+    return (raw // QWEN4_CONTEXT_STEP) * QWEN4_CONTEXT_STEP
 
 
 def recommend_qwen4_profile(total_mib, free_mib=None, dflash2=False, vision_q8=False):
     """Auto-select best Qwen4 production profile (p1_max32 / p2_lnord4 / p3_lnord3 / p4_lnord2) for this GPU."""
     if total_mib is None and free_mib is None:
         return "p1_max32"
-    free = float(free_mib) if free_mib is not None else float(total_mib) * 0.94
+    free = float(free_mib) if free_mib is not None else float(total_mib) * 0.95
     ctxs = {k: estimate_qwen4_context(free, k, total_mib=total_mib, dflash2=dflash2, vision_q8=vision_q8)
             for k in QWEN4_PROFILE_ORDER}
     if ctxs["p1_max32"] >= 1048576:
         return "p1_max32"
     if ctxs["p2_lnord4"] >= 524288:
         return "p2_lnord4"
-    if ctxs["p3_lnord3"] >= 131072:
+    if ctxs["p3_lnord3"] >= QWEN4_MIN_CONTEXT:
         return "p3_lnord3"
-    if ctxs["p4_lnord2"] >= 131072:
+    if ctxs["p4_lnord2"] >= QWEN4_MIN_CONTEXT:
         return "p4_lnord2"
     best = max(QWEN4_PROFILE_ORDER, key=lambda k: ctxs[k])
-    return best if ctxs[best] >= MIN_CONTEXT else None
+    return best if ctxs[best] >= QWEN4_MIN_CONTEXT else None
 
 
 def _read_magic4(path):
@@ -2929,17 +2964,27 @@ def is_qwen4_model_dir(path):
     return False
 
 
+def _is_v2_qwen4_weights_name(name):
+    low = os.path.basename(str(name or "")).lower()
+    return low.endswith(("-v2.yskn", "_v2.yskn", "-v2.yq4", "_v2.yq4"))
+
+
+def _qwen4_weights_sort_key(fn):
+    low = str(fn or "").lower()
+    return (0 if _is_v2_qwen4_weights_name(low) else 1, 0 if low.endswith(".yskn") else 1, low)
+
+
 def _infer_qwen4_profile_key(meta, weights_path):
     raw = str((meta or {}).get("profile") or "").strip().lower()
     aliases = {
-        "p1": "p1_max32", "p1_max32": "p1_max32", "max32": "p1_max32",
-        "max-quality": "p1_max32", "max-quality-32gb": "p1_max32", "32gb": "p1_max32",
-        "p2": "p2_lnord4", "p2_lnord4": "p2_lnord4", "lnord4": "p2_lnord4",
-        "high-quality": "p2_lnord4", "high-quality-24gb": "p2_lnord4", "24gb": "p2_lnord4",
-        "p3": "p3_lnord3", "p3_lnord3": "p3_lnord3", "lnord3": "p3_lnord3",
-        "quality": "p3_lnord3", "quality-16gb": "p3_lnord3", "16gb": "p3_lnord3",
-        "p4": "p4_lnord2", "p4_lnord2": "p4_lnord2", "lnord2": "p4_lnord2",
-        "speed-light": "p4_lnord2", "speed-light-12gb": "p4_lnord2", "12gb": "p4_lnord2",
+        "p1": "p1_max32", "p1_max32": "p1_max32", "v2_max32": "p1_max32", "max32": "p1_max32",
+        "max-quality": "p1_max32", "max-quality-32gb": "p1_max32", "max-quality-32gb-v2": "p1_max32", "32gb": "p1_max32",
+        "p2": "p2_lnord4", "p2_lnord4": "p2_lnord4", "v2_hq24": "p2_lnord4", "lnord4": "p2_lnord4",
+        "high-quality": "p2_lnord4", "high-quality-24gb": "p2_lnord4", "high-quality-24gb-v2": "p2_lnord4", "24gb": "p2_lnord4",
+        "p3": "p3_lnord3", "p3_lnord3": "p3_lnord3", "v2_q16": "p3_lnord3", "v2_16gb_asym": "p3_lnord3", "lnord3": "p3_lnord3",
+        "quality": "p3_lnord3", "quality-16gb": "p3_lnord3", "quality-16gb-v2": "p3_lnord3", "16gb": "p3_lnord3",
+        "p4": "p4_lnord2", "p4_lnord2": "p4_lnord2", "v2_light12": "p4_lnord2", "v2_12gb_asym_a": "p4_lnord2", "v2_12gb_asym_b": "p4_lnord2", "lnord2": "p4_lnord2",
+        "speed-light": "p4_lnord2", "speed-light-12gb": "p4_lnord2", "speed-light-12gb-v2": "p4_lnord2", "12gb": "p4_lnord2",
     }
     if raw in aliases:
         return aliases[raw]
@@ -3001,9 +3046,14 @@ def inspect_qwen4_folder(path):
         cand = os.path.join(path, str(files["weights"]))
         if os.path.isfile(cand):
             weights = cand
+            if not _is_v2_qwen4_weights_name(cand):
+                base, ext = os.path.splitext(cand)
+                v2_sib = base + "-v2" + ext
+                if os.path.isfile(v2_sib) and _read_magic4(v2_sib) in QWEN4_CONTAINER_MAGICS:
+                    weights = v2_sib
     if weights is None:
         try:
-            for fn in sorted(os.listdir(path)):
+            for fn in sorted(os.listdir(path), key=_qwen4_weights_sort_key):
                 low = fn.lower()
                 if low.endswith(".yskn") or low.endswith(".yq4"):
                     full = os.path.join(path, fn)
@@ -3075,6 +3125,7 @@ def inspect_qwen4_folder(path):
         "model_id": str(meta.get("model_id") or os.path.basename(os.path.abspath(path)) or "qwen4-35b-a3b"),
         "profile": prof_key,
         "weights": os.path.basename(weights) if weights else None,
+        "weights_generation": ("v2" if _is_v2_qwen4_weights_name(weights) else "v1") if weights else None,
         "weights_gib": w_gib,
         "ple8": os.path.basename(ple8) if ple8 else None,
         "ple4": os.path.basename(ple4) if ple4 else None,
@@ -3083,6 +3134,38 @@ def inspect_qwen4_folder(path):
         "vision": os.path.basename(vision) if vision else None,
         "has_tokenizer": os.path.isfile(os.path.join(path, "tiktoken.model")),
     }
+
+
+def qwen4_installed_weights(mdir, model_key=None):
+    """Return ``(weights_path, generation)`` for an installed Qwen4 folder (preferring v2 over preserved legacy v1)."""
+    if not mdir or not os.path.isdir(mdir):
+        return None, None
+    m = MODELS.get(model_key) if model_key else None
+    if m and is_qwen4_model_key(model_key):
+        v2_fn = m.get("weights_file")
+        if v2_fn:
+            p2 = os.path.join(mdir, v2_fn)
+            if os.path.isfile(p2):
+                return p2, "v2"
+        v1_fn = m.get("legacy_weights_file")
+        if v1_fn:
+            p1 = os.path.join(mdir, v1_fn)
+            if os.path.isfile(p1):
+                return p1, "v1"
+    info = inspect_qwen4_folder(mdir)
+    if info and info.get("weights"):
+        wp = os.path.join(mdir, info["weights"])
+        if os.path.isfile(wp):
+            return wp, info.get("weights_generation") or ("v2" if _is_v2_qwen4_weights_name(wp) else "v1")
+    return None, None
+
+
+def qwen4_folder_bootable(mdir, model_key=None):
+    """True when ``mdir`` already has a runnable Qwen4 install (v2 or preserved legacy v1) with ``yasakani.json``."""
+    if not mdir or not os.path.isfile(os.path.join(mdir, "yasakani.json")):
+        return False
+    wp, _gen = qwen4_installed_weights(mdir, model_key)
+    return wp is not None
 
 
 def discover_qwen4_folders(home):
@@ -3130,7 +3213,8 @@ def build_qwen4_profiles(home=None, gpu=None, ram=None):
     g = dict(gpu or {})
     total = g.get("total") if g.get("total") is not None else g.get("total_mib")
     used = g.get("used") if g.get("used") is not None else g.get("used_mib")
-    free = max(0, int(total) - (int(used) if used is not None else 800)) if total is not None else None
+    default_used = min(800, int(int(total) * 0.04)) if total is not None else 800
+    free = max(0, int(total) - (int(used) if used is not None else default_used)) if total is not None else None
     r = detect_host_ram() if ram is None else ram
     ple = plan_qwen4_ple(r)
     rec = recommend_qwen4_profile(total, free)
@@ -3146,7 +3230,7 @@ def build_qwen4_profiles(home=None, gpu=None, ram=None):
         if free is not None:
             est_ctx = estimate_qwen4_context(free, key, total_mib=total)
             addons_ctx = estimate_qwen4_context(free, key, total_mib=total, dflash2=True, vision_q8=True)
-            fits = est_ctx >= MIN_CONTEXT
+            fits = est_ctx >= QWEN4_MIN_CONTEXT
         else:
             est_ctx = p["target_ctx"]
             addons_ctx = p["target_ctx"]
@@ -3188,7 +3272,7 @@ def build_qwen4_profiles(home=None, gpu=None, ram=None):
             "recommended": (key == rec),
             "est_context": est_ctx if fits else 0,
             "addons_context": addons_ctx if fits else 0,
-            "addons_fit": addons_ctx >= MIN_CONTEXT,
+            "addons_fit": addons_ctx >= QWEN4_MIN_CONTEXT,
             "ple_mode": ple["mode"],
             "ple_file": ple["file"],
             "ple_host_gib": ple["host_gib"],
@@ -4034,7 +4118,8 @@ def model_est_context(model, gpu=None, home=None):
         if not gpu or gpu.get("total") is None:
             return QWEN4_PROFILES[prof_key]["target_ctx"]
         total = int(gpu["total"])
-        used = int(gpu["used"]) if gpu.get("used") is not None else 800
+        default_used = min(800, int(total * 0.04))
+        used = int(gpu["used"]) if gpu.get("used") is not None else default_used
         free = max(0, total - used)
         if total < MODELS[model].get("min_vram_mib", COMPACT_MIN_TOTAL_MIB):
             return 0
@@ -4129,12 +4214,14 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
     g = dict(gpu or {})
     total = g.get("total") if g.get("total") is not None else g.get("total_mib")
     used = g.get("used") if g.get("used") is not None else g.get("used_mib")
+    default_q4_used = min(800, int(int(total) * 0.04)) if total is not None else 800
     free = max(0, int(total) - (int(used) if used is not None else 800)) if total is not None else None
+    q4_free = max(0, int(total) - (int(used) if used is not None else default_q4_used)) if total is not None else None
     norm_gpu = {"name": g.get("name") or "", "cc": g.get("cc"), "total": total, "used": used}
     rec = recommended_model(total)
     r = detect_host_ram() if ram is None else ram
     ple = plan_qwen4_ple(r)
-    q4_rec_prof = recommend_qwen4_profile(total, free)
+    q4_rec_prof = recommend_qwen4_profile(total, q4_free)
     downloaded = (st or {}).get("models_downloaded") or {}
     checked = (st or {}).get("models_ok") or {}
     sess_inst = set(session.installed) if session is not None else set()
@@ -4151,7 +4238,7 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
         elif not tier_fits:
             fits = False
         elif is_q4:
-            fits = est_ctx >= MIN_CONTEXT
+            fits = est_ctx >= QWEN4_MIN_CONTEXT
         else:
             fits = est_ctx >= min_ctx
         if not fits:
@@ -4166,11 +4253,22 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
             unfit_en, unfit_ja = _unfit_reasons(key, total, free, min_vram_gb=req_gb)
         else:
             unfit_en, unfit_ja = "", ""
-        has_dir = bool(home and os.path.isfile(os.path.join(home, "models", key, "yasakani.json")))
+        mdir_key = os.path.join(home, "models", key) if home else None
+        has_manifest = bool(mdir_key and os.path.isfile(os.path.join(mdir_key, "yasakani.json")))
+        w_gen = None
+        if is_q4 and mdir_key:
+            w_path, w_gen = qwen4_installed_weights(mdir_key, key)
+            q4_dir_info = inspect_qwen4_folder(mdir_key) if (w_path and not has_manifest) else None
+            has_dir = has_manifest or bool(
+                w_path and q4_dir_info and (q4_dir_info.get("ple4") or q4_dir_info.get("ple8")) and q4_dir_info.get("has_tokenizer")
+            )
+        else:
+            has_dir = has_manifest
         inst = bool(key in sess_inst or (downloaded.get(key) and has_dir) or has_dir)
         size_gb = float(MODEL_FILE_GB.get(key) or info.get("get_gb") or max(1, info["need_gb"] - 1))
         shared_note = ""
         shared_note_ja = ""
+        v2_upgrade_available = False
         if is_q4:
             prof_key = info["profile"]
             if home:
@@ -4184,6 +4282,7 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
                 net_gib = 0.0 if inst else round(w_gib + ple_sz + QWEN4_DFLASH2_GIB + QWEN4_VISION_Q8_DISK_GIB, 2)
                 shared_note = "Shared sidecars (PLE/DFlash2/Vision) stored once in qwen4_shared/ and reused across all Qwen4 tiers."
                 shared_note_ja = "共通ファイル（PLE・DFlash2・Vision）は qwen4_shared/ に 1 回だけ保存され、他の Qwen4 ティアでも再利用されます。"
+            v2_upgrade_available = bool(inst and w_gen == "v1")
         else:
             net_gib = 0.0 if inst else round(size_gb / 1.073741824, 2)
         lbl_ja = T.get("m_" + key, {}).get("ja", key)
@@ -4195,6 +4294,8 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
             "arch": info.get("arch") or ("inkling2" if key == "inkling2" else ("gemma4" if key == "gemma4" else "qwen3.8")),
             "is_qwen4": is_q4,
             "profile": info.get("profile") if is_q4 else None,
+            "weights_generation": w_gen if is_q4 else None,
+            "v2_upgrade_available": v2_upgrade_available,
             "label": lbl_en,
             "label_ja": lbl_ja,
             "size_gb": size_gb,
@@ -4574,11 +4675,12 @@ class SetupManager:
         got_models = self.st.setdefault("models_downloaded", {})
         have_model = os.path.isfile(os.path.join(mdir, "yasakani.json"))
         if is_qwen4_model_key(model):
-            if not (got_models.get(model) and have_model):
+            if not ((got_models.get(model) and have_model) or qwen4_folder_bootable(mdir, model)):
                 fetch_qwen4_model(
                     self.ui, storage_root, model, mdir,
                     progress_cb=self._update, cancel_event=self._cancel,
                 )
+            if not got_models.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json")):
                 got_models[model] = True
                 self.save()
             # Ensure Pillow if Vision sidecar is present (non-fatal if offline)
@@ -7195,8 +7297,15 @@ def main(argv=None):
     # 5. model files
     ui.step(5, n, "s_dl")
     got = st.setdefault("models_downloaded", {})
-    fresh = not (a.model_dir or (got.get(model) and have_model))
+    fresh = not (
+        a.model_dir
+        or (got.get(model) and have_model)
+        or (is_qwen4_model_key(model) and qwen4_folder_bootable(mdir, model))
+    )
     if not fresh:
+        if not a.model_dir and not got.get(model) and have_model:
+            got[model] = True
+            save_state(state_path, st)
         ui.say("model_have", p=mdir)
     else:
         rc = fetch_model(ui, vpy, env, model, mdir, storage_dir=storage_dir)
@@ -7433,7 +7542,11 @@ def main(argv=None):
                 loop_passes = next_loop
                 print()
                 ui.say("picked", m=ui.t("m_" + model))
-                if not (got.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json"))):
+                already_have = (
+                    (got.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json")))
+                    or (is_qwen4_model_key(model) and qwen4_folder_bootable(mdir, model))
+                )
+                if not already_have:
                     if is_qwen4_model_key(model):
                         q4_plan = plan_qwen4_download(storage_dir, model)
                         need_gb = max(1, int(round(q4_plan["required_free_bytes"] / 1e9)))

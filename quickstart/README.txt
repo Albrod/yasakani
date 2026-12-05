@@ -1,4 +1,4 @@
-YASAKANI quickstart 0.6.4
+YASAKANI quickstart 0.6.5
 =========================
 
 日本語
@@ -20,7 +20,7 @@ START.cmd / START.sh がすること
   - このパソコンの確認（Python 3.10 以上、GPU、NVIDIA のドライバー 580 以上、空き容量）
   - Windows ではエンジンの zip を公開ページからダウンロードして SHA-256 を確認（Linux では libyskn.so を自動検出）
   - このフォルダーの中に専用の Python 環境（venv）を作ってパッケージを導入
-  - モデル（従来モデル約 8.4〜15.9 GB、Qwen4-35B-A3B 本体約 8.7〜17.9 GiB＋共有サイドカー）を Hugging Face からダウンロード（レジューム対応）
+  - モデル（従来モデル約 8.4〜15.9 GB、Qwen4-35B-A3B v2 本体約 10.8〜17.9 GiB＋共有サイドカー）を Hugging Face からダウンロード（レジューム対応）
   - Qwen4-35B-A3B の共通ファイル（PLE・DFlash2・Vision・トークナイザー）は qwen4_shared/ に 1 回だけ保存し、他の Qwen4 ティアと重複ゼロで共有
   - ホスト RAM に応じて PLE を自動選択（RAM 22 GiB 以上は高精度 .ple8、16 GB 帯など 22 GiB 未満は省メモリ .ple4＋--ple-mode mmap）
   - 点検（yasakani info・verify・selfcheck）
@@ -93,7 +93,7 @@ What START.cmd / START.sh does
   - checks this computer (Python 3.10+, NVIDIA GPU, driver 580+, free disk space)
   - on Windows: downloads the engine zip from GitHub Releases and checks SHA-256 (on Linux: detects libyskn.so)
   - creates a private Python venv inside this folder and installs the yasakani package
-  - downloads the selected model (about 8.4 to 15.9 GB for Qwen3.8/Inkling-2/Gemma 4, or 8.7 to 17.9 GiB weights + shared sidecars for Qwen4-35B-A3B) from Hugging Face with resume support
+  - downloads the selected model (about 8.4 to 15.9 GB for Qwen3.8/Inkling-2/Gemma 4, or 10.8 to 17.9 GiB v2 weights + shared sidecars for Qwen4-35B-A3B) from Hugging Face with resume support
   - stores shared Qwen4-35B-A3B sidecars (PLE, DFlash2, Vision, tokenizer) once in qwen4_shared/ outside models/ so switching tiers uses zero duplicate downloads
   - automatically picks Host RAM PLE mode (>= 22 GiB RAM: .ple8; < 22 GiB RAM such as 16 GB PCs: smaller .ple4 + --ple-mode mmap)
   - runs integrity checks (yasakani info, verify, selfcheck)

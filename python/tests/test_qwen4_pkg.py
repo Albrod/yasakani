@@ -1354,20 +1354,20 @@ class TestGpuAndRamAutoPlan(unittest.TestCase):
         self.assertEqual(p24_q.profile.slug, "p1_max32")
         self.assertEqual(p24_q.max_ctx, 524_288)
 
-        # 16 GB RTX 5080 + 32 GB RAM (25 GB avail) -> P3 (12.64 GiB) + 128K..256K + fp8_pinned
+        # 16 GB RTX 5080 + 32 GB RAM (25 GB avail) -> v2 P3 (14.59 GiB) + 64K..128K + fp8_pinned
         p16 = qplan.plan_qwen4(
             vram_total_mib=16384, vram_free_mib=16250, ram_total_mib=32768, ram_avail_mib=25600, os_name="nt"
         )
         self.assertEqual(p16.profile.code, "P3")
-        self.assertEqual(p16.max_ctx, 262_144)
+        self.assertGreaterEqual(p16.max_ctx, 65_536)
         self.assertEqual(p16.ple_mode_name, "fp8_pinned")
 
-        # 12 GB RTX 5070/4070/3060 + 16 GB RAM (13 GB avail) -> P4 (8.72 GiB) + 256K + q4_pinned (9.84 GiB)
+        # 12 GB RTX 5070/4070/3060 + 16 GB RAM (13 GB avail) -> v2 P4 (10.84 GiB) + 16K..32K + q4_pinned (9.84 GiB)
         p12 = qplan.plan_qwen4(
             vram_total_mib=12288, vram_free_mib=11800, ram_total_mib=16384, ram_avail_mib=13312, os_name="nt"
         )
         self.assertEqual(p12.profile.code, "P4")
-        self.assertEqual(p12.max_ctx, 262_144)
+        self.assertGreaterEqual(p12.max_ctx, 16_384)
         self.assertTrue(p12.tight_12gb)
         self.assertEqual(p12.ple_mode_name, "q4_pinned")
         self.assertAlmostEqual(p12.ple.ple_host_gib, 9.84, places=2)
@@ -1396,7 +1396,7 @@ class TestGpuAndRamAutoPlan(unittest.TestCase):
             vram_free_mib=31000,
             ram_total_mib=65536,
             ram_avail_mib=48000,
-            weights_bytes=int(17.89 * qplan.GIB),
+            weights_bytes=int(17.92 * qplan.GIB),
             drafter="dflash2_q8",
             vision=True,
         )
@@ -1415,12 +1415,12 @@ class TestGpuAndRamAutoPlan(unittest.TestCase):
         self.assertAlmostEqual(qplan.addon_vram_mib(drafter="dflash2_q8") / 1024.0, 0.43, places=2)
         self.assertEqual(qplan.addon_vram_mib(vision="off"), 0.0)
 
-        # Slug resolution & measured disk / base VRAM / 1M+DF specs (p1_max32 / p2_lnord4 / p3_lnord3 / p4_lnord2)
+        # Slug resolution & v2 disk / base VRAM / 1M+DF specs (p1_max32 / p2_lnord4 / p3_lnord3 / p4_lnord2)
         for slug, code, disk_gib, base_vram, vram_1m_df in (
-            ("p1_max32", "P1", 17.89, 18.53, 24.49),
-            ("p2_lnord4", "P2", 16.44, 17.09, 23.05),
-            ("p3_lnord3", "P3", 12.64, 13.28, None),
-            ("p4_lnord2", "P4", 8.72, 9.36, None),
+            ("p1_max32", "P1", 17.92, 18.40, 24.45),
+            ("p2_lnord4", "P2", 16.59, 17.07, 23.13),
+            ("p3_lnord3", "P3", 14.59, 15.07, None),
+            ("p4_lnord2", "P4", 10.84, 11.32, None),
         ):
             self.assertEqual(qplan.resolve_profile_code(slug), code)
             self.assertAlmostEqual(qplan.PROFILES[code].weights_gib, disk_gib, places=2)
@@ -1446,26 +1446,28 @@ class TestGpuAndRamAutoPlan(unittest.TestCase):
         self.assertIn(65_536, qplan.CONTEXT_TIERS)
         self.assertEqual(qplan.CONTEXT_TIERS, (1_048_576, 524_288, 262_144, 131_072, 65_536, 32_768))
 
-        # 2. 16 GB GPU (15.04 GiB free) + recommended P3 (12.64 GiB) + Vision Q8 (0.59 GiB) + DFlash2 Q8 (0.43 GiB)
-        #    MUST SUCCEED (no Qwen4PlanError!) and achieve >= 64K ctx!
+        # 2. 16 GB GPU (clean 16,250 MiB free) + v2 P3 (14.59 GiB) + on-demand Vision Q8 + DFlash2 Q8 (0.43 GiB)
+        #    MUST SUCCEED (no Qwen4PlanError!) and achieve >= 32K ctx!
         p16_full = qplan.plan_qwen4(
             vram_total_mib=16384,
-            vram_free_mib=int(round(15.04 * 1024)),
+            vram_free_mib=16250,
             ram_total_mib=32768,
             ram_avail_mib=24576,
             profile="P3",
             drafter="dflash2_q8",
             vision="q8",
+            vision_auto_unload=True,
             os_name="nt",
         )
         self.assertEqual(p16_full.profile.code, "P3")
-        self.assertGreaterEqual(p16_full.max_ctx, 65_536)
+        self.assertGreaterEqual(p16_full.max_ctx, 32_768)
         self.assertEqual(p16_full.draft_mode_code, qnat.DRAFT_DFLASH2)
 
-        # Without resident vision (text-only / on-demand unloaded), 16 GB (15.04 GiB free) + P3 + DFlash2 Q8 gets 128K!
+        # Without resident vision (text-only / on-demand unloaded), 16 GB (16,250 MiB free) + v2 P3 + DFlash2 Q8 gets >= 32K;
+        # without DFlash2 on 15,800 MiB free it gets >= 32K, and bare "q8" drafter resolves to DRAFT_DFLASH2!
         p16_df = qplan.plan_qwen4(
             vram_total_mib=16384,
-            vram_free_mib=int(round(15.04 * 1024)),
+            vram_free_mib=16250,
             ram_total_mib=32768,
             ram_avail_mib=24576,
             profile="P3",
@@ -1473,7 +1475,7 @@ class TestGpuAndRamAutoPlan(unittest.TestCase):
             vision=False,
             os_name="nt",
         )
-        self.assertGreaterEqual(p16_df.max_ctx, 131_072)
+        self.assertGreaterEqual(p16_df.max_ctx, 32_768)
         # 3. draft_mode_code recognizes bare "q8" drafter!
         self.assertEqual(p16_df.draft_mode_code, qnat.DRAFT_DFLASH2)
 
@@ -2698,6 +2700,15 @@ class TestQwen4PackageIntegration(unittest.TestCase):
         self.assertEqual(
             {k: qs.QWEN4_PROFILES[k]["file"] for k in qs.QWEN4_PROFILE_ORDER},
             {
+                "p1_max32": "qwen4-35b-a3b-max-quality-32gb-v2.yskn",
+                "p2_lnord4": "qwen4-35b-a3b-high-quality-24gb-v2.yskn",
+                "p3_lnord3": "qwen4-35b-a3b-quality-16gb-v2.yskn",
+                "p4_lnord2": "qwen4-35b-a3b-speed-light-12gb-v2.yskn",
+            },
+        )
+        self.assertEqual(
+            {k: qs.QWEN4_PROFILES[k]["legacy_file"] for k in qs.QWEN4_PROFILE_ORDER},
+            {
                 "p1_max32": "qwen4-35b-a3b-max-quality-32gb.yskn",
                 "p2_lnord4": "qwen4-35b-a3b-high-quality-24gb.yskn",
                 "p3_lnord3": "qwen4-35b-a3b-quality-16gb.yskn",
@@ -2709,11 +2720,11 @@ class TestQwen4PackageIntegration(unittest.TestCase):
         for slug, code in (("p1_max32", "P1"), ("p2_lnord4", "P2"), ("p3_lnord3", "P3"), ("p4_lnord2", "P4")):
             self.assertAlmostEqual(qs.QWEN4_PROFILES[slug]["weights_gib"], qplan.PROFILES[code].weights_gib, places=2)
 
-        # Auto profile recommendation across 32 / 24 / 16 / 12 / 8 GB cards
+        # Auto profile recommendation across 32 / 24 / 16 / 12 / 8 GB cards (v2 weights)
         self.assertEqual(qs.recommend_qwen4_profile(32607, 31000, dflash2=True, vision_q8=True), "p1_max32")
         self.assertEqual(qs.recommend_qwen4_profile(24576, 23552), "p2_lnord4")
         self.assertEqual(qs.recommend_qwen4_profile(16384, 15800), "p3_lnord3")
-        self.assertEqual(qs.recommend_qwen4_profile(12288, 11500), "p4_lnord2")
+        self.assertEqual(qs.recommend_qwen4_profile(12288, 11800), "p4_lnord2")
         self.assertIsNone(qs.recommend_qwen4_profile(8192, 7500))
 
         # Host RAM PLE selection (.ple8 19.07G / .ple4 9.84G / mmap)

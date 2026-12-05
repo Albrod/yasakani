@@ -488,14 +488,14 @@ __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
 
   if (blockIdx.x == 257) {
     // CTA 257 computes LNORD H512 rot_in_a8(x) in parallel with Router GEMV (0.000 ms overhead!)
+    const uint32_t sg_mask = q4_load_sign16_mask(sg_in_opt + warp * 512, lane);
     if constexpr (UsePDL) q4_pdl_wait();
     const float* x_blk = x + size_t(t) * 2048 + warp * 512;
-    const int8_t* sp = sg_in_opt + warp * 512;
     float v[16];
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
       const int c = lane + 32 * i;
-      v[i] = __fmul_rn(q4_ldca_f32(x_blk + c), static_cast<float>(__ldg(sp + c)));
+      v[i] = q4_apply_sign_bit(q4_ldca_f32(x_blk + c), sg_mask, i);
     }
     #pragma unroll
     for (int h = 1; h < 32; h <<= 1) {
@@ -525,6 +525,7 @@ __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     const float al = __fdiv_rn(__uint_as_float(mx), 127.0f);
+    if constexpr (UsePDL) q4_pdl_trigger();
     if (lane == 0) al_out[size_t(t) * 4 + warp] = al;
     int8_t* dst = qx_out + size_t(t) * 2048 + warp * 512;
     #pragma unroll
@@ -534,17 +535,16 @@ __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
       q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
       dst[lane + 32 * i] = static_cast<int8_t>(q);
     }
-    if constexpr (UsePDL) q4_pdl_trigger();
     return;
   }
 
   if (blockIdx.x == 256) {
     // CTA 256 computes shared expert sigmoid gate in parallel with wave 2 of router!
     const float4* w4 = reinterpret_cast<const float4*>(sh_gate_w);
-    const float4 w0 = __ldg(w4 + tid + 0);
-    const float4 w1 = __ldg(w4 + tid + 128);
-    const float4 w2 = __ldg(w4 + tid + 256);
-    const float4 w3 = __ldg(w4 + tid + 384);
+    const float4 w0 = q4_ldro_f4(w4 + tid + 0);
+    const float4 w1 = q4_ldro_f4(w4 + tid + 128);
+    const float4 w2 = q4_ldro_f4(w4 + tid + 256);
+    const float4 w3 = q4_ldro_f4(w4 + tid + 384);
     if constexpr (UsePDL) q4_pdl_wait();
     const float4 x0 = q4_ldca_f4(xp + tid + 0), x1 = q4_ldca_f4(xp + tid + 128);
     const float4 x2 = q4_ldca_f4(xp + tid + 256), x3 = q4_ldca_f4(xp + tid + 384);
@@ -586,7 +586,77 @@ __global__ void __launch_bounds__(128, 6) k_moe_router_shgate_pdl(
   }
 }
 
-// ---- 1-WARP (32 threads) ZERO-SMEM ZERO-SYNC Softmax + Top-8 Route for E=256 (< 1.5 us!) ----
+// ---- Zero-Spill Hardware REDUX.SYNC.MAX.U32 + VOTE.BALLOT Warp Top-8 Helper (E=256, 8 elems/lane) ----
+// 100% bit-exact tie-breaking (smallest index wins): p[0..7] >= +0.0f -> u = float_as_uint(p) + 1u (0u = eliminated).
+// Cuts 80 SHFL.BFLY + 40 compound compares down to 8 REDUX.MAX + 8 BALLOT + 8 SHFL.IDX with ZERO local spills!
+template <bool FirePdlAt4>
+__device__ __forceinline__ void q4_warp_top8_e256(
+    float (&p)[8], int lane, float& my_v, uint32_t& my_i, float& wsum) {
+  wsum = 0.0f;
+  my_v = 0.0f;
+  my_i = 0u;
+  const int base_i = lane * 8;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint32_t u[8];
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) u[i] = __float_as_uint(p[i]) + 1u;
+
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    if constexpr (FirePdlAt4) {
+      if (k == 4) q4_pdl_trigger();
+    }
+    uint32_t bv = u[0];
+    int bi = base_i;
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) {
+      if (u[i] > bv) { bv = u[i]; bi = base_i + i; }
+    }
+    const uint32_t wmax = __reduce_max_sync(0xffffffffu, bv);
+    const uint32_t mask = __ballot_sync(0xffffffffu, bv == wmax);
+    const int win_lane  = __ffs(mask) - 1;
+    const int win_bi    = __shfl_sync(0xffffffffu, bi, win_lane);
+    if (lane == win_lane) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (win_bi == base_i + i) u[i] = 0u;
+      }
+    }
+    const float fval = __uint_as_float(wmax - 1u);
+    wsum += fval;
+    if (lane == k) { my_v = fval; my_i = uint32_t(win_bi); }
+  }
+#else
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    if constexpr (FirePdlAt4) {
+      if (k == 4) q4_pdl_trigger();
+    }
+    float bv = p[0];
+    int bi = base_i;
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) {
+      if (p[i] > bv) { bv = p[i]; bi = base_i + i; }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if ((bi >> 3) == lane) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (bi == base_i + i) p[i] = -2.0f;
+      }
+    }
+    wsum += bv;
+    if (lane == k) { my_v = bv; my_i = uint32_t(bi); }
+  }
+#endif
+}
+
+// ---- 1-WARP (32 threads) ZERO-SMEM ZERO-SYNC ZERO-SPILL Softmax + Top-8 Route for E=256 (< 1.0 us!) ----
 template <bool UsePDL>
 __global__ void __launch_bounds__(32, 1) k_moe_route_256_warp_pdl(
     const float* logits, uint32_t* __restrict__ eid, float* __restrict__ ew8) {
@@ -613,31 +683,9 @@ __global__ void __launch_bounds__(32, 1) k_moe_route_256_warp_pdl(
   #pragma unroll
   for (int i = 0; i < 8; ++i) p[i] *= inv_sm;
 
-  float wsum = 0.0f;
-  float my_v = 0.0f;
-  uint32_t my_i = 0u;
-  const int base_i = lane * 8;
-  #pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    if constexpr (UsePDL) {
-      if (k == 4) q4_pdl_trigger();
-    }
-    float bv = p[0];
-    int bi = base_i;
-    #pragma unroll
-    for (int i = 1; i < 8; ++i) {
-      if (p[i] > bv) { bv = p[i]; bi = base_i + i; }
-    }
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-    }
-    if ((bi >> 3) == lane) p[bi & 7] = -2.0f;
-    wsum += bv;
-    if (lane == k) { my_v = bv; my_i = uint32_t(bi); }
-  }
+  float wsum, my_v;
+  uint32_t my_i;
+  q4_warp_top8_e256<UsePDL>(p, lane, my_v, my_i, wsum);
   if (lane < 8) {
     eid[size_t(t) * 8 + lane] = my_i;
     ew8[size_t(t) * 8 + lane] = my_v / fmaxf(wsum, 1e-20f);
@@ -645,8 +693,8 @@ __global__ void __launch_bounds__(32, 1) k_moe_route_256_warp_pdl(
 }
 
 // ---- Single-Read BF16 Tensor Core Router (T = 2..8, 8x Less Weight BW: 336 MB -> 42 MB/rnd!) ----
-// Uses hi+lo BF16 residual MMA on x_f32 (0 extra weight reads, ~15-bit mantissa -> exact Top-8 parity!)
-// Grid: 16*SK_CTA router CTAs + n_sh_ctas (T parallel sh_gate CTAs) + (do_rot ? T : 0) rot_in_a8 CTAs!
+// Uses hi+lo BF16 residual MMA on x_f32 (0 extra weight reads, ~15-bit mantissa -> 100% exact v0.6.4 parity!)
+// SK_CTA=4 (exact v0.6.4 FP32 reduction order!) + 4-SHFL butterfly W-transpose + 0 x-SHFL direct f2 loads!
 __device__ __forceinline__ void q4_mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -688,22 +736,17 @@ __global__ void __launch_bounds__(128, 4) k_moe_router_bf16_tc_m8_pdl(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  // 1) Fused LNORD H512 rot_in_a8 CTAs (1 CTA per token, 0.000 ms overhead!)
+  // 1) Fused LNORD H512 rot_in_a8 CTAs (1 CTA per token, 1-reg sign mask, 0.000 ms overhead!)
   if (bid >= ROUTER_CTAS + n_sh_ctas) {
     const int t = bid - (ROUTER_CTAS + n_sh_ctas);
-    const int8_t* sp = sg_in_opt + warp * 512;
-    float sv[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      sv[i] = static_cast<float>(__ldg(sp + lane + 32 * i));
-    }
+    const uint32_t sg_mask = q4_load_sign16_mask(sg_in_opt + warp * 512, lane);
     if constexpr (UsePDL) q4_pdl_wait();
 
     const float* x_blk = x + size_t(t) * 2048 + warp * 512;
     float v[16];
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
-      v[i] = __fmul_rn(q4_ldca_f32(x_blk + lane + 32 * i), sv[i]);
+      v[i] = q4_apply_sign_bit(q4_ldca_f32(x_blk + lane + 32 * i), sg_mask, i);
     }
     #pragma unroll
     for (int h = 1; h < 32; h <<= 1) {
@@ -733,6 +776,7 @@ __global__ void __launch_bounds__(128, 4) k_moe_router_bf16_tc_m8_pdl(
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     const float al = __fdiv_rn(__uint_as_float(mx), 127.0f);
+    if constexpr (UsePDL) q4_pdl_trigger();
     if (lane == 0) al_out[size_t(t) * 4 + warp] = al;
     int8_t* dst = qx_out + size_t(t) * 2048 + warp * 512;
     #pragma unroll
@@ -742,18 +786,17 @@ __global__ void __launch_bounds__(128, 4) k_moe_router_bf16_tc_m8_pdl(
       q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
       dst[lane + 32 * i] = static_cast<int8_t>(q);
     }
-    if constexpr (UsePDL) q4_pdl_trigger();
     return;
   }
 
-  // 2) Parallel T-CTA Shared Expert sigmoid gate (1 CTA per token, 0 serial t-loop!)
+  // 2) Parallel T-CTA Shared Expert sigmoid gate (1 CTA per token, pre-PDL volatile prefetch!)
   if (bid >= ROUTER_CTAS) {
     const int t = bid - ROUTER_CTAS;
     const float4* w4 = reinterpret_cast<const float4*>(sh_gate_w);
-    const float4 w0 = __ldg(w4 + tid + 0);
-    const float4 w1 = __ldg(w4 + tid + 128);
-    const float4 w2 = __ldg(w4 + tid + 256);
-    const float4 w3 = __ldg(w4 + tid + 384);
+    const float4 w0 = q4_ldro_f4(w4 + tid + 0);
+    const float4 w1 = q4_ldro_f4(w4 + tid + 128);
+    const float4 w2 = q4_ldro_f4(w4 + tid + 256);
+    const float4 w3 = q4_ldro_f4(w4 + tid + 384);
     if constexpr (UsePDL) q4_pdl_wait();
 
     const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * 2048);
@@ -763,6 +806,7 @@ __global__ void __launch_bounds__(128, 4) k_moe_router_bf16_tc_m8_pdl(
                 x1.x * w1.x + x1.y * w1.y + x1.z * w1.z + x1.w * w1.w +
                 x2.x * w2.x + x2.y * w2.y + x2.z * w2.z + x2.w * w2.w +
                 x3.x * w3.x + x3.y * w3.y + x3.z * w3.z + x3.w * w3.w;
+    if constexpr (UsePDL) q4_pdl_trigger();
     acc = q4_warp_sum(acc);
     if (lane == 0) s_red[warp][0] = acc;
     __syncthreads();
@@ -770,7 +814,6 @@ __global__ void __launch_bounds__(128, 4) k_moe_router_bf16_tc_m8_pdl(
       const float gt = s_red[0][0] + s_red[1][0] + s_red[2][0] + s_red[3][0];
       sh_g_out[t] = 1.0f / (1.0f + expf(-gt));
     }
-    if constexpr (UsePDL) q4_pdl_trigger();
     return;
   }
 
@@ -798,51 +841,37 @@ __global__ void __launch_bounds__(128, 4) k_moe_router_bf16_tc_m8_pdl(
   float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
   const float* x_tok = (gi < T) ? (x + size_t(gi) * 2048 + k_warp) : nullptr;
 
-  auto pick4 = [&](uint4 v, int src) -> uint32_t {
-    const uint32_t vx = __shfl_sync(0xffffffffu, v.x, src);
-    const uint32_t vy = __shfl_sync(0xffffffffu, v.y, src);
-    const uint32_t vz = __shfl_sync(0xffffffffu, v.z, src);
-    const uint32_t vw = __shfl_sync(0xffffffffu, v.w, src);
-    return (tig == 0) ? vx : ((tig == 1) ? vy : ((tig == 2) ? vz : vw));
-  };
-
   #pragma unroll
   for (int c = 0; c < CHUNKS32; ++c) {
-    const float4* x_c = x_tok ? reinterpret_cast<const float4*>(x_tok + c * 32) : nullptr;
-    #pragma unroll
-    for (int s = 0; s < 2; ++s) {
-      const int src_lo = (gi << 2) | (s * 2 + 0);
-      const int src_hi = (gi << 2) | (s * 2 + 1);
-      const uint32_t a0 = pick4(w0[c], src_lo);
-      const uint32_t a1 = pick4(w1[c], src_lo);
-      const uint32_t a2 = pick4(w0[c], src_hi);
-      const uint32_t a3 = pick4(w1[c], src_hi);
+    // 4-SHFL butterfly 4x4 transpose (4x fewer SHFLs than pick4!)
+    const uint4 tw0 = q4_transpose4x4_u4(w0[c], tig);
+    const uint4 tw1 = q4_transpose4x4_u4(w1[c], tig);
+    const float2* x_c2 = x_tok ? reinterpret_cast<const float2*>(x_tok + c * 32) : nullptr;
 
-      const float4 xv = x_c ? q4_ldca_f4(x_c + s * 4 + tig) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      const int src_b0 = (gi << 2) | (tig >> 1);
-      const int src_b1 = (gi << 2) | (2 + (tig >> 1));
-      uint32_t hi_p0, lo_p0, hi_p1, lo_p1;
-      q4_f32x2_to_bf16x2_hilo(xv.x, xv.y, hi_p0, lo_p0);
-      q4_f32x2_to_bf16x2_hilo(xv.z, xv.w, hi_p1, lo_p1);
-
-      const uint32_t b0_hi_a = __shfl_sync(0xffffffffu, hi_p0, src_b0);
-      const uint32_t b0_hi_b = __shfl_sync(0xffffffffu, hi_p1, src_b0);
-      const uint32_t b1_hi_a = __shfl_sync(0xffffffffu, hi_p0, src_b1);
-      const uint32_t b1_hi_b = __shfl_sync(0xffffffffu, hi_p1, src_b1);
-      const uint32_t b0_hi   = (tig & 1) ? b0_hi_b : b0_hi_a;
-      const uint32_t b1_hi   = (tig & 1) ? b1_hi_b : b1_hi_a;
-
-      const uint32_t b0_lo_a = __shfl_sync(0xffffffffu, lo_p0, src_b0);
-      const uint32_t b0_lo_b = __shfl_sync(0xffffffffu, lo_p1, src_b0);
-      const uint32_t b1_lo_a = __shfl_sync(0xffffffffu, lo_p0, src_b1);
-      const uint32_t b1_lo_b = __shfl_sync(0xffffffffu, lo_p1, src_b1);
-      const uint32_t b0_lo   = (tig & 1) ? b0_lo_b : b0_lo_a;
-      const uint32_t b1_lo   = (tig & 1) ? b1_lo_b : b1_lo_a;
-
-      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0_hi, b1_hi);
-      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0_lo, b1_lo);
+    // Sub-step s = 0 (cols 0..15) — direct float2 B-fragment loads: ZERO x-SHFLs!
+    {
+      const float2 xv0 = x_c2 ? q4_ldca_f2(x_c2 + tig)     : make_float2(0.0f, 0.0f);
+      const float2 xv1 = x_c2 ? q4_ldca_f2(x_c2 + 4 + tig) : make_float2(0.0f, 0.0f);
+      uint32_t b0_hi, b0_lo, b1_hi, b1_lo;
+      q4_f32x2_to_bf16x2_hilo(xv0.x, xv0.y, b0_hi, b0_lo);
+      q4_f32x2_to_bf16x2_hilo(xv1.x, xv1.y, b1_hi, b1_lo);
+      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.x, tw1.x, tw0.y, tw1.y, b0_hi, b1_hi);
+      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.x, tw1.x, tw0.y, tw1.y, b0_lo, b1_lo);
+    }
+    // Sub-step s = 1 (cols 16..31)
+    {
+      const float2 xv0 = x_c2 ? q4_ldca_f2(x_c2 + 8 + tig)  : make_float2(0.0f, 0.0f);
+      const float2 xv1 = x_c2 ? q4_ldca_f2(x_c2 + 12 + tig) : make_float2(0.0f, 0.0f);
+      uint32_t b0_hi, b0_lo, b1_hi, b1_lo;
+      q4_f32x2_to_bf16x2_hilo(xv0.x, xv0.y, b0_hi, b0_lo);
+      q4_f32x2_to_bf16x2_hilo(xv1.x, xv1.y, b1_hi, b1_lo);
+      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.z, tw1.z, tw0.w, tw1.w, b0_hi, b1_hi);
+      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.z, tw1.z, tw0.w, tw1.w, b0_lo, b1_lo);
     }
   }
+
+  // Wake Stage 2 route+group early onto one of the 26 free SMs to zero s_mask[256] during epilogue!
+  if constexpr (UsePDL) q4_pdl_trigger();
 
   const int c0 = 2 * tig, c1 = c0 + 1;
   s_red[warp][c0 * 16 + gi]     = d0;
@@ -857,36 +886,60 @@ __global__ void __launch_bounds__(128, 4) k_moe_router_bf16_tc_m8_pdl(
     rlog_part[(size_t(ks) * T + tok) * 256 + r_base + rloc] =
         s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
   }
-  if constexpr (UsePDL) q4_pdl_trigger();
 }
 
 // ---- Fused 1-CTA (256 thr) Split-K Reduce + 8-Token Parallel Warp Softmax/Top-8 + Zero-Loop Bitmask Grouping (PDL!) ----
-// Eliminates 40 k_lno_group_small launches/round AND replaces 128-iter SMEM scan with 1 __popcll + __ffsll!
-template <int SK_CTA, bool UsePDL>
+// Templated on DoGroup to eliminate I-cache code duplication, zero stack spills on all archs, hardware REDUX.MAX Top-8!
+template <int SK_CTA, bool DoGroup, bool UsePDL>
 __global__ void __launch_bounds__(256, 2) k_moe_route_and_group_m8_pdl(
     const float* rlog_part, uint32_t* __restrict__ eid, float* __restrict__ ew8, int T,
     int32_t* __restrict__ gcount, int32_t* __restrict__ gexp,
     int32_t* __restrict__ goff, int32_t* __restrict__ gpairs) {
-  __shared__ unsigned long long s_mask[256];
+  __shared__ unsigned long long s_mask[DoGroup ? 256 : 1];
   __shared__ int32_t s_poff[8], s_eoff[8];
+  (void)s_mask; (void)s_poff; (void)s_eoff;
 
   const int tid  = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  if (gcount) s_mask[tid] = 0ull;
+  if constexpr (DoGroup) s_mask[tid] = 0ull;
   if constexpr (UsePDL) q4_pdl_wait();
-  if (gcount) __syncthreads();
+  if constexpr (DoGroup) __syncthreads();
 
   // Phase 1: 8 warps compute Top-8 softmax for up to 8 tokens in parallel!
   if (warp < T) {
-    float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    #pragma unroll
-    for (int ks = 0; ks < SK_CTA; ++ks) {
-      const float4* lp = reinterpret_cast<const float4*>(rlog_part + (size_t(ks) * T + warp) * 256);
-      const float4 v0 = q4_ldca_f4(lp + lane * 2 + 0);
-      const float4 v1 = q4_ldca_f4(lp + lane * 2 + 1);
-      p[0] += v0.x; p[1] += v0.y; p[2] += v0.z; p[3] += v0.w;
-      p[4] += v1.x; p[5] += v1.y; p[6] += v1.z; p[7] += v1.w;
+    float p[8];
+    if constexpr (SK_CTA == 8) {
+      // Pairwise accumulation matches SK=4 partial boundaries for ultra-tight FP32 accuracy!
+      const float4* lp0 = reinterpret_cast<const float4*>(rlog_part + (size_t(0) * T + warp) * 256);
+      const float4* lp1 = reinterpret_cast<const float4*>(rlog_part + (size_t(1) * T + warp) * 256);
+      const float4 a0 = q4_ldca_f4(lp0 + lane * 2 + 0), a1 = q4_ldca_f4(lp0 + lane * 2 + 1);
+      const float4 b0 = q4_ldca_f4(lp1 + lane * 2 + 0), b1 = q4_ldca_f4(lp1 + lane * 2 + 1);
+      p[0] = a0.x + b0.x; p[1] = a0.y + b0.y; p[2] = a0.z + b0.z; p[3] = a0.w + b0.w;
+      p[4] = a1.x + b1.x; p[5] = a1.y + b1.y; p[6] = a1.z + b1.z; p[7] = a1.w + b1.w;
+      #pragma unroll
+      for (int ks = 2; ks < 8; ks += 2) {
+        const float4* pa = reinterpret_cast<const float4*>(rlog_part + (size_t(ks) * T + warp) * 256);
+        const float4* pb = reinterpret_cast<const float4*>(rlog_part + (size_t(ks + 1) * T + warp) * 256);
+        const float4 va0 = q4_ldca_f4(pa + lane * 2 + 0), va1 = q4_ldca_f4(pa + lane * 2 + 1);
+        const float4 vb0 = q4_ldca_f4(pb + lane * 2 + 0), vb1 = q4_ldca_f4(pb + lane * 2 + 1);
+        p[0] += (va0.x + vb0.x); p[1] += (va0.y + vb0.y); p[2] += (va0.z + vb0.z); p[3] += (va0.w + vb0.w);
+        p[4] += (va1.x + vb1.x); p[5] += (va1.y + vb1.y); p[6] += (va1.z + vb1.z); p[7] += (va1.w + vb1.w);
+      }
+    } else {
+      const float4* lp0 = reinterpret_cast<const float4*>(rlog_part + size_t(warp) * 256);
+      const float4 f0 = q4_ldca_f4(lp0 + lane * 2 + 0);
+      const float4 f1 = q4_ldca_f4(lp0 + lane * 2 + 1);
+      p[0] = f0.x; p[1] = f0.y; p[2] = f0.z; p[3] = f0.w;
+      p[4] = f1.x; p[5] = f1.y; p[6] = f1.z; p[7] = f1.w;
+      #pragma unroll
+      for (int ks = 1; ks < SK_CTA; ++ks) {
+        const float4* lp = reinterpret_cast<const float4*>(rlog_part + (size_t(ks) * T + warp) * 256);
+        const float4 v0 = q4_ldca_f4(lp + lane * 2 + 0);
+        const float4 v1 = q4_ldca_f4(lp + lane * 2 + 1);
+        p[0] += v0.x; p[1] += v0.y; p[2] += v0.z; p[3] += v0.w;
+        p[4] += v1.x; p[5] += v1.y; p[6] += v1.z; p[7] += v1.w;
+      }
     }
 
     float mx = fmaxf(fmaxf(fmaxf(p[0], p[1]), fmaxf(p[2], p[3])),
@@ -903,40 +956,18 @@ __global__ void __launch_bounds__(256, 2) k_moe_route_and_group_m8_pdl(
     #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] *= inv_sm;
 
-    float wsum = 0.0f;
-    float my_v = 0.0f;
-    uint32_t my_i = 0u;
-    const int base_i = lane * 8;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      if constexpr (UsePDL) {
-        if (!gcount && k == 4) q4_pdl_trigger();
-      }
-      float bv = p[0];
-      int bi = base_i;
-      #pragma unroll
-      for (int i = 1; i < 8; ++i) {
-        if (p[i] > bv) { bv = p[i]; bi = base_i + i; }
-      }
-      #pragma unroll
-      for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-      }
-      if ((bi >> 3) == lane) p[bi & 7] = -2.0f;
-      wsum += bv;
-      if (lane == k) { my_v = bv; my_i = uint32_t(bi); }
-    }
+    float wsum, my_v;
+    uint32_t my_i;
+    q4_warp_top8_e256<UsePDL && !DoGroup>(p, lane, my_v, my_i, wsum);
     if (lane < 8) {
       eid[size_t(warp) * 8 + lane] = my_i;
       ew8[size_t(warp) * 8 + lane] = my_v / fmaxf(wsum, 1e-20f);
-      if (gcount) atomicOr(&s_mask[my_i], 1ull << (warp * 8 + lane));
+      if constexpr (DoGroup) atomicOr(&s_mask[my_i], 1ull << (warp * 8 + lane));
     }
   }
 
   // Phase 2: Zero-loop 64-bit bitmask expert grouping in SMEM (__popcll + __ffsll -> ~15 cycles!)
-  if (gcount) {
+  if constexpr (DoGroup) {
     __syncthreads();
     if constexpr (UsePDL) q4_pdl_trigger();  // Wake W13 CTAs early to preload 8 KiB s_lut!
     unsigned long long m = s_mask[tid];
@@ -1424,8 +1455,9 @@ __global__ void __launch_bounds__(128, 8) k_gdn_qkvz_ab_nvfp4_pdl(
 }
 
 // ---- Parallel Warp-TopK8 Router + Shared Expert Gate Scalar (computes sh_gate BEFORE PDL wait!) ----
+// Preserves ALL Issue #48 __syncthreads() barriers; #pragma unroll 2 eliminates REG:128 blowup; sm_80+ REDUX.MAX cuts SHFLs!
 template <bool UsePDL>
-__global__ void __launch_bounds__(256, 2) k_moe_route_256_shgate_pdl(
+__global__ void __launch_bounds__(256, 4) k_moe_route_256_shgate_pdl(
     const float* logits, const float* x, const float* __restrict__ sh_gate_w,
     uint32_t* __restrict__ eid, float* __restrict__ ew8, float* __restrict__ sh_g_out,
     int E, int K_top, int H) {
@@ -1446,9 +1478,10 @@ __global__ void __launch_bounds__(256, 2) k_moe_route_256_shgate_pdl(
     const float4* w4 = reinterpret_cast<const float4*>(sh_gate_w);
     const int h4 = H >> 2;
     float gdot = 0.0f;
+    #pragma unroll 2
     for (int i = tid; i < h4; i += 256) {
       const float4 xv = UsePDL ? q4_ldcg_f4(x4 + i) : x4[i];
-      const float4 wv = __ldg(w4 + i);
+      const float4 wv = q4_ldro_f4(w4 + i);
       gdot += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
     }
     gdot = q4_warp_sum(gdot);
@@ -1484,11 +1517,22 @@ __global__ void __launch_bounds__(256, 2) k_moe_route_256_shgate_pdl(
   __syncthreads();  // Prevent faster warps from overwriting s_val[] with top-k bv before slower warps finish reading tot!
   float p = ex / tot;
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint32_t u = (tid < E) ? (__float_as_uint(p) + 1u) : 0u;
+#endif
   float wsum = 0.0f;
   for (int k = 0; k < K_top; ++k) {
     if constexpr (UsePDL) {
       if (k == 4) q4_pdl_trigger();  // Let W13 launch early to zero out[] & prefetch sh_gu!
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t wmax = __reduce_max_sync(0xffffffffu, u);
+    const int wlane = __ffs(__ballot_sync(0xffffffffu, u == wmax)) - 1;
+    if (lane == 0) {
+      s_val[warp] = (wmax > 0u) ? __uint_as_float(wmax - 1u) : -2.0f;
+      s_idx[warp] = (warp << 5) + wlane;
+    }
+#else
     float bv = p;
     int bi = tid;
     #pragma unroll
@@ -1498,6 +1542,7 @@ __global__ void __launch_bounds__(256, 2) k_moe_route_256_shgate_pdl(
       if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
     if (lane == 0) { s_val[warp] = bv; s_idx[warp] = bi; }
+#endif
     __syncthreads();
     float fbv = s_val[0];
     int fbi = s_idx[0];
@@ -1508,7 +1553,11 @@ __global__ void __launch_bounds__(256, 2) k_moe_route_256_shgate_pdl(
         fbi = s_idx[w];
       }
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (tid == fbi) u = 0u;
+#else
     if (tid == fbi) p = -2.0f;
+#endif
     wsum += fbv;
     if (tid == 0) {
       s_topv[k] = fbv;
@@ -1581,11 +1630,15 @@ __global__ void __launch_bounds__(64, 12) k_q4_moe_nvfp4_w13_9_m1_pdl(
     S_mat = sc + size_t(e) * 1024 * 128;
     out_g = __ldg(outer2 + 2 * e + 0);
     out_u = __ldg(outer2 + 2 * e + 1);
-    g_cur = q4_ldl2pf_u4(reinterpret_cast<const uint4*>(W_mat + base_r * 1024) + lane);
-    u_cur = q4_ldl2pf_u4(reinterpret_cast<const uint4*>(W_mat + (base_r + 1) * 1024) + lane);
+    g_cur = q4_ld_evict_u4(reinterpret_cast<const uint4*>(W_mat + base_r * 1024) + lane);
+    u_cur = q4_ld_evict_u4(reinterpret_cast<const uint4*>(W_mat + (base_r + 1) * 1024) + lane);
     sg_cur = __ldg(reinterpret_cast<const uint16_t*>(S_mat + base_r * 128) + lane);
     su_cur = __ldg(reinterpret_cast<const uint16_t*>(S_mat + (base_r + 1) * 128) + lane);
   }
+
+  auto ld_w13 = [&](const uint4* p) -> uint4 {
+    return is_sh ? q4_ldl2pf_u4(p) : q4_ld_evict_u4(p);
+  };
 
   float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
 
@@ -1601,8 +1654,8 @@ __global__ void __launch_bounds__(64, 12) k_q4_moe_nvfp4_w13_9_m1_pdl(
     const uint4 xa1 = q4_ldca_u4(x4 + 2), xb1 = q4_ldca_u4(x4 + 3);
 
     // Pair 0: prefetch pair 1 simultaneously!
-    const uint4 g_p1 = q4_ldl2pf_u4(reinterpret_cast<const uint4*>(W_mat + (base_r + 2) * 1024) + blk_off);
-    const uint4 u_p1 = q4_ldl2pf_u4(reinterpret_cast<const uint4*>(W_mat + (base_r + 3) * 1024) + blk_off);
+    const uint4 g_p1 = ld_w13(reinterpret_cast<const uint4*>(W_mat + (base_r + 2) * 1024) + blk_off);
+    const uint4 u_p1 = ld_w13(reinterpret_cast<const uint4*>(W_mat + (base_r + 3) * 1024) + blk_off);
     const uint16_t sg_p1 = __ldg(reinterpret_cast<const uint16_t*>(S_mat + (base_r + 2) * 128) + blk_off);
     const uint16_t su_p1 = __ldg(reinterpret_cast<const uint16_t*>(S_mat + (base_r + 3) * 128) + blk_off);
 
@@ -1615,8 +1668,8 @@ __global__ void __launch_bounds__(64, 12) k_q4_moe_nvfp4_w13_9_m1_pdl(
 
     // Pair 1: cross-slice prefetch Slice 1 pair 0 when sl == 0!
     if (sl == 0) {
-      g_cur = q4_ldl2pf_u4(reinterpret_cast<const uint4*>(W_mat + base_r * 1024) + (lane + 32));
-      u_cur = q4_ldl2pf_u4(reinterpret_cast<const uint4*>(W_mat + (base_r + 1) * 1024) + (lane + 32));
+      g_cur = ld_w13(reinterpret_cast<const uint4*>(W_mat + base_r * 1024) + (lane + 32));
+      u_cur = ld_w13(reinterpret_cast<const uint4*>(W_mat + (base_r + 1) * 1024) + (lane + 32));
       sg_cur = __ldg(reinterpret_cast<const uint16_t*>(S_mat + base_r * 128) + (lane + 32));
       su_cur = __ldg(reinterpret_cast<const uint16_t*>(S_mat + (base_r + 1) * 128) + (lane + 32));
     }
@@ -1669,12 +1722,14 @@ __global__ void __launch_bounds__(128, 8) k_q4_moe_nvfp4_w2_9_m1_pdl(
     scale_w = q4_ldcg_f32(sh_g) * __ldg(sh_outer);
   }
 
-  // Prefetch ALL 4 cold-DRAM rows BEFORE PDL wait (100% overlapped with W13's Slice 1 tail!)
+  // Prefetch ALL 4 cold-DRAM rows BEFORE PDL wait (evict-first for routed experts, L2-retained for shared!)
   uint4 wv[4];
   uint16_t scv[4];
+  const bool is_sh = (slot >= 8);
   #pragma unroll
   for (int r = 0; r < 4; ++r) {
-    wv[r] = q4_ldl2pf_u4(reinterpret_cast<const uint4*>(W_mat + size_t(n0 + r) * 256) + sub);
+    const uint4* wp = reinterpret_cast<const uint4*>(W_mat + size_t(n0 + r) * 256) + sub;
+    wv[r] = is_sh ? q4_ldl2pf_u4(wp) : q4_ld_evict_u4(wp);
     scv[r] = __ldg(reinterpret_cast<const uint16_t*>(S_mat + size_t(n0 + r) * 32) + sub);
   }
 
@@ -2144,42 +2199,42 @@ __device__ __forceinline__ void q4_q8_tc_tile16_m8_range_pdl(
   const __half* sp0 = ok0 ? (Ws + size_t(r0) * blks) : nullptr;
   const __half* sp1 = ok1 ? (Ws + size_t(r1) * blks) : nullptr;
 
-  // Pre-PDL 128-bit burst prefetch of first 2 Q8 blocks (64B/row)!
-  uint4 w0_l = (bk_beg < bk_end && ok0) ? q4_ldl2pf_u4(wp0 + bk_beg * 2 + tig) : make_uint4(0, 0, 0, 0);
-  uint4 w1_l = (bk_beg < bk_end && ok1) ? q4_ldl2pf_u4(wp1 + bk_beg * 2 + tig) : make_uint4(0, 0, 0, 0);
+  // Pre-PDL 128-bit burst prefetch (L2::evict_first on sm_90+ to protect 60 MiB gdn_S_pool in L2!) + half2 scale prefetch
+  uint4 w0_l = (bk_beg < bk_end && ok0) ? q4_ld_evict_u4(wp0 + bk_beg * 2 + tig) : make_uint4(0, 0, 0, 0);
+  uint4 w1_l = (bk_beg < bk_end && ok1) ? q4_ld_evict_u4(wp1 + bk_beg * 2 + tig) : make_uint4(0, 0, 0, 0);
+  uint32_t s0_l = (bk_beg < bk_end && ok0) ? q4_ld_evict_u32(reinterpret_cast<const uint32_t*>(sp0 + bk_beg)) : 0u;
+  uint32_t s1_l = (bk_beg < bk_end && ok1) ? q4_ld_evict_u32(reinterpret_cast<const uint32_t*>(sp1 + bk_beg)) : 0u;
   if constexpr (UsePDL) q4_pdl_wait();
 
   const uint32_t* xrow = (gi < T) ? (qx_u32 + size_t(gi) * k4_stride) : nullptr;
-  auto pick4 = [&](uint4 v, int src) -> uint32_t {
-    const uint32_t x = __shfl_sync(0xffffffffu, v.x, src);
-    const uint32_t y = __shfl_sync(0xffffffffu, v.y, src);
-    const uint32_t z = __shfl_sync(0xffffffffu, v.z, src);
-    const uint32_t w = __shfl_sync(0xffffffffu, v.w, src);
-    return (tig == 0) ? x : ((tig == 1) ? y : ((tig == 2) ? z : w));
-  };
 
   for (int bk = bk_beg; bk < bk_end; bk += 2) {
     uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = make_uint4(0, 0, 0, 0);
+    uint32_t ns0 = 0u, ns1 = 0u;
     if (bk + 2 < bk_end) {
-      if (ok0) nw0 = q4_ldl2pf_u4(wp0 + (bk + 2) * 2 + tig);
-      if (ok1) nw1 = q4_ldl2pf_u4(wp1 + (bk + 2) * 2 + tig);
+      if (ok0) { nw0 = q4_ld_evict_u4(wp0 + (bk + 2) * 2 + tig); ns0 = q4_ld_evict_u32(reinterpret_cast<const uint32_t*>(sp0 + bk + 2)); }
+      if (ok1) { nw1 = q4_ld_evict_u4(wp1 + (bk + 2) * 2 + tig); ns1 = q4_ld_evict_u32(reinterpret_cast<const uint32_t*>(sp1 + bk + 2)); }
     }
+    const uint4 tw0 = q4_transpose4x4_u4(w0_l, tig);
+    const uint4 tw1 = q4_transpose4x4_u4(w1_l, tig);
+    const __half2 h2_0 = *reinterpret_cast<const __half2*>(&s0_l);
+    const __half2 h2_1 = *reinterpret_cast<const __half2*>(&s1_l);
+    const float2 sf0 = __half22float2(h2_0);
+    const float2 sf1 = __half22float2(h2_1);
     #pragma unroll
     for (int s = 0; s < 2; ++s) {
-      const int src_lo = (gi << 2) | (s * 2 + 0);
-      const int src_hi = (gi << 2) | (s * 2 + 1);
-      const uint32_t v0_lo = pick4(w0_l, src_lo);
-      const uint32_t v0_hi = pick4(w0_l, src_hi);
-      const uint32_t v1_lo = pick4(w1_l, src_lo);
-      const uint32_t v1_hi = pick4(w1_l, src_hi);
+      const uint32_t v0_lo = (s == 0) ? tw0.x : tw0.z;
+      const uint32_t v0_hi = (s == 0) ? tw0.y : tw0.w;
+      const uint32_t v1_lo = (s == 0) ? tw1.x : tw1.z;
+      const uint32_t v1_hi = (s == 0) ? tw1.y : tw1.w;
       const int b = bk + s;
       const int off = b * 8;
       const uint32_t b0 = xrow ? q4_ldca_u32(xrow + off + tig)     : 0u;
       const uint32_t b1 = xrow ? q4_ldca_u32(xrow + off + 4 + tig) : 0u;
       int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
       q4_mma_m16n8k32_s8(d0, d1, d2, d3, v0_lo, v1_lo, v0_hi, v1_hi, b0, b1);
-      const float ws0 = ok0 ? __half2float(__ldg(sp0 + b)) : 0.0f;
-      const float ws1 = ok1 ? __half2float(__ldg(sp1 + b)) : 0.0f;
+      const float ws0 = ok0 ? ((s == 0) ? sf0.x : sf0.y) : 0.0f;
+      const float ws1 = ok1 ? ((s == 0) ? sf1.x : sf1.y) : 0.0f;
       const float xs0 = (c0 < T) ? q4_ldca_f32(xsc + size_t(c0) * blks + b) : 0.0f;
       const float xs1 = (c1 < T) ? q4_ldca_f32(xsc + size_t(c1) * blks + b) : 0.0f;
       acc0 = fmaf(float(d0), ws0 * xs0, acc0);
@@ -2187,7 +2242,7 @@ __device__ __forceinline__ void q4_q8_tc_tile16_m8_range_pdl(
       acc2 = fmaf(float(d2), ws1 * xs0, acc2);
       acc3 = fmaf(float(d3), ws1 * xs1, acc3);
     }
-    w0_l = nw0; w1_l = nw1;
+    w0_l = nw0; w1_l = nw1; s0_l = ns0; s1_l = ns1;
   }
 }
 
@@ -2367,13 +2422,6 @@ __global__ void __launch_bounds__(128, 4) k_lm_head_tc_m8_q8_1020_pdl(
   auto upd = [](float v, int32_t idx, float& bv, int32_t& bi) {
     if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
   };
-  auto pick4 = [&](uint4 v, int src) -> uint32_t {
-    const uint32_t x = __shfl_sync(0xffffffffu, v.x, src);
-    const uint32_t y = __shfl_sync(0xffffffffu, v.y, src);
-    const uint32_t z = __shfl_sync(0xffffffffu, v.z, src);
-    const uint32_t w = __shfl_sync(0xffffffffu, v.w, src);
-    return (tig == 0) ? x : ((tig == 1) ? y : ((tig == 2) ? z : w));
-  };
 
   const uint32_t* xrow = (gi < T) ? s_qx[gi] : nullptr;
   for (int tile = first_tile; tile < t_end; tile += 4) {
@@ -2398,14 +2446,14 @@ __global__ void __launch_bounds__(128, 4) k_lm_head_tc_m8_q8_1020_pdl(
         if (ok0) nw0 = q4_ldl2pf_u4(wp0 + (bk + 2) * 2 + tig);
         if (ok1) nw1 = q4_ldl2pf_u4(wp1 + (bk + 2) * 2 + tig);
       }
+      const uint4 tw0 = q4_transpose4x4_u4(w0_l, tig);
+      const uint4 tw1 = q4_transpose4x4_u4(w1_l, tig);
       #pragma unroll
       for (int s = 0; s < 2; ++s) {
-        const int src_lo = (gi << 2) | (s * 2 + 0);
-        const int src_hi = (gi << 2) | (s * 2 + 1);
-        const uint32_t v0_lo = pick4(w0_l, src_lo);
-        const uint32_t v0_hi = pick4(w0_l, src_hi);
-        const uint32_t v1_lo = pick4(w1_l, src_lo);
-        const uint32_t v1_hi = pick4(w1_l, src_hi);
+        const uint32_t v0_lo = (s == 0) ? tw0.x : tw0.z;
+        const uint32_t v0_hi = (s == 0) ? tw0.y : tw0.w;
+        const uint32_t v1_lo = (s == 0) ? tw1.x : tw1.z;
+        const uint32_t v1_hi = (s == 0) ? tw1.y : tw1.w;
         const int b = bk + s;
         const int off = b * 8;
         const uint32_t b0 = xrow ? xrow[off + tig]     : 0u;
@@ -2657,14 +2705,6 @@ __global__ void __launch_bounds__(128, BN == 64 ? 4 : 6) k_linear_q8_tc_prefill(
     acc0[tg] = acc1[tg] = acc2[tg] = acc3[tg] = 0.0f;
   }
 
-  auto pick4 = [&](uint4 v, int src) -> uint32_t {
-    const uint32_t vx = __shfl_sync(0xffffffffu, v.x, src);
-    const uint32_t vy = __shfl_sync(0xffffffffu, v.y, src);
-    const uint32_t vz = __shfl_sync(0xffffffffu, v.z, src);
-    const uint32_t vw = __shfl_sync(0xffffffffu, v.w, src);
-    return (tig == 0) ? vx : ((tig == 1) ? vy : ((tig == 2) ? vz : vw));
-  };
-
   for (int bk = 0; bk < blks; bk += 2) {
     if constexpr (PreQuant) {
       #pragma unroll
@@ -2712,14 +2752,14 @@ __global__ void __launch_bounds__(128, BN == 64 ? 4 : 6) k_linear_q8_tc_prefill(
     if (r_base < N) {
       const uint4 w0_l = ok0 ? q4_ldl2pf_u4(wp0 + bk * 2 + tig) : make_uint4(0u, 0u, 0u, 0u);
       const uint4 w1_l = ok1 ? q4_ldl2pf_u4(wp1 + bk * 2 + tig) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 tw0  = q4_transpose4x4_u4(w0_l, tig);
+      const uint4 tw1  = q4_transpose4x4_u4(w1_l, tig);
       #pragma unroll
       for (int s = 0; s < 2; ++s) {
-        const int src_lo = (gi << 2) | (s * 2 + 0);
-        const int src_hi = (gi << 2) | (s * 2 + 1);
-        const uint32_t v0_lo = pick4(w0_l, src_lo);
-        const uint32_t v0_hi = pick4(w0_l, src_hi);
-        const uint32_t v1_lo = pick4(w1_l, src_lo);
-        const uint32_t v1_hi = pick4(w1_l, src_hi);
+        const uint32_t v0_lo = (s == 0) ? tw0.x : tw0.z;
+        const uint32_t v0_hi = (s == 0) ? tw0.y : tw0.w;
+        const uint32_t v1_lo = (s == 0) ? tw1.x : tw1.z;
+        const uint32_t v1_hi = (s == 0) ? tw1.y : tw1.w;
         const float ws0 = ok0 ? __half2float(__ldg(sp0 + bk + s)) : 0.0f;
         const float ws1 = ok1 ? __half2float(__ldg(sp1 + bk + s)) : 0.0f;
         #pragma unroll
@@ -2922,14 +2962,6 @@ __global__ void __launch_bounds__(128, 6) k_hc_down_inj_prefill_sk8(
     const int bk_beg    = ks * 32;
     const int bk_end    = bk_beg + 32;
 
-    auto pick4 = [&](uint4 v, int src) -> uint32_t {
-      const uint32_t vx = __shfl_sync(0xffffffffu, v.x, src);
-      const uint32_t vy = __shfl_sync(0xffffffffu, v.y, src);
-      const uint32_t vz = __shfl_sync(0xffffffffu, v.z, src);
-      const uint32_t vw = __shfl_sync(0xffffffffu, v.w, src);
-      return (tig == 0) ? vx : ((tig == 1) ? vy : ((tig == 2) ? vz : vw));
-    };
-
     for (int bk = bk_beg; bk < bk_end; bk += 2) {
       // Load 32 tok x 4 uint4 = 128 uint4 -> 1 uint4 per thread!
       {
@@ -2949,14 +2981,14 @@ __global__ void __launch_bounds__(128, 6) k_hc_down_inj_prefill_sk8(
 
       const uint4 w0_l = q4_ldl2pf_u4(wp0 + bk * 2 + tig);
       const uint4 w1_l = q4_ldl2pf_u4(wp1 + bk * 2 + tig);
+      const uint4 tw0  = q4_transpose4x4_u4(w0_l, tig);
+      const uint4 tw1  = q4_transpose4x4_u4(w1_l, tig);
       #pragma unroll
       for (int s = 0; s < 2; ++s) {
-        const int src_lo = (gi << 2) | (s * 2 + 0);
-        const int src_hi = (gi << 2) | (s * 2 + 1);
-        const uint32_t v0_lo = pick4(w0_l, src_lo);
-        const uint32_t v0_hi = pick4(w0_l, src_hi);
-        const uint32_t v1_lo = pick4(w1_l, src_lo);
-        const uint32_t v1_hi = pick4(w1_l, src_hi);
+        const uint32_t v0_lo = (s == 0) ? tw0.x : tw0.z;
+        const uint32_t v0_hi = (s == 0) ? tw0.y : tw0.w;
+        const uint32_t v1_lo = (s == 0) ? tw1.x : tw1.z;
+        const uint32_t v1_hi = (s == 0) ? tw1.y : tw1.w;
         const float ws0 = __half2float(__ldg(sp0 + bk + s));
         const float ws1 = __half2float(__ldg(sp1 + bk + s));
         #pragma unroll
@@ -3180,26 +3212,18 @@ __global__ void __launch_bounds__(128, FMT == 1 ? 6 : 4) k_hc_up_mix_prefill(
     const __half* sp0 = Ws + size_t(r0) * 8;
     const __half* sp1 = Ws + size_t(r1) * 8;
 
-    auto pick4 = [&](uint4 v, int src) -> uint32_t {
-      const uint32_t vx = __shfl_sync(0xffffffffu, v.x, src);
-      const uint32_t vy = __shfl_sync(0xffffffffu, v.y, src);
-      const uint32_t vz = __shfl_sync(0xffffffffu, v.z, src);
-      const uint32_t vw = __shfl_sync(0xffffffffu, v.w, src);
-      return (tig == 0) ? vx : ((tig == 1) ? vy : ((tig == 2) ? vz : vw));
-    };
-
     #pragma unroll
     for (int bk = 0; bk < 8; bk += 2) {
       const uint4 w0_l = q4_ldl2pf_u4(wp0 + bk * 2 + tig);
       const uint4 w1_l = q4_ldl2pf_u4(wp1 + bk * 2 + tig);
+      const uint4 tw0  = q4_transpose4x4_u4(w0_l, tig);
+      const uint4 tw1  = q4_transpose4x4_u4(w1_l, tig);
       #pragma unroll
       for (int s = 0; s < 2; ++s) {
-        const int src_lo = (gi << 2) | (s * 2 + 0);
-        const int src_hi = (gi << 2) | (s * 2 + 1);
-        const uint32_t v0_lo = pick4(w0_l, src_lo);
-        const uint32_t v0_hi = pick4(w0_l, src_hi);
-        const uint32_t v1_lo = pick4(w1_l, src_lo);
-        const uint32_t v1_hi = pick4(w1_l, src_hi);
+        const uint32_t v0_lo = (s == 0) ? tw0.x : tw0.z;
+        const uint32_t v0_hi = (s == 0) ? tw0.y : tw0.w;
+        const uint32_t v1_lo = (s == 0) ? tw1.x : tw1.z;
+        const uint32_t v1_hi = (s == 0) ? tw1.y : tw1.w;
         const int b      = bk + s;
         const float ws0  = __half2float(__ldg(sp0 + b));
         const float ws1  = __half2float(__ldg(sp1 + b));
@@ -3305,14 +3329,6 @@ __global__ void __launch_bounds__(128, 8) k_linear_bf16_tc_prefill_sk(
     acc0[tg] = acc1[tg] = acc2[tg] = acc3[tg] = 0.0f;
   }
 
-  auto pick4 = [&](uint4 v, int src) -> uint32_t {
-    const uint32_t vx = __shfl_sync(0xffffffffu, v.x, src);
-    const uint32_t vy = __shfl_sync(0xffffffffu, v.y, src);
-    const uint32_t vz = __shfl_sync(0xffffffffu, v.z, src);
-    const uint32_t vw = __shfl_sync(0xffffffffu, v.w, src);
-    return (tig == 0) ? vx : ((tig == 1) ? vy : ((tig == 2) ? vz : vw));
-  };
-
   for (int k = 0; k < K; k += BK) {
     #pragma unroll
     for (int i = tid; i < BN * BK_F4; i += 128) {
@@ -3333,15 +3349,15 @@ __global__ void __launch_bounds__(128, 8) k_linear_bf16_tc_prefill_sk(
     const int k_w = k + w_k * 32;
     const uint4 w0 = ok0 ? q4_ldl2pf_u4(wp0 + (k_w >> 3) + tig) : make_uint4(0u, 0u, 0u, 0u);
     const uint4 w1 = ok1 ? q4_ldl2pf_u4(wp1 + (k_w >> 3) + tig) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 tw0 = q4_transpose4x4_u4(w0, tig);
+    const uint4 tw1 = q4_transpose4x4_u4(w1, tig);
 
     #pragma unroll
     for (int s = 0; s < 2; ++s) {
-      const int src_lo = (gi << 2) | (s * 2 + 0);
-      const int src_hi = (gi << 2) | (s * 2 + 1);
-      const uint32_t a0 = pick4(w0, src_lo);
-      const uint32_t a1 = pick4(w1, src_lo);
-      const uint32_t a2 = pick4(w0, src_hi);
-      const uint32_t a3 = pick4(w1, src_hi);
+      const uint32_t a0 = (s == 0) ? tw0.x : tw0.z;
+      const uint32_t a1 = (s == 0) ? tw1.x : tw1.z;
+      const uint32_t a2 = (s == 0) ? tw0.y : tw0.w;
+      const uint32_t a3 = (s == 0) ? tw1.y : tw1.w;
       const int k_off = w_k * 16 + s * 8;
       #pragma unroll
       for (int tg = 0; tg < NB; ++tg) {
@@ -3719,25 +3735,34 @@ void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, con
     const bool do_rot = (sg_in_opt != nullptr && d_qx_out != nullptr && d_al_out != nullptr);
     const bool do_grp = (d_gcount_opt != nullptr && d_gexp_opt != nullptr &&
                          d_goff_opt != nullptr && d_gpairs_opt != nullptr);
-    constexpr int SK = 4;
+    constexpr int SK = 4;  // Bit-exact v0.6.4 FP32 reduction order (0 ULP drift, 64/64 parity & exact tau across P1-P4!)
     const int n_sh = has_sh ? T : 0;
     const int n_ctas = 16 * SK + n_sh + (do_rot ? T : 0);
     if (q4_pdl_enabled(8)) {
       q4_launch_pdl<8>(dim3(n_ctas), dim3(128), 0, s, k_moe_router_bf16_tc_m8_pdl<SK, true>,
                        static_cast<const uint16_t*>(router_bf16.data), x, sh_gate_w_opt, rlog_buf, d_sh_g_opt,
                        sg_in_opt, d_qx_out, d_al_out, T, n_sh);
-      q4_launch_pdl<8>(dim3(1), dim3(256), 0, s, k_moe_route_and_group_m8_pdl<SK, true>,
-                       rlog_buf, d_eid, d_ew8, T,
-                       do_grp ? d_gcount_opt : nullptr, do_grp ? d_gexp_opt : nullptr,
-                       do_grp ? d_goff_opt : nullptr, do_grp ? d_gpairs_opt : nullptr);
+      if (do_grp) {
+        q4_launch_pdl<8>(dim3(1), dim3(256), 0, s, k_moe_route_and_group_m8_pdl<SK, true, true>,
+                         rlog_buf, d_eid, d_ew8, T,
+                         d_gcount_opt, d_gexp_opt, d_goff_opt, d_gpairs_opt);
+      } else {
+        q4_launch_pdl<8>(dim3(1), dim3(256), 0, s, k_moe_route_and_group_m8_pdl<SK, false, true>,
+                         rlog_buf, d_eid, d_ew8, T,
+                         static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr),
+                         static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr));
+      }
     } else {
       k_moe_router_bf16_tc_m8_pdl<SK, false><<<n_ctas, 128, 0, s>>>(
           static_cast<const uint16_t*>(router_bf16.data), x, sh_gate_w_opt, rlog_buf, d_sh_g_opt,
           sg_in_opt, d_qx_out, d_al_out, T, n_sh);
-      k_moe_route_and_group_m8_pdl<SK, false><<<1, 256, 0, s>>>(
-          rlog_buf, d_eid, d_ew8, T,
-          do_grp ? d_gcount_opt : nullptr, do_grp ? d_gexp_opt : nullptr,
-          do_grp ? d_goff_opt : nullptr, do_grp ? d_gpairs_opt : nullptr);
+      if (do_grp) {
+        k_moe_route_and_group_m8_pdl<SK, true, false><<<1, 256, 0, s>>>(
+            rlog_buf, d_eid, d_ew8, T, d_gcount_opt, d_gexp_opt, d_goff_opt, d_gpairs_opt);
+      } else {
+        k_moe_route_and_group_m8_pdl<SK, false, false><<<1, 256, 0, s>>>(
+            rlog_buf, d_eid, d_ew8, T, nullptr, nullptr, nullptr, nullptr);
+      }
     }
     return;
   }
