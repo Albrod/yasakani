@@ -77,6 +77,8 @@ RESERVE_S = 2.0                    # a request that is still open keeps its fini
 RESERVE_MAX_S = 30.0               # ... and at most this long while its thread has not taken the end (a slow client), or while its
                                    # next stage, sent within RESERVE_S, waits for its turn
 SOLO_CHECK_S = 0.05               # a request alone on the carrier that found no slot to move into looks again this often
+SAVE_MIN_TOKENS = 1024             # the conversation cache saves only streams this long or longer (shorter ones are read again fast)
+SAVE_GRAIN = 16 << 20              # pinned buffers of the conversation cache are made in steps of this many bytes (reused)
 
 # The stream of an answer with tool calls is kept for the conversation's next turn (the tool results) about as long as reading the
 # conversation again would take: what the keep saves.  READ_S: seconds to read a prompt of so many tokens from the start, one request
@@ -170,6 +172,15 @@ class _Slot:
         self.stream: Optional["_Stream"] = None          # running
         self.held: Optional[_Held] = None                # idle: a finished stream whose KV is kept (None and no stream: free)
         self.used = 0
+
+
+class _Saved:
+    """A finished stream saved to pinned host memory (the conversation cache, ``save_mib``): its tokens and frontier (a copy of the
+    _Held, with no owner: any later request whose prompt continues it may take it), the buffer, the bytes in it and the sampling."""
+    __slots__ = ("held", "buf", "n", "sampling")
+
+    def __init__(self, held: _Held, buf, n: int, sampling):
+        self.held, self.buf, self.n, self.sampling = held, buf, n, sampling
 
 
 class _Stream:
@@ -360,11 +371,13 @@ class Scheduler:
 
     def __init__(self, engine: Engine, n_slots: int, *, rows: int = MS_ROWS, max_queue: int = 64, reuse: bool = True,
                  drafter: bool = True, back_to_one: bool = True, keep_turn: Optional[float] = None, max_wait: Optional[float] = None,
-                 trace: Optional[list] = None):
+                 save_mib: int = 0, save_min_tokens: int = SAVE_MIN_TOKENS, trace: Optional[list] = None):
         if not 1 <= int(rows) <= MS_ROWS:
             raise ValueError("rows of a pass: 1..%d" % MS_ROWS)
         if int(n_slots) < 1:
             raise ValueError("at least one stream slot")
+        if int(save_mib) < 0 or int(save_min_tokens) < 1:
+            raise ValueError("the conversation cache: save_mib >= 0, save_min_tokens >= 1")
         for name, v in (("the keep for the next turn", keep_turn), ("the longest wait for a kept place", max_wait)):
             if v is not None and not 0.0 <= float(v) <= KEEP_TURN_LIMIT_S:
                 raise ValueError("%s: 0 to %g seconds" % (name, KEEP_TURN_LIMIT_S))
@@ -373,14 +386,28 @@ class Scheduler:
         self.reuse, self.drafter, self.back_to_one = bool(reuse), bool(drafter), bool(back_to_one)
         self.keep_turn = None if keep_turn is None else float(keep_turn)
         self.max_wait = None if max_wait is None else float(max_wait)
+        # the conversation cache: a finished stream that would be overwritten in its slot is saved to pinned host memory first (at
+        # most save_mib MiB, the least recently saved dropped first), and a request whose prompt continues it is restored into a
+        # free slot and read from there as a continuation.  Off (0) when the engine library cannot save streams.
+        self.save_bytes = (int(save_mib) << 20) if (save_mib and self.reuse and getattr(engine, "supports_save", False)) else 0
+        self.save_min_tokens = int(save_min_tokens)
+        self._saved: List[_Saved] = []                      # oldest first
+        self._pool: list = []                               # pinned buffers not in use (kept for the next save)
+        self._keep: Optional[_Saved] = None                 # the saved stream a request is about to restore: never dropped for room
         self.trace = trace
         self.info: Optional[MsInfo] = None
         # counters: passes, their rows and streams; seconds in the pass step (pass_s), in its engine calls (engine_s), in the rounds
         # with a pass, besides the admission of a request (round_s); reads of requests, moves into slots, returns to the carrier alone;
         # streams kept for a next turn that a new request took after waiting, or that were given up so that a waiting stage could be
-        # read when nothing ran (takeovers)
+        # read when nothing ran (takeovers); the conversation cache: streams saved, restored, dropped for room, failed saves or
+        # restores, and the seconds in saves and restores; of these seconds, those spent getting pinned memory (save_alloc_s), and the
+        # longest save and restore (each one stops the passes of the other slots); failed restores (restore_fails, not in save_fails);
+        # streams not saved because they were short (save_short) or larger than the cache (save_big); turns read from the start while
+        # the cache held streams but none the prompt continues (save_misses)
         self.perf: Dict[str, float] = dict(passes=0, rows=0, streams=0, pass_s=0.0, engine_s=0.0, round_s=0.0, reads=0, moves=0,
-                                           back_to_one=0, solo_runs=0, parks=0, unloads=0, takeovers=0)
+                                           back_to_one=0, solo_runs=0, parks=0, unloads=0, takeovers=0, saves=0, restores=0,
+                                           save_drops=0, save_fails=0, save_s=0.0, restore_s=0.0, save_alloc_s=0.0, save_max_s=0.0,
+                                           restore_max_s=0.0, restore_fails=0, save_short=0, save_big=0, save_misses=0)
         # the kept-wait clock: seconds during which the oldest new request could not be placed only because of next turns (places kept
         # for them, or next turns that came after it running in slots; it runs on while the scheduler waits or runs passes, and while
         # it reads the prompt of a next turn that came after the oldest new request, not while it reads other prompts); a request's
@@ -439,11 +466,25 @@ class Scheduler:
         return t
 
     def status(self) -> dict:
+        saved = list(self._saved)                           # a copy: the scheduler thread changes the list without the lock
         with self._cond:
             run, idle = self._counts
             return dict(parallel=self.n_slots, slots_busy=run, slots_idle=idle, queued=len(self._waiting),
+                        saved=len(saved), saved_mib=round(sum(sv.n for sv in saved) / 2**20, 1),
+                        conv_cache=self._cache_status(),
                         state="error" if self._error is not None else ("stopped" if self._stop else "ok"),
                         error=None if self._error is None else str(self._error))
+
+    def _cache_status(self) -> Optional[dict]:
+        """The counters of the conversation cache for /health (None when it is off)."""
+        if not self.save_bytes:
+            return None
+        p = self.perf
+        return dict(limit_mib=self.save_bytes >> 20, pinned_mib=round(self._used_bytes() / 2**20, 1), saves=int(p["saves"]),
+                    restores=int(p["restores"]), misses=int(p["save_misses"]), drops=int(p["save_drops"]), fails=int(p["save_fails"]),
+                    restore_fails=int(p["restore_fails"]), short=int(p["save_short"]), too_big=int(p["save_big"]),
+                    save_s=round(p["save_s"], 3), save_alloc_s=round(p["save_alloc_s"], 3), save_max_s=round(p["save_max_s"], 3),
+                    restore_s=round(p["restore_s"], 3), restore_max_s=round(p["restore_max_s"], 3))
 
     def turn_keep_s(self, n_tokens: int) -> float:
         """How long the stream of an answer with tool calls (``n_tokens`` in its KV: the conversation so far) is kept for the next
@@ -876,6 +917,7 @@ class Scheduler:
         if s is not None and self._given_up(s.held, None):
             self._took(self._busy, s.idx)                    # a place kept for a next turn, given up for a request that waited
         if s is not None:
+            self._evict(s)                                   # the stream it holds goes to the conversation cache (save_mib)
             self.engine.ms_load(s.idx)                       # right after the generation that left it (nothing in between)
         elif self._given_up(c, None):
             self._took(self._busy, -1)                       # kept for a next turn, given up for a request that waited (_plan)
@@ -916,8 +958,23 @@ class Scheduler:
         cont = self._carrier if on_carrier else (src.held if src is not None else None)
         if self._given_up(cont, t):                          # it continues a stream kept for another request's next turn
             self._took(t, -1 if src is None else src.idx)
-        if not on_carrier and self._carrier is not None:
-            self._park(exclude=tuple(s.idx for s in (src, dest) if s is not None), view=pview)
+        sv = None
+        if src is None and not on_carrier and self._excl is None and self._saved:
+            sv = self._saved_for(st)                         # the conversation cache: a saved stream the prompt continues
+            if sv is None:
+                self.perf["save_misses"] += 1
+        self._keep = sv                                      # looked up before anything is saved: no save below may drop it
+        try:
+            if not on_carrier and self._carrier is not None:
+                self._park(exclude=tuple(s.idx for s in (src, dest) if s is not None), view=pview)
+            r = None if sv is None else (dest if dest is not None else self._spare())
+            if r is not None:
+                if r is dest and self._given_up(dest.held, t):
+                    self._took(t, dest.idx)
+                if self._restore(r, sv):
+                    src = r                                  # read as the continuation of the restored stream, as from a slot
+        finally:
+            self._keep = None
         if src is not None:                                  # the request's stream comes back to the carrier: read as alone
             self.engine.ms_unload(src.idx, src.held.tokens)
             src.held = None
@@ -940,8 +997,130 @@ class Scheduler:
             return self._end(x, end, pview)
         if dest is not src and self._given_up(dest.held, t):
             self._took(t, dest.idx)                          # a stream kept for a next turn, given up for a request that waited
+        if dest is not src:
+            self._evict(dest)                                # the stream it holds goes to the conversation cache (save_mib)
         self.engine.ms_load(dest.idx)                        # right after the read
         self._place(x, dest)
+
+    # ---- the conversation cache (save_mib) -------------------------------------------------------------------------------------
+    def _used_bytes(self) -> int:
+        return sum(sv.buf.cap for sv in list(self._saved)) + sum(b.cap for b in list(self._pool))
+
+    def _buffer(self, need: int):
+        """A pinned buffer of at least ``need`` bytes: one not in use, or a new one (in steps of SAVE_GRAIN) after dropping unused
+        buffers and the least recently saved streams until it fits in ``save_bytes``.  None when it cannot be had."""
+        fit = [b for b in self._pool if b.cap >= need]
+        if fit:
+            b = min(fit, key=lambda b: b.cap)
+            self._pool.remove(b)
+            return b
+        cap = max(need, min(self.save_bytes, -(-need // SAVE_GRAIN) * SAVE_GRAIN))
+        while self._pool and self._used_bytes() + cap > self.save_bytes:
+            self._pool.pop().free()
+        while self._used_bytes() + cap > self.save_bytes:
+            old = next((sv for sv in self._saved if sv is not self._keep), None)   # the oldest, never the one being restored
+            if old is None:
+                break
+            self._saved.remove(old)
+            self.perf["save_drops"] += 1
+            self._log("save_drop", len(old.held.tokens))
+            if old.buf.cap >= need:
+                return old.buf
+            old.buf.free()
+        if self._used_bytes() + cap > self.save_bytes:
+            return None
+        t0 = time.perf_counter()
+        try:
+            return self.engine.host_buffer(cap)
+        except YasakaniError as ex:                          # no pinned memory: nothing saved this time
+            self.perf["save_fails"] += 1
+            self._log("save_fail", -1, str(ex))
+            return None
+        finally:
+            self.perf["save_alloc_s"] += time.perf_counter() - t0
+
+    def _evict(self, s: _Slot) -> None:
+        """Before the idle stream of slot ``s`` is overwritten (ms_load or a restore): save it to the conversation cache, when the
+        cache is on and the stream is long enough (``save_min_tokens``).  A failed save drops the stream, as without the cache."""
+        h = s.held
+        if not self.save_bytes or h is None or s.stream is not None or h.visual:
+            return
+        if len(h.tokens) < self.save_min_tokens:
+            self.perf["save_short"] += 1
+            return
+        t0 = time.perf_counter()
+        buf = None
+        try:
+            need = self.engine.ms_save_bytes(s.idx)
+            if need > self.save_bytes:
+                self.perf["save_big"] += 1
+                return
+            buf = self._buffer(need)
+            if buf is None:
+                return
+            n, smp = self.engine.ms_save(s.idx, buf)
+        except YasakaniError as ex:
+            if buf is not None:
+                self._pool.append(buf)
+            self.perf["save_fails"] += 1
+            self._log("save_fail", s.idx, str(ex))
+            return
+        toks = list(h.tokens)
+        for old in [sv for sv in self._saved if sv is not self._keep and len(sv.held.tokens) <= len(toks)
+                    and toks[:len(sv.held.tokens)] == sv.held.tokens]:
+            self._saved.remove(old)                          # an earlier save of the same conversation: this one continues it
+            self._pool.append(old.buf)
+        self._saved.append(_Saved(_Held(toks, h.front, None), buf, n, smp))
+        dt = time.perf_counter() - t0
+        self.perf["saves"] += 1
+        self.perf["save_s"] += dt
+        self.perf["save_max_s"] = max(self.perf["save_max_s"], dt)
+        self._log("save", s.idx, len(toks))
+
+    def _saved_for(self, st: Stage) -> Optional[_Saved]:
+        """The saved stream the stage's prompt continues (the longest), or None."""
+        best = None
+        for sv in self._saved:
+            if _extends(st.prompt, sv.held.tokens) and (best is None or len(sv.held.tokens) > len(best.held.tokens)):
+                best = sv
+        return best
+
+    def _restore(self, r: _Slot, sv: _Saved) -> bool:
+        """Put the saved stream ``sv`` into slot ``r`` (its idle stream is saved first, :meth:`_evict`); the slot then holds it as a
+        finished stream of no request.  False (and the saved stream is dropped) when the engine refuses it or fails; the slot then
+        holds nothing (a restore that fails part way leaves the engine's slot empty, its old stream partly overwritten)."""
+        keep, self._keep = self._keep, sv                   # saving the slot's stream first may not drop sv nor reuse its buffer
+        try:
+            self._evict(r)
+        finally:
+            self._keep = keep
+        t0 = time.perf_counter()
+        self._saved.remove(sv)
+        try:
+            self.engine.ms_restore(r.idx, sv.buf, sv.n, sv.sampling)
+        except YasakaniError as ex:
+            with self._cond:
+                r.held = None                                # never continue what is left in the slot
+            self.perf["restore_fails"] += 1
+            self._log("restore_fail", r.idx, str(ex))
+            return False
+        finally:
+            self._pool.append(sv.buf)                        # reusable once the copy is over (it is synchronous)
+        with self._cond:
+            r.held, r.used = sv.held, self._tick
+        dt = time.perf_counter() - t0
+        self.perf["restores"] += 1
+        self.perf["restore_s"] += dt
+        self.perf["restore_max_s"] = max(self.perf["restore_max_s"], dt)
+        self._log("restore", r.idx, len(sv.held.tokens))
+        return True
+
+    def _free_saved(self) -> None:
+        for sv in self._saved:
+            sv.buf.free()
+        for b in self._pool:
+            b.free()
+        self._saved, self._pool = [], []
 
     @staticmethod
     def _given_up(h: Optional[_Held], t: Optional[Ticket]) -> bool:
@@ -1025,6 +1204,7 @@ class Scheduler:
                 raise YasakaniError("scheduler: no stream slot for the request that runs alone")
             self._log("stay", x.ticket.id, len(x.ids))       # every slot is kept: it goes on alone (the frontier form, as _back)
             prompt, max_new, frontier, first = list(x.seq), x.remaining, True, False
+        self._evict(s)                                       # the stream it holds goes to the conversation cache (save_mib)
         self.engine.ms_load(s.idx)                           # right after the generation
         self._place(x, s)
         x.moves += 1
@@ -1184,6 +1364,7 @@ class Scheduler:
                 cm.__exit__(None, None, None)
             except Exception:                                # noqa: BLE001  stopping anyway
                 pass
+        self._free_saved()
         self._count()
 
 

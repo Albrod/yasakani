@@ -57,6 +57,17 @@ MS_SIGNATURES: Dict[str, Tuple[list, object]] = {
     "yskn_ms_slot_hash": ([P, I, P, I, P], I),
 }
 
+# The stream of a light slot saved to host memory and restored into a light slot (the conversation cache of the scheduler):
+# experimental entries next to the multi-stream ones; a library without all of them (or without the multi-stream pass) saves nothing.
+U64 = C.c_uint64
+MS_SAVE_SIGNATURES: Dict[str, Tuple[list, object]] = {
+    "yskn_ms_save_bytes": ([P, I, C.POINTER(U64)], I),
+    "yskn_ms_save": ([P, I, P, U64, C.POINTER(U64)], I),
+    "yskn_ms_restore": ([P, I, P, U64], I),
+    "yskn_host_pinned": ([U64, C.POINTER(P)], I),
+    "yskn_host_pinned_free": ([P], I),
+}
+
 _VC_HINT = ("The engine library could not be loaded.  On Windows it needs the Microsoft Visual C++ 2015-2022 x64 runtime "
             "(https://aka.ms/vs/17/release/vc_redist.x64.exe) and a recent NVIDIA driver.  Details: ")
 
@@ -171,6 +182,12 @@ class NativeLib:
         if self.supports_parallel:
             for name, f in found.items():
                 f.argtypes, f.restype = MS_SIGNATURES[name]
+                self.fn[name] = f
+        found = {name: getattr(self.dll, name, None) for name in MS_SAVE_SIGNATURES}
+        self.supports_save = self.supports_parallel and all(f is not None for f in found.values())
+        if self.supports_save:
+            for name, f in found.items():
+                f.argtypes, f.restype = MS_SAVE_SIGNATURES[name]
                 self.fn[name] = f
 
     def build_info(self) -> str:

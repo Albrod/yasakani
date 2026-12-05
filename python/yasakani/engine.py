@@ -187,6 +187,30 @@ class _MsBuffers:
             setattr(self, "p_" + k, getattr(self, k).ctypes.data)
 
 
+class HostBuffer:
+    """Pinned host memory (yskn_host_pinned) for a saved stream.  Freed by :meth:`free` (or when collected)."""
+
+    def __init__(self, lib: NativeLib, nbytes: int):
+        if nbytes < 1:
+            raise ValueError("a host buffer needs at least one byte")
+        p = C.c_void_p()
+        rc = lib.fn["yskn_host_pinned"](C.c_uint64(nbytes), C.byref(p))
+        if rc != 0 or not p.value:
+            raise YasakaniError(lib.last_error() or "pinned host memory of %d bytes could not be had" % nbytes)
+        self._lib, self.ptr, self.cap = lib, p, int(nbytes)
+
+    def free(self) -> None:
+        if self.ptr is not None:
+            self._lib.fn["yskn_host_pinned_free"](self.ptr)
+            self.ptr, self.cap = None, 0
+
+    def __del__(self):
+        try:
+            self.free()
+        except Exception:                                   # noqa: BLE001  at interpreter exit
+            pass
+
+
 def forced_passes(n: int, rows: int) -> List[int]:
     """Rows of each pass for ``n`` positions: ``rows`` at a time, and never a last pass of one row (a one-row pass can take a path of
     its own in the engine)."""
@@ -732,6 +756,47 @@ class Engine:
         with self._lock:
             self._need_open()
             self._check(self._f["yskn_live_drop"](self._e))
+
+    # ---- saved streams (the conversation cache of the scheduler) ------------------------------------------------------------------
+    @property
+    def supports_save(self) -> bool:
+        """The engine library can save the stream of a light slot to host memory and restore it (yskn_ms_save / yskn_ms_restore)."""
+        return bool(getattr(self.lib, "supports_save", False))
+
+    def ms_save_bytes(self, slot: int) -> int:
+        """Bytes :meth:`ms_save` writes for the stream ``slot`` holds now (it follows the stream's position, not the context)."""
+        self._need_bound()
+        n = C.c_uint64(0)
+        with self._lock:
+            self._need_open()
+            self._check(self._f["yskn_ms_save_bytes"](self._e, int(slot), C.byref(n)))
+        return int(n.value)
+
+    def ms_save(self, slot: int, buf: "HostBuffer") -> Tuple[int, Optional[Sampling]]:
+        """Copy the stream of ``slot`` (KV rows in use, recurrent states, drafter rings, sampling, position, token record) into
+        ``buf``; the slot keeps it.  Returns the bytes written and the slot's sampling (give it to :meth:`ms_restore`)."""
+        self._need_bound()
+        n = C.c_uint64(0)
+        with self._lock:
+            self._need_open()
+            self._check(self._f["yskn_ms_save"](self._e, int(slot), buf.ptr, buf.cap, C.byref(n)))
+            return int(n.value), self._slot_sampling[int(slot)]
+
+    def ms_restore(self, slot: int, buf: "HostBuffer", n: int, sampling: Optional[Sampling]) -> None:
+        """Put a stream saved by :meth:`ms_save` (``n`` bytes of ``buf``) into ``slot``, as if it had never left; ``sampling``: the
+        sampling it was saved with (the slot samples with it again).  Refused (YasakaniError) when it was saved with other engine
+        settings."""
+        self._need_bound()
+        with self._lock:
+            self._need_open()
+            self._check(self._f["yskn_ms_restore"](self._e, int(slot), buf.ptr, int(n)))
+            self._slot_sampling[int(slot)] = sampling
+
+    def host_buffer(self, nbytes: int) -> "HostBuffer":
+        """Pinned host memory of ``nbytes`` for :meth:`ms_save` (copies run as DMA).  Raises when it cannot be had."""
+        if not self.supports_save:
+            raise YasakaniError("the engine library cannot save streams (no yskn_ms_save)")
+        return HostBuffer(self.lib, int(nbytes))
 
     def ms_set_sampling(self, slot: int, s: Sampling) -> Sampling:
         """The sampling of one slot from its next pass on (the values :meth:`set_sampling` gives the carrier)."""
