@@ -14,6 +14,10 @@
 //       D[row = (lane>>4)*8 + i, col = lane&15] for i = 0..7
 #pragma once
 
+#if defined(YSKN_HIP_RDNA4)   // gfx12-only build: the register layout the kernels of src/hip/rdna4 are written for
+#include "../rdna4/mma_rdna4.h"
+#else
+
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <type_traits>
@@ -205,3 +209,5 @@ __device__ __forceinline__ void load_matrix_sync(
 
 }  // namespace wmma
 }  // namespace nvcuda
+
+#endif  // YSKN_HIP_RDNA4

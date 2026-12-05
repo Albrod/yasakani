@@ -16,6 +16,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <mma.h>
+#if defined(YSKN_HIP_RDNA4)
+#include "hip/rdna4/rdna4_helpers.cuh"
+#endif
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
