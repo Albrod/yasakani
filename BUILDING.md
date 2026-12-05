@@ -216,7 +216,7 @@ cmake -S . -B build_qwen4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DYSKN_WITH_QWEN4=
 cmake --build build_qwen4 --target yskn_qwen4
 ```
 
-The released `yskn_qwen4.dll` of 0.6.2 has SHA-256 `13d68412e464554a296c05613ebd264bc52d77bd79168a07b384f2400285b9e5` (29,751,808 bytes), containing 30 cubins across `sm_86` (RTX 30), `sm_89` (RTX 40), and `sm_120a` (RTX 50) and exporting all 25 C99 ABI symbols (`include/yskn_qwen4_abi.h`). Tested on one RTX 5090 only; physical RTX 30 / 40 cards are not tested by the developer.
+The released `yskn_qwen4.dll` of 0.6.3 has SHA-256 `4922660d712c39d85c62e0c5e3b09dd99a4556ce3cb6c913335a77604237249b` (36,067,328 bytes), containing 30 cubins across `sm_86` (RTX 30), `sm_89` (RTX 40), and `sm_120a` (RTX 50) and exporting all 25 C99 ABI symbols (`include/yskn_qwen4_abi.h`). Tested on one RTX 5090 only; physical RTX 30 / 40 cards are not tested by the developer.
 
 ## Linux (building from source)
 

@@ -202,6 +202,7 @@ class EncodeSegment:
     allow_special: bool
     trainable: bool = False
     tag: str = ""
+    image_idx: Optional[int] = None
 
     def __repr__(self) -> str:
         flag = "S" if self.allow_special else "."
@@ -659,7 +660,17 @@ class Qwen4ChatEncoder:
                 if ptype == "text":
                     self._dt(segs, part.get("text", ""), tag, trainable=trainable)
                 elif ptype in ("image", "image_url"):
-                    self._sp(segs, f"{VISION_START}{IMAGE_PAD}{VISION_END}", f"{tag}/image")
+                    raw_idx = part.get("_q4_img_idx")
+                    img_idx = int(raw_idx) if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else None
+                    segs.append(
+                        EncodeSegment(
+                            f"{VISION_START}{IMAGE_PAD}{VISION_END}",
+                            allow_special=True,
+                            trainable=False,
+                            tag=f"{tag}/image",
+                            image_idx=img_idx,
+                        )
+                    )
                 elif ptype in ("video", "video_url"):
                     self._sp(segs, f"{VISION_START}{VIDEO_PAD}{VISION_END}", f"{tag}/video")
                 elif ptype in ("audio", "audio_url"):

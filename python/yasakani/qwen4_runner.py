@@ -93,8 +93,9 @@ except ImportError:
         _schema_type,
     )
 
-# Default sampling from official Qwen4 generation_config.json
-QWEN4_DEFAULT_TEMPERATURE = 1.0
+# Default greedy decoding (temperature=0.0) enables full DFlash2 speculative speed out of the box;
+# callers can pass temperature > 0 whenever stochastic sampling is desired.
+QWEN4_DEFAULT_TEMPERATURE = 0.0
 QWEN4_DEFAULT_TOP_P = 0.95
 QWEN4_DEFAULT_TOP_K = 20
 QWEN4_SAMPLING_DEFAULTS: Dict[str, float] = {
@@ -611,6 +612,9 @@ class Qwen4VisionConfig:
             )
         if self._cache_limit > 0 and embeds.nbytes <= self._cache_limit:
             with self._cache_lock:
+                prev = self._cache.get(key)
+                if prev is not None:
+                    self._cache_bytes -= prev.nbytes
                 self._cache[key] = embeds
                 self._cache.move_to_end(key)
                 self._cache_bytes += embeds.nbytes
@@ -674,8 +678,9 @@ def extract_qwen4_images(messages: Sequence[dict]) -> Tuple[List[dict], List[Any
             if isinstance(p, dict) and p.get("type") in QWEN4_IMAGE_PART_TYPES:
                 if role not in ("user", "tool"):
                     raise _make_request_error(f"messages[{i}]: images are supported only in user and tool messages")
+                img_idx = len(sources)
                 sources.append(_extract_image_part_source(p))
-                parts.append({"type": "image"})
+                parts.append({"type": "image", "_q4_img_idx": img_idx})
             else:
                 parts.append(p)
         out.append(dict(msg, content=parts))
@@ -1171,27 +1176,32 @@ class Qwen4Runner:
                 reasoning_effort=eff_norm,
                 preserve_thinking=preserve_thinking,
             )
+            ordered_images: List[Qwen4PreparedImage] = []
             if not prepared_images:
                 prompt_ids = np.asarray(self.fmt.encoder.to_tokens(segs), dtype=np.int32)
             else:
                 ids_list: List[int] = []
-                img_idx = 0
+                seq_idx = 0
                 for s in segs:
                     if not s.text:
                         continue
                     if s.allow_special and s.tag.endswith("/image"):
-                        if img_idx >= len(prepared_images):
+                        pick = getattr(s, "image_idx", None)
+                        if pick is None:
+                            pick = seq_idx
+                        if pick < 0 or pick >= len(prepared_images):
                             raise ValueError("more image segments than prepared images")
-                        img = prepared_images[img_idx]
-                        img_idx += 1
+                        img = prepared_images[pick]
+                        seq_idx += 1
+                        ordered_images.append(img)
                         ids_list.append(VISION_START_ID)
                         ids_list.extend([IMAGE_PAD_ID] * img.n_tokens)
                         ids_list.append(VISION_END_ID)
                     else:
                         ids_list.extend(self.tok.tokenize_segment(s.text, allow_special=s.allow_special))
-                if img_idx != len(prepared_images):
+                if len(ordered_images) != len(prepared_images):
                     raise ValueError(
-                        f"prepared image count ({len(prepared_images)}) does not match encoded image segments ({img_idx})"
+                        f"prepared image count ({len(prepared_images)}) does not match encoded image segments ({len(ordered_images)})"
                     )
                 prompt_ids = np.asarray(ids_list, dtype=np.int32)
         except ValueError as ex:
@@ -1206,7 +1216,7 @@ class Qwen4Runner:
             tool_choice=getattr(p, "tool_choice", None),
             response_format=getattr(p, "response_format", None),
             segments=segs,
-            images=prepared_images,
+            images=ordered_images,
         )
 
     def prepare_checked(self, p: Any) -> PreparedQwen4:
@@ -1257,7 +1267,11 @@ class Qwen4Runner:
             lim = min(len(fed), len(ids_list))
             while lcp < lim and fed[lcp] == ids_list[lcp]:
                 lcp += 1
-            if (lcp == len(fed) == len(ids_list) and eng._last_pred is not None) or (
+            if (
+                not getattr(eng, "_had_cancel", False)
+                and lcp == len(fed) == len(ids_list)
+                and eng._last_pred is not None
+            ) or (
                 lcp == len(fed)
                 and len(ids_list) > len(fed)
                 and lcp > 0
@@ -1268,14 +1282,19 @@ class Qwen4Runner:
                     prompt, embeds_dummy, image_grids_thw=grids, mm_sig=mm_sig
                 )
 
-        embeds_list = [self.vision.encode_with_cache(eng, img) for img in mm_images]
-        vis_embeds = (
-            embeds_list[0]
-            if len(embeds_list) == 1
-            else np.ascontiguousarray(np.concatenate(embeds_list, axis=0))
-        )
-        if getattr(self.vision, "auto_unload", False) and eng.vision_loaded:
-            eng.unload_vision()
+        try:
+            embeds_list = [self.vision.encode_with_cache(eng, img) for img in mm_images]
+            vis_embeds = (
+                embeds_list[0]
+                if len(embeds_list) == 1
+                else np.ascontiguousarray(np.concatenate(embeds_list, axis=0))
+            )
+        finally:
+            if getattr(self.vision, "auto_unload", False) and eng.vision_loaded:
+                try:
+                    eng.unload_vision()
+                except Exception:
+                    pass
         usage.vision = {"images": len(mm_images), "image_tokens": int(vis_embeds.shape[0])}
         return eng.read_prompt_multimodal(prompt, vis_embeds, image_grids_thw=grids, mm_sig=mm_sig)
 
@@ -1322,15 +1341,15 @@ class Qwen4Runner:
         n_think_consumed = 0
 
         if in_reasoning:
-            prefix, n_think_consumed, closed = self._run_thinking_stage(
+            prefix, n_think_consumed, closed, think_finish = self._run_thinking_stage(
                 p, emit, prefix, eng, rng, stops, usage, max_new, mm_images=mm_images
             )
             if not closed:
                 usage.completion_tokens = n_think_consumed
-                usage.finish = "length"
+                usage.finish = think_finish
                 return usage
 
-        rem = min(max_new - n_think_consumed, eng.max_ctx - len(prefix) - CONTEXT_MARGIN)
+        rem = min(max_new - n_think_consumed, eng.max_ctx - 1 - len(prefix))
         if rem <= 0:
             usage.completion_tokens = n_think_consumed
             usage.finish = "length"
@@ -1393,6 +1412,9 @@ class Qwen4Runner:
                 if eng._cancelled:
                     finish = "stop"
                     break
+                if len(eng.fed_ids) >= eng.max_ctx - 1:
+                    finish = "length"
+                    break
                 eng.step(tok)
                 logits = eng.get_logits(copy=True)
                 usage.passes += 1
@@ -1421,10 +1443,14 @@ class Qwen4Runner:
         usage: Any,
         limit: int,
         mm_images: Sequence[Qwen4PreparedImage] = (),
-    ) -> Tuple[np.ndarray, int, bool]:
-        """Run thinking until ``</think>`` (248069), ``thinking_budget``, or ``limit``."""
+    ) -> Tuple[np.ndarray, int, bool, str]:
+        """Run thinking until ``</think>`` (248069), ``thinking_budget``, ``limit``, or ``max_ctx - 1``."""
         budget = max(0, int(getattr(p, "thinking_budget", 0) or 0))
-        think_limit = min(limit, budget) if (budget > 0 and not p.ignore_eos) else limit
+        ctx_room = max(0, eng.max_ctx - 1 - len(prompt))
+        eff_limit = min(max(0, int(limit)), ctx_room)
+        think_limit = min(eff_limit, budget) if (budget > 0 and not p.ignore_eos) else eff_limit
+        if think_limit <= 0:
+            return prompt, 0, False, "length"
 
         t0 = time.perf_counter()
         greedy_first, cached = self._prefill_prompt(eng, prompt, mm_images, usage)
@@ -1442,6 +1468,8 @@ class Qwen4Runner:
         )
         t_gen0 = time.perf_counter()
         closed = False
+        hit_stop = False
+        cancelled = False
 
         for step in range(think_limit):
             gen_ids.append(tok)
@@ -1452,9 +1480,13 @@ class Qwen4Runner:
                 closed = True
                 break
             if not p.ignore_eos and tok in stops:
+                hit_stop = True
+                break
+            if eng._cancelled:
+                cancelled = True
                 break
             if step + 1 < think_limit:
-                if eng._cancelled:
+                if len(eng.fed_ids) >= eng.max_ctx - 1:
                     break
                 nxt_greedy = eng.step(tok)
                 usage.passes += 1
@@ -1470,16 +1502,27 @@ class Qwen4Runner:
 
         if closed:
             nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
-            return nxt_prefix, len(gen_ids), True
+            return nxt_prefix, len(gen_ids), True, "stop"
 
-        # If thinking budget cut us off before </think>, force-close with </think> (248069)
-        if budget > 0 and len(gen_ids) >= budget and len(gen_ids) + 1 <= limit:
+        # If thinking budget cut us off before </think> (and neither EOS nor cancel occurred),
+        # force-close with </think> (248069) provided limit and max_ctx allow it.
+        if (
+            budget > 0
+            and not p.ignore_eos
+            and not hit_stop
+            and not cancelled
+            and not eng._cancelled
+            and len(gen_ids) >= budget
+            and len(gen_ids) + 1 <= limit
+            and len(prompt) + len(gen_ids) + 1 <= eng.max_ctx - 1
+        ):
             gen_ids.append(self.fmt.think_end)
             nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
-            return nxt_prefix, len(gen_ids), True
+            return nxt_prefix, len(gen_ids), True, "stop"
 
         nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
-        return nxt_prefix, len(gen_ids), False
+        finish = "stop" if (hit_stop or cancelled or eng._cancelled) else "length"
+        return nxt_prefix, len(gen_ids), False, finish
 
     def _enforce_required_tool_call(
         self,
@@ -1517,6 +1560,8 @@ class Qwen4Runner:
         made_call = False
 
         for step in range(rem - 1):
+            if eng._cancelled:
+                break
             allowed = cache.allowed_token_ids(gram, gstate, eos_ids=(close_id,), ignore_eos=False)
             if allowed.size == 0:
                 break
@@ -1542,7 +1587,7 @@ class Qwen4Runner:
                 break
             gstate = nxt
             if step + 1 < rem - 1:
-                if eng._cancelled:
+                if eng._cancelled or len(eng.fed_ids) >= eng.max_ctx - 1:
                     break
                 eng.step(tok)
                 logits = eng.get_logits(copy=True)
@@ -1640,7 +1685,7 @@ class Qwen4Runner:
         gen_ids: List[int] = []
         finish = "length"
 
-        use_spec = bool(engine.supports_draft and p.temperature <= 0.0 and not p.ignore_eos)
+        use_spec = bool(engine.supports_draft and p.temperature <= 0.0)
         draft_passes = 0
         draft_proposed = 0
         draft_accepted = 0
@@ -1690,25 +1735,29 @@ class Qwen4Runner:
                     break
                 continue
 
-            if use_spec and (budget == 0 or not stream.in_reasoning):
+            if use_spec and (
+                budget == 0
+                or not stream.in_reasoning
+                or (stream.reasoning_tokens + engine.draft_block_size) < budget
+            ):
                 rem_budget = max_new - len(gen_ids)
                 max_d = min(engine.draft_block_size, rem_budget)
                 emitted, n_d, n_a, stopped_flag = engine.step_draft(
-                    cur_tok, max_draft=max_d, stop_ids=tuple(stops)
+                    cur_tok, max_draft=max_d, stop_ids=() if p.ignore_eos else tuple(stops)
                 )
                 draft_passes += 1
                 usage.passes += 1
                 draft_proposed += n_d
                 draft_accepted += n_a
                 if not emitted:
-                    finish = "stop" if stopped_flag else "length"
+                    finish = "stop" if (not p.ignore_eos and stopped_flag) else "length"
                     break
                 for t_out in emitted:
                     cur_tok = t_out
                     if consume_one(t_out):
                         done = True
                         break
-                if stopped_flag and not done:
+                if not p.ignore_eos and stopped_flag and not done:
                     finish = "stop"
                     done = True
             else:
@@ -1737,21 +1786,27 @@ class Qwen4Runner:
             }
 
         # Fallback enforcement for tool_choice="required" when model did not emit a tool call
-        if want_tool_req and usage.tool_calls == 0 and not stopf.hit:
+        if want_tool_req and usage.tool_calls == 0 and not stopf.hit and not engine._cancelled:
             if in_reasoning and stream.think_end_at is not None:
                 think_kept = gen_ids[: stream.think_end_at + 1]
+                fb_prefix = np.concatenate([prompt, np.asarray(think_kept, dtype=np.int32)]).astype(np.int32)
+                base_n = len(think_kept)
+            elif in_reasoning:
+                # Thinking never emitted </think>: close it cleanly so <tool_call> is never injected inside <think>.
+                think_body = [t for t in gen_ids if t not in self.eos_ids]
+                think_kept = think_body + [self.fmt.think_end]
                 fb_prefix = np.concatenate([prompt, np.asarray(think_kept, dtype=np.int32)]).astype(np.int32)
                 base_n = len(think_kept)
             else:
                 fb_prefix = prompt
                 base_n = 0
-            rem = min(max_new - base_n, engine.max_ctx - len(fb_prefix) - CONTEXT_MARGIN)
+            rem = min(max_new - base_n, engine.max_ctx - 1 - len(fb_prefix))
             extra_n, made_call = self._enforce_required_tool_call(
                 p, emit, fb_prefix, engine, rng, usage, rem, mm_images=mm_images
             )
             if made_call:
                 buffered_answer.clear()
-                usage.completion_tokens = base_n + extra_n
+                usage.completion_tokens = max(base_n + extra_n, usage.reasoning_tokens)
                 usage.finish = "tool_calls"
                 return usage
 

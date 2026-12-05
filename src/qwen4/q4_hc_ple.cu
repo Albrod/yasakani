@@ -54,10 +54,10 @@ __global__ void __launch_bounds__(512, 2) k_hc_grouped_norm_f4(
   if constexpr (UsePDL) q4_pdl_trigger();
 }
 
-// ---- Fast float4 512-thread Fused Combine (H_s += inj_s * y) + Optional Next Grouped RMSNorm ----
-template <bool UsePDL>
+// ---- Fast float4 512-thread Fused Combine (H_s += inj_s * (y0 [+ y1])) + Optional Next Grouped RMSNorm ----
+template <bool HasPart1, bool UsePDL>
 __global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4(
-    float* H, const float* y, const float* inj4,
+    float* H, const float* y, const float* y_part1, const float* inj4,
     const float* __restrict__ next_w1p,
     float* __restrict__ Hn_next, __half* __restrict__ Hn_h_next,
     int H_dim, int hc, float eps) {
@@ -78,11 +78,18 @@ __global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4(
 
   if constexpr (UsePDL) q4_pdl_wait();
 
-  const float4 yv = q4_ldca_f4(reinterpret_cast<const float4*>(y + size_t(t) * 2048) + tid);
-  hv.x += alpha * yv.x;
-  hv.y += alpha * yv.y;
-  hv.z += alpha * yv.z;
-  hv.w += alpha * yv.w;
+  float4 yv = q4_ldca_f4(reinterpret_cast<const float4*>(y + size_t(t) * 2048) + tid);
+  if constexpr (HasPart1) {
+    const float4 yv1 = q4_ldca_f4(reinterpret_cast<const float4*>(y_part1 + size_t(t) * 2048) + tid);
+    yv.x += yv1.x;
+    yv.y += yv1.y;
+    yv.z += yv1.z;
+    yv.w += yv1.w;
+  }
+  hv.x = fmaf(alpha, yv.x, hv.x);
+  hv.y = fmaf(alpha, yv.y, hv.y);
+  hv.z = fmaf(alpha, yv.z, hv.z);
+  hv.w = fmaf(alpha, yv.w, hv.w);
   h4[tid] = hv;
   if (!Hn_next) {
     if constexpr (UsePDL) q4_pdl_trigger();
@@ -97,6 +104,7 @@ __global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4(
   #pragma unroll
   for (int k = 0; k < 16; ++k) tot += s_ss[k];
   const float r = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+  if constexpr (UsePDL) q4_pdl_trigger();
 
   const float4 hn = make_float4(hv.x * r * wv.x, hv.y * r * wv.y, hv.z * r * wv.z, hv.w * r * wv.w);
   reinterpret_cast<float4*>(Hn_next)[base4 + tid] = hn;
@@ -108,7 +116,6 @@ __global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4(
     memcpy(&pk.y, &h1, 4);
     reinterpret_cast<uint2*>(Hn_h_next)[base4 + tid] = pk;
   }
-  if constexpr (UsePDL) q4_pdl_trigger();
 }
 
 // ---- Warp-contiguous 256-thread Grouped RMSNorm + Q8_32 pre-quant (for Q8 HC models) ----
@@ -177,78 +184,82 @@ __global__ void __launch_bounds__(256, 4) k_hc_grouped_norm_q8(
   if constexpr (UsePDL) q4_pdl_trigger();
 }
 
-template <bool UsePDL>
-__global__ void __launch_bounds__(256, 4) k_hc_combine_norm_q8(
-    float* H, const float* y, const float* inj4,
+// ---- Fast float4 512-thread Fused Combine (+ Optional Split-K=2 Reduce) + Grouped RMSNorm + Zero-SMEM 8-Lane Q8_32 Quant! ----
+template <bool HasPart1, bool UsePDL>
+__global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4_q8(
+    float* H, const float* y, const float* y_part1, const float* inj4,
     const float* __restrict__ next_w1p,
     float* __restrict__ Hn_next, __half* __restrict__ Hn_h_next,
     int32_t* __restrict__ Hn_qx_next, float* __restrict__ Hn_xsc_next,
     int H_dim, int hc, float eps) {
-  __shared__ float s_ss[8];
+  __shared__ float s_ss[16];
   const int s = blockIdx.x;
   const int t = blockIdx.y;
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const size_t base = (size_t(t) * hc + s) * H_dim;
-  float* hs = H + base;
-  const float* yt = y + size_t(t) * H_dim;
-  const float* w = next_w1p + size_t(s) * H_dim;
+  const int tid = threadIdx.x;  // 0..511 (512 * float4 = 2048 floats!)
+  const int warp = tid >> 5;    // 0..15
+  const int lane = tid & 31;    // 0..31
+  const int sub  = lane >> 3;   // 0..3 (4 Q8_32 blocks per warp!)
+  const int slane = lane & 7;   // 0..7 (8 lanes * 4 floats = 32 floats = 1 Q8_32 block!)
+  const size_t base4 = (size_t(t) * hc + s) * 512;
 
   // Prefetch H, inj4 (coherent L2 via ldcg!), and static next_w1p BEFORE PDL wait!
+  float4* h4 = reinterpret_cast<float4*>(H) + base4;
+  float4 hv = UsePDL ? q4_ldcg_f4(h4 + tid) : h4[tid];
   const float alpha = UsePDL ? q4_ldcg_f32(inj4 + size_t(t) * hc + s) : inj4[size_t(t) * hc + s];
-  float v[8], wv[8];
-  #pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    const int c = (warp * 8 + k) * 32 + lane;
-    v[k] = UsePDL ? q4_ldcg_f32(hs + c) : hs[c];
-    wv[k] = __ldg(w + c);
-  }
+  const float4 wv = __ldg(reinterpret_cast<const float4*>(next_w1p + size_t(s) * 2048) + tid);
 
   if constexpr (UsePDL) q4_pdl_wait();
 
-  float ss = 0.0f;
-  #pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    const int c = (warp * 8 + k) * 32 + lane;
-    const float val = v[k] + alpha * q4_ldca_f32(yt + c);
-    hs[c] = val;
-    v[k] = val;
-    ss += val * val;
+  float4 yv = q4_ldca_f4(reinterpret_cast<const float4*>(y + size_t(t) * 2048) + tid);
+  if constexpr (HasPart1) {
+    const float4 yv1 = q4_ldca_f4(reinterpret_cast<const float4*>(y_part1 + size_t(t) * 2048) + tid);
+    yv.x += yv1.x;
+    yv.y += yv1.y;
+    yv.z += yv1.z;
+    yv.w += yv1.w;
   }
+  hv.x = fmaf(alpha, yv.x, hv.x);
+  hv.y = fmaf(alpha, yv.y, hv.y);
+  hv.z = fmaf(alpha, yv.z, hv.z);
+  hv.w = fmaf(alpha, yv.w, hv.w);
+  h4[tid] = hv;
 
+  float ss = hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
   ss = q4_warp_sum(ss);
   if (lane == 0) s_ss[warp] = ss;
   __syncthreads();
   float tot = 0.0f;
   #pragma unroll
-  for (int k = 0; k < 8; ++k) tot += s_ss[k];
+  for (int k = 0; k < 16; ++k) tot += s_ss[k];
   const float r = rsqrtf(tot * (1.0f / 2048.0f) + eps);
-
-  float* dst = Hn_next + base;
-  __half* dst_h = Hn_h_next ? (Hn_h_next + base) : nullptr;
-  int32_t* dst_qx = Hn_qx_next + (size_t(t) * hc + s) * 512;
-  float* dst_xsc = Hn_xsc_next + (size_t(t) * hc + s) * 64;
-
-  #pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    const int b_loc = warp * 8 + k;
-    const int c = b_loc * 32 + lane;
-    const float hn = v[k] * r * wv[k];
-    dst[c] = hn;
-    if (dst_h) dst_h[c] = __float2half_rn(hn);
-    const float am = q4_warp_max(fabsf(hn));
-    const float sc = am * (1.0f / 127.0f);
-    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const int qi = max(-127, min(127, __float2int_rn(hn * inv)));
-    const uint32_t q0 = uint32_t(qi) & 0xFFu;
-    const uint32_t q1 = __shfl_down_sync(0xffffffffu, q0, 1);
-    const uint32_t q2 = __shfl_down_sync(0xffffffffu, q0, 2);
-    const uint32_t q3 = __shfl_down_sync(0xffffffffu, q0, 3);
-    if ((lane & 3) == 0) dst_qx[b_loc * 8 + (lane >> 2)] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
-    if (lane == 0) dst_xsc[b_loc] = sc;
-  }
   if constexpr (UsePDL) q4_pdl_trigger();
+
+  const float4 hn = make_float4(hv.x * r * wv.x, hv.y * r * wv.y, hv.z * r * wv.z, hv.w * r * wv.w);
+  reinterpret_cast<float4*>(Hn_next)[base4 + tid] = hn;
+  if (Hn_h_next) {
+    const __half2 h0 = __float22half2_rn(make_float2(hn.x, hn.y));
+    const __half2 h1 = __float22half2_rn(make_float2(hn.z, hn.w));
+    uint2 pk;
+    memcpy(&pk.x, &h0, 4);
+    memcpy(&pk.y, &h1, 4);
+    reinterpret_cast<uint2*>(Hn_h_next)[base4 + tid] = pk;
+  }
+
+  // Zero-SMEM 8-lane sub-warp Q8_32 quant (100% coalesced 128B int32 stores!)
+  float am = fmaxf(fmaxf(fabsf(hn.x), fabsf(hn.y)), fmaxf(fabsf(hn.z), fabsf(hn.w)));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+  const float sc  = am * (1.0f / 127.0f);
+  const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+  const uint32_t q0 = uint32_t(max(-127, min(127, __float2int_rn(hn.x * inv)))) & 0xFFu;
+  const uint32_t q1 = uint32_t(max(-127, min(127, __float2int_rn(hn.y * inv)))) & 0xFFu;
+  const uint32_t q2 = uint32_t(max(-127, min(127, __float2int_rn(hn.z * inv)))) & 0xFFu;
+  const uint32_t q3 = uint32_t(max(-127, min(127, __float2int_rn(hn.w * inv)))) & 0xFFu;
+  int32_t* dst_qx = Hn_qx_next + (size_t(t) * hc + s) * 512;
+  float* dst_xsc  = Hn_xsc_next + (size_t(t) * hc + s) * 64;
+  dst_qx[tid] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+  if (slane == 0) dst_xsc[warp * 4 + sub] = sc;
 }
 
 // ---- ZERO-SMEM 260-CTA FUSED HC Down [256, 8192] (+ /4 + SiLU) + HC Inj [4, 8192] (+ /4 + 2*Sigmoid) ----
@@ -840,23 +851,33 @@ void launch_q4_hc_up_mix_mean(const Q4Weight& up_w, const float* Hn,
 void launch_q4_hc_combine_norm(float* H, const float* y, const float* inj4,
                                const float* next_norm_1plus,
                                float* Hn_next, __half* Hn_h_next, int32_t* Hn_qx_next, float* Hn_xsc_next,
-                               int T, int H_dim, int hc, float eps, cudaStream_t s) {
-  const bool pdl1 = (T == 1 && q4_pdl_enabled(1));
+                               int T, int H_dim, int hc, float eps, cudaStream_t s,
+                               const float* y_part1_opt) {
+  const bool pdl1 = (T <= 8 && q4_pdl_enabled(1));
+  const bool has_p1 = (y_part1_opt != nullptr);
   if (Hn_qx_next == nullptr || Hn_next == nullptr) {
-    if (pdl1) {
-      q4_launch_pdl<1>(dim3(hc, 1), dim3(512), 0, s, k_hc_combine_norm_f4<true>,
-                       H, y, inj4, next_norm_1plus, Hn_next, Hn_h_next, H_dim, hc, eps);
+    if (has_p1) {
+      if (pdl1) q4_launch_pdl<1>(dim3(hc, T), dim3(512), 0, s, k_hc_combine_norm_f4<true, true>,
+                                 H, y, y_part1_opt, inj4, next_norm_1plus, Hn_next, Hn_h_next, H_dim, hc, eps);
+      else k_hc_combine_norm_f4<true, false><<<dim3(hc, T), 512, 0, s>>>(
+               H, y, y_part1_opt, inj4, next_norm_1plus, Hn_next, Hn_h_next, H_dim, hc, eps);
     } else {
-      k_hc_combine_norm_f4<false><<<dim3(hc, T), 512, 0, s>>>(
-          H, y, inj4, next_norm_1plus, Hn_next, Hn_h_next, H_dim, hc, eps);
+      if (pdl1) q4_launch_pdl<1>(dim3(hc, T), dim3(512), 0, s, k_hc_combine_norm_f4<false, true>,
+                                 H, y, nullptr, inj4, next_norm_1plus, Hn_next, Hn_h_next, H_dim, hc, eps);
+      else k_hc_combine_norm_f4<false, false><<<dim3(hc, T), 512, 0, s>>>(
+               H, y, nullptr, inj4, next_norm_1plus, Hn_next, Hn_h_next, H_dim, hc, eps);
     }
   } else {
-    if (pdl1) {
-      q4_launch_pdl<1>(dim3(hc, 1), dim3(256), 0, s, k_hc_combine_norm_q8<true>,
-                       H, y, inj4, next_norm_1plus, Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, H_dim, hc, eps);
+    if (has_p1) {
+      if (pdl1) q4_launch_pdl<1>(dim3(hc, T), dim3(512), 0, s, k_hc_combine_norm_f4_q8<true, true>,
+                                 H, y, y_part1_opt, inj4, next_norm_1plus, Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, H_dim, hc, eps);
+      else k_hc_combine_norm_f4_q8<true, false><<<dim3(hc, T), 512, 0, s>>>(
+               H, y, y_part1_opt, inj4, next_norm_1plus, Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, H_dim, hc, eps);
     } else {
-      k_hc_combine_norm_q8<false><<<dim3(hc, T), 256, 0, s>>>(
-          H, y, inj4, next_norm_1plus, Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, H_dim, hc, eps);
+      if (pdl1) q4_launch_pdl<1>(dim3(hc, T), dim3(512), 0, s, k_hc_combine_norm_f4_q8<false, true>,
+                                 H, y, nullptr, inj4, next_norm_1plus, Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, H_dim, hc, eps);
+      else k_hc_combine_norm_f4_q8<false, false><<<dim3(hc, T), 512, 0, s>>>(
+               H, y, nullptr, inj4, next_norm_1plus, Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, H_dim, hc, eps);
     }
   }
 }

@@ -54,6 +54,10 @@ struct Q4MoeLnordHcDesc {
   int32_t*     Hn_qx_next  = nullptr;  // optional
   float*       Hn_xsc_next = nullptr;  // optional
   float        eps         = 1e-6f;
+  // Optional unrotated shared-expert residual added AFTER inv-H512 (e.g. p1_max32 Q8_32 shared expert!)
+  const float* sh_out_unrot = nullptr; // [T, 2048] (already in unrotated space!)
+  const float* sh_g_unrot   = nullptr; // [T] sigmoid gate for sh_out_unrot
+  cudaEvent_t  ev_sh_ready  = nullptr; // optional event to wait right before combine_hc_norm (concurrent shared stream!)
 };
 
 // Byte size of one LNORD matrix [N, Kc] at trellis width K in {4, 6, 8}
@@ -147,6 +151,7 @@ void launch_q4_moe_lnord_fused9(
     int T, int K_top,
     bool pre_rotated_in,
     Q4MoeLnordWorkspace& ws,
-    cudaStream_t s);
+    cudaStream_t s,
+    bool pre_grouped = false);
 
 }  // namespace yskn_q4

@@ -367,6 +367,15 @@
   }
   .mcard.disabled { opacity: 0.44; cursor: not-allowed; }
   .mcard.disabled:hover { transform: none; border-color: var(--line); background: var(--panel2); }
+  .mcard.info-only { cursor: default; }
+  .mcard.info-only:hover { transform: none; border-color: var(--line); background: var(--panel2); }
+  .mcard.info-only.selected:hover { border-color: var(--focus-line); background: linear-gradient(180deg, var(--accent-dim) 0%, var(--panel) 56%); }
+  .q4-cmd-row { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+  .q4-cmd-row code {
+    flex: 1; min-width: 0; font-family: var(--mono); font-size: 11px; background: var(--code-bg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px; color: var(--ink);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .mcard .mcard-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
   .mcard .mcard-name { font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; color: var(--ink); }
   .mcard .mcard-desc { font-size: 12px; color: var(--ink2); line-height: 1.5; min-height: 36px; }
@@ -1500,7 +1509,7 @@ const TEXT = {
     sp_cond: '条件: 思考OFF・最大 {n} トークン・temperature 0',
     /* Agent & API */
     dsh_title: 'DeepSeek Harness エージェント画面（ローカル隔離・統合起動）',
-    dsh_priv_badge: 'テレメトリ・ログ送信・外部アカウント 18 項目完全無効',
+    dsh_priv_badge: 'テレメトリ・ログ送信・プラグイン管理・外部アカウント 20 項目完全無効',
     dsh_lead: '稼働中のモデル・LOOPthinking設定（T=1〜3）をそのまま使い、ファイル読み書き・コマンド実行できる DeepSeek Harness を 1 クリックで起動します（追加 VRAM ゼロ・YASAKANI 終了時に自動停止）。',
     dsh_think_lbl: '初期思考量',
     dsh_start: 'DeepSeek Harness を起動して開く',
@@ -1666,7 +1675,7 @@ const TEXT = {
     sp_note: 'In-browser figure. Standard CLI benchmarks: "yasakani bench" and "yasakani bench --edit".',
     sp_cond: 'Settings: thinking off, max {n} tokens, temperature 0.',
     dsh_title: 'DeepSeek Harness Agent Workspace (Local & Telemetry-Free)',
-    dsh_priv_badge: 'Telemetry, Log Upload & DeepSeek Cloud Disabled (18 plugins)',
+    dsh_priv_badge: 'Telemetry, Plugin Manager, Log Upload & DeepSeek Cloud Disabled (20 plugins)',
     dsh_lead: 'Launch DeepSeek Harness directly against the already-running model and LOOPthinking depth (T=1..3) with zero extra VRAM. All telemetry, feedback, session-log upload, and DeepSeek cloud plugins are disabled at boot.',
     dsh_think_lbl: 'Thinking level',
     dsh_start: 'Launch & Open DeepSeek Harness',
@@ -1756,7 +1765,7 @@ let vision = false, attached = [], attachedFiles = [];
 let busy = null, bench = null, ready = false;
 let phase = 'loading', statusApi = true, controls = false, health = null;
 let loadBase = 0, loadAt = performance.now(), switchAt = 0, switchTo = '', switchLoop = 0;
-let checking = false, downloading = false, ran = false, lostAt = 0, lostTries = 0, endText = '';
+let checking = false, downloading = false, ran = false, lostAt = 0, lostTries = 0, endText = '', wasSetupFlow = false;
 let tab = 'chat', said = '', updOff = false, benchDone = false;
 let pollTimer = null, gpuTimer = null, clockTimer = null, diagTimer = null, wizTimer = null, dshTimer = null, ticking = false, gap = false, pending = false;
 let checkingUpd = false;
@@ -1774,7 +1783,18 @@ function makeCrestSvg(cls) {
   return s;
 }
 function put(id, text) { const e = $(id); if (e && e.textContent !== text) e.textContent = text; }
-const modelName = k => t('m_' + (k in KNOWN ? k : 'custom'));
+const modelName = k => {
+  if (k in KNOWN) return t('m_' + k);
+  if (cfg.qwen4 && typeof cfg.qwen4 === 'object') {
+    const qid = (typeof cfg.qwen4.model_id === 'string' && cfg.qwen4.model_id) || modelId() || 'Qwen4-35B-A3B';
+    const prof = cfg.qwen4.profile ? ' (' + cfg.qwen4.profile + ')' : '';
+    return qid + prof;
+  }
+  const mid = modelId();
+  if (k === 'custom' && mid && mid !== 'qwen3.8-27b') return mid;
+  return t('m_custom');
+};
+const activeModelLabel = () => (cfg.model in KNOWN ? cfg.model : (modelId() || 'custom'));
 const modelId = () => (typeof cfg.model_id === 'string' && cfg.model_id) || (health && health.model) || '';
 const inkling = () => cfg.model === 'inkling2' || /^inkling/i.test(modelId());
 const gemma4 = () => cfg.model === 'gemma4' || /^gemma-?4/i.test(modelId());
@@ -1829,7 +1849,7 @@ const HL_KW = {
 };
 const HL_EXT = { python: 'py', js: 'js', c: 'cpp', rust: 'rs', go: 'go', bash: 'sh', json: 'json', html: 'html', css: 'css', sql: 'sql', yaml: 'yaml' };
 function highlightLineInto(parent, line, langKey) {
-  if (!line) { parent.appendChild(document.createTextNode(' ')); return; }
+  if (!line) return;
   const mode = HL_LANGS[(langKey || '').toLowerCase()] || '';
   if (!mode) { parent.appendChild(document.createTextNode(line)); return; }
   const kw = HL_KW[mode];
@@ -2027,7 +2047,7 @@ $('im_ok').addEventListener('click', () => closeInputModal($('im_input').value))
 $('im_cancel').addEventListener('click', () => closeInputModal(null));
 $('im_input').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); closeInputModal($('im_input').value); }
-  else if (e.key === 'Escape') { e.preventDefault(); closeInputModal(null); }
+  else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeInputModal(null); }
 });
 
 // ---- Copy delegation
@@ -2355,14 +2375,16 @@ function closeDrawers() {
   $('loop_pop').hidden = true;
   $('loop_pill').setAttribute('aria-expanded', 'false');
 }
-$('drawer_bg').addEventListener('click', closeDrawers);
+$('drawer_bg').addEventListener('click', () => {
+  if (!$('input_modal').hidden) { closeInputModal(null); return; }
+  closeDrawers();
+});
 $('open_settings').addEventListener('click', () => openDrawer('settings_drawer'));
 $('close_settings').addEventListener('click', closeDrawers);
 $('sd_done_btn').addEventListener('click', closeDrawers);
 $('state').addEventListener('click', () => openDrawer('model_drawer'));
 $('vram_pill').addEventListener('click', () => showTab('diag'));
 $('close_model').addEventListener('click', closeDrawers);
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawers(); });
 
 // ---- Sidebar: Search, Folder/Tag Filters, Pin, Rename, Tag, Delete, Import/Export
 function allTags() {
@@ -2807,15 +2829,12 @@ async function send() {
   const files = attachedFiles.slice();
   if ((!text && !images.length && !files.length) || busy || bench || !ready) return;
   if (getRfMode() === 'json_schema' && !validateSchemaInput()) { openDrawer('settings_drawer'); return; }
-  box.value = ''; attached = []; attachedFiles = []; paintImages(); imgNote(''); grow();
   if (!activeChat) activeChat = makeEmptyChat();
 
   const path = activePath(activeChat);
   let parentId = null;
   if (branchParentId !== undefined) {
     parentId = branchParentId;
-    branchParentId = undefined;
-    $('branch_banner').hidden = true;
   } else if (path.length) {
     parentId = path[path.length - 1].id;
   }
@@ -2828,6 +2847,12 @@ async function send() {
   if (images.length || files.length || prevMsgs.some(m => Array.isArray(m.content))) {
     const size = new TextEncoder().encode(JSON.stringify({ messages: reqMessages })).length + 4096;
     if (size > BODY_MAX) { imgNote(t('img_total', { n: BODY_MAX / 1024 / 1024 })); return; }
+  }
+
+  box.value = ''; attached = []; attachedFiles = []; paintImages(); imgNote(''); grow();
+  if (branchParentId !== undefined) {
+    branchParentId = undefined;
+    $('branch_banner').hidden = true;
   }
 
   const uId = uid('u');
@@ -2919,11 +2944,12 @@ async function streamAssistantReply(userNodeId, reqMessages) {
   const draftN = (timings && timings.draft_n) || (usage && usage.draft_n) || 0;
   const draftAcc = (timings && timings.draft_n_accepted) || (usage && usage.draft_n_accepted) || 0;
   const secs = tFirst && tLast > tFirst ? (tLast - tFirst) / 1000 : 0;
-  const ttftMs = tFirst ? (tFirst - tSend) : ((timings && timings.ttft_ms) || 0);
-  const tps = (genTok >= 4 && secs > 0.08) ? (genTok - 1) / secs : ((timings && Number(timings.tok_per_s)) || 0);
+  const ttftMs = tFirst ? (tFirst - tSend) : ((timings && (timings.prompt_ms || timings.ttft_ms)) || 0);
+  const tps = (genTok >= 4 && secs > 0.08) ? (genTok - 1) / secs : ((timings && Number(timings.predicted_per_second || timings.tok_per_s)) || 0);
   const acceptPct = draftN > 0 ? (draftAcc / draftN * 100) : (timings && typeof timings.draft_accept_rate === 'number' ? timings.draft_accept_rate * 100 : null);
-  const passes = draftN > 0 ? Math.max(1, genTok - draftAcc) : 0;
-  const tau = passes > 0 ? (genTok / passes) : (timings && typeof timings.avg_tau === 'number' ? timings.avg_tau : null);
+  const passes = draftN > 0 ? Math.max(1, genTok - draftAcc) : ((timings && Number(timings.passes)) || 0);
+  const timingTau = timings && typeof timings.tokens_per_pass === 'number' ? timings.tokens_per_pass : (timings && typeof timings.avg_tau === 'number' ? timings.avg_tau : null);
+  const tau = (timingTau != null && timingTau > 0) ? timingTau : (passes > 0 ? (genTok / passes) : null);
   const thinkTok = (usage && usage.completion_tokens_details && usage.completion_tokens_details.reasoning_tokens) || nThink;
   const thinkMs = tThinkStart ? Math.max(10, Math.round((tThinkEnd || tLast || performance.now()) - tThinkStart)) : 0;
 
@@ -2931,7 +2957,7 @@ async function streamAssistantReply(userNodeId, reqMessages) {
   const stats = { tps, ttftMs, tau, cached: cachedTok, genTok, promptTok, secs, thinkTok, draftN, draftAcc, acceptPct };
   if (genTok > 0) {
     recordTelemetry({
-      at: new Date().toLocaleTimeString(), model: cfg.model || 'custom', loop: Number(cfg.loop_passes) || 1,
+      at: new Date().toLocaleTimeString(), model: activeModelLabel(), loop: Number(cfg.loop_passes) || 1,
       promptTok, cachedTok, genTok, ttftMs, tps, draftN, draftAcc, acceptPct, tau,
     });
   }
@@ -3162,7 +3188,7 @@ function paintSetup() {
       const q4NameMap = { p1_max32: L.q4_p1_max32, p2_lnord4: L.q4_p2_lnord4, p3_lnord3: L.q4_p3_lnord3, p4_lnord2: L.q4_p4_lnord2 };
       const q4DescMap = { p1_max32: L.q4_desc_p1_max32, p2_lnord4: L.q4_desc_p2_lnord4, p3_lnord3: L.q4_desc_p3_lnord3, p4_lnord2: L.q4_desc_p4_lnord2 };
       for (const qp of q4Profs) {
-        const card = el('div', 'mcard' + (qp.recommended ? ' selected' : '') + (!qp.fits ? ' disabled' : ''));
+        const card = el('div', 'mcard info-only' + (qp.recommended ? ' selected' : '') + (!qp.fits ? ' disabled' : ''));
         const top = el('div', 'mcard-top');
         top.appendChild(el('div', 'mcard-name', q4NameMap[qp.key] || qp.key));
         const bwrap = el('div', 'line');
@@ -3179,6 +3205,15 @@ function paintSetup() {
         if (qp.addons_fit) tags.appendChild(el('span', 'badge blue', 'DFlash2 + Vision Q8 (0.45G)'));
         if (qp.local_dir) tags.appendChild(el('span', 'badge green', 'models/' + qp.local_dir));
         card.appendChild(tags);
+        if (qp.local_dir) {
+          const cmdRow = el('div', 'q4-cmd-row');
+          const launchCmd = (hw.os === 'linux' ? './START.sh' : 'START.cmd') + ' --model-dir models/' + qp.local_dir;
+          cmdRow.appendChild(el('code', null, launchCmd));
+          const cpBtn = el('button', 'cb-act', L.copy); cpBtn.type = 'button';
+          cpBtn.addEventListener('click', () => copyText(cpBtn, launchCmd));
+          cmdRow.appendChild(cpBtn);
+          card.appendChild(cmdRow);
+        }
         const stats = el('div', 'mcard-stats');
         stats.appendChild(el('span', null, Number(qp.weights_gib).toFixed(2) + ' GB VRAM'));
         stats.appendChild(el('span', null, qp.est_context ? 'ctx ' + fmt(qp.est_context) : '–'));
@@ -3194,12 +3229,14 @@ function paintSetup() {
   $('wiz_loop_done').hidden = !loopSupp || !wizData.loop_installed;
   put('wiz_loop_done', L.wiz_loop_done);
   const startBtn = $('wiz_start_btn');
+  const canSwitchFromSetup = !!(controls && cfg.setup_available && (cfg.model in KNOWN));
   if (wizData.needs_setup) {
     startBtn.textContent = L.wiz_start;
-    startBtn.disabled = running || !selObj || !selObj.fits || !controls;
+    startBtn.disabled = running || !selObj || !selObj.fits || !controls || !cfg.setup_available;
   } else {
     startBtn.textContent = selObj && selObj.installed ? L.wiz_switch_now : L.wiz_dl_switch;
-    startBtn.disabled = running || !selObj || !selObj.fits || !controls || (selObj && selObj.current) || !!busy || !!bench;
+    startBtn.disabled = running || !selObj || !selObj.fits || !canSwitchFromSetup || (selObj && selObj.current) || !!busy || !!bench;
+    if (!canSwitchFromSetup && !(cfg.model in KNOWN)) put('wiz_err', L.md_custom);
   }
 
   const showProg = task.phase && task.phase !== 'idle';
@@ -3247,10 +3284,14 @@ $('wiz_start_btn').addEventListener('click', async () => {
   const selObj = (wizData.models || []).find(m => m.key === wizSelected);
   if (!selObj || !selObj.fits) return;
   if (!wizData.needs_setup && phase !== 'setup') {
+    if (!cfg.setup_available || !(cfg.model in KNOWN)) { put('wiz_err', L.md_custom); return; }
     const reqBody = selObj.installed ? { model: wizSelected } : { model: wizSelected, download: true };
+    const wantLoop = !!(selObj.loop_supported && !$('wiz_loop_wrap').hidden && $('wiz_loop_chk').checked);
+    if (wantLoop) reqBody.loop = 2;
     const res = await control('/webchat/switch_model', reqBody, text => put('wiz_err', text));
     if (res.ok) {
-      phase = 'switching'; ready = false; downloading = !selObj.installed; switchAt = performance.now(); switchTo = wizSelected;
+      phase = 'switching'; ready = false; downloading = !selObj.installed || (wantLoop && !wizData.loop_installed);
+      switchAt = performance.now(); switchTo = wizSelected; switchLoop = wantLoop ? 2 : 0;
       showTab('chat'); pollIn(1000); refresh();
     } else if (!res.dropped) put('wiz_err', res.message || L.c_later);
     return;
@@ -3355,7 +3396,8 @@ function paintDiagnostics() {
   const circ = 113.1;
   ring.setAttribute('stroke-dashoffset', accPct != null ? (circ * (1 - Math.min(100, accPct) / 100)).toFixed(1) : String(circ));
 
-  const healthTau = health && typeof health.avg_tau === 'number' && health.avg_tau > 0 ? health.avg_tau : null;
+  const rawHealthTau = health ? (typeof health.tokens_per_pass === 'number' ? health.tokens_per_pass : health.avg_tau) : null;
+  const healthTau = typeof rawHealthTau === 'number' && rawHealthTau > 0 ? rawHealthTau : null;
   const shownTau = cntTau ? (sumTau / cntTau) : healthTau;
   put('dk_tau_v', shownTau != null ? shownTau.toFixed(2) : '–');
   put('dk_tau_sub', cntTau ? cntTau + ' runs' : (healthTau != null ? 'server avg' : 'tok/pass'));
@@ -3391,7 +3433,13 @@ $('diag_run_btn').addEventListener('click', async () => {
   $('diag_run_btn').disabled = true; put('diag_run_btn', L.diag_running);
   try {
     const r = await fetch('/webchat/diag/run', { method: 'POST', headers: { 'X-YASAKANI-Control': tok }, cache: 'no-store' });
-    const j = await r.json();
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      put('diag_run_hint', (j && j.error && j.error.message) || ('HTTP ' + r.status));
+      if (r.status === 403) await loadConfig();
+      return;
+    }
+    put('diag_run_hint', L.diag_hint);
     const box = $('diag_cards'); box.textContent = '';
     for (const c of (j.checks || [])) {
       const card = el('div', 'diag-card');
@@ -3434,7 +3482,6 @@ function scheduleDiagPoll() {
   if (tab !== 'diag' || document.hidden || quiet()) return;
   diagTimer = setTimeout(async () => {
     await loadConfig();
-    if (cfg.gpu) pushVramSample(cfg.gpu.used_mib, cfg.gpu.total_mib);
     paintDiagnostics();
     if ($('metrics_card').open) refreshMetrics();
     scheduleDiagPoll();
@@ -3506,11 +3553,13 @@ async function measure(editMode) {
   put('sp_state', failed || (avg ? t('sp_done', { s: ((stamps[pieces - 1] - tSend) / 1000).toFixed(1) }) : L.sp_short));
   if (n > 0) {
     const draftN = (timings && timings.draft_n) || 0, draftAcc = (timings && timings.draft_n_accepted) || 0;
-    const passes = draftN > 0 ? Math.max(1, n - draftAcc) : 0;
+    const passes = draftN > 0 ? Math.max(1, n - draftAcc) : ((timings && Number(timings.passes)) || 0);
+    const timingTau = timings && typeof timings.tokens_per_pass === 'number' ? timings.tokens_per_pass : (timings && typeof timings.avg_tau === 'number' ? timings.avg_tau : null);
+    const tau = (timingTau != null && timingTau > 0) ? timingTau : (passes > 0 ? n / passes : null);
     recordTelemetry({
-      at: new Date().toLocaleTimeString(), model: (cfg.model || 'custom') + (editMode ? ' [edit]' : ' [bench]'), loop: Number(cfg.loop_passes) || 1,
+      at: new Date().toLocaleTimeString(), model: activeModelLabel() + (editMode ? ' [edit]' : ' [bench]'), loop: Number(cfg.loop_passes) || 1,
       promptTok: usage ? (usage.prompt_tokens || 0) : 0, cachedTok: (usage && usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0,
-      genTok: n, ttftMs, tps: avg, draftN, draftAcc, acceptPct: draftN > 0 ? draftAcc / draftN * 100 : null, tau: passes > 0 ? n / passes : null,
+      genTok: n, ttftMs, tps: avg, draftN, draftAcc, acceptPct: draftN > 0 ? draftAcc / draftN * 100 : null, tau,
     });
   }
   refresh();
@@ -3583,19 +3632,28 @@ const BUILTIN_TOOLS = [
 let customTools = [];
 let agMessages = [], agPendingCalls = [];
 
-function paintAgentTools() {
-  const box = $('ag_tools'); box.textContent = '';
+function paintAgentChoice() {
   const sel = $('ag_choice');
   const prevChoice = sel.value;
   sel.textContent = '';
   for (const v of ['auto', 'required', 'none']) { const o = el('option', null, v); o.value = v; sel.appendChild(o); }
+  const all = BUILTIN_TOOLS.concat(customTools);
+  for (const item of all) {
+    if (!item.enabled) continue;
+    const fn = item.def.function;
+    const opt = el('option', null, 'function: ' + fn.name); opt.value = 'fn:' + fn.name; sel.appendChild(opt);
+  }
+  sel.value = Array.from(sel.options).some(o => o.value === prevChoice) ? prevChoice : 'auto';
+}
+function paintAgentTools() {
+  const box = $('ag_tools'); box.textContent = '';
   const all = BUILTIN_TOOLS.concat(customTools);
   all.forEach((item, idx) => {
     const fn = item.def.function;
     const row = el('div', 'tool-row');
     const lbl = el('label');
     const cb = el('input'); cb.type = 'checkbox'; cb.checked = item.enabled;
-    cb.addEventListener('change', () => { item.enabled = cb.checked; });
+    cb.addEventListener('change', () => { item.enabled = cb.checked; paintAgentChoice(); });
     lbl.appendChild(cb);
     lbl.appendChild(el('strong', null, fn.name));
     lbl.appendChild(el('span', 'desc', fn.description || ''));
@@ -3606,9 +3664,8 @@ function paintAgentTools() {
       row.appendChild(rm);
     }
     box.appendChild(row);
-    const opt = el('option', null, 'function: ' + fn.name); opt.value = 'fn:' + fn.name; sel.appendChild(opt);
   });
-  if (Array.from(sel.options).some(o => o.value === prevChoice)) sel.value = prevChoice;
+  paintAgentChoice();
 }
 $('ag_add_tool').addEventListener('click', () => {
   put('ag_custom_err', '');
@@ -3640,7 +3697,7 @@ async function runAgentTurn(appendUserPrompt) {
     agMessages = [{ role: 'user', content: p }];
     agPendingCalls = [];
   }
-  const choiceVal = $('ag_choice').value;
+  const choiceVal = appendUserPrompt ? $('ag_choice').value : 'auto';
   const toolChoice = choiceVal.startsWith('fn:') ? { type: 'function', function: { name: choiceVal.slice(3) } } : choiceVal;
   const payload = {
     messages: agMessages, stream: false,
@@ -3938,7 +3995,7 @@ function paintDsh() {
   const card = $('dsh_card');
   if (!card) return;
   const avail = !!cfg.dsh_available;
-  const s = dshState || { status: 'idle', dsh_installed: false, dsh_version: '0.2.1-rc.2', node_version: '', disabled_count: 18, model: cfg.model, loop_passes: cfg.loop_passes || 1, url: '', message: '', error: '' };
+  const s = dshState || { status: 'idle', dsh_installed: false, dsh_version: '0.2.1-rc.2', node_version: '', disabled_count: 20, model: cfg.model, loop_passes: cfg.loop_passes || 1, url: '', message: '', error: '' };
   const st = s.status || 'idle';
   const stMap = {
     idle: [L.dsh_st_idle, ''],
@@ -3962,21 +4019,22 @@ function paintDsh() {
   $('dsh_copy_btn').hidden = !running;
   $('dsh_stop_btn').hidden = !(running || busyDsh);
   const msgEl = $('dsh_msg');
+  const errTxt = typeof s.error === 'string' ? s.error : (s.error && s.error.message) || '';
   let msg = '';
   if (!avail) msg = L.dsh_unavail;
   else if (!ready && !running && !busyDsh) msg = L.dsh_wait_model;
-  else if (st === 'error' && s.error) msg = s.error;
+  else if (st === 'error' && errTxt) msg = errTxt;
   else if (s.message) msg = s.message;
   msgEl.textContent = msg;
   msgEl.className = 'hint' + (st === 'error' ? ' bad' : '');
   msgEl.hidden = !msg;
   const instStr = s.dsh_installed ? t('dsh_inst_yes', { v: s.dsh_version || '0.2.1-rc.2' }) : L.dsh_inst_no;
   put('dsh_meta', t('dsh_meta_tpl', {
-    m: s.model || cfg.model || 'custom',
+    m: (s.model && s.model !== 'custom') ? s.model : activeModelLabel(),
     t: String(s.loop_passes || cfg.loop_passes || 1),
     i: instStr,
     n: s.node_version || 'auto (v24)',
-    c: String(s.disabled_count || 18),
+    c: String(s.disabled_count || 20),
   }));
 }
 $('dsh_start_btn').addEventListener('click', async () => {
@@ -3994,8 +4052,19 @@ $('dsh_start_btn').addEventListener('click', async () => {
       cache: 'no-store',
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok && j.error) { dshAutoOpen = false; dshState = Object.assign({}, dshState || {}, { status: 'error', error: j.error }); }
-  } catch (e) { dshAutoOpen = false; }
+    if (!r.ok) {
+      dshAutoOpen = false;
+      const errMsg = typeof j.error === 'string' ? j.error : (j.error && j.error.message) || ('HTTP ' + r.status);
+      dshState = Object.assign({}, dshState || {}, { status: 'error', error: errMsg });
+      paintDsh();
+      return;
+    }
+  } catch (e) {
+    dshAutoOpen = false;
+    dshState = Object.assign({}, dshState || {}, { status: 'error', error: L.gone });
+    paintDsh();
+    return;
+  }
   await fetchDshState();
   scheduleDshPoll();
 });
@@ -4011,7 +4080,7 @@ $('dsh_stop_btn').addEventListener('click', async () => {
   paintDsh();
 });
 $('dsh_copy_btn').addEventListener('click', () => {
-  if (dshState && dshState.url) copyText(dshState.url, $('dsh_copy_btn'));
+  if (dshState && dshState.url) copyText($('dsh_copy_btn'), dshState.url);
 });
 
 function refresh() {
@@ -4031,7 +4100,7 @@ function showTab(name, fromAddress) {
     $('p_' + k).hidden = !on; b.setAttribute('aria-selected', on ? 'true' : 'false'); b.tabIndex = on ? 0 : -1;
   }
   if (!fromAddress) { try { window.history.replaceState(null, '', '#' + tab); } catch (e) {} }
-  if (tab === 'diag') { loadConfig().then(() => { if (cfg.gpu) pushVramSample(cfg.gpu.used_mib, cfg.gpu.total_mib); refresh(); }); scheduleDiagPoll(); }
+  if (tab === 'diag') { loadConfig().then(() => { refresh(); }); scheduleDiagPoll(); }
   else { clearTimeout(diagTimer); diagTimer = null; }
   if (tab === 'setup') { fetchSetupState(); scheduleWizPoll(); }
   else { clearTimeout(wizTimer); wizTimer = null; }
@@ -4161,7 +4230,7 @@ async function onStatus(s) {
     return;
   }
   lostAt = 0; lostTries = 0;
-  if (s.state === 'setup') { phase = 'setup'; ready = false; return; }
+  if (s.state === 'setup') { phase = 'setup'; ready = false; wasSetupFlow = true; return; }
   if (s.state === 'stopping') { endNow('stopped', 'ld_stopped'); return; }
   if (s.state === 'failed') { endNow('failed'); return; }
   checking = s.phase === 'checking';
@@ -4189,7 +4258,8 @@ async function onStatus(s) {
   switchAt = 0; switchTo = ''; switchLoop = 0;
   if (up) {
     ran = true; checking = false; downloading = false;
-    if (was === 'setup' && tab === 'setup') showTab('chat');
+    if ((was === 'setup' || wasSetupFlow) && tab === 'setup') { wasSetupFlow = false; showTab('chat'); }
+    else if (wasSetupFlow) { wasSetupFlow = false; }
   }
 }
 function pollIn(ms) { clearTimeout(pollTimer); pollTimer = setTimeout(tick, ms); }
@@ -4388,12 +4458,15 @@ $('upd_go').addEventListener('click', async () => {
   savedChats = await dbGetAll();
   activeChat = makeEmptyChat();
   await loadConfig();
-  if (!localStorage.getItem('yasakani_lang') && cfg.lang && TEXT[cfg.lang]) { langCode = cfg.lang; L = TEXT[langCode]; }
+  let savedLang = null;
+  try { savedLang = localStorage.getItem('yasakani_lang'); } catch (e) {}
+  if (!savedLang && cfg.lang && TEXT[cfg.lang]) { langCode = cfg.lang; L = TEXT[langCode]; }
   applyLanguage();
   grow();
   const initialHash = location.hash.slice(1);
   if (cfg.needs_setup) {
     phase = 'setup';
+    wasSetupFlow = true;
     showTab('setup', true);
   } else {
     showTab(initialHash || 'chat', true);

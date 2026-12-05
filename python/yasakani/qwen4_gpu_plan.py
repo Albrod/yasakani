@@ -108,9 +108,11 @@ PLE_CONV_BF16_BYTES = 1 * 8192 * 9 * 2             #    147,456 B =  0.141 MiB
 FIXED_GDN_PLE_MIB = FIXED_STATE_BYTES / MIB        # 61.546875 MiB (~61.55 MiB)
 ROTG4_SIDECAR_MIB = 11.8                           # Sink16 + Local512 exact BF16 ring across 10 QSA layers
 
-# Runtime scratch / CUDA graph / allocator overhead
-RUNTIME_OVERHEAD_MIB = 1229                        # ~1.20 GiB standard runtime workspace
-TIGHT_12GB_OVERHEAD_MIB = 973                      # ~0.95 GiB tight runtime workspace on 12 GB cards
+# Runtime scratch / CUDA graph / allocator overhead (calibrated against RTX 5090 v12c measurements:
+# EngineQwen4 scratch ~395 MiB + verify bufs ~15 MiB + CUDA graph/runtime ~50 MiB = ~460 MiB;
+# fixed GDN/PLE state 61.55 MiB + RotG4 sidecar 11.8 MiB are accounted for separately in cache_vram_mib).
+RUNTIME_OVERHEAD_MIB = 460                         # ~0.45 GiB measured runtime workspace
+TIGHT_12GB_OVERHEAD_MIB = 430                      # ~0.42 GiB tight runtime workspace on 12 GB cards
 VRAM_MARGIN_MIB = 512                              # 0.50 GiB desktop / driver safety margin
 TIGHT_12GB_MARGIN_MIB = 358                        # 0.35 GiB tight safety margin on 12 GB cards
 LINUX_16GB_EXTRA_MARGIN_MIB = 256                  # extra compositor safety margin on Linux <= 16 GB
@@ -154,6 +156,7 @@ CONTEXT_TIERS: Tuple[int, ...] = (
     524_288,    # 512K
     262_144,    # 256K
     131_072,    # 128K
+    65_536,     # 64K
     32_768,     # 32K
 )
 MIN_CONTEXT = 16_384
@@ -356,6 +359,8 @@ def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4) -> float:
       * RotG4 Sink16 + Local512 BF16 sidecar = ``11.80 MiB`` (when RotG4)
       * Variable KV + Indexer = ``max_ctx * kv_bytes_per_token(kv_mode)``
     """
+    if isinstance(max_ctx, bool) or int(max_ctx) <= 0:
+        raise ValueError(f"max_ctx must be a positive integer, got {max_ctx!r}")
     per_tok = kv_bytes_per_token(kv_mode)
     sidecar = ROTG4_SIDECAR_MIB if kv_mode in (KV_ROTG4, "rotg4") else 0.0
     return FIXED_GDN_PLE_MIB + sidecar + (int(max_ctx) * per_tok) / MIB
@@ -446,6 +451,8 @@ def max_context_for_vram(
 
     Returns 0 when not even ``MIN_CONTEXT`` (16,384) tokens fit.
     """
+    if isinstance(max_ctx_cap, bool) or int(max_ctx_cap) <= 0:
+        raise ValueError(f"max_ctx_cap must be a positive integer, got {max_ctx_cap!r}")
     overhead, margin, _ = _runtime_and_margin_mib(total_vram_mib, os_name=os_name)
     sidecar = ROTG4_SIDECAR_MIB if kv_mode in (KV_ROTG4, "rotg4") else 0.0
     fixed = (
@@ -543,7 +550,7 @@ def plan_ple_mode(
             mode_name="mmap",
             ple_host_gib=PLE_MMAP_RESIDENT_GIB,
             pinned=False,
-            file_suffix=".ple8" if has_ple8 else ".ple4",
+            file_suffix=".ple4" if has_ple4 else ".ple8",
             notes=tuple(notes),
         )
 
@@ -618,7 +625,7 @@ class Qwen4AutoPlan:
         d = (self.drafter or "off").strip().lower()
         if d == "mtp":
             return DRAFT_MTP
-        if d.startswith("dflash2") or d in ("bf16", "mxfp8", "k8"):
+        if d.startswith("dflash2") or d in ("bf16", "q8", "mxfp8", "k8"):
             return DRAFT_DFLASH2
         return DRAFT_NONE
 
@@ -872,6 +879,14 @@ def plan_qwen4(
     prefer:
         ``"balanced"`` (default) | ``"quality"`` | ``"context"``.
     """
+    if max_ctx is not None:
+        if isinstance(max_ctx, bool) or int(max_ctx) <= 0:
+            raise ValueError(f"max_ctx must be a positive integer, got {max_ctx!r}")
+        max_ctx = int(max_ctx)
+    if isinstance(min_ctx, bool) or int(min_ctx) <= 0:
+        raise ValueError(f"min_ctx must be a positive integer, got {min_ctx!r}")
+    min_ctx = int(min_ctx)
+
     kv_code = KV_ROTG4 if kv_mode in (KV_ROTG4, "rotg4") else (KV_BF16 if kv_mode in (KV_BF16, "bf16") else int(kv_mode))
     kv_name = "rotg4" if kv_code == KV_ROTG4 else "bf16"
 

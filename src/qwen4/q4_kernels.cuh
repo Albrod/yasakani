@@ -49,10 +49,22 @@ void launch_q4_embed_inject_vision(float* d_H, const uint16_t* d_vis_bf16,
 // x_h_opt: pre-converted __half[T, K] (when non-null & w.dtype==NVFP4, avoids ALL SMEM & float->half2!)
 void launch_q4_linear(const Q4Weight& w, const float* x, const __half* x_h_opt, float* y,
                       int T, cudaStream_t s, bool add = false);
+// Fast Prefill Q8_32 activation quantizer & Native INT8 Tensor Core GEMM (m16n8k32, T >= 16!)
+void launch_q4_quant_q8_prefill(const float* x, int32_t* qx, float* xsc, int T, int K, cudaStream_t s);
+void launch_q4_linear_q8_prepped(const Q4Weight& w, const int32_t* qx, const float* xsc, float* y,
+                                 int T, cudaStream_t s, bool add = false);
+// Ultra-Fast Prefill Fused Split-K=8 HC_down+inj + Fused HC_up+sigmoid*Hn+mean (NVFP4 FP16-TC & Q8 INT8-TC, T >= 16!)
+void launch_q4_hc_pre_prefill(const Q4Weight& down, const Q4Weight* inj_opt, const Q4Weight& up,
+                              const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
+                              float* lo_buf, __half* lo_h_buf, float* scratch_f32,
+                              float* x_out, __half* x_h_out, float* inj_out, int T, cudaStream_t s);
 // Fast M=2..8 Tensor Core GEMM (NVFP4 FP16-TC m16n8k16, Q8_32 INT8-TC m16n8k32, BF16/MXFP8 BF16-TC m16n8k16)
 void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h_opt,
                             const int32_t* qx_opt, const float* xsc_opt,
                             float* y, int T, cudaStream_t s, bool add = false);
+// Split-K=2 (256-CTA) Zero-SHFL Q8_32 INT8-TC for [2048, 4096] -> writes [2, T, 2048] partials for fused HC combine!
+void launch_q4_linear_tc_m8_q8_sk2(const Q4Weight& w, const int32_t* qx, const float* xsc,
+                                   float* y_part2, int T, cudaStream_t s);
 // 1020-CTA Fused M=2..8 Tensor Core LM Head + Per-Token Argmax (also writes d_logits_8 for get_logits)
 void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __half* x_h_opt,
                                     const int32_t* qx_opt, const float* xsc_opt,
@@ -67,7 +79,9 @@ void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, con
                                 float* rlog_buf, uint32_t* d_eid, float* d_ew8, float* d_sh_g_opt,
                                 int T, int E, int K_top, int H, cudaStream_t s,
                                 const int8_t* sg_in_opt = nullptr, int8_t* d_qx_out = nullptr,
-                                float* d_al_out = nullptr);
+                                float* d_al_out = nullptr,
+                                int32_t* d_gcount_opt = nullptr, int32_t* d_gexp_opt = nullptr,
+                                int32_t* d_goff_opt = nullptr, int32_t* d_gpairs_opt = nullptr);
 void launch_q4_moe_route_shgate(const float* router_logits, const float* x, const float* sh_gate_w,
                                 uint32_t* d_eid, float* d_ew8, float* d_sh_g_opt,
                                 int T, int E, int K_top, int H, cudaStream_t s);
@@ -102,11 +116,12 @@ void launch_q4_hc_down_inj_act(const Q4Weight& down_w, const Q4Weight* inj_bf16_
 void launch_q4_hc_up_mix_mean(const Q4Weight& up_w, const float* Hn,
                               const float* lo256, const __half* lo256_h,
                               float* x_out, __half* x_h_out, int T, cudaStream_t s);
-// Fused residual combine (H_s += inj_s * y) + optional next grouped RMSNorm (Hn + Hn_h + Hn_qx/xsc)
+// Fused residual combine (H_s += inj_s * y) + optional Split-K=2 reduce + optional next grouped RMSNorm (Hn + Hn_h + Hn_qx/xsc)
 void launch_q4_hc_combine_norm(float* H, const float* y, const float* inj4,
                                const float* next_norm_1plus,
                                float* Hn_next, __half* Hn_h_next, int32_t* Hn_qx_next, float* Hn_xsc_next,
-                               int T, int H_dim, int hc, float eps, cudaStream_t s);
+                               int T, int H_dim, int hc, float eps, cudaStream_t s,
+                               const float* y_part1_opt = nullptr);
 void launch_q4_hc_post_down_inj(float* lo, __half* lo_h, float* inj_opt, int T, cudaStream_t s);
 void launch_q4_hc_post_up_mix(const float* gate_8192, const float* Hn,
                               float* x_out, __half* x_h_out, int T, cudaStream_t s);
@@ -143,7 +158,7 @@ void launch_q4_gdn_conv_l2_ab(
     const float* qkvz, const float* ab, const float* conv_w, float* conv_state,
     const float* A_log, const float* dt_bias,
     float* q_out, float* k_out, float* v_out, float* beta_out, float* g_out,
-    int T, cudaStream_t s, bool write_state = true);
+    int T, cudaStream_t s, bool write_state = true, float* qkvz8_save_opt = nullptr);
 void launch_q4_gdn_state(
     const float* q, const float* k, const float* v, const float* beta, const float* g,
     float* S_state, float* core_out, int T, cudaStream_t s, bool write_state = true);
@@ -222,7 +237,9 @@ void launch_q4_qsa_attn(
     const int32_t* d_sel_idx,
     const int32_t* d_pos0, int T, int max_ctx,
     float* part_m, float* part_l, float* part_o,
-    float* out4096, __half* out4096_h, cudaStream_t s);
+    float* out4096, __half* out4096_h, cudaStream_t s,
+    uint16_t* k_dec_scratch = nullptr, uint16_t* v_dec_scratch = nullptr,
+    int host_ctx_len = 0);
 
 void q4_set_pdl_mask(int mask);
 int q4_get_pdl_mask();

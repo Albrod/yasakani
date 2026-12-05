@@ -110,11 +110,16 @@ class PackagingAndSafetyTests(unittest.TestCase):
                 self.assertLess(p.stat().st_size, QS.MAX_START_FILE, p.name)
 
     def test_version_constants(self):
-        self.assertEqual(QS.QS_VERSION, "0.6.2")
-        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.6.2-win-x64.zip")
-        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.2/" + QS.ENGINE_ZIP)
+        self.assertEqual(QS.QS_VERSION, "0.6.3")
+        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.6.3-win-x64.zip")
+        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.3/" + QS.ENGINE_ZIP)
+        self.assertEqual(QS.HARNESS_VERSION, "0.6.3")
+        self.assertEqual(QS.HARNESS_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.3/yasakani-harness-0.6.3.zip")
         self.assertRegex(QS.ENGINE_SHA256, r"^[0-9a-f]{64}$")
         self.assertEqual(QS.LOOP_MAX, 3)
+        readme = README_PATH.read_text(encoding="utf-8")
+        self.assertIn("YASAKANI quickstart 0.6.3", readme)
+        self.assertIn("Qwen4-35B-A3B", readme)
 
     def test_csp_and_zero_external_assets(self):
         self.assertIn("default-src 'none'", QS.PAGE_CSP)
@@ -464,7 +469,9 @@ class IntegratedDshZeroTelemetryTests(unittest.TestCase):
         )
         self.assertIn("baseURL: http://127.0.0.1:8765/v1", patch)
         self.assertIn("yasakani-dsh-ja", patch)
-        self.assertEqual(len(QS.DSH_DISABLED_PLUGINS), 18)
+        self.assertEqual(len(QS.DSH_DISABLED_PLUGINS), 20)
+        self.assertIn("ui-plugin-manager", QS.DSH_DISABLED_PLUGINS)
+        self.assertIn("plugin-manager", QS.DSH_DISABLED_PLUGINS)
         for pid in QS.DSH_DISABLED_PLUGINS:
             self.assertIn("- id: %s\n  disabled: true\n" % pid, patch)
         self.assertIn("- id: session-title-llm\n  disabled: true\n", patch)
@@ -474,7 +481,7 @@ class IntegratedDshZeroTelemetryTests(unittest.TestCase):
         if not hpy.is_file():
             self.skipTest("harness.py not next to quickstart in isolated packaging tree")
         txt = hpy.read_text(encoding="utf-8")
-        self.assertIn('HARNESS_VERSION = "0.5.2"', txt)
+        self.assertIn('HARNESS_VERSION = "0.6.3"', txt)
         self.assertIn('denv["DSH_TELEMETRY_DISABLED"] = "1"', txt)
         self.assertIn('"--loop"', txt)
         for pid in QS.DSH_DISABLED_PLUGINS:
@@ -509,7 +516,7 @@ class IntegratedDshZeroTelemetryTests(unittest.TestCase):
             st = json.loads(raw)
             self.assertEqual(st["status"], "idle")
             self.assertTrue(st["telemetry_disabled"])
-            self.assertEqual(st["disabled_count"], 18)
+            self.assertEqual(st["disabled_count"], 20)
             self.assertEqual(st["loop_passes"], 3)
 
             # Security checks: bad host, missing origin, wrong token
@@ -519,13 +526,542 @@ class IntegratedDshZeroTelemetryTests(unittest.TestCase):
             bad_tok = {"Origin": "http://127.0.0.1:%d" % port, QS.ControlRequest.HEADER: "wrong"}
             self.assertEqual(_http_req(port, "POST", "/webchat/dsh/start", bad_tok, {"thinking": "high"})[0], 403)
             self.assertEqual(_http_req(port, "POST", "/webchat/dsh/stop", bad_tok, {})[0], 403)
-            # Invalid thinking level rejected with 400
+            # Invalid thinking level rejected with 400 and recorded in state.error
             self.assertEqual(_http_req(port, "POST", "/webchat/dsh/start", good_hdr, {"thinking": "turbo"})[0], 400)
-            # Valid stop returns 200 and preserves token
+            st_err = json.loads(_http_req(port, "GET", "/webchat/dsh/state")[1])
+            self.assertIn("thinking must be", st_err["error"])
+            # Valid stop returns 200, clears error, and preserves token
             code, raw, _ = _http_req(port, "POST", "/webchat/dsh/stop", good_hdr, {})
             self.assertEqual(code, 200)
-            self.assertEqual(json.loads(raw)["status"], "idle")
+            stopped = json.loads(raw)
+            self.assertEqual(stopped["status"], "idle")
+            self.assertEqual(stopped["error"], "")
             self.assertIsNotNone(ctrl.token)
+
+
+class V063RegressionTests(unittest.TestCase):
+    """Regression tests for v0.6.3 Linux, Qwen4, integrated Harness, SetupManager, and chat.html fixes."""
+
+    def _make_qwen4_dir(self, root: Path, model_id="qwen4-35b-a3b-p3", with_vision=False):
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "yasakani.json").write_text(
+            json.dumps({"architecture": "qwen4_moe", "model_id": model_id, "profile": "p3_lnord3"}),
+            encoding="utf-8",
+        )
+        (root / "qwen4-35b-a3b-quality-16gb.yskn").write_bytes(b"YQK4" + b"\x00" * 32)
+        (root / "qwen4.ple4").write_bytes(b"\x00" * 16)
+        if with_vision:
+            (root / "qwen4_vision_q8.yskn").write_bytes(b"YQV4" + b"\x00" * 16)
+        return root
+
+    def test_c8_linux_build_bin_and_qwen4_library_lookup(self):
+        with tempfile.TemporaryDirectory(prefix="yskn_c8_") as td:
+            repo = Path(td)
+            qs_dir = repo / "quickstart"
+            qs_dir.mkdir()
+            home = repo / "home"
+            home.mkdir()
+            for rel in (Path("build") / "bin" / "libyskn.so", Path("build_hip") / "bin" / "libyskn.so"):
+                so = repo / rel
+                so.parent.mkdir(parents=True, exist_ok=True)
+                so.write_bytes(b"ELF")
+                got = QS.find_linux_engine_lib(str(home), qs_dir=str(qs_dir), environ={})
+                self.assertEqual(Path(got).resolve(), so.resolve())
+                so.unlink()
+
+            q4_so = repo / "build" / "bin" / "libyskn_qwen4.so"
+            q4_so.parent.mkdir(parents=True, exist_ok=True)
+            q4_so.write_bytes(b"ELF-Q4")
+            got_q4 = QS.find_qwen4_engine_lib(str(home), qs_dir=str(qs_dir), environ={}, plat="linux")
+            self.assertEqual(Path(got_q4).resolve(), q4_so.resolve())
+
+            env_q4 = repo / "custom_q4.so"
+            env_q4.write_bytes(b"ELF-ENV")
+            got_env = QS.find_qwen4_engine_lib(
+                str(home), qs_dir=str(qs_dir), environ={"YASAKANI_QWEN4_DLL": str(env_q4)}, plat="linux"
+            )
+            self.assertEqual(Path(got_env).resolve(), env_q4.resolve())
+
+    def test_c9_resolve_command_dll_and_config_model_id_preservation(self):
+        with tempfile.TemporaryDirectory(prefix="yskn_c9_") as td:
+            root = Path(td)
+            q4_dir = self._make_qwen4_dir(root / "q4_model", model_id="qwen4-35b-a3b-custom")
+            reg_dir = root / "q3_model"
+            reg_dir.mkdir()
+            (reg_dir / "yasakani.json").write_text("{}", encoding="utf-8")
+            eng = root / "engine"
+            eng.mkdir()
+            main_dll = eng / "yskn.dll"
+            main_dll.write_bytes(b"MZ")
+
+            # Non-Qwen4 keeps --dll engine/yskn.dll
+            self.assertEqual(QS.resolve_command_dll(str(reg_dir), str(main_dll), home=str(root), qs_dir=str(root), environ={}, plat="win32"), str(main_dll))
+            # Qwen4 without sibling yskn_qwen4.dll omits --dll instead of forcing engine/yskn.dll
+            self.assertIsNone(QS.resolve_command_dll(str(q4_dir), str(main_dll), home=str(root), qs_dir=str(root), environ={}, plat="win32"))
+            # Qwen4 with sibling yskn_qwen4.dll passes sibling yskn_qwen4.dll
+            q4_dll = eng / "yskn_qwen4.dll"
+            q4_dll.write_bytes(b"MZ-Q4")
+            self.assertEqual(
+                Path(QS.resolve_command_dll(str(q4_dir), str(main_dll), home=str(root), qs_dir=str(root), environ={}, plat="win32")).resolve(),
+                q4_dll.resolve(),
+            )
+            # Qwen4 with YASAKANI_QWEN4_DLL set omits --dll so package reads env var directly
+            self.assertIsNone(
+                QS.resolve_command_dll(str(q4_dir), str(main_dll), home=str(root), qs_dir=str(root),
+                                       environ={"YASAKANI_QWEN4_DLL": str(q4_dll)}, plat="win32")
+            )
+
+            # config_bytes() preserves Qwen4 conf["model_id"] instead of clobbering to qwen3.8-27b
+            port = QS.pick_port(29460)
+            conf = {"lang": "en", "model": "custom", "model_id": "qwen4-35b-a3b-custom", "version": QS.QS_VERSION}
+            sess = QS.WebSession("custom", None, None, model_id="qwen4-35b-a3b-custom")
+            srv = QS.LocalServer(("127.0.0.1", port), QS.make_web_handler(b"<html></html>", conf, None, port, session=sess))
+            threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+            self.addCleanup(srv.close_connections)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            got_cfg = json.loads(_http_req(port, "GET", "/webchat/config")[1])
+            self.assertEqual(got_cfg["model_id"], "qwen4-35b-a3b-custom")
+
+            # Even with a default WebSession("custom"), conf["model_id"] is preserved before engine ready
+            port2 = QS.pick_port(29470)
+            sess2 = QS.WebSession("custom", None, None)
+            srv2 = QS.LocalServer(("127.0.0.1", port2), QS.make_web_handler(b"<html></html>", conf, None, port2, session=sess2))
+            threading.Thread(target=srv2.serve_forever, args=(0.05,), daemon=True).start()
+            self.addCleanup(srv2.close_connections)
+            self.addCleanup(srv2.server_close)
+            self.addCleanup(srv2.shutdown)
+            got_cfg2 = json.loads(_http_req(port2, "GET", "/webchat/config")[1])
+            self.assertEqual(got_cfg2["model_id"], "qwen4-35b-a3b-custom")
+
+    def test_c9_main_qwen4_checks_rc2_state_and_compare_guard(self):
+        with tempfile.TemporaryDirectory(prefix="yskn_c9_main_") as td:
+            root = Path(td)
+            home = root / "home"
+            (home / "engine").mkdir(parents=True)
+            (home / "engine" / "yskn.dll").write_bytes(b"MZ")
+            (home / "engine" / "pyproject.toml").write_text("[project]\nname='yasakani'\n", encoding="utf-8")
+            (home / "venv" / "Scripts").mkdir(parents=True)
+            (home / "venv" / "Scripts" / "python.exe").write_bytes(b"")
+            (home / "quickstart_state.json").write_text(
+                json.dumps({"engine_sha": QS.ENGINE_SHA256, "venv_ok": True, "update_check": False}),
+                encoding="utf-8",
+            )
+            q4_dir = self._make_qwen4_dir(root / "q4_folder", model_id="qwen4-35b-a3b-p3")
+            calls = []
+
+            def fake_call(cmd, env=None):
+                calls.append((list(cmd), dict(env or {})))
+                if len(cmd) >= 4 and cmd[1:3] == ["-m", "yasakani"]:
+                    sub = cmd[3]
+                    if sub == "info":
+                        return 0
+                    if sub in ("verify", "selfcheck"):
+                        return 2  # no sha256 / no selfcheck.json
+                return 0
+
+            card = dict(index=0, uuid="GPU-a", name="NVIDIA GeForce RTX 4090", cc=(8, 9), total=24564, used=800, driver="616.92")
+            out = io.StringIO()
+            with mock.patch.object(QS, "is_windows", lambda plat=None: True), \
+                    mock.patch.object(QS, "is_linux", lambda plat=None: False), \
+                    mock.patch.object(QS, "query_gpus", lambda run=None: [dict(card)]), \
+                    mock.patch.object(QS, "cuda_driver_version", lambda load=None: 13040), \
+                    mock.patch.object(QS.subprocess, "call", fake_call), \
+                    mock.patch.dict(os.environ, {"YASAKANI_NO_UPDATE_CHECK": "1"}), \
+                    contextlib.redirect_stdout(out):
+                rc = QS.main(["--home", str(home), "--model-dir", str(q4_dir), "--action", "compare", "--lang", "en"])
+            self.assertEqual(rc, 0, out.getvalue())
+            # verify/selfcheck rc=2 skipped gracefully without failing with rc=6
+            self.assertIn("skipping this check", out.getvalue())
+            # Never forced --dll engine/yskn.dll for Qwen4
+            for cmd, _ in calls:
+                if "--dll" in cmd:
+                    self.assertNotIn("yskn.dll", os.path.basename(cmd[cmd.index("--dll") + 1]))
+            # compare did NOT launch lookahead_check.py
+            self.assertFalse(any("lookahead_check.py" in " ".join(c) for c, _ in calls))
+            self.assertIn("look-ahead comparison works with the Qwen3.8 models only", out.getvalue())
+            # Fresh state must NOT be polluted with st["model"] = "quality"
+            st_after = json.loads((home / "quickstart_state.json").read_text(encoding="utf-8"))
+            self.assertNotIn("model", st_after)
+
+    def test_dsh_compaction_headroom_dynamic_for_small_ctx(self):
+        for ctx, want_hr in ((8192, 2048), (16384, 4096), (32768, 8192), (65536, 16384), (104025, 26006)):
+            patch = QS.build_dsh_patch(8765, "m", "M", ctx, "C:/ws")
+            self.assertIn("- id: compaction-basic\n  config:\n    headroomTokens: %d\n" % want_hr, patch, ctx)
+            m_out = int(re.search(r"maxTokens:\s*(\d+)", patch).group(1))
+            msg_budget = ctx - m_out
+            pressure = msg_budget - want_hr
+            retain = int(msg_budget * 0.16)
+            self.assertGreater(pressure, retain, (ctx, m_out, want_hr, pressure, retain))
+        patch_256k = QS.build_dsh_patch(8765, "m", "M", 262144, "C:/ws")
+        self.assertNotIn("- id: compaction-basic", patch_256k)
+
+    def test_dsh_vision_detection_ink2_qwen4_and_models_endpoint(self):
+        with tempfile.TemporaryDirectory(prefix="yskn_dsh_vis_") as td:
+            root = Path(td)
+            empty = root / "empty"
+            empty.mkdir()
+            self.assertFalse(QS.detect_dsh_vision(str(empty)))
+
+            ink = root / "ink"
+            ink.mkdir()
+            (ink / "inkling_2_mini_vision.yskn").write_bytes(b"v")
+            self.assertTrue(QS.detect_dsh_vision(str(ink)))
+
+            q4 = self._make_qwen4_dir(root / "q4", with_vision=True)
+            self.assertTrue(QS.detect_dsh_vision(str(q4)))
+
+            # Live /v1/models vision: true works even if mdir has no vision file
+            class VisH(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def do_GET(self):
+                    body = json.dumps({"object": "list", "data": [{"id": "qwen4", "vision": True}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), VisH)
+            threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            self.assertTrue(QS.detect_dsh_vision(str(empty), engine_port=srv.server_address[1]))
+
+    def test_dsh_web_search_strip_and_relay(self):
+        payload = {
+            "model": "qwen3.8-27b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "web_search", "parameters": {}}},
+                {"type": "function", "function": {"name": "web_fetch", "parameters": {}}},
+                {"type": "function", "function": {"name": "read_file", "parameters": {}}},
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "web_search"}},
+        }
+        out = json.loads(QS.strip_dsh_web_search_tools(json.dumps(payload).encode("utf-8")).decode("utf-8"))
+        self.assertEqual([t["function"]["name"] for t in out["tools"]], ["web_fetch", "read_file"])
+        self.assertEqual(out["tool_choice"], "auto")
+
+        # Only web_search tool -> removes tools and tool_choice cleanly
+        only_ws = {"messages": [], "tools": [{"type": "function", "function": {"name": "web_search"}}], "tool_choice": "required"}
+        out2 = json.loads(QS.strip_dsh_web_search_tools(json.dumps(only_ws).encode("utf-8")).decode("utf-8"))
+        self.assertNotIn("tools", out2)
+        self.assertNotIn("tool_choice", out2)
+
+        # End-to-end loopback relay test
+        seen = {}
+
+        class EchoEngine(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                seen["body"] = json.loads(self.rfile.read(n).decode("utf-8"))
+                resp = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        eng = ThreadingHTTPServer(("127.0.0.1", 0), EchoEngine)
+        threading.Thread(target=eng.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(eng.server_close)
+        self.addCleanup(eng.shutdown)
+
+        relay, rport = QS.open_dsh_relay(eng.server_address[1], preferred_port=QS.pick_port(29480))
+        self.addCleanup(QS.close_page_server, relay)
+        code, raw, _ = _http_req(rport, "POST", "/v1/chat/completions", {}, payload)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw), {"ok": True})
+        self.assertEqual([t["function"]["name"] for t in seen["body"]["tools"]], ["web_fetch", "read_file"])
+
+    def test_dsh_windows_workspace_default_and_migration(self):
+        # Home outside user profile -> user_home/yasakani_workspace (when ASCII)
+        ws = QS.default_dsh_workspace(r"D:\work\yskn", plat="win32", user_home=r"C:\Users\alice")
+        self.assertEqual(ws.replace("\\", "/"), "C:/Users/alice/yasakani_workspace")
+        # Non-ASCII user profile -> safely falls back to home/harness/workspace
+        ws_ja = QS.default_dsh_workspace(r"D:\work\yskn", plat="win32", user_home="C:\\Users\\太郎")
+        self.assertTrue(ws_ja.replace("\\", "/").endswith("/harness/workspace"))
+        # Home inside user profile -> stays in home/harness/workspace
+        ws_in = QS.default_dsh_workspace(r"C:\Users\alice\yskn", plat="win32", user_home=r"C:\Users\alice")
+        self.assertTrue(ws_in.replace("\\", "/").endswith("/alice/yskn/harness/workspace"))
+        # Linux -> always home/harness/workspace
+        ws_lin = QS.default_dsh_workspace("/opt/yskn", plat="linux", user_home="/home/alice")
+        self.assertTrue(ws_lin.replace("\\", "/").endswith("/opt/yskn/harness/workspace"))
+
+        # Stale & pre-migration storages/workspace.json migration
+        with tempfile.TemporaryDirectory(prefix="yskn_ws_mig_") as td:
+            root = Path(td)
+            dsh_home = root / "dsh_home"
+            old_ws = root / "harness" / "workspace"
+            new_ws = root / "user_ws"
+            old_ws.mkdir(parents=True)
+            new_ws.mkdir(parents=True)
+            (dsh_home / "storages").mkdir(parents=True)
+            ws_json = dsh_home / "storages" / "workspace.json"
+            ws_json.write_text(json.dumps({
+                "tables": {
+                    "workspaces": {
+                        "w1": {"path": str(old_ws)},
+                        "w2": {"path": str(root / "deleted_missing_dir")},
+                        "w3": {"path": str(new_ws)},
+                    }
+                }
+            }), encoding="utf-8")
+            self.assertTrue(QS.migrate_dsh_workspace_json(str(dsh_home), str(new_ws), old_workspace=str(old_ws)))
+            after = json.loads(ws_json.read_text(encoding="utf-8"))
+            for k in ("w1", "w2", "w3"):
+                self.assertEqual(Path(after["tables"]["workspaces"][k]["path"]).resolve(), new_ws.resolve())
+            self.assertFalse(QS.migrate_dsh_workspace_json(str(dsh_home), str(new_ws), old_workspace=str(old_ws)))
+
+    def test_dsh_local_zip_sha256_safe_extract_and_cancel_npm(self):
+        import zipfile
+        with tempfile.TemporaryDirectory(prefix="yskn_dsh_sec_") as td:
+            root = Path(td)
+            # Local <home>/yasakani-harness-0.6.3.zip with wrong SHA-256 must be rejected
+            bad_zip = root / QS.HARNESS_ZIP
+            with zipfile.ZipFile(str(bad_zip), "w") as zf:
+                zf.writestr("harness_files/dsh.package-lock.json", "{}")
+            mgr = QS.DshManager(str(root), str(root), engine_port=28765, model_name="quality", mdir=str(root))
+            with self.assertRaises(RuntimeError) as cm:
+                mgr._ensure_harness_files(str(root / "harness"))
+            self.assertIn("SHA-256 mismatch", str(cm.exception))
+
+            # Explicit --harness-zip bypasses SHA-256 check (for offline/E2E)
+            mgr2 = QS.DshManager(str(root), str(root), engine_port=28765, model_name="quality", mdir=str(root), harness_zip=str(bad_zip))
+            out_hf = mgr2._ensure_harness_files(str(root / "harness2"))
+            self.assertTrue(Path(out_hf, "dsh.package-lock.json").is_file())
+
+            # _ensure_node uses safe_extract (rejects zip traversal)
+            evil_node = root / "harness3" / QS.DSH_NODE_ZIP
+            evil_node.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(str(evil_node), "w") as zf:
+                zf.writestr("../escape.txt", "evil")
+            mgr3 = QS.DshManager(str(root), str(root), engine_port=28765, model_name="quality", mdir=str(root))
+            with mock.patch.object(mgr3, "_find_node", lambda: (None, None)), \
+                    mock.patch.object(mgr3, "_fetch_verified", lambda *a, **k: None), \
+                    mock.patch.object(QS.sys, "platform", "win32"):
+                with self.assertRaises(RuntimeError) as cm2:
+                    mgr3._ensure_node(str(root / "harness3"))
+            self.assertIn("unsafe path", str(cm2.exception))
+
+            # stop() cancels npm ci tracked in self._proc and prevents _run() from writing status="error"
+            mgr4 = QS.DshManager(str(root), str(root), engine_port=28765, model_name="quality", mdir=str(root), harness_zip=str(bad_zip))
+            started_npm = threading.Event()
+
+            class FakeNpmProc:
+                def __init__(self, cmd, **kw):
+                    self.cmd = cmd
+                    self.rc = None
+                    self.pid = 99999
+                    started_npm.set()
+
+                def poll(self):
+                    return self.rc
+
+                def terminate(self):
+                    self.rc = -15
+
+                def wait(self, timeout=None):
+                    return self.rc
+
+            hf_dir = root / "harness4" / "harness_files"
+            hf_dir.mkdir(parents=True)
+            (hf_dir / "dsh.package.json").write_text("{}", encoding="utf-8")
+            (hf_dir / "dsh.package-lock.json").write_text("{}", encoding="utf-8")
+            fake_node = root / "node.exe"
+            fake_node.write_bytes(b"")
+            seen_cmds = []
+
+            def fake_popen(cmd, **kw):
+                seen_cmds.append(cmd)
+                return FakeNpmProc(cmd, **kw)
+
+            with mock.patch.object(mgr4, "_find_node", lambda: (str(fake_node), "v24.16.0")), \
+                    mock.patch.object(mgr4, "_find_dsh", lambda: (None, None, None)), \
+                    mock.patch.object(mgr4, "_find_harness_files", lambda: str(hf_dir)), \
+                    mock.patch.object(QS.subprocess, "Popen", fake_popen):
+                code, _ = mgr4.start(thinking="high", workspace=str(root / "ws"))
+                self.assertEqual(code, 202)
+                self.assertTrue(started_npm.wait(5))
+                st_stop = mgr4.stop()
+                if mgr4._thread is not None:
+                    mgr4._thread.join(5)
+            self.assertEqual(st_stop["status"], "idle")
+            self.assertEqual(mgr4.state()["status"], "idle")
+            self.assertEqual(mgr4.state()["error"], "")
+            self.assertTrue(any("--cache" in c for c in seen_cmds), seen_cmds)
+
+    def test_linux_venv_auto_update_detection(self):
+        with tempfile.TemporaryDirectory(prefix="yskn_lvenv_") as td:
+            root = Path(td)
+            pkg = root / "python"
+            (pkg / "yasakani").mkdir(parents=True)
+            (pkg / "pyproject.toml").write_text('dependencies = ["tiktoken>=0.7"]\n', encoding="utf-8")
+            (pkg / "yasakani" / "__init__.py").write_text('__version__ = "0.6.3"\n', encoding="utf-8")
+            vpy = root / "venv" / "bin" / "python"
+            vpy.parent.mkdir(parents=True)
+            vpy.write_bytes(b"")
+
+            # Missing tiktoken / old version triggers update
+            need, fp = QS.linux_venv_needs_update(
+                str(vpy), str(pkg), {"venv_ok": True},
+                run=lambda *a, **k: SimpleNamespace(returncode=1, stdout=""),
+            )
+            self.assertTrue(need)
+            self.assertTrue(fp)
+
+            need2, _ = QS.linux_venv_needs_update(
+                str(vpy), str(pkg), {"venv_ok": True},
+                run=lambda *a, **k: SimpleNamespace(returncode=0, stdout="0.6.2\n"),
+            )
+            self.assertTrue(need2)
+
+            # Matching stored fingerprint skips check cleanly
+            need3, _ = QS.linux_venv_needs_update(
+                str(vpy), str(pkg), {"venv_ok": True, "linux_pkg_fp": fp},
+                run=lambda *a, **k: self.fail("should not spawn python when fingerprint matches"),
+            )
+            self.assertFalse(need3)
+
+            # Changed pyproject.toml invalidates stored fingerprint
+            (pkg / "pyproject.toml").write_text('dependencies = ["tiktoken>=0.8"]\n', encoding="utf-8")
+            need4, fp2 = QS.linux_venv_needs_update(
+                str(vpy), str(pkg), {"venv_ok": True, "linux_pkg_fp": fp},
+                run=lambda *a, **k: SimpleNamespace(returncode=0, stdout="0.6.3\n"),
+            )
+            self.assertTrue(need4)
+            self.assertNotEqual(fp, fp2)
+
+    def test_setup_manager_run_proc_cancel_and_disk_check(self):
+        with tempfile.TemporaryDirectory(prefix="yskn_sm_") as td:
+            root = Path(td)
+            mgr = QS.SetupManager(
+                QS.Ui("en"), SimpleNamespace(skip_checks=False, engine_zip=None), str(root),
+                st={"engine_sha": QS.ENGINE_SHA256, "venv_ok": True}, save=lambda: None,
+                gpu={"name": "RTX 5090", "total": 32607, "used": 1000, "cc": (12, 0), "driver": "616.92"},
+            )
+            # _run_proc tracks self._proc and terminates on cancel()
+            terminated = []
+
+            class StubProc:
+                def __init__(self, *a, **k):
+                    self.rc = None
+
+                def poll(self):
+                    return self.rc
+
+                def terminate(self):
+                    terminated.append(1)
+                    self.rc = -15
+
+                def wait(self, timeout=None):
+                    return self.rc
+
+            with mock.patch.object(QS.subprocess, "Popen", StubProc):
+                threading.Timer(0.15, mgr.cancel).start()
+                with self.assertRaises(QS.SetupCancelled):
+                    mgr._run_proc(["dummy"])
+            self.assertTrue(terminated)
+            self.assertIsNone(mgr._proc)
+
+            # Disk space check before downloading model fails cleanly when free < need_gb
+            (root / "engine").mkdir()
+            (root / "engine" / "yskn.dll").write_bytes(b"MZ")
+            (root / "engine" / "pyproject.toml").write_text("", encoding="utf-8")
+            (root / "venv" / "Scripts").mkdir(parents=True)
+            (root / "venv" / "Scripts" / "python.exe").write_bytes(b"")
+            (root / "venv" / "bin").mkdir(parents=True)
+            (root / "venv" / "bin" / "python").write_bytes(b"")
+            mgr2 = QS.SetupManager(
+                QS.Ui("en"), SimpleNamespace(skip_checks=True, engine_zip=None), str(root),
+                st={"engine_sha": QS.ENGINE_SHA256, "venv_ok": True}, save=lambda: None,
+                gpu={"name": "RTX 5090", "total": 32607, "used": 1000, "cc": (12, 0), "driver": "616.92"},
+            )
+            with mock.patch.object(QS, "is_linux", lambda plat=None: False), \
+                    mock.patch.object(QS, "is_windows", lambda plat=None: True), \
+                    mock.patch.object(QS.shutil, "disk_usage", lambda p: SimpleNamespace(total=100 << 30, used=99 << 30, free=2 << 30)):
+                with self.assertRaises(RuntimeError) as cm:
+                    mgr2._run_real("quality", False)
+            self.assertIn("Not enough free disk space", str(cm.exception))
+
+    def test_flush_keys_linux_stop_process_siblings_and_help(self):
+        # Linux flush_keys uses termios.tcflush + select non-blocking drain
+        flushed, selects = [], []
+        fake_termios = SimpleNamespace(TCIFLUSH=0, tcflush=lambda fd, q: flushed.append((fd, q)))
+        fake_select = SimpleNamespace(select=lambda r, w, x, t: (selects.append(t) or ([], [], [])))
+        orig_import = __import__
+
+        def fake_import(name, *a, **k):
+            if name == "msvcrt":
+                raise ImportError("no msvcrt on linux")
+            return orig_import(name, *a, **k)
+
+        with mock.patch("builtins.__import__", fake_import), \
+                mock.patch.dict(QS.sys.modules, {"termios": fake_termios, "select": fake_select}), \
+                mock.patch.object(QS.sys, "stdin", SimpleNamespace(isatty=lambda: True, fileno=lambda: 0)):
+            QS.flush_keys()
+        self.assertEqual(flushed, [(0, 0)])
+        self.assertEqual(selects, [0])
+
+        # stop_process checks sibling Inkling-2 and Qwen4 DLLs too
+        with tempfile.TemporaryDirectory(prefix="yskn_sib_") as td:
+            eng = Path(td) / "engine"
+            eng.mkdir()
+            for fn in ("yskn.dll", "yskn_inkling2.dll", "yskn_qwen4.dll"):
+                (eng / fn).write_bytes(b"MZ")
+            waited = []
+            done_proc = SimpleNamespace(poll=lambda: 0)
+            with mock.patch.object(QS, "is_windows", lambda plat=None: True), \
+                    mock.patch.object(QS, "wait_released", lambda p: waited.append(os.path.basename(p)) or True):
+                QS.stop_process(done_proc, lib=str(eng / "yskn.dll"))
+            self.assertEqual(set(waited), {"yskn.dll", "yskn_inkling2.dll", "yskn_qwen4.dll"})
+
+        # --model help includes gemma4, and ctx_gemma4 reports 65,536
+        self.assertIn("65,536", QS.Ui("en").t("ctx_gemma4", n="32,768"))
+        self.assertIn("65,536", QS.Ui("ja").t("ctx_gemma4", n="32,768"))
+        help_buf = io.StringIO()
+        with contextlib.redirect_stdout(help_buf), self.assertRaises(SystemExit):
+            QS.parse_args(["--help"])
+        self.assertIn("gemma4", help_buf.getvalue())
+
+    def test_chat_html_dom_ids_and_v063_ui_invariants(self):
+        html = PAGE_PATH.read_text(encoding="utf-8")
+        script = re.search(r"<script>(.*)</script>", html, re.S).group(1)
+        # Every static $('id') call must have a matching id="id" in HTML
+        defined_ids = set(re.findall(r'\bid="([^"]+)"', html))
+        used_ids = set(re.findall(r"\$\('([A-Za-z0-9_]+)'\)", script))
+        self.assertEqual(sorted(used_ids - defined_ids), [], "DOM IDs referenced in JS but missing from HTML")
+
+        # Specific v0.6.3 UI invariants
+        self.assertIn("copyText($('dsh_copy_btn'), dshState.url)", script)
+        self.assertNotIn("copyText(dshState.url, $('dsh_copy_btn'))", script)
+        self.assertIn("wasSetupFlow", script)
+        self.assertIn("if (!line) return;", script)
+        self.assertIn("const choiceVal = appendUserPrompt ? $('ag_choice').value : 'auto';", script)
+        self.assertIn("if (!item.enabled) continue;", script)
+        self.assertIn("timings.prompt_ms", script)
+        self.assertIn("timings.predicted_per_second", script)
+        self.assertIn("timings.tokens_per_pass", script)
+        self.assertIn("mcard info-only", script)
+        self.assertIn("try { savedLang = localStorage.getItem('yasakani_lang'); }", script)
+        # BODY_MAX check happens before clearing box.value in send()
+        send_fn = re.search(r"async function send\(\) \{.*?\n\}", script, re.S).group(0)
+        self.assertLess(send_fn.index("BODY_MAX"), send_fn.index("box.value = ''"))
+        # Only one document-level Escape keydown listener
+        self.assertEqual(len(re.findall(r"document\.addEventListener\('keydown'", script)), 1)
+        # #drawer_bg click handles input_modal
+        self.assertIn("if (!$('input_modal').hidden) { closeInputModal(null); return; }", script)
+        # No duplicate pushVramSample inside scheduleDiagPoll or showTab
+        diag_poll = re.search(r"function scheduleDiagPoll\(\) \{.*?\n\}", script, re.S).group(0)
+        self.assertNotIn("pushVramSample", diag_poll)
+        show_tab = re.search(r"function showTab\(name, fromAddress\) \{.*?\n\}", script, re.S).group(0)
+        self.assertNotIn("pushVramSample", show_tab)
 
 
 if __name__ == "__main__":

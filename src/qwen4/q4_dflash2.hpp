@@ -99,6 +99,16 @@ class Q4DFlash2 {
   // If `pos0 < 0`, appends starting at internal `kv_pos_`. Updates `kv_pos_ = start + n_accept`.
   void commit_kv(int n_accept, int pos0 = -1, bool use_graph = true);
 
+  // Record device-parameterized `commit_kv` kernels for `*d_n_commit` (1..8) directly onto an arbitrary stream `s`
+  // reading start position from device scalar `d_cpos` (single CUDA-Graph fork/join capture safe for all n=1..8!).
+  // Caller updates logical position via `set_kv_pos(pos0 + n_accept)`.
+  void record_commit_kv_dyn(const int32_t* d_n_commit, const int32_t* d_cpos, cudaStream_t s);
+  void set_kv_pos(int new_pos) { kv_pos_ = new_pos; }
+
+  // Async 1-thread GPU write of int32 scalars (zero H2D staging overhead).
+  static void set_int_async(int32_t* d0, int32_t v0, cudaStream_t s);
+  static void set_two_ints_async(int32_t* d0, int32_t v0, int32_t* d1, int32_t v1, cudaStream_t s);
+
   // Draft 7 parallel tokens from anchor `prev_tok` at position `pos` using shared target `d_lm_head`.
   // Copies the 7 drafted token IDs back to host `out_toks[7]` (synchronizes stream).
   void draft_block(int32_t prev_tok, int pos, int32_t out_toks[7],
@@ -150,8 +160,8 @@ class Q4DFlash2 {
 
   void* alloc_gpu(size_t bytes);
   void release_all();
-  void run_commit_chunk(int row_off, int m);
-  void run_backbone_body();
+  void run_commit_chunk(int row_off, int m, const int32_t* d_cpos, cudaStream_t s);
+  void run_backbone_body(const int32_t* d_prev_tok, const int32_t* d_pos);
   void run_head_select_body(const DFlashWeight& lm_head, const int32_t* d_prev_tok, int32_t* d_out_toks);
 
   DFlash2Config cfg_{};

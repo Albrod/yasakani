@@ -55,13 +55,18 @@ void launch_q4_lnord_dense_linear_prepped(
 void launch_q4_lnord_rot_out_inplace(
     float* y, const int8_t* sg_out, int N, int T, cudaStream_t s);
 
-// Fused 70-CTA PDL: in-place H512 rot_out(qkvz[T, 12288]) + BF16 gdn.ab[64, 2048](x -> ab_out) in parallel!
+// Fused 70-CTA (T=1) / 64-CTA 1x-read FP32-exact (T=2..8) PDL: in-place H512 rot_out(qkvz[T, 12288]) + BF16 gdn.ab[64, 2048]!
 void launch_q4_lnord_rot_out_gdn_ab(
     float* qkvz_12288, const int8_t* sg_out_12288,
     const uint16_t* w_ab_bf16, const float* x_2048, float* ab_out_64,
     int T, cudaStream_t s);
 
-// Fused H512 rot_out(y_rot[T, 2048]) + HC_combine (H += inj4 * y) + next HC_norm (ZERO GPU barrier, PDL!)
+// Standalone 64-CTA 1x-read 8-token-reuse FP32-exact gdn.ab [64, 2048] for T=2..8 (p1_max32 & non-LNORD paths!)
+void launch_q4_gdn_ab_bf16_tc_m8(
+    const uint16_t* w_ab_bf16, const float* x_2048, float* ab_out_64,
+    int T, cudaStream_t s);
+
+// Fused 1x-FWHT 16-warp float4 H512 rot_out(y_rot[T, 2048]) + HC_combine + next HC_norm (PDL!)
 void launch_q4_lnord_rot_out_hc_combine_norm(
     const float* y_rot, const int8_t* sg_out,
     float* H, const float* inj4, const float* next_w1p,

@@ -432,8 +432,8 @@ class ContextRuleTests(unittest.TestCase):
         self.assertEqual(G.SMALL_CARD_ENV, {"YSKN_Q35_PMAX": "1024", "YSKN_Q35_LAYER_ROWS": "4096"})
         for line in (smi_line(0, "NVIDIA GeForce RTX 5060 Ti", "12.0", 16311, 900), smi_line(0, "NVIDIA GeForce RTX 3090", "8.6", 24576, 1000)):
             det = det_of(line)
-            for plan in (G.plan_context(FakePack(FASTEST), det), G.plan_given_context(FakePack(FASTEST), det, 32768),
-                         G.plan_parallel(FakePack(FASTEST), det, 2), G.plan_given_parallel(FakePack(FASTEST), det, 16384, 2)):
+            for plan in (G.plan_context(FakePack(FASTEST), det, os_name="nt"), G.plan_given_context(FakePack(FASTEST), det, 32768, os_name="nt"),
+                         G.plan_parallel(FakePack(FASTEST), det, 2, os_name="nt"), G.plan_given_parallel(FakePack(FASTEST), det, 16384, 2, os_name="nt")):
                 self.assertEqual({k: plan.env[k] for k in G.SMALL_CARD_ENV}, G.SMALL_CARD_ENV, line)
         plan = G.plan_context(FakePack(FASTEST), det_of(smi_line(0, "NVIDIA GeForce RTX 5060 Ti", "12.0", 16311, 900)), os_name="nt")
         self.assertEqual(plan.max_ctx, G.choose(16311 - 900, *FASTEST, 262144)[0])
@@ -745,8 +745,8 @@ class QuickstartTests(unittest.TestCase):
             raise unittest.SkipTest("quickstart/quickstart.py not found (set YASAKANI_QUICKSTART)")
 
     def test_version(self):
-        self.assertEqual(self.qs.QS_VERSION, "0.6.2")
-        self.assertIn("/v0.6.2/", self.qs.ENGINE_URL)
+        self.assertEqual(self.qs.QS_VERSION, "0.6.3")
+        self.assertIn("/v0.6.3/", self.qs.ENGINE_URL)
 
     def test_decision_table(self):
         for name, cc, total, qs, quality in CARDS:
@@ -1712,6 +1712,58 @@ class LoopContextPlanTests(unittest.TestCase):
         self.assertLessEqual(c2, c1)
         self.assertLess(c3, c1)
         self.assertGreaterEqual(c3, G.MIN_CONTEXT)
+
+    def test_loop_plans_context_on_32gb_card_instead_of_early_returning(self):
+        """H-2: 32 GB GPU with --loop 2/3 must not early-return without accounting for loop KV/adapter VRAM."""
+        # RTX 5090 with 32,607 MiB total and 21,000 MiB free (e.g. desktop/other apps taking ~11 GB)
+        det = det_of(smi_line(0, "NVIDIA GeForce RTX 5090", "12.0", 32607, 11607))
+        p1 = G.plan_context(FakePack(QUALITY), det, os_name="nt", loop_passes=1)
+        self.assertIsNone(p1.max_ctx)  # T=1 keeps existing early-return behavior
+        p3 = G.plan_context(FakePack(QUALITY), det, os_name="nt", loop_passes=3)
+        self.assertIsNotNone(p3.max_ctx)
+        self.assertLess(p3.max_ctx, FakePack(QUALITY).max_ctx)
+        # plan_given_context also drops draft head when --loop 3 exceeds free VRAM on 32 GB card
+        pg = G.plan_given_context(FakePack(QUALITY), det, 262144, os_name="nt", loop_passes=3)
+        self.assertEqual(pg.env.get("YSKN_BDR_SHEAD"), "0")
+
+    def test_parallel_need_mib_and_check_parallel_tight_and_linux_margin(self):
+        from types import SimpleNamespace
+        # Tight 12 GB compact overhead < regular fastest overhead
+        n_reg = G.parallel_need_mib(9_000 * G.MIB, 8_000 * G.MIB, 16384, 2, G.KV_BYTES_PER_TOKEN, G.SLOT_MIB * G.MIB, tight=False)
+        n_tight = G.parallel_need_mib(9_000 * G.MIB, 8_000 * G.MIB, 16384, 2, G.KV_BYTES_PER_TOKEN, G.SLOT_MIB * G.MIB, tight=True)
+        self.assertLess(n_tight, n_reg)
+        # Linux 16 GB extra_margin_mib increases parallel_need_mib and propagates via plan_parallel -> check_parallel
+        det_16 = det_of(smi_line(0, "NVIDIA GeForce RTX 5080", "12.0", 16303, 500))
+        plan_lin = G.plan_parallel(FakePack(FASTEST), det_16, 2, os_name="posix")
+        self.assertEqual(plan_lin.extra_margin_mib, G.LINUX_EXTRA_MARGIN_MIB)
+        info = SimpleNamespace(unsupported=False, reason="", max_ctx=plan_lin.max_ctx, draft_head=False,
+                               kv_bytes_per_position=G.KV_BYTES_PER_TOKEN, slot_bytes=256 * G.MIB)
+        m, _ = G.check_parallel(FakePack(FASTEST), plan_lin, info, 2)
+        self.assertEqual(m, 2)
+
+    def test_rocm_visible_devices_and_non_contiguous_card_indices(self):
+        sample = (
+            '{"card1": {"Card Series": "AMD Radeon RX 9070 XT", "VRAM Total Memory (B)": "17179869184", "VRAM Total Used Memory (B)": "268435456"}, '
+            '"card3": {"Card Series": "AMD Radeon AI PRO R9700", "VRAM Total Memory (B)": "34359738368", "VRAM Total Used Memory (B)": "536870912"}}'
+        )
+        gpus = G.parse_rocm_smi_json(sample)
+        self.assertEqual([g.index for g in gpus], [1, 3])
+        # Ordinal indexing for non-contiguous card1, card3
+        self.assertEqual([g.index for g in G.select(gpus, 0, {})], [1])
+        self.assertEqual([g.index for g in G.select(gpus, 1, {})], [3])
+        # HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES selection
+        self.assertEqual([g.index for g in G.select(gpus, 0, {"HIP_VISIBLE_DEVICES": "1"})], [3])
+        self.assertEqual([g.index for g in G.select(gpus, 0, {"ROCR_VISIBLE_DEVICES": "1,0"})], [3])
+        self.assertEqual([g.index for g in G.select(gpus, 1, {"ROCR_VISIBLE_DEVICES": "1,0"})], [1])
+        self.assertEqual(G.select(gpus, 0, {"HIP_VISIBLE_DEVICES": ""}), [])
+
+    def test_describe_turing_and_a100_does_not_say_below_7_0(self):
+        for name, cc in (("NVIDIA GeForce RTX 2080 Ti", (7, 5)), ("NVIDIA A100-SXM4-80GB", (8, 0))):
+            line = G.describe(G.GpuInfo(index=0, name=name, compute_cap=cc, total_mib=24576, used_mib=500))
+            self.assertIn("no code", line)
+            self.assertNotIn("below 7.0", line)
+        pascal = G.describe(G.GpuInfo(index=0, name="NVIDIA GeForce GTX 1080 Ti", compute_cap=(6, 1), total_mib=11264, used_mib=500))
+        self.assertIn("below 7.0", pascal)
 
 
 if __name__ == "__main__":

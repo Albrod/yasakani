@@ -35,6 +35,10 @@ UNSUPPORTED = {
     "write": "selfcheck --write is not supported for Inkling-2 models yet",
     "suppress_tokens": "--suppress-tokens is not supported for Inkling-2 models yet (it masks Qwen3.8 token IDs)",
     "yarn2": "--yarn2 is not supported for Inkling-2 models (it scales the rotary table of Qwen3.8 models)",
+    "loop": "--loop is for Qwen3.8-27B model folders only (not for Inkling-2)",
+    "loop_adapter": "--loop-adapter is for Qwen3.8-27B model folders only (not for Inkling-2)",
+    "loop_omega": "--loop-omega is for Qwen3.8-27B model folders only (not for Inkling-2)",
+    "loop_all_tokens": "--loop-all-tokens is for Qwen3.8-27B model folders only (not for Inkling-2)",
 }
 
 
@@ -59,7 +63,13 @@ def refuse_unsupported(args, images: bool = False) -> None:
                 args.qwen_vision_env_noted = True
                 _say("note: ignoring %s: the Qwen3.8 image encoder is not used for Inkling-2 models" % env)
             continue
-        if (v not in (None, 1)) if key in ("parallel", "concurrency") else bool(v):
+        if key in ("parallel", "concurrency", "loop"):
+            bad = v not in (None, 1)
+        elif key == "loop_omega":
+            bad = v is not None
+        else:
+            bad = bool(v)
+        if bad:
             raise YasakaniError(why)
     if (os.environ.get("YASAKANI_SUPPRESS_TOKENS") or "").strip() and not getattr(args, "suppress_env_noted", False):
         args.suppress_env_noted = True           # serve and bench come here twice
@@ -70,7 +80,7 @@ def context_of(args, pack: ink.Ink2Pack) -> int:
     """--max-ctx when it is given (256 to the model's limit), else (0.3.2) the folder's default when it fits the free GPU memory, or
     the longest context that fits (auto_context).  The choice is made once per command (serve asks before and after the load)."""
     n = getattr(args, "max_ctx", None)
-    if n:
+    if n is not None:
         if n < 256 or n > pack.max_ctx:
             raise YasakaniError("--max-ctx must be between 256 and %d (the model's limit)" % pack.max_ctx)
         return int(n)
@@ -121,13 +131,13 @@ def auto_context(args, pack: ink.Ink2Pack, det=None, say=None) -> int:
     return n
 
 
-def _select_gpu(args) -> None:
-    """--device N on a PC with several GPUs: the engine sees only that GPU (as for Qwen models)."""
-    if getattr(args, "device", 0) in (0, None):
-        return
+def _select_gpu(args) -> int:
+    """--device N on a PC with several GPUs: the engine sees only that GPU (as for Qwen models), including device 0.
+    Returns the remapped device number (0 when isolated, else the requested device)."""
+    dev = int(getattr(args, "device", 0) or 0)
     from . import gpu as gpus
     from .cli import _visible_gpu
-    _visible_gpu(gpus.detect(args.device), args.device)
+    return _visible_gpu(gpus.detect(dev), dev)
 
 
 def vision_options(args):
@@ -417,6 +427,8 @@ def _chat_params(args, pack, messages, kw):
 def cmd_chat(args) -> int:
     from .chat import RequestError
     from .cli import _use_color
+    if getattr(args, "effort", None) and args.effort not in ink.EFFORTS:
+        raise YasakaniError("--effort for Inkling-2 must be one of %s" % ", ".join(ink.EFFORTS))
     pending = [read_image_file(x) for x in (getattr(args, "image", None) or [])]     # a bad file fails before the long load
     pack, eng, fmt, runner = open_stack(args, warm=True, images=True, image_option=True)
     try:
@@ -536,12 +548,17 @@ def cmd_serve(args) -> int:
     local = args.host in ("127.0.0.1", "localhost", "::1")
     if not local and not args.api_key:
         raise YasakaniError("refusing to listen on %s without --api-key: anyone who can reach this computer could use the GPU" % args.host)
+    prefix_cache_mb = int(getattr(args, "prefix_cache_mb", 512))
+    if prefix_cache_mb < 0:
+        raise YasakaniError("--prefix-cache-mb must be 0 or more")
     args.ink2_images = True
     vision_options(args)                         # wrong image options fail before the server starts
     pack = ink.Ink2Pack.load(args.model_dir_path)
     context_of(args, pack)
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, model_id=pack.model_id,
-                       default_max_tokens=args.default_max_tokens, max_tokens_cap=args.max_tokens_cap)
+                       default_max_tokens=args.default_max_tokens, max_tokens_cap=args.max_tokens_cap,
+                       hf_inkling2=True, prefix_cache_mb=prefix_cache_mb)
+    cfg.no_response_format = True                # converted Inkling-2 rejects response_format with HTTP 400
     cfg.sampling_defaults = dict(pack.sampling)
     cfg.effort_aliases = dict(ink.EFFORT_ALIASES)
     cfg.keep_tool_ids = True                     # the chat template finds the function of a tool result through its tool_call_id
@@ -599,8 +616,9 @@ def _cc_text(cc):
 
 def cmd_bench(args) -> int:
     from .chat import ChatParams
-    from .cli import _gpu_lines, _load_prompts
+    from .cli import _gpu_lines, _load_prompts, _validate_bench_args
     refuse_unsupported(args)
+    _validate_bench_args(args)
     n_tokens = 256 if args.n is None else args.n
     prompts = _load_prompts(args.prompts_file)
     pack, eng, fmt, runner = open_stack(args, warm=True)
@@ -641,7 +659,8 @@ COMMANDS = dict(info=cmd_info, verify=cmd_verify, selfcheck=cmd_selfcheck, chat=
 
 def dispatch(name: str, args):
     """The Inkling-2 command for ``name`` when the model folder of ``args`` is an Inkling-2 folder, else None."""
-    d = getattr(args, "model_dir", None) or os.environ.get("YASAKANI_MODEL_DIR")
+    from .cli import _effective_model_dir
+    d = _effective_model_dir(args)
     if name not in COMMANDS or not d or not ink.is_inkling2(d):
         return None
     args.model_dir_path = Path(d)

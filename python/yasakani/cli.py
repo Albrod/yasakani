@@ -60,24 +60,50 @@ def _fix_console() -> None:
             pass
 
 
+def _effective_model_dir(args) -> Optional[str]:
+    pos = getattr(args, "model_dir_pos", None)
+    opt = getattr(args, "model_dir", None)
+    if pos and opt:
+        if Path(pos).resolve() != Path(opt).resolve():
+            raise YasakaniError("model folder given twice with different paths: %s and --model-dir %s" % (pos, opt))
+        return opt
+    return opt or pos or os.environ.get("YASAKANI_MODEL_DIR")
+
+
 def _model_dir(args) -> Path:
-    d = getattr(args, "model_dir", None) or os.environ.get("YASAKANI_MODEL_DIR")
+    d = _effective_model_dir(args)
     if not d:
-        raise YasakaniError("give the model folder with --model-dir (or set YASAKANI_MODEL_DIR)")
+        raise YasakaniError("give the model folder with --model-dir (or positional MODEL_DIR, or set YASAKANI_MODEL_DIR)")
     return Path(d)
+
+
+def _fmt_gpu_line(g) -> str:
+    mem_t = "%d MiB" % g.total_mib if g.total_mib is not None else "? MiB"
+    mem_u = "%d MiB" % g.used_mib if g.used_mib is not None else "? MiB"
+    drv = g.driver or "?"
+    return "%s, %s, %s, %s" % (g.name, mem_t, mem_u, drv)
 
 
 def _gpu_lines() -> List[str]:
     exe = gpus.smi_path()                       # nvidia-smi, or the one YASAKANI_NVIDIA_SMI names
+    if exe:
+        try:
+            r = subprocess.run([exe, "--query-gpu=name,memory.total,memory.used,driver_version", "--format=csv,noheader"],
+                               capture_output=True, text=True, timeout=15)
+            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            if lines:
+                return lines
+        except (OSError, subprocess.SubprocessError) as ex:
+            found = gpus.query() or []
+            if found:
+                return [_fmt_gpu_line(g) for g in found]
+            return ["nvidia-smi failed: " + type(ex).__name__]
+    found = gpus.query() or []
+    if found:
+        return [_fmt_gpu_line(g) for g in found]
     if not exe:
-        return ["nvidia-smi not found (is the NVIDIA driver installed?)"]
-    try:
-        r = subprocess.run([exe, "--query-gpu=name,memory.total,memory.used,driver_version", "--format=csv,noheader"],
-                           capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError) as ex:
-        return ["nvidia-smi failed: " + type(ex).__name__]
-    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-    return lines or ["nvidia-smi reported no GPU"]
+        return ["nvidia-smi not found (is the NVIDIA or AMD ROCm driver installed?)"]
+    return ["nvidia-smi reported no GPU"]
 
 
 def _gpu_memory_warning(device: Optional[int] = 0, os_name: Optional[str] = None) -> Optional[str]:
@@ -123,8 +149,14 @@ def _visible_gpu(det, device: int, environ=None, cuda_started: Optional[bool] = 
     return 0
 
 
-def _add_engine_args(sp: argparse.ArgumentParser) -> None:
+def _add_model_dir_args(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("model_dir_pos", nargs="?", metavar="MODEL_DIR",
+                    help="folder with the model files (optional positional alternative to --model-dir)")
     sp.add_argument("--model-dir", help="folder with the model files (default: $YASAKANI_MODEL_DIR)")
+
+
+def _add_engine_args(sp: argparse.ArgumentParser) -> None:
+    _add_model_dir_args(sp)
     sp.add_argument("--dll", help="path of yskn.dll (default: $YASAKANI_DLL, or the bin folder next to the package)")
     sp.add_argument("--max-ctx", type=int, default=None,
                     help="context length in tokens: input + thinking + answer (default: the model's 262144; on a GPU with less than "
@@ -422,6 +454,9 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
             raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Gemma 4)")
         if loop_passes > 1:
             raise YasakaniError("--loop is for Qwen3.8-27B model folders only (not for Gemma 4)")
+        if any(getattr(args, k, None) for k in ("mmproj", "llama_dir", "vision_model", "vision_threads", "vision_cache")):
+            raise YasakaniError("Qwen3.8 vision options (--mmproj, --llama-dir, --vision-model, --vision-threads, --vision-cache) "
+                                "are not supported for Gemma 4")
     fmt = ChatFormatter(pack.root)
     if pack.is_hf_inkling2:
         _validate_ink2_vision_args(args)
@@ -770,13 +805,13 @@ def cmd_info(args) -> int:
         print(line)
     for line in _prefill_info_lines(found):
         print(line)
-    d = getattr(args, "model_dir", None) or os.environ.get("YASAKANI_MODEL_DIR")
+    d = _effective_model_dir(args)
     if d:
         try:
-            pack = ModelPack.load(d)
+            pack = ModelPack.load(d, hf_inkling2=True)
             print("model    %s  (id %s, context up to %d tokens)" % (pack.root.name, pack.model_id, pack.max_ctx))
             for label, p in (("weights", pack.weights), ("draft", pack.draft), ("draft head", pack.draft_head), ("kv profile", pack.kv_profile)):
-                if p is not None:
+                if p is not None and p.is_file():
                     print("  %-10s %-26s %s" % (label, p.name, _human(p.stat().st_size)))
             print("  checksums  %s" % ("%d files listed in yasakani.json" % len(pack.sha256) if pack.sha256 else "none listed (yasakani.json missing)"))
             from .textio import ChatFormatter
@@ -830,14 +865,19 @@ def _prefill_info_lines(found) -> List[str]:
 
 # ---- verify -----------------------------------------------------------------------------------------------------------------------
 def cmd_verify(args) -> int:
-    pack = ModelPack.load(_model_dir(args))
+    pack = ModelPack.load(_model_dir(args), hf_inkling2=True)
     if not pack.sha256:
         print("no checksums are listed for this folder (yasakani.json missing or without \"sha256\").")
         return 2
     print("checking %d files (reads about %s, one to two minutes) ..." % (len(pack.sha256), _human(sum((pack.root / n).stat().st_size for n in pack.sha256 if (pack.root / n).is_file()))))
-    res = pack.verify(progress=lambda n, ok: print("  %-30s %s" % (n, "OK" if ok else "DIFFERENT"), flush=True))
+
+    def _show(n, ok):
+        status = "OK" if ok else ("MISSING" if not (pack.root / n).is_file() else "DIFFERENT")
+        print("  %-30s %s" % (n, status), flush=True)
+
+    res = pack.verify(progress=_show)
     bad = [n for n, ok in res.items() if not ok]
-    print("all files match." if not bad else "%d file(s) differ: %s  (download them again)" % (len(bad), ", ".join(bad)))
+    print("all files match." if not bad else "%d file(s) differ or missing: %s  (download them again)" % (len(bad), ", ".join(bad)))
     return 0 if not bad else 1
 
 
@@ -900,6 +940,8 @@ def cmd_serve(args) -> int:
             cfg.sampling_defaults = dict(pack.sampling_defaults)
             cfg.vision_parts = True              # the image parts and messages of a converted folder (image_url, input_image, image)
             cfg.vision_problem = getattr(args, "ink2_vision_problem", "") or ""
+        elif getattr(pack, "is_gemma4", False):
+            cfg.keep_tool_ids = True             # Gemma 4 chat_template.jinja maps tool responses via tool_call_id -> function name
         state.runner = runner
         _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s%s%s)" % (
             base, cfg.model_id,
@@ -946,7 +988,7 @@ CHAT_HELP = """commands:  /exit  quit      /reset  forget the conversation      
 def _published_inkling2(args) -> bool:
     """The model folder is a published Inkling-2 Mini folder (the Linux engine), read from its config.json only."""
     from .runtime import is_hf_inkling2_folder
-    d = getattr(args, "model_dir", None) or os.environ.get("YASAKANI_MODEL_DIR")
+    d = _effective_model_dir(args)
     return bool(d) and is_hf_inkling2_folder(d)
 
 
@@ -971,6 +1013,10 @@ def cmd_chat(args) -> int:
             setattr(args, k, v)
     if not _published_inkling2(args):           # a Qwen3.8 chat reads text only: its image options are refused before the long load
         _refuse_chat_images(args)
+        if args.effort and args.effort not in ("low", "medium", "high", "xhigh"):
+            raise YasakaniError("--effort for this model must be one of low, medium, high, xhigh (use --no-think to turn thinking off)")
+    elif args.effort and args.effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        raise YasakaniError("--effort for Inkling-2 must be one of none, minimal, low, medium, high, xhigh, max")
     pack, eng, fmt, runner = _open_stack(args, warm=True)
     if pack.is_hf_inkling2:                      # an Inkling-2 folder of #28: the model's own defaults (top_k off)
         for k in unset:
@@ -981,7 +1027,7 @@ def cmd_chat(args) -> int:
     if args.no_think:
         kw["enable_thinking"] = False
     if args.effort:
-        kw["reasoning_effort"] = args.effort
+        kw["reasoning_effort"] = ("xhigh" if (not pack.is_hf_inkling2 and args.effort == "high") else args.effort)
     base: List[dict] = [{"role": "system", "content": args.system}] if args.system else []
     messages = list(base)
     pending_images = [str(Path(p).resolve()) for p in (getattr(args, "image", None) or [])]
@@ -1181,8 +1227,19 @@ def _bench_concurrent(args, n: int) -> int:
     return 0
 
 
+def _validate_bench_args(args) -> None:
+    runs = getattr(args, "runs", 1)
+    if runs is None or runs < 1:
+        raise YasakaniError("--runs must be 1 or more (got %r)" % (runs,))
+    if not getattr(args, "edit", False):
+        n = getattr(args, "n", None)
+        if n is not None and n < 1:
+            raise YasakaniError("--n must be 1 or more (got %r)" % (n,))
+
+
 def cmd_bench(args) -> int:
     from .chat import ChatParams
+    _validate_bench_args(args)
     if getattr(args, "edit", False):
         if _parallel_count(getattr(args, "concurrency", None)) >= 2:
             raise YasakaniError("--edit runs one request at a time; leave out --concurrency")
@@ -1415,7 +1472,8 @@ QWEN4_SELFCHECK_CASES = (
     ("plain-text", [{"role": "user", "content": "List the first five prime numbers."}], {"enable_thinking": False}, 32),
 )
 QWEN4_CHAT_HELP = """commands:  /exit  quit      /reset  forget the conversation      /think on|off  thinking on or off (default on)
-           /effort off|low|medium|high|xhigh  how long the model thinks      /help  this text      Ctrl+C while it writes: stop"""
+           /effort off|low|medium|high|xhigh  how long the model thinks      /image PATH  attach an image for the next message
+           /help  this text      Ctrl+C while it writes: stop"""
 
 
 def _qwen4_ple_mode(args) -> str:
@@ -1463,25 +1521,29 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
     ) if root.is_dir() else []
 
     weights = None
+    weight_cands: List[Path] = []
     if files.get("weights"):
         cand = root / str(files["weights"])
         if cand.is_file():
             weights = cand
     if weights is None:
         # Pass 1: binary magic header match (`YQK4` / `YQ4\0`) across both `.yskn` and `.yq4`.
-        for p in containers:
-            if read_file_magic(p, 4) in QWEN4_CONTAINER_MAGICS:
-                weights = p
-                break
+        weight_cands = [p for p in containers if read_file_magic(p, 4) in QWEN4_CONTAINER_MAGICS]
+        if weight_cands:
+            weights = weight_cands[0]
     if weights is None:
         # Pass 2: backward-compatible `.yq4` filename scan (for dummy/mock `.yq4` files without binary headers).
-        for p in containers:
-            if p.suffix.lower() != ".yq4":
-                continue
-            low = p.name.lower()
-            if "dflash" not in low and "draft" not in low and "mtp" not in low and "vision" not in low:
-                weights = p
-                break
+        weight_cands = [
+            p for p in containers
+            if p.suffix.lower() == ".yq4"
+            and all(tok not in p.name.lower() for tok in ("dflash", "draft", "mtp", "vision"))
+        ]
+        if weight_cands:
+            weights = weight_cands[0]
+    if len(weight_cands) > 1:
+        _say("note: multiple Qwen4 weight files found in %s (%s); using %s "
+             "(set \"files\": {\"weights\": \"...\"} in yasakani.json or keep one weight file to choose another)"
+             % (root, ", ".join(p.name for p in weight_cands), weights.name))
 
     ple_by_suffix: dict = {}
     for key, suf in (("ple8", ".ple8"), ("ple4", ".ple4")):
@@ -1499,39 +1561,49 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
             if found:
                 ple_by_suffix[suf] = found[0]
 
-    explicit_draft = getattr(args, "dflash2", None) or (os.environ.get("YASAKANI_Q4_DFLASH2") or "").strip() or None
+    cli_draft = getattr(args, "draft", None)
+    cli_dflash2 = getattr(args, "dflash2", None)
+    if cli_draft == "off" and cli_dflash2:
+        raise YasakaniError("cannot combine --draft off with --dflash2")
     draft_path: Optional[Path] = None
-    if explicit_draft:
-        draft_path = Path(explicit_draft)
-        if not draft_path.is_file():
-            raise YasakaniError("DFlash2 drafter file not found: %s" % draft_path)
-    elif getattr(args, "draft", None) != "off":
-        if files.get("draft"):
-            cand = root / str(files["draft"])
-            if cand.is_file():
-                draft_path = cand
-        if draft_path is None:
-            for p in containers:
-                if is_qwen4_dflash2_file(p):
-                    draft_path = p
-                    break
+    if cli_draft != "off":
+        explicit_draft = cli_dflash2 or (os.environ.get("YASAKANI_Q4_DFLASH2") or "").strip() or None
+        if explicit_draft:
+            draft_path = Path(explicit_draft)
+            if not draft_path.is_file():
+                raise YasakaniError("DFlash2 drafter file not found: %s" % draft_path)
+        else:
+            if files.get("draft"):
+                cand = root / str(files["draft"])
+                if cand.is_file():
+                    draft_path = cand
+            if draft_path is None:
+                for p in containers:
+                    if is_qwen4_dflash2_file(p):
+                        draft_path = p
+                        break
 
-    explicit_vision = getattr(args, "vision_file", None) or (os.environ.get("YASAKANI_Q4_VISION_FILE") or "").strip() or None
+    cli_vision = getattr(args, "vision", None)
+    cli_vision_file = getattr(args, "vision_file", None)
+    if cli_vision == "off" and cli_vision_file:
+        raise YasakaniError("cannot combine --vision off with --vision-file")
     vision_path: Optional[Path] = None
-    if explicit_vision:
-        vision_path = Path(explicit_vision)
-        if not vision_path.is_file():
-            raise YasakaniError("Qwen4 vision sidecar not found: %s" % vision_path)
-    elif getattr(args, "vision", None) != "off":
-        if files.get("vision"):
-            cand = root / str(files["vision"])
-            if cand.is_file():
-                vision_path = cand
-        if vision_path is None:
-            for p in containers:
-                if is_qwen4_vision_file(p):
-                    vision_path = p
-                    break
+    if cli_vision != "off":
+        explicit_vision = cli_vision_file or (os.environ.get("YASAKANI_Q4_VISION_FILE") or "").strip() or None
+        if explicit_vision:
+            vision_path = Path(explicit_vision)
+            if not vision_path.is_file():
+                raise YasakaniError("Qwen4 vision sidecar not found: %s" % vision_path)
+        else:
+            if files.get("vision"):
+                cand = root / str(files["vision"])
+                if cand.is_file():
+                    vision_path = cand
+            if vision_path is None:
+                for p in containers:
+                    if is_qwen4_vision_file(p):
+                        vision_path = p
+                        break
 
     return {
         "root": root,
@@ -1605,7 +1677,11 @@ def _qwen4_plan(info: dict, args, det=None):
         available_ple_files=avail_ple,
     )
     if req_ctx is None and info["max_ctx"] > 0 and plan.max_ctx > info["max_ctx"]:
+        old_c_mib = qplan.cache_vram_mib(plan.max_ctx, kv_mode=plan.kv_mode)
+        new_c_mib = qplan.cache_vram_mib(info["max_ctx"], kv_mode=plan.kv_mode)
         plan.max_ctx = info["max_ctx"]
+        plan.cache_gib = round(new_c_mib / 1024.0, 3)
+        plan.estimated_vram_gib = round(max(0.0, plan.estimated_vram_gib - (old_c_mib - new_c_mib) / 1024.0), 2)
     return plan, ple_mode, kv_mode, det
 
 
@@ -1657,17 +1733,23 @@ def _qwen4_open_stack(args, *, warm: bool = True):
         use_graph=True,
         dll=getattr(args, "dll", None),
     )
-    eng.vision_file = info["vision"]
+    vision_path = info["vision"]
+    if vision_path is not None and not getattr(eng, "supports_vision", False):
+        _say("warning: this Qwen4 engine library does not support vision; disabling vision sidecar %s" % vision_path.name)
+        vision_path = None
+    eng.vision_file = vision_path
     eng.plan = plan
+    allow_local = getattr(args, "vision_allow_local_files", None) or (True if getattr(args, "cmd", None) == "chat" else False)
     try:
         runner = Qwen4Runner(
             eng,
             fmt,
             seed0=getattr(args, "seed0", 1),
-            vision_path=info["vision"],
-            vision_allow_local_files=getattr(args, "vision_allow_local_files", None) or False,
+            vision_path=vision_path,
+            vision_allow_local_files=allow_local,
             vision_max_image_tokens=getattr(args, "vision_max_image_tokens", None),
             vision_max_request_image_tokens=getattr(args, "vision_max_request_image_tokens", None),
+            vision_auto_unload=True,
             model_id=info["model_id"],
         )
         if warm:
@@ -1746,13 +1828,45 @@ def _qwen4_cmd_info(args) -> int:
     return 0 if ok else 1
 
 
+def _parse_sha256sums(path: Path) -> dict:
+    """Parse standard ``SHA256SUMS.txt`` (``<64-hex>  <filename>`` or ``<64-hex> *<filename>``)."""
+    out = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+        if m:
+            name = m.group(2).strip()
+            if name.startswith("./"):
+                name = name[2:]
+            out[name] = m.group(1).lower()
+    return out
+
+
 def _qwen4_cmd_verify(args) -> int:
     root = Path(args.qwen4_model_dir)
     meta = _qwen4_folder_meta(root)
     sums = dict(meta.get("sha256") or {})
+    from_sums_file = False
     if not sums:
-        print("no checksums are listed for this folder (yasakani.json missing or without \"sha256\").")
-        return 2
+        sums_path = root / "SHA256SUMS.txt"
+        if sums_path.is_file():
+            all_sums = _parse_sha256sums(sums_path)
+            if not all_sums:
+                print("SHA256SUMS.txt in %s contains no valid SHA-256 entries." % root)
+                return 2
+            sums = {n: h for n, h in all_sums.items() if (root / n).is_file()}
+            from_sums_file = True
+            if not sums:
+                print("none of the %d file(s) listed in SHA256SUMS.txt exist in %s." % (len(all_sums), root))
+                return 1
+            skipped = len(all_sums) - len(sums)
+            if skipped:
+                print("using SHA256SUMS.txt (%d local file(s); %d optional entry/entries not present)" % (len(sums), skipped))
+        else:
+            print("no checksums are listed for this folder (yasakani.json without \"sha256\" and no SHA256SUMS.txt found).")
+            return 2
     total = sum((root / n).stat().st_size for n in sums if (root / n).is_file())
     print("checking %d files (reads about %s) ..." % (len(sums), _human(total)))
     bad = []
@@ -1766,7 +1880,7 @@ def _qwen4_cmd_verify(args) -> int:
         with open(p, "rb") as f:
             for b in iter(lambda: f.read(1 << 24), b""):
                 h.update(b)
-        match = h.hexdigest() == want
+        match = h.hexdigest().lower() == str(want).lower()
         print("  %-34s %s" % (name, "OK" if match else "DIFFERENT"), flush=True)
         if not match:
             bad.append(name)
@@ -1844,10 +1958,19 @@ def _qwen4_cmd_chat(args) -> int:
     from .chat import ChatParams, RequestError
     from .qwen4_runner import QWEN4_DEFAULT_TEMPERATURE, QWEN4_DEFAULT_TOP_K, QWEN4_DEFAULT_TOP_P
 
+    pending_images: List[str] = []
+    for img_path in (getattr(args, "image", None) or []):
+        p = Path(str(img_path).strip().strip('"'))
+        if not p.is_file():
+            raise YasakaniError("image file not found: %s" % p)
+        pending_images.append(str(p.resolve()))
     temp = QWEN4_DEFAULT_TEMPERATURE if args.temperature is None else args.temperature
     top_p = QWEN4_DEFAULT_TOP_P if args.top_p is None else args.top_p
     top_k = QWEN4_DEFAULT_TOP_K if args.top_k is None else args.top_k
     info, eng, fmt, runner, plan = _qwen4_open_stack(args, warm=True)
+    if pending_images and getattr(runner, "vision", None) is None:
+        eng.close()
+        raise YasakaniError("--image needs a Qwen4 vision sidecar (.yskn) and vision-enabled engine library")
     color = _use_color()
     dim = (lambda s: "\x1b[2m%s\x1b[0m" % s) if color else (lambda s: s)
     kw: dict = {}
@@ -1873,27 +1996,46 @@ def _qwen4_cmd_chat(args) -> int:
                 if not line:
                     continue
                 if line.startswith("/"):
-                    cmd, _, rest = line[1:].partition(" ")
-                    rest = rest.strip().lower()
+                    cmd, _, raw_rest = line[1:].partition(" ")
+                    rest = raw_rest.strip().lower()
                     if cmd in ("exit", "quit", "q"):
                         return 0
                     if cmd == "reset":
                         messages = list(base)
+                        pending_images.clear()
                         eng.reset()
                         print("(conversation cleared)")
                     elif cmd == "think" and rest in ("on", "off"):
                         kw["enable_thinking"] = rest == "on"
                         if rest == "off":
                             kw.pop("reasoning_effort", None)
+                        elif kw.get("reasoning_effort") in ("off", "none"):
+                            kw.pop("reasoning_effort", None)
                         print("(thinking %s)" % rest)
                     elif cmd == "effort" and rest in ("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
                         kw.pop("enable_thinking", None)
                         kw["reasoning_effort"] = rest
                         print("(reasoning effort %s)" % rest)
+                    elif cmd == "image" and raw_rest.strip():
+                        if getattr(runner, "vision", None) is None:
+                            print("cannot do that: image input is not enabled (no Qwen4 vision sidecar)")
+                        else:
+                            ip = Path(raw_rest.strip().strip('"'))
+                            if not ip.is_file():
+                                print("cannot do that: image file not found: %s" % ip)
+                            else:
+                                pending_images.append(str(ip.resolve()))
+                                print("(%d image%s for the next message)" % (len(pending_images), "" if len(pending_images) == 1 else "s"))
                     else:
                         print(QWEN4_CHAT_HELP)
                     continue
-            messages.append({"role": "user", "content": line})
+            sent_images = list(pending_images)
+            if pending_images:
+                content = [{"type": "image_url", "image_url": {"url": p}} for p in pending_images] + [{"type": "text", "text": line}]
+                pending_images.clear()
+                messages.append({"role": "user", "content": content})
+            else:
+                messages.append({"role": "user", "content": line})
             params = ChatParams(
                 messages=[dict(m) for m in messages],
                 max_tokens=args.max_tokens,
@@ -1926,6 +2068,7 @@ def _qwen4_cmd_chat(args) -> int:
             except KeyboardInterrupt:
                 print("\n[stopped]")
                 messages.pop()
+                pending_images = sent_images + pending_images
                 eng.reset()
                 if one_shot is not None:
                     return 130
@@ -1960,6 +2103,7 @@ def _qwen4_cmd_chat(args) -> int:
 def _qwen4_cmd_bench(args) -> int:
     from .chat import ChatParams
 
+    _validate_bench_args(args)
     if getattr(args, "edit", False):
         raise YasakaniError("--edit is not supported for Qwen4-35B-A3B yet")
     if _parallel_count(getattr(args, "concurrency", None)) >= 2:
@@ -2103,7 +2247,7 @@ def _qwen4_command(args):
     name = names.get(getattr(args, "func", None))
     if name is None:
         return None
-    d = getattr(args, "model_dir", None) or os.environ.get("YASAKANI_MODEL_DIR")
+    d = _effective_model_dir(args)
     if not d or not is_qwen4_folder(d):
         return None
     args.qwen4_model_dir = Path(d)
@@ -2129,12 +2273,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="{info,serve,chat,bench,selfcheck,verify,update,report}")
 
     sp = sub.add_parser("info", help="check this computer, the engine library and (with --model-dir) a model folder")
-    sp.add_argument("--model-dir")
+    _add_model_dir_args(sp)
     sp.add_argument("--dll")
     sp.set_defaults(func=cmd_info)
 
     sp = sub.add_parser("verify", help="check the model files against the checksums listed in yasakani.json")
-    sp.add_argument("--model-dir")
+    _add_model_dir_args(sp)
     sp.set_defaults(func=cmd_verify)
 
     sp = sub.add_parser("serve", help="start the OpenAI-compatible server")
@@ -2186,7 +2330,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Inkling-2 models: ask this one question, print the answer and end")
     sp.add_argument("--seed", type=int, default=None, help="fixed seed (same seed and prompt give the same answer)")
     sp.add_argument("--no-think", action="store_true", help="answer without a thinking phase")
-    sp.add_argument("--effort", choices=("low", "medium", "xhigh"), help="how long the model thinks (default xhigh)")
+    sp.add_argument("--effort", choices=("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
+                    help="how long the model thinks (Qwen3.8: low/medium/high/xhigh; Inkling-2: none..max; Qwen4: off..max)")
     sp.add_argument("--hide-thinking", action="store_true", help="do not print the thinking")
     sp.add_argument("--no-loop-guard", action="store_true")
     sp.add_argument("--image", action="append", default=None, metavar="PATH",
@@ -2240,7 +2385,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("report", help="check the wide copy passes on this GPU and print a report to paste on GitHub "
                                        "(GPU, driver, versions, the check, the edit tasks with wide passes off / checked / all, the "
                                        "self-check); about 1.5 minutes on the RTX 5090, longer on other cards")
-    sp.add_argument("--model-dir", help="folder with the model files (default: $YASAKANI_MODEL_DIR)")
+    _add_model_dir_args(sp)
     sp.add_argument("--dll", help="path of yskn.dll (default: $YASAKANI_DLL, or the bin folder next to the package)")
     sp.add_argument("--max-ctx", type=int, default=None, help="context length in tokens (default: as for serve)")
     sp.add_argument("--device", type=int, default=0, help="the GPU to use, numbered as in `yasakani info` and nvidia-smi (default 0)")
@@ -2276,6 +2421,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pci_bus_order()                              # 0.1.5: --device N is nvidia-smi's GPU N; set before anything can start CUDA
     args = build_parser().parse_args(argv)
     try:
+        if getattr(args, "model_dir_pos", None) is not None or getattr(args, "model_dir", None) is not None:
+            d = _effective_model_dir(args)
+            if d:
+                args.model_dir = d
         func = _inkling2_command(args) or _qwen4_command(args) or args.func
         return int(func(args) or 0)
     except YasakaniError as ex:

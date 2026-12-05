@@ -676,6 +676,27 @@ class OptionTests(ProcessorCase):
         self.assertEqual(len(FakeEncoder.encoded), 3 + 3 + 1 + 1)        # the old 64 MiB: one image encoded again on every turn
         self.assertLessEqual(vp2._memory_bytes, 64 * 1024 * 1024)
 
+    def test_remember_duplicate_key_does_not_leak_memory_bytes(self):
+        from types import SimpleNamespace
+        from yasakani.vision import Ink2NativeVision
+        import numpy as np
+
+        vp = self.processor(max_image_tokens=4096)
+        a1 = {"features": np.zeros((10, 8), np.uint16)}
+        a2 = {"features": np.zeros((20, 8), np.uint16)}
+        vp._remember("k1", a1)
+        self.assertEqual(vp._memory_bytes, a1["features"].nbytes)
+        vp._remember("k1", a2)
+        self.assertEqual(vp._memory_bytes, a2["features"].nbytes)
+        vp._remember("k1", a2)
+        self.assertEqual(vp._memory_bytes, a2["features"].nbytes)
+
+        iv = Ink2NativeVision(SimpleNamespace(pack=SimpleNamespace(hidden_size=2304)))
+        iv._remember("k1", a1)
+        self.assertEqual(iv._memory_bytes, a1["features"].nbytes)
+        iv._remember("k1", a2)
+        self.assertEqual(iv._memory_bytes, a2["features"].nbytes)
+
 
 class PathTests(ProcessorCase):
     def test_relative_paths_become_absolute(self):

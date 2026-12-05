@@ -157,7 +157,8 @@ class OutputStream:
     """Turns the growing id array of one generation into ``("reasoning", text)`` / ``("content", text)`` pieces, one piece per id
     that completes some text.  Ids before the ``</think>`` id are the reasoning, ids after it the answer; stop ids are never shown."""
 
-    def __init__(self, fmt: ChatFormatter, in_reasoning: bool, hidden_ids: Sequence[int] = EOS_IDS):
+    def __init__(self, fmt: ChatFormatter, in_reasoning: bool, hidden_ids: Sequence[int] = EOS_IDS,
+                 *, g4_strip_header: Optional[bool] = None):
         self.fmt = fmt
         self.in_reasoning = in_reasoning
         self.hidden = frozenset(int(i) for i in hidden_ids)
@@ -165,7 +166,16 @@ class OutputStream:
         self.answer = StreamDecoder(fmt.tok)
         self.seen = 0
         self._lead = True                # drop the newlines the model writes after </think>
-        self._g4_hdr = "" if not getattr(fmt, "is_gemma4", False) else ("done" if in_reasoning else "wait")
+        if not getattr(fmt, "is_gemma4", False):
+            self._g4_hdr = ""
+        elif g4_strip_header is True:
+            self._g4_hdr = "strip"
+        elif g4_strip_header is False:
+            self._g4_hdr = "done"
+        else:
+            self._g4_hdr = "done" if in_reasoning else "wait"
+        self._g4_hdr_buf = ""
+        self.think_start_at: Optional[int] = None
         self.think_end_at: Optional[int] = None
 
     def _reason_text(self, text: str) -> str:
@@ -180,6 +190,16 @@ class OutputStream:
             self._g4_hdr_buf = ""
             return out
         return text
+
+    def _flush_reason(self) -> str:
+        tail = self._reason_text(self.reason.flush())
+        if self._g4_hdr == "strip":
+            self._g4_hdr = "done"
+            buf = getattr(self, "_g4_hdr_buf", "")
+            self._g4_hdr_buf = ""
+            if buf and not "thought\n".startswith(buf):
+                tail = buf + tail
+        return tail
 
     def _answer_text(self, text: str) -> str:
         if self._lead:
@@ -217,12 +237,14 @@ class OutputStream:
             if is_g4 and not self.in_reasoning and t == self.fmt.think_start:
                 emit_run()
                 self.in_reasoning = True
+                if self.think_start_at is None:
+                    self.think_start_at = base + k
                 self._g4_hdr = "strip"
                 self._g4_hdr_buf = ""
                 continue
             if self.in_reasoning and t == self.fmt.think_end:
                 emit_run()
-                tail = self.reason.flush()
+                tail = self._flush_reason()
                 if tail:
                     events.append(("reasoning", tail))
                 self.in_reasoning = False
@@ -231,7 +253,7 @@ class OutputStream:
             run.append(t)
         emit_run()
         if final:
-            tail = self.reason.flush() if self.in_reasoning else ""
+            tail = self._flush_reason() if self.in_reasoning else ""
             if tail:
                 events.append(("reasoning", tail))
             tail = self._answer_text(self.answer.flush())
@@ -250,6 +272,7 @@ class Inkling2OutputStream:
         self.answer = StreamDecoder(fmt.tok)
         self.tool = StreamDecoder(fmt.tok)
         self.tool_parts: List[str] = []
+        self.tool_name: str = ""
         self.hdr_ids: List[int] = []
         self.state = "header"
         self.seen = 0
@@ -258,6 +281,8 @@ class Inkling2OutputStream:
         self.think_end_at: Optional[int] = None
 
     def _emit_tool(self, events: List[Tuple[str, object]]) -> None:
+        header_name = self.tool_name
+        self.tool_name = ""
         tail = self.tool.flush()
         if tail:
             self.tool_parts.append(tail)
@@ -270,10 +295,19 @@ class Inkling2OutputStream:
         except ValueError:
             events.append(("content", raw))
             return
-        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not obj["name"]:
+        if not isinstance(obj, dict):
             events.append(("content", raw))
             return
-        args = obj.get("args", obj.get("arguments", {}))
+        name = obj.get("name") if isinstance(obj.get("name"), str) and obj.get("name") else header_name
+        if not name:
+            events.append(("content", raw))
+            return
+        if "args" in obj or "arguments" in obj:
+            args = obj.get("args", obj.get("arguments"))
+        elif "name" not in obj:
+            args = obj
+        else:
+            args = {}
         if isinstance(args, str):
             try:
                 args = json.loads(args) if args.strip() else {}
@@ -281,7 +315,7 @@ class Inkling2OutputStream:
                 args = {"raw": args}
         if not isinstance(args, dict):
             args = {}
-        events.append(("tool_call", {"name": obj["name"], "arguments": args}))
+        events.append(("tool_call", {"name": name, "arguments": args}))
 
     def feed(self, ids: np.ndarray, final: bool = False) -> List[Tuple[str, object]]:
         events: List[Tuple[str, object]] = []
@@ -343,6 +377,7 @@ class Inkling2OutputStream:
                 self.in_reasoning = False
                 continue
             if t == self.fmt.tool_call_open:
+                self.tool_name = self.fmt.decode(self.hdr_ids).strip() if self.hdr_ids else ""
                 self.hdr_ids.clear()
                 self.tool = StreamDecoder(self.fmt.tok)
                 self.tool_parts.clear()
@@ -404,10 +439,14 @@ class Inkling2OutputStream:
 #
 # ToolCallFilter takes the answer text as it is streamed and splits it into plain text and complete tool calls.
 TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
-GEMMA4_TOOL_OPEN, GEMMA4_TOOL_CLOSE = "<|call>", "<call|>"
+GEMMA4_TOOL_OPEN, GEMMA4_TOOL_CLOSE = "<|tool_call>", "<tool_call|>"
+_GEMMA4_LEGACY_OPEN, _GEMMA4_LEGACY_CLOSE = "<|call>", "<call|>"
+_GEMMA4_QUOTE = '<|"|>'
 _FUNCTION = re.compile(r"<function=([^>\n]+)>")
 _PARAMETER = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+_PARAMETER_OPEN = re.compile(r"<parameter=([^>\n]+)>")
 _GEMMA4_CALL = re.compile(r"^\s*call:([^\s{]+)\s*(\{.*\})\s*$", re.S)
+_G4_NUM_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
 
 
 def tool_schemas(tools: Optional[Sequence[dict]]) -> Dict[str, dict]:
@@ -430,6 +469,20 @@ def _is_string_schema(schema) -> bool:
         return t == "string"
     if isinstance(t, list):
         return bool(t) and all(x in ("string", "null") for x in t) and "string" in t
+    for comb in ("anyOf", "oneOf"):
+        branches = schema.get(comb)
+        if isinstance(branches, list) and branches and all(isinstance(b, dict) for b in branches):
+            btypes: List[Optional[str]] = []
+            for b in branches:
+                bt = b.get("type")
+                if isinstance(bt, str):
+                    btypes.append(bt)
+                elif isinstance(bt, list) and all(isinstance(x, str) for x in bt):
+                    btypes.extend(bt)
+                else:
+                    btypes.append(None)
+            if btypes and all(x in ("string", "null") for x in btypes) and "string" in btypes:
+                return True
     return False
 
 
@@ -489,21 +542,184 @@ def parse_tool_call(block: str, schemas: Dict[str, dict]) -> Optional[dict]:
     return None
 
 
+def _parse_gemma4_object(text: str) -> Optional[dict]:
+    """Recursive-descent parser for Gemma 4 argument objects: ``{key:<|"|>val<|"|>,num:2,nested:{a:true},arr:[1,<|"|>x<|"|>]}``."""
+    n = len(text)
+    dec = json.JSONDecoder()
+
+    def skip_ws(pos: int) -> int:
+        while pos < n and text[pos] in " \t\r\n":
+            pos += 1
+        return pos
+
+    def parse_key(pos: int) -> Tuple[Optional[str], int]:
+        pos = skip_ws(pos)
+        if pos >= n:
+            return None, pos
+        if text.startswith(_GEMMA4_QUOTE, pos):
+            start = pos + len(_GEMMA4_QUOTE)
+            end = text.find(_GEMMA4_QUOTE, start)
+            if end < 0:
+                return None, pos
+            return text[start:end], end + len(_GEMMA4_QUOTE)
+        if text[pos] == '"':
+            try:
+                val, nxt = dec.raw_decode(text, pos)
+            except ValueError:
+                return None, pos
+            return (val, nxt) if isinstance(val, str) else (None, pos)
+        start = pos
+        while pos < n and text[pos] not in ":{}[], \t\r\n":
+            pos += 1
+        if pos == start:
+            return None, pos
+        return text[start:pos], pos
+
+    def parse_val(pos: int) -> Tuple[bool, object, int]:
+        pos = skip_ws(pos)
+        if pos >= n:
+            return False, None, pos
+        if text.startswith(_GEMMA4_QUOTE, pos):
+            start = pos + len(_GEMMA4_QUOTE)
+            end = text.find(_GEMMA4_QUOTE, start)
+            if end < 0:
+                return False, None, pos
+            return True, text[start:end], end + len(_GEMMA4_QUOTE)
+        ch = text[pos]
+        if ch == '"':
+            try:
+                val, nxt = dec.raw_decode(text, pos)
+            except ValueError:
+                return False, None, pos
+            return True, val, nxt
+        if ch == "{":
+            return parse_obj(pos)
+        if ch == "[":
+            return parse_arr(pos)
+        for lit, val in (("true", True), ("false", False), ("null", None)):
+            if text.startswith(lit, pos):
+                end = pos + len(lit)
+                if end == n or text[end] in ",}] \t\r\n":
+                    return True, val, end
+        m = _G4_NUM_RE.match(text, pos)
+        if m:
+            end = m.end()
+            if end == n or text[end] in ",}] \t\r\n":
+                try:
+                    return True, json.loads(m.group(0)), end
+                except ValueError:
+                    return False, None, pos
+        return False, None, pos
+
+    def parse_arr(pos: int) -> Tuple[bool, list, int]:
+        pos = skip_ws(pos)
+        if pos >= n or text[pos] != "[":
+            return False, [], pos
+        pos = skip_ws(pos + 1)
+        out: list = []
+        if pos < n and text[pos] == "]":
+            return True, out, pos + 1
+        while pos < n:
+            ok, val, pos = parse_val(pos)
+            if not ok:
+                return False, [], pos
+            out.append(val)
+            pos = skip_ws(pos)
+            if pos < n and text[pos] == ",":
+                pos += 1
+                continue
+            if pos < n and text[pos] == "]":
+                return True, out, pos + 1
+            return False, [], pos
+        return False, [], pos
+
+    def parse_obj(pos: int) -> Tuple[bool, dict, int]:
+        pos = skip_ws(pos)
+        if pos >= n or text[pos] != "{":
+            return False, {}, pos
+        pos = skip_ws(pos + 1)
+        out: dict = {}
+        if pos < n and text[pos] == "}":
+            return True, out, pos + 1
+        while pos < n:
+            key, pos = parse_key(pos)
+            if key is None:
+                return False, {}, pos
+            pos = skip_ws(pos)
+            if pos >= n or text[pos] != ":":
+                return False, {}, pos
+            ok, val, pos = parse_val(pos + 1)
+            if not ok:
+                return False, {}, pos
+            out[key] = val
+            pos = skip_ws(pos)
+            if pos < n and text[pos] == ",":
+                pos += 1
+                continue
+            if pos < n and text[pos] == "}":
+                return True, out, pos + 1
+            return False, {}, pos
+        return False, {}, pos
+
+    ok, obj, end = parse_obj(0)
+    if ok and skip_ws(end) == n and isinstance(obj, dict):
+        return obj
+    return None
+
+
 def parse_gemma4_tool_call(block: str) -> Optional[dict]:
-    """Parse the inside of a Gemma 4 ``<|call>call:<name>{...}<call|>`` block."""
+    """Parse the inside of a Gemma 4 ``<|tool_call>call:<name>{...}<tool_call|>`` block."""
     m = _GEMMA4_CALL.match(block)
     if not m:
         return None
     name = m.group(1).strip()
     if not name:
         return None
-    try:
-        args = json.loads(m.group(2))
-    except ValueError:
-        return None
-    if not isinstance(args, dict):
-        return None
+    body = m.group(2)
+    args = _parse_gemma4_object(body)
+    if args is None:
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        args = parsed
     return {"name": name, "arguments": args}
+
+
+def _in_json_string(s: str) -> bool:
+    in_str = False
+    esc = False
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+    return in_str
+
+
+def _is_close_inside_value(candidate: str, *, is_gemma4: bool) -> bool:
+    """Return True if a candidate close tag falls inside an open parameter/string value rather than ending the call."""
+    if is_gemma4:
+        return (candidate.count(_GEMMA4_QUOTE) % 2) == 1
+    if candidate.lstrip().startswith("{"):
+        return _in_json_string(candidate)
+    m = _FUNCTION.search(candidate)
+    if m is None:
+        return False
+    body = candidate[m.end():]
+    last_open = -1
+    for pm in _PARAMETER_OPEN.finditer(body):
+        last_open = pm.end()
+    if last_open < 0:
+        return False
+    return body.find("</parameter>", last_open) < 0
 
 
 class ToolCallFilter:
@@ -516,6 +732,12 @@ class ToolCallFilter:
         self.is_gemma4 = bool(is_gemma4)
         self.open_tag = GEMMA4_TOOL_OPEN if self.is_gemma4 else TOOL_OPEN
         self.close_tag = GEMMA4_TOOL_CLOSE if self.is_gemma4 else TOOL_CLOSE
+        self._tag_pairs = (
+            ((GEMMA4_TOOL_OPEN, GEMMA4_TOOL_CLOSE), (_GEMMA4_LEGACY_OPEN, _GEMMA4_LEGACY_CLOSE))
+            if self.is_gemma4 else ((TOOL_OPEN, TOOL_CLOSE),)
+        )
+        self._active_open = self.open_tag
+        self._active_close = self.close_tag
         self.buf = ""
         self.inside = False
         self.gap = ""                    # white space that stood between the text and the <tool_call> being read
@@ -525,36 +747,80 @@ class ToolCallFilter:
         if text and (text.strip() or not self.calls):
             out.append(("content", text))
 
+    def _parse(self, block: str) -> Optional[dict]:
+        return parse_gemma4_tool_call(block) if self.is_gemma4 else parse_tool_call(block, self.schemas)
+
+    def _find_open(self, s: str) -> Tuple[int, str, str]:
+        best_i = -1
+        best_o, best_c = self.open_tag, self.close_tag
+        for otag, ctag in self._tag_pairs:
+            idx = s.find(otag)
+            if idx >= 0 and (best_i < 0 or idx < best_i):
+                best_i, best_o, best_c = idx, otag, ctag
+        return best_i, best_o, best_c
+
+    def _find_close(self, s: str, close_tag: str) -> int:
+        pos = 0
+        while True:
+            j = s.find(close_tag, pos)
+            if j < 0:
+                return -1
+            if not _is_close_inside_value(s[:j], is_gemma4=self.is_gemma4):
+                return j
+            pos = j + len(close_tag)
+
+    def _emit_block(self, block: str, open_tag: str, close_tag: str, out: list) -> None:
+        call = self._parse(block)
+        if call is not None:
+            self.calls += 1
+            out.append(("tool_call", call))
+            return
+        # If an earlier unclosed open_tag appeared in prose before a valid tool call, recover the inner call
+        # while preserving the prose before it.
+        search_pos = 0
+        while True:
+            inner_i, inner_o, inner_c = self._find_open(block[search_pos:])
+            if inner_i < 0:
+                break
+            abs_i = search_pos + inner_i
+            if inner_c == close_tag:
+                inner_block = block[abs_i + len(inner_o):]
+                inner_call = self._parse(inner_block)
+                if inner_call is not None:
+                    prefix = self.gap + open_tag + block[:abs_i]
+                    self._text(prefix.rstrip(), out)
+                    self.calls += 1
+                    out.append(("tool_call", inner_call))
+                    return
+            search_pos = abs_i + len(inner_o)
+        out.append(("content", self.gap + open_tag + block + close_tag))
+
     def push(self, text: str) -> list:
         out: list = []
         self.buf += text
-        open_tag, close_tag = self.open_tag, self.close_tag
         while True:
             if self.inside:
-                j = self.buf.find(close_tag)
+                j = self._find_close(self.buf, self._active_close)
                 if j < 0:
                     return out
-                block, self.buf, self.inside = self.buf[:j], self.buf[j + len(close_tag):], False
-                call = parse_gemma4_tool_call(block) if self.is_gemma4 else parse_tool_call(block, self.schemas)
-                if call is None:
-                    out.append(("content", self.gap + open_tag + block + close_tag))
-                else:
-                    self.calls += 1
-                    out.append(("tool_call", call))
+                block, self.buf, self.inside = self.buf[:j], self.buf[j + len(self._active_close):], False
+                self._emit_block(block, self._active_open, self._active_close, out)
                 self.gap = ""
                 continue
-            i = self.buf.find(open_tag)
+            i, otag, ctag = self._find_open(self.buf)
             if i >= 0:
                 before = self.buf[:i]
                 self._text(before.rstrip(), out)
                 self.gap = before[len(before.rstrip()):]
-                self.buf, self.inside = self.buf[i + len(open_tag):], True
+                self._active_open, self._active_close = otag, ctag
+                self.buf, self.inside = self.buf[i + len(otag):], True
                 continue
             keep = 0                                       # a tail that may be the start of <tool_call> ...
-            for k in range(min(len(open_tag) - 1, len(self.buf)), 0, -1):
-                if self.buf.endswith(open_tag[:k]):
-                    keep = k
-                    break
+            for otag, _ in self._tag_pairs:
+                for k in range(min(len(otag) - 1, len(self.buf)), 0, -1):
+                    if self.buf.endswith(otag[:k]):
+                        keep = max(keep, k)
+                        break
             head = self.buf[:len(self.buf) - keep]
             cut = len(head.rstrip())                        # ... and the white space before it
             if cut:
@@ -567,7 +833,7 @@ class ToolCallFilter:
         rest, self.buf = self.buf, ""
         if self.inside:
             self.inside = False
-            out.append(("content", self.gap + self.open_tag + rest))
+            out.append(("content", self.gap + self._active_open + rest))
             self.gap = ""
         elif rest.strip() or (rest and not self.calls):
             out.append(("content", rest))

@@ -56,6 +56,18 @@ class RuntimeTests(unittest.TestCase):
                 R.ModelPack.load(root)
             self.assertIn("missing", str(cm.exception))
 
+    def test_model_pack_verify_reports_missing_file_without_raising(self):
+        with tempfile.TemporaryDirectory() as t:
+            pack = support.make_pack(Path(t))
+            import hashlib
+            ok_sha = hashlib.sha256(pack.weights.read_bytes()).hexdigest()
+            pack.sha256 = {pack.weights.name: ok_sha, "does_not_exist.bin": "0" * 64}
+            seen = []
+            res = pack.verify(progress=lambda n, ok: seen.append((n, ok)))
+            self.assertEqual(res[pack.weights.name], True)
+            self.assertEqual(res["does_not_exist.bin"], False)
+            self.assertIn(("does_not_exist.bin", False), seen)
+
 
 if __name__ == "__main__":
     unittest.main()

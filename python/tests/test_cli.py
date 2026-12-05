@@ -303,5 +303,211 @@ class CliTests(unittest.TestCase):
                 proc.communicate()
 
 
+class V063CliRegressionTests(unittest.TestCase):
+    """v0.6.3 regression tests for positional MODEL_DIR, Qwen4 CLI fixes, bench validation, report guard, and ROCm fallback."""
+
+    def test_positional_model_dir_and_conflict(self):
+        from yasakani import cli
+        from yasakani._native import YasakaniError
+        p = cli.build_parser()
+        for cmd in ("serve", "chat", "bench", "info", "verify", "selfcheck", "report"):
+            a = p.parse_args([cmd, "./my-model"])
+            self.assertEqual(cli._effective_model_dir(a), "./my-model", cmd)
+            b = p.parse_args([cmd, "--model-dir", "./my-model"])
+            self.assertEqual(cli._effective_model_dir(b), "./my-model", cmd)
+            same = p.parse_args([cmd, "./my-model", "--model-dir", "./my-model"])
+            self.assertEqual(cli._effective_model_dir(same), "./my-model", cmd)
+            diff = p.parse_args([cmd, "./dir_a", "--model-dir", "./dir_b"])
+            with self.assertRaisesRegex(YasakaniError, "different paths"):
+                cli._effective_model_dir(diff)
+
+    def test_qwen4_verify_falls_back_to_sha256sums_txt(self):
+        import contextlib
+        import io
+        import tempfile
+        from yasakani import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            f1 = d / "qwen4-quality.yskn"
+            f2 = d / "qwen4.ple8"
+            f1.write_bytes(b"YQK4hello")
+            f2.write_bytes(b"ple-data")
+            h1 = hashlib.sha256(f1.read_bytes()).hexdigest()
+            h2 = hashlib.sha256(f2.read_bytes()).hexdigest()
+            (d / "yasakani.json").write_text(json.dumps({"architecture": "qwen4_moe", "model_id": "q4"}), encoding="utf-8")
+            # Neither sha256 nor SHA256SUMS.txt -> exit 2
+            args = cli.build_parser().parse_args(["verify", str(d)])
+            args.qwen4_model_dir = d
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli._qwen4_cmd_verify(args)
+            self.assertEqual(rc, 2)
+
+            # With SHA256SUMS.txt (including an optional variant not downloaded locally) -> exit 0
+            (d / "SHA256SUMS.txt").write_text(
+                f"{h1}  qwen4-quality.yskn\n{h2} *qwen4.ple8\n{'0'*64}  qwen4-other-variant.yskn\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli._qwen4_cmd_verify(args)
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertIn("all files match", buf.getvalue())
+
+            # Tamper with file -> exit 1 + DIFFERENT
+            f2.write_bytes(b"corrupted")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli._qwen4_cmd_verify(args)
+            self.assertEqual(rc, 1)
+            self.assertIn("DIFFERENT", buf.getvalue())
+
+    def test_qwen4_resolve_files_cli_off_overrides_env_and_warns_multi_weights(self):
+        import contextlib
+        import io
+        import tempfile
+        from yasakani import cli
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "a_p1.yskn").write_bytes(b"YQK4" + b"\x00" * 12)
+            (d / "b_p3.yskn").write_bytes(b"YQK4" + b"\x00" * 12)
+            df = d / "env_draft.yskn"
+            vs = d / "env_vis.yskn"
+            df.write_bytes(b"YQD2" + b"\x00" * 12)
+            vs.write_bytes(b"YQV4" + b"\x00" * 12)
+            p = cli.build_parser()
+            args = p.parse_args(["serve", str(d), "--draft", "off", "--vision", "off"])
+            err = io.StringIO()
+            with unittest.mock.patch.dict(os.environ, {"YASAKANI_Q4_DFLASH2": str(df), "YASAKANI_Q4_VISION_FILE": str(vs)}), \
+                    contextlib.redirect_stderr(err):
+                info = cli._qwen4_resolve_files(d, {}, args)
+            self.assertIsNone(info["draft"])
+            self.assertIsNone(info["vision"])
+            self.assertIn("multiple Qwen4 weight files", err.getvalue())
+            self.assertEqual(info["weights"].name, "a_p1.yskn")
+
+    def test_qwen4_open_stack_auto_unload_and_supports_vision_guard(self):
+        import tempfile
+        from types import SimpleNamespace
+        from yasakani import cli
+        from yasakani import qwen4_native, qwen4_runner, qwen4_tokenizer
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "w.yskn").write_bytes(b"YQK4" + b"\x00" * 16)
+            (d / "q.ple4").write_bytes(b"ple4")
+            (d / "v.yskn").write_bytes(b"YQV4" + b"\x00" * 16)
+            (d / "yasakani.json").write_text(json.dumps({"architecture": "qwen4_moe", "max_ctx": 65536}), encoding="utf-8")
+
+            seen_runner_kw = {}
+
+            class FakeEng:
+                supports_vision = False
+                max_ctx = 65536
+                kv_bytes_per_tok = 5760
+                ple_mode_name = "mmap"
+                def __init__(self, *a, **kw):
+                    pass
+                def close(self):
+                    pass
+
+            class FakeRunner:
+                def __init__(self, eng, fmt, **kw):
+                    seen_runner_kw.update(kw)
+                def warmup(self, say=None):
+                    pass
+
+            args = cli.build_parser().parse_args(["serve", str(d)])
+            args.qwen4_model_dir = d
+            with unittest.mock.patch.dict(os.environ, {"YASAKANI_NVIDIA_SMI": "none"}), \
+                    unittest.mock.patch.object(qwen4_native, "Qwen4Engine", FakeEng), \
+                    unittest.mock.patch.object(qwen4_runner, "Qwen4Runner", FakeRunner), \
+                    unittest.mock.patch.object(qwen4_tokenizer, "Qwen4ChatFormatter", lambda r: SimpleNamespace()), \
+                    unittest.mock.patch.object(cli, "_say", lambda *a: None):
+                _, eng, _, _, _ = cli._qwen4_open_stack(args, warm=False)
+            self.assertTrue(seen_runner_kw.get("vision_auto_unload"))
+            self.assertIsNone(seen_runner_kw.get("vision_path"))
+            self.assertIsNone(eng.vision_file)
+
+    def test_qwen4_plan_clamping_recomputes_cache_and_vram(self):
+        from yasakani import cli
+        from yasakani import gpu as G
+
+        g = G.GpuInfo(index=0, name="NVIDIA GeForce RTX 5090", uuid="GPU-1", compute_cap=(12, 0),
+                      total_mib=32607, used_mib=500, driver="580.88")
+        det = G.Detected(gpus=[g], candidates=[g], device=0, numbered=True)
+        args = cli.build_parser().parse_args(["serve"])
+        info_big = dict(profile="P1", weights=None, ple_by_suffix={}, draft=None, vision=None, max_ctx=1048576)
+        info_small = dict(info_big, max_ctx=32768)
+        p_big, _, _, _ = cli._qwen4_plan(info_big, args, det=det)
+        p_small, _, _, _ = cli._qwen4_plan(info_small, args, det=det)
+        self.assertEqual(p_small.max_ctx, 32768)
+        self.assertLess(p_small.cache_gib, p_big.cache_gib)
+        self.assertLess(p_small.estimated_vram_gib, p_big.estimated_vram_gib)
+
+    def test_bench_validates_runs_and_n_before_model_load(self):
+        from yasakani import cli
+        from yasakani._native import YasakaniError
+        p = cli.build_parser()
+        for argv, pat in (
+            (["bench", "--runs", "0"], "--runs"),
+            (["bench", "--runs", "-2"], "--runs"),
+            (["bench", "--n", "0"], "--n"),
+            (["bench", "--n", "-5"], "--n"),
+        ):
+            args = p.parse_args(argv)
+            with self.assertRaisesRegex(YasakaniError, pat):
+                cli.cmd_bench(args)
+            with self.assertRaisesRegex(YasakaniError, pat):
+                cli._qwen4_cmd_bench(args)
+
+    def test_report_rejects_non_qwen38_models_and_gemma4_rejects_qwen_vision(self):
+        import tempfile
+        from yasakani import cli, report
+        from yasakani._native import YasakaniError
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Qwen4 folder rejected by report
+            q4 = root / "q4"
+            q4.mkdir()
+            (q4 / "yasakani.json").write_text(json.dumps({"architecture": "qwen4_moe"}), encoding="utf-8")
+            args = cli.build_parser().parse_args(["report", str(q4)])
+            with self.assertRaisesRegex(YasakaniError, "Qwen3.8-27B"):
+                report.run_report(args)
+
+            # Gemma 4 folder rejected by report AND rejects --mmproj in _open_stack
+            g4 = root / "g4"
+            g4.mkdir()
+            for fn in ("gemma4_31b_k6.yskn", "gemma4_bdraft2_k8.yskn", "tokenizer.json", "tokenizer_config.json"):
+                (g4 / fn).write_bytes(b"x")
+            (g4 / "yasakani.json").write_text(json.dumps({"architecture": "gemma4"}), encoding="utf-8")
+            args_r = cli.build_parser().parse_args(["report", str(g4)])
+            with self.assertRaisesRegex(YasakaniError, "Gemma 4"):
+                report.run_report(args_r)
+            args_v = cli.build_parser().parse_args(["serve", str(g4), "--mmproj", "mm.gguf"])
+            with self.assertRaisesRegex(YasakaniError, "Gemma 4"):
+                cli._open_stack(args_v, warm=False)
+
+    def test_gpu_lines_falls_back_to_rocm_query(self):
+        from yasakani import cli
+        from yasakani import gpu as G
+        rocm_gpu = G.GpuInfo(index=0, name="AMD Radeon AI PRO R9700", total_mib=32768, used_mib=512, driver="ROCm")
+        with unittest.mock.patch.object(G, "smi_path", return_value=None), \
+                unittest.mock.patch.object(G, "query", return_value=[rocm_gpu]):
+            lines = cli._gpu_lines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("AMD Radeon AI PRO R9700", lines[0])
+        self.assertIn("ROCm", lines[0])
+
+    def test_effort_choices_include_off_and_high(self):
+        from yasakani import cli
+        p = cli.build_parser()
+        for eff in ("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            self.assertEqual(p.parse_args(["chat", "--effort", eff]).effort, eff)
+
+
 if __name__ == "__main__":
     unittest.main()

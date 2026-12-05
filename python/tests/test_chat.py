@@ -218,5 +218,37 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(u.finish, "stop")
 
 
+class CleanMessagesAndPrepareTests(unittest.TestCase):
+    def test_clean_messages_preserves_reasoning_alias_and_list(self):
+        from yasakani.chat import clean_messages
+        msgs = clean_messages([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "a", "reasoning": "step 1"},
+            {"role": "assistant", "content": "b", "reasoning_content": ["part1 ", {"type": "text", "text": "part2"}]},
+            {"role": "assistant", "content": "c", "reasoning": [{"type": "text", "text": "alias list"}]},
+        ])
+        self.assertEqual(msgs[1]["reasoning_content"], "step 1")
+        self.assertEqual(msgs[2]["reasoning_content"], "part1 part2")
+        self.assertEqual(msgs[3]["reasoning_content"], "alias list")
+
+    def test_prepare_without_tools_wraps_template_error(self):
+        from types import SimpleNamespace
+        from jinja2.exceptions import TemplateError
+        from yasakani.chat import ChatParams, ChatRunner
+
+        class BrokenFmt:
+            hf_inkling2 = False
+            is_gemma4 = False
+            think_end = 4
+            def encode(self, s):
+                return np.array([4], np.int32)
+            def prompt(self, messages, **kw):
+                raise TemplateError("bad message order")
+
+        runner = ChatRunner(SimpleNamespace(max_ctx=4096, supports_visual=False), BrokenFmt())
+        with self.assertRaisesRegex(RequestError, "chat template does not accept"):
+            runner.prepare(ChatParams(messages=[{"role": "user", "content": "hi"}]))
+
+
 if __name__ == "__main__":
     unittest.main()

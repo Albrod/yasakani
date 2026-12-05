@@ -87,6 +87,7 @@ struct Q4DenseTurboWorkspace {
   int8_t*   d_lno_qx        = nullptr;  // [max_T * 8192]
   float*    d_lno_alpha     = nullptr;  // [max_T * 16]
   float*    d_y_tmp         = nullptr;  // [max_T * 2048]
+  float*    d_y_part2       = nullptr;  // [2 * max_T * 2048] Split-K=2 partial for LNORD/Q8 gdn.out & qsa.o
   float*    d_lm_val        = nullptr;  // [1024] Stage-1 LM Head per-CTA max values
   int32_t*  d_lm_idx        = nullptr;  // [1024] Stage-1 LM Head per-CTA argmax indices
 
@@ -139,6 +140,12 @@ cudaError_t q4_dense_gemv_lnord_ext(
     const Q4LnordDenseWeightView& w,
     const int8_t* qx_ext, const float* alpha_ext, float* y_out, int T,
     bool use_pdl, cudaStream_t stream);
+
+// Split-K=2 (256-CTA) LNORD Dense GEMV for [2048, 4096] -> writes unscaled [2, T, 2048] partials for fused rot_out+HC!
+cudaError_t q4_dense_gemv_lnord_sk2(
+    Q4DenseTurboWorkspace& ws, const Q4LnordDenseWeightView& w,
+    const float* x_f32, float* y_part2_out, int T,
+    bool pre_rotated, bool use_pdl, cudaStream_t stream);
 
 // Standalone Ultra-Fast 64-CTA HC_combine_norm (outputs H', Hn_next, Hn_h_next, optional Q8 qx/xsc)
 cudaError_t q4_hc_combine_norm_turbo(

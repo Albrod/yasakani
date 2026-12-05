@@ -139,6 +139,38 @@ class ToolCallFilterTests(unittest.TestCase):
         self.assertEqual(convert_parameter("None", {"type": "integer"}), "None")     # null not allowed: stays text
         self.assertEqual(convert_parameter("TRUE", {"type": "boolean"}), "TRUE")     # only Python's own spelling
 
+    def test_anyof_string_null_keeps_text(self):
+        s_any = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        s_one = {"oneOf": [{"type": "string"}, {"type": "null"}]}
+        self.assertEqual(convert_parameter("42", s_any), "42")
+        self.assertEqual(convert_parameter("true", s_any), "true")
+        self.assertEqual(convert_parameter("3.14", s_one), "3.14")
+
+    def test_literal_close_tag_inside_parameter_and_unclosed_open_tag(self):
+        # Literal </tool_call> inside XML parameter value must not close the tool call early.
+        block = (
+            "<tool_call>\n<function=write_file>\n<parameter=path>\ndoc.md\n</parameter>\n"
+            "<parameter=content>\nExample: <tool_call>...</tool_call>\n</parameter>\n</function>\n</tool_call>"
+        )
+        for step in (1, 5, 500):
+            f = ToolCallFilter(TOOLS)
+            ev = feed(f, block, step)
+            self.assertEqual(calls_of(ev), [{"name": "write_file", "arguments": {"path": "doc.md", "content": "Example: <tool_call>...</tool_call>"}}])
+            self.assertEqual(content_of(ev), "")
+
+        # Literal </tool_call> inside a JSON string value must not close the tool call early either.
+        jblock = '<tool_call>\n{"name": "write_file", "arguments": {"path": "a.md", "content": "end </tool_call> here"}}\n</tool_call>'
+        f2 = ToolCallFilter(TOOLS)
+        ev2 = feed(f2, jblock, 4)
+        self.assertEqual(calls_of(ev2), [{"name": "write_file", "arguments": {"path": "a.md", "content": "end </tool_call> here"}}])
+
+        # Unclosed <tool_call> in prose before a real JSON <tool_call> preserves the prose and parses the real call.
+        mixed = 'Mention <tool_call> in text.\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Tokyo"}}\n</tool_call>'
+        f3 = ToolCallFilter(TOOLS)
+        ev3 = feed(f3, mixed, 6)
+        self.assertEqual(calls_of(ev3), [{"name": "get_weather", "arguments": {"city": "Tokyo"}}])
+        self.assertIn("Mention <tool_call> in text.", content_of(ev3))
+
 
 class ToolRequestTests(unittest.TestCase):
     def test_clean_tools(self):

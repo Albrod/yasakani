@@ -309,11 +309,14 @@ class ModelPack:
         res = {}
         for name, want in sorted(self.sha256.items()):
             p = self.root / name
-            h = hashlib.sha256()
-            with open(p, "rb") as f:
-                for b in iter(lambda: f.read(1 << 24), b""):
-                    h.update(b)
-            res[name] = h.hexdigest() == want
+            if not p.is_file():
+                res[name] = False
+            else:
+                h = hashlib.sha256()
+                with open(p, "rb") as f:
+                    for b in iter(lambda: f.read(1 << 24), b""):
+                        h.update(b)
+                res[name] = h.hexdigest() == want
             if progress:
                 progress(name, res[name])
         return res

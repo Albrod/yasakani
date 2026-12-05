@@ -175,5 +175,47 @@ class EngineTests(unittest.TestCase):
             self.e.reset()
 
 
+class NonAsciiLoopAdapterPathTests(unittest.TestCase):
+    """H-1: YSKN_LOOP_ADAPTER with non-ASCII Windows paths must trigger UTF-8 narrow locale + _putenv_s."""
+
+    def test_loop_adapter_included_in_utf8_narrow_env(self):
+        import os
+        from unittest import mock
+        from types import SimpleNamespace
+        from yasakani import engine as E
+        from yasakani.runtime import RuntimeProfile
+
+        with tempfile.TemporaryDirectory() as td:
+            pack = support.make_pack(Path(td))
+            non_ascii_adapter = str(Path(td) / "\u65e5\u672c\u8a9e" / "ckpt_200.safetensors")
+            prof = RuntimeProfile.default(pack, {"YSKN_LOOP_ADAPTER": non_ascii_adapter})
+            seen_narrow = []
+            seen_put = []
+
+            def fake_narrow(paths):
+                seen_narrow.extend(str(p) for p in paths)
+                return True
+
+            def fake_put(env_dict):
+                seen_put.append(dict(env_dict))
+
+            fake_lib = SimpleNamespace(
+                fn={"yskn_open": lambda *a: 123, "yskn_load_bdraft": lambda *a: 0, "yskn_close": lambda *a: None},
+                last_error=lambda: "",
+            )
+            with mock.patch.object(E, "_narrow_paths_as_utf8", fake_narrow), \
+                    mock.patch.object(E, "_put_narrow_env_utf8", fake_put), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                eng = E.Engine(pack, max_ctx=4096, profile=prof, lib=fake_lib)
+                try:
+                    self.assertIn(non_ascii_adapter, seen_narrow)
+                    self.assertEqual(len(seen_put), 1)
+                    self.assertEqual(seen_put[0].get("YSKN_LOOP_ADAPTER"), non_ascii_adapter)
+                    self.assertIn("YSKN_BDR_SHEAD", seen_put[0])
+                    self.assertEqual(eng.suppressed_ids, frozenset())
+                finally:
+                    eng.close()
+
+
 if __name__ == "__main__":
     unittest.main()

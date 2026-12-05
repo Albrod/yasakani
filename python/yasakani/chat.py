@@ -246,8 +246,21 @@ def clean_messages(messages, *, images: bool = False, tool_ids: bool = False, vi
         if role == "assistant":
             if tool_ids and isinstance(m.get("name"), str) and m["name"]:
                 msg["name"] = m["name"]
-            if isinstance(m.get("reasoning_content"), str):
-                msg["reasoning_content"] = m["reasoning_content"]
+            raw_r = m.get("reasoning_content")
+            if raw_r is None and "reasoning" in m:
+                raw_r = m.get("reasoning")
+            if isinstance(raw_r, str):
+                msg["reasoning_content"] = raw_r
+            elif isinstance(raw_r, list):
+                r_parts = []
+                for part in raw_r:
+                    if isinstance(part, str):
+                        r_parts.append(part)
+                    elif isinstance(part, dict) and part.get("type") in (None, "text") and isinstance(part.get("text"), str):
+                        r_parts.append(part["text"])
+                    else:
+                        raise RequestError("messages[%d]: reasoning_content list items must be strings or text objects" % i)
+                msg["reasoning_content"] = "".join(r_parts)
             if m.get("tool_calls"):
                 msg["tool_calls"] = _clean_tool_calls(m["tool_calls"], i, tool_ids=tool_ids)
         elif role == "tool" and tool_ids:
@@ -292,6 +305,36 @@ def _note_parallel(usage: Usage, r: GenResult) -> None:
     usage.queue_ms = (usage.queue_ms or 0.0) + float(st["queue_ms"])
     usage.ms_passes += passes
     usage.parallel_avg = shared / usage.ms_passes if usage.ms_passes else 1.0
+
+
+class _Gemma4LoopWatch:
+    """Tracks Gemma 4 standard turns (starting outside ``<|channel>thought\\n``) so thinking budget and reasoning loop detection
+    activate as soon as ``<|channel>`` is emitted."""
+
+    def __init__(self, think_start: int, think_end: int, digit_ids, *, budget: int = 0, loops: bool = True):
+        self.think_start = int(think_start)
+        self.think_end = int(think_end)
+        self.digit_ids = digit_ids
+        self.budget = max(0, int(budget))
+        self.loops = bool(loops)
+        self._pre = loopguard.LoopWatch(think_end, digit_ids, False, budget=0, loops=loops) if loops else None
+        self._inner = None
+        self._think_base: Optional[int] = None
+
+    def check(self, ids) -> Optional[loopguard.LoopHit]:
+        arr = np.asarray(ids, np.int32)
+        if self._think_base is None:
+            pos = np.flatnonzero(arr == self.think_start)
+            if pos.size:
+                self._think_base = int(pos[0]) + 1
+                self._inner = loopguard.LoopWatch(self.think_end, self.digit_ids, True,
+                                                  budget=self.budget, loops=self.loops)
+            else:
+                return self._pre.check(arr) if self._pre is not None else None
+        h = self._inner.check(arr[self._think_base:])
+        if h is None:
+            return None
+        return loopguard.LoopHit(where=h.where, kind=h.kind, period=h.period, run=h.run, at=self._think_base + h.at)
 
 
 class ChatRunner:
@@ -345,13 +388,11 @@ class ChatRunner:
         kw = dict(p.template_kwargs)
         if p.tools:
             kw["tools"] = p.tools
-            try:
-                from jinja2.exceptions import TemplateError
-                prompt, in_reasoning = self.fmt.prompt(messages, **kw)
-            except TemplateError as ex:                  # e.g. a tool result without a user message before it
-                raise RequestError("the chat template does not accept these messages: %s" % ex)
-        else:
+        try:
+            from jinja2.exceptions import TemplateError
             prompt, in_reasoning = self.fmt.prompt(messages, **kw)
+        except TemplateError as ex:                  # e.g. a tool result without a user message before it
+            raise RequestError("the chat template does not accept these messages: %s" % ex)
         if sources:
             if not self.engine.supports_visual:
                 raise RequestError("the engine library does not support image input (yskn_set_visual is missing)")
@@ -470,15 +511,21 @@ class ChatRunner:
                 eng.cancel()
 
         # ---- stage 1: the request as asked ----------------------------------------------------------------------------
+        g4_can_think = (is_gemma4 and not in_reasoning and bool(p.template_kwargs.get("enable_thinking"))
+                        and getattr(self.fmt, "think_start", -1) >= 0)
         if is_ink2:
             stream = Inkling2OutputStream(self.fmt, hidden_ids=eos_ids)
             budget = 0
             watch = None
         else:
             stream = OutputStream(self.fmt, in_reasoning, hidden_ids=eos_ids)
-            budget = max(0, int(p.thinking_budget)) if (in_reasoning and not p.ignore_eos) else 0
-            watch = (loopguard.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, in_reasoning, budget=budget, loops=guard_on)
-                     if (guard_on or budget) else None)
+            budget = max(0, int(p.thinking_budget)) if ((in_reasoning or g4_can_think) and not p.ignore_eos) else 0
+            if g4_can_think and (guard_on or budget):
+                watch = _Gemma4LoopWatch(self.fmt.think_start, self.fmt.think_end, self.fmt.digit_ids,
+                                         budget=budget, loops=guard_on)
+            else:
+                watch = (loopguard.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, in_reasoning, budget=budget, loops=guard_on)
+                         if (guard_on or budget) else None)
         state: Dict[str, object] = {"hit": None}
 
         def look(ids):
@@ -497,7 +544,7 @@ class ChatRunner:
 
         # with a thinking budget, stage 1 asks for at most ``budget`` ids, so a cut at the budget never has ids after it that the
         # engine would have to forget; when the thinking ends inside the budget, the answer goes on from where the engine stopped
-        n1 = min(max_new, budget) if budget else max_new
+        n1 = min(max_new, budget + (1 if g4_can_think else 0)) if budget else max_new
         r1 = eng.generate(prompt, n1, stop_ids=stops, on_tokens=on_tokens)
         out_ids = np.asarray(r1.ids, np.int32)
         look(out_ids)                                   # the engine's final ids may include ones committed after the last poll
@@ -531,7 +578,13 @@ class ChatRunner:
             usage.reasoning_tokens = stream.reasoning_tokens
         else:
             reasoning_end = stream.think_end_at
-            usage.reasoning_tokens = (reasoning_end if reasoning_end is not None else (n_out if stream.in_reasoning else 0))
+            r_start = (stream.think_start_at + 1) if getattr(stream, "think_start_at", None) is not None else 0
+            if reasoning_end is not None:
+                usage.reasoning_tokens = max(0, reasoning_end - r_start)
+            elif stream.in_reasoning:
+                usage.reasoning_tokens = max(0, n_out - r_start)
+            else:
+                usage.reasoning_tokens = 0
         if hit is not None:
             info = dict(where=hit.where, kind=hit.kind, period=hit.period, run=hit.run, at=hit.at, tokens_before=n_out)
             usage.loop_guard = info
@@ -554,19 +607,29 @@ class ChatRunner:
             # constrained logits decoding from the end of thinking (if any).  If the engine returns dummy all-zero
             # logits (e.g. a C test stub without a model), keep the buffered plain text.
             fb_prompt = np.asarray(prompt, np.int32)
-            fb_in_reasoning = in_reasoning
-            if in_reasoning and not is_ink2:
+            fb_in_reasoning = False
+            prior_gen = 0
+            skip_fb = False
+            if not is_ink2:
                 re_end = stream.think_end_at
                 if re_end is not None and re_end < len(out_ids):
                     fb_prompt = np.concatenate([fb_prompt, out_ids[:re_end + 1]]).astype(np.int32)
-                    fb_in_reasoning = False
-            fb_stopf = StopFilter(p.stop)
-            fb_toolf = ToolCallFilter(p.tools, is_gemma4=is_gemma4)
-            res = self._run_constrained(p, emit, fb_prompt, fb_in_reasoning, eng, seed, eos_ids, usage, fb_stopf, fb_toolf,
-                                        guard_on, is_gemma4, None, True, allow_zero_fallback=True)
-            if res is not None:
-                buffered_answer.clear()
-                return res
+                    prior_gen = re_end + 1
+                elif (usage.loop_guard and usage.loop_guard.get("where") == "reasoning"
+                      and len(self.bridge) > 0 and usage.loop_guard.get("extra_tokens", 0) > 0):
+                    fb_prompt = np.concatenate([fb_prompt, out_ids, self.bridge]).astype(np.int32)
+                    prior_gen = len(out_ids) + len(self.bridge)
+                elif stream.in_reasoning:
+                    skip_fb = True
+            if not skip_fb and prior_gen < max_new:
+                fb_stopf = StopFilter(p.stop)
+                fb_toolf = ToolCallFilter(p.tools, is_gemma4=is_gemma4)
+                res = self._run_constrained(p, emit, fb_prompt, fb_in_reasoning, eng, seed, eos_ids, usage, fb_stopf, fb_toolf,
+                                            guard_on, is_gemma4, None, True, allow_zero_fallback=True,
+                                            prior_gen_tokens=prior_gen, allow_think=False)
+                if res is not None:
+                    buffered_answer.clear()
+                    return res
         if buffered_answer:
             for bk, bi in buffered_answer:
                 emit(bk, bi)
@@ -587,7 +650,8 @@ class ChatRunner:
             info["answer_tokens"] = 0                      # no budget left for an answer
             return "length"
         emit("reasoning", loopguard.BUDGET_NOTICE if info.get("kind") == "budget" else loopguard.NOTICE)
-        stream = OutputStream(self.fmt, False)
+        eos_ids = getattr(getattr(eng, "pack", None), "eos_ids", EOS_IDS)
+        stream = OutputStream(self.fmt, False, hidden_ids=eos_ids)
         watch = loopguard.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, False, loops=p.loop_guard and not p.ignore_eos)
         hit2: Dict[str, object] = {"hit": None}
 
@@ -625,7 +689,8 @@ class ChatRunner:
         return r2.finish
 
     def _run_constrained(self, p, emit, prompt, in_reasoning, eng, seed, eos_ids, usage, stopf, toolf,
-                         guard_on, is_gemma4, rf, want_tool_req, *, allow_zero_fallback: bool = False) -> Optional[Usage]:
+                         guard_on, is_gemma4, rf, want_tool_req, *, allow_zero_fallback: bool = False,
+                         prior_gen_tokens: int = 0, allow_think: bool = True) -> Optional[Usage]:
         """Two-stage constrained decoding: fast speculative thinking until ``think_end``, then grammar-masked logits decode."""
         max_new = max(1, int(p.max_tokens))
         gram = (grammar.tool_choice_grammar(p.tools, p.tool_choice, is_gemma4=is_gemma4)
@@ -653,17 +718,19 @@ class ChatRunner:
                 eng.cancel()
 
         prefix = np.asarray(prompt, np.int32)
-        n_prefix_gen = 0
-        had_think_stage = False
+        n_prefix_gen = int(prior_gen_tokens)
+        had_think_stage = n_prefix_gen > 0
 
-        def run_spec_thinking(cur_prefix: np.ndarray, cur_in_reasoning: bool, limit: int) -> Tuple[np.ndarray, int, bool]:
+        def run_spec_thinking(cur_prefix: np.ndarray, cur_in_reasoning: bool, limit: int,
+                              *, strip_g4_hdr: bool = False) -> Tuple[np.ndarray, int, bool]:
             """Run fast speculative generation until ``think_end`` (or budget / loop guard).
 
             Returns ``(next_prefix, tokens_consumed, closed_for_answer)``.
             """
             nonlocal had_think_stage
             had_think_stage = True
-            stream = OutputStream(self.fmt, cur_in_reasoning, hidden_ids=eos_ids)
+            stream = OutputStream(self.fmt, cur_in_reasoning, hidden_ids=eos_ids,
+                                  g4_strip_header=True if strip_g4_hdr else None)
             budget = max(0, int(p.thinking_budget)) if (cur_in_reasoning and not p.ignore_eos) else 0
             watch = (loopguard.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, cur_in_reasoning, budget=budget, loops=guard_on)
                      if (guard_on or budget) else None)
@@ -726,8 +793,9 @@ class ChatRunner:
             usage.reasoning_tokens += len(out_ids)
             return np.concatenate([cur_prefix, out_ids]).astype(np.int32), len(out_ids), False
 
-        if in_reasoning:
-            prefix, n_prefix_gen, closed = run_spec_thinking(prefix, True, max_new)
+        if in_reasoning and allow_think:
+            prefix, n_th, closed = run_spec_thinking(prefix, True, max_new - n_prefix_gen)
+            n_prefix_gen += n_th
             if not closed:
                 usage.completion_tokens = n_prefix_gen
                 usage.finish = "length"
@@ -739,7 +807,8 @@ class ChatRunner:
             usage.finish = "length"
             return usage
 
-        special = set(int(x) for x in eos_ids)
+        suppressed = frozenset(int(x) for x in (getattr(eng, "suppressed_ids", ()) or ()))
+        special = set(int(x) for x in eos_ids) | set(suppressed)
         for sp_tok in (getattr(self.fmt, "think_start", -1), getattr(self.fmt, "think_end", -1),
                        getattr(self.fmt, "im_start", -1), getattr(self.fmt, "im_end", -1)):
             if isinstance(sp_tok, int) and sp_tok >= 0:
@@ -764,8 +833,8 @@ class ChatRunner:
 
         # Gemma 4 with enable_thinking=True starts outside <|channel>thought\n; allow clean entry into thinking at step 0.
         first_tok: Optional[int] = None
-        g4_can_think = (is_gemma4 and not in_reasoning and bool(p.template_kwargs.get("enable_thinking"))
-                        and getattr(self.fmt, "think_start", -1) >= 0)
+        g4_can_think = (allow_think and is_gemma4 and not in_reasoning and bool(p.template_kwargs.get("enable_thinking"))
+                        and getattr(self.fmt, "think_start", -1) >= 0 and self.fmt.think_start not in suppressed)
         if g4_can_think and rem > 1:
             extra0 = (self.fmt.think_start,)
             allowed0 = mask_cache.allowed_token_ids(gram, gstate, eos_ids=eos_ids, ignore_eos=p.ignore_eos, extra_ids=extra0)
@@ -773,7 +842,7 @@ class ChatRunner:
                 tok0 = grammar.sample_masked(logits, allowed0, smp, rng)
                 if tok0 == self.fmt.think_start:
                     prefix_with_start = np.concatenate([prefix, np.asarray([tok0], np.int32)]).astype(np.int32)
-                    prefix, n_th, closed = run_spec_thinking(prefix_with_start, True, rem - 1)
+                    prefix, n_th, closed = run_spec_thinking(prefix_with_start, True, rem - 1, strip_g4_hdr=True)
                     n_prefix_gen += 1 + n_th
                     if not closed:
                         usage.completion_tokens = n_prefix_gen

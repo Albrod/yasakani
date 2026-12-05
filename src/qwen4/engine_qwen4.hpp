@@ -10,6 +10,7 @@
 #include "q4_lnord_dense.cuh"
 #include "q4_dflash2.hpp"
 #include "q4_vision.hpp"
+#include <array>
 #include <atomic>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -84,7 +85,8 @@ struct SpecRoundResult {
 class EngineQwen4 {
  public:
   EngineQwen4(const std::string& yq4_path, const std::string& ple_path,
-              int max_ctx, bool use_rotg4 = true, const std::string& dflash2_path = "");
+              int max_ctx, bool use_rotg4 = true, const std::string& dflash2_path = "",
+              int ple_mode_req = 0);
   ~EngineQwen4();
 
   EngineQwen4(const EngineQwen4&) = delete;
@@ -133,7 +135,7 @@ class EngineQwen4 {
   bool kv_is_rotg4() const { return use_rotg4_; }
   bool has_dflash2() const { return dflash_ != nullptr; }
   bool is_lnord() const { return has_lnord_; }
-  int ple_mode() const { return ple_meta_.is_ple4 ? 2 : 1; }  // 1=FP8 pinned, 2=Q4 pinned
+  int ple_mode() const { return ple_is_mmap_ ? 3 : (ple_meta_.is_ple4 ? 2 : 1); }  // 1=FP8 pinned, 2=Q4 pinned, 3=mmap
   int64_t kv_bytes_per_tok() const { return use_rotg4_ ? 5760LL : 21120LL; }
   size_t vram_bytes() const {
     return vram_alloc_ + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes();
@@ -162,6 +164,7 @@ class EngineQwen4 {
   void ensure_verify_buffers();
   void ensure_commit_graph();
   void destroy_graph();
+  void stage_ple_mmap_async(const int32_t* ids, int T);
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
@@ -195,6 +198,14 @@ class EngineQwen4 {
   std::map<std::pair<int, int>, int8_t*> d_lnord_signs_;
 
   uint8_t* h_ple_pinned_ = nullptr;
+  MmapFile ple_mmap_;
+  bool ple_is_mmap_ = false;
+  uint64_t ple_total_rows_ = 0;
+  float* h_ple_stage_f32_ = nullptr;        // [kTmax, 2048] pinned staging for PLE_MMAP (4 MiB)
+  uint16_t* h_ple_stage_h_ = nullptr;       // [kTmax, 2048] pinned staging for PLE_MMAP (2 MiB, IEEE f16)
+  cudaEvent_t ev_ple_stage_done_ = nullptr;
+  bool ple_stage_busy_ = false;
+  float ple_e4m3_lut_[256] = {};
   PleGpuMeta ple_meta_{};
   int32_t* d_ple_ctx2_ = nullptr;
   int32_t ple_ctx2_h_[2] = {248044, 248044};
@@ -232,6 +243,8 @@ class EngineQwen4 {
   int32_t* d_bar_ = nullptr;
   int8_t* d_lnord_qx_ = nullptr;  // [kTmax, 4096] for LNORD Dense prefill
   float* d_lnord_al_ = nullptr;   // [kTmax, 8]
+  int32_t* d_q8_qx_tmp_ = nullptr;  // [kTmax, 1024] (4096 int8) for Q8_32 prefill INT8 TC
+  float* d_q8_xsc_tmp_ = nullptr;   // [kTmax, 128]
 
   // Turbo Workspaces
   Q4DenseTurboWorkspace dt_ws_{};
@@ -239,12 +252,15 @@ class EngineQwen4 {
   Q4MoeTurboWorkspace moe_turbo_ws_{};
   Q4MoeLnordWorkspace moe_lnord_ws_{};
 
-  // Optional DFlash2 Drafter + Zero-Copy Read-Only M=8 Verify & 1-Graph Commit Buffers
+  // Optional DFlash2 Drafter + Zero-Copy Read-Only M=8 Verify & 1-Graph Parallel Commit Buffers
   std::unique_ptr<Q4DFlash2> dflash_;
   bool verify_bufs_ready_ = false;
-  float* d_logits_8_ = nullptr;           // [8, V] (7.6 MiB)
-  int32_t* d_ver_toks_out_ = nullptr;     // [8]
-  int32_t* d_n_commit_ = nullptr;         // [1] device parameter for commit_graph_
+  float* d_logits_8_ = nullptr;           // [8, V] (allocated only for BF16/MXFP8 fallback)
+  int32_t* d_ver_toks_out_ = nullptr;     // alias into d_ids_ + 8 (single 64B D2H readback!)
+  int32_t* d_n_commit_ = nullptr;         // [1] device parameter for unified parallel commit_graph_
+  int32_t* h_ver_pin_ = nullptr;          // [16] pinned host buffer [verify_ids[0..7], ver_toks[0..7]]
+  bool logits_dirty_ = false;             // true after speculative round -> lazy 1-row lm_head in get_logits()
+  int last_logits_slot_ = 0;              // row index [0..7] inside d_x_/d_x_h_ for lazy get_logits()
   Q4QsaVerifyMeta* d_qsa_metas_ = nullptr;  // [n_qsa_] device metadata for 1-kernel all-10 QSA snap/restore
   float* d_ver_gdn_qkvz8_ = nullptr;      // [30, 8, 8192] (7.50 MiB)
   float* d_ver_gdn_q8_ = nullptr;         // [30, 8, 2048] (1.88 MiB)
@@ -272,7 +288,7 @@ class EngineQwen4 {
   int vgraph_gcap_ = 0;
   int vgraph_rope_delta_ = 0;
 
-  cudaGraphExec_t commit_graph_ = nullptr;
+  cudaGraphExec_t commit_graph_ = nullptr;  // single device-parameterized parallel (target || dflash_kv) DAG!
 };
 
 }  // namespace yskn_q4

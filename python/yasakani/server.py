@@ -31,6 +31,7 @@ import collections
 import hashlib
 import hmac
 import json
+import math
 import os
 import select
 import socket
@@ -48,7 +49,7 @@ from ._native import YasakaniError
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
                    clean_tools, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P)
 
-MAX_BODY = 32 * 1024 * 1024
+MAX_BODY = 64 * 1024 * 1024
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 DEFAULT_PREFIX_CACHE_MB = 512
 
@@ -287,10 +288,14 @@ def _num(body, key, default, lo=None, hi=None, kind=float):
     v = body.get(key)
     if v is None:
         return default
+    if isinstance(v, bool):
+        raise RequestError("%s must be a number" % key)
     try:
         v = kind(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise RequestError("%s must be a number" % key)
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        raise RequestError("%s must be a finite number" % key)
     if (lo is not None and v < lo) or (hi is not None and v > hi):
         raise RequestError("%s must be between %s and %s" % (key, lo, hi))
     return v
@@ -335,18 +340,24 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
         raise RequestError("response_format %r is not supported for Inkling-2" % response_format.get("type"))
     messages = clean_messages(body.get("messages"), images=images, tool_ids=bool(getattr(cfg, "keep_tool_ids", False)),
                               vision_parts=bool(getattr(cfg, "vision_parts", False)), vision_problem=getattr(cfg, "vision_problem", ""))
-    mt = body.get("max_completion_tokens", body.get("max_tokens"))
+    mt = body.get("max_completion_tokens")
+    if mt is None:
+        mt = body.get("max_tokens")
     max_tokens = cfg.default_max_tokens if mt is None else _num({"v": mt}, "v", None, 1, None, int)
     if cfg.max_tokens_cap:
         max_tokens = min(max_tokens, int(cfg.max_tokens_cap))
+    stream_opts = body.get("stream_options")
+    if stream_opts is not None and not isinstance(stream_opts, dict):
+        raise RequestError("stream_options must be an object")
     stop = body.get("stop") or []
     if isinstance(stop, str):
         stop = [stop]
     if not isinstance(stop, list) or len(stop) > 4 or not all(isinstance(s, str) for s in stop):
         raise RequestError("stop must be a string or a list of at most 4 strings")
-    kw = dict(body.get("chat_template_kwargs") or {})
-    if not isinstance(kw, dict):
+    raw_kw = body.get("chat_template_kwargs")
+    if raw_kw is not None and not isinstance(raw_kw, dict):
         raise RequestError("chat_template_kwargs must be an object")
+    kw = dict(raw_kw) if raw_kw is not None else {}
     thinking = body.get("thinking")                       # {"type": "enabled" | "disabled"}, as some clients send it
     if isinstance(thinking, dict) and thinking.get("type") in ("enabled", "disabled"):
         kw.setdefault("enable_thinking", thinking["type"] == "enabled")
@@ -360,16 +371,19 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
                 if eff.strip() not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
                     raise RequestError("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max or a number in [0.0, 0.99]")
                 kw.setdefault("reasoning_effort", eff.strip())
-            elif isinstance(eff, (int, float)) and not isinstance(eff, bool) and 0.0 <= float(eff) <= 0.99:
+            elif isinstance(eff, (int, float)) and not isinstance(eff, bool) and math.isfinite(float(eff)) and 0.0 <= float(eff) <= 0.99:
                 kw.setdefault("reasoning_effort", float(eff))
             else:
                 raise RequestError("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max or a number in [0.0, 0.99]")
         else:
-            if eff not in aliases:
+            if not isinstance(eff, str) or eff not in aliases:
                 raise RequestError("reasoning_effort must be one of " + ("low, medium, high, xhigh" if aliases is REASONING_EFFORT_ALIASES
                                                                          else ", ".join(aliases)))
             kw.setdefault("reasoning_effort", aliases[eff])
-    tb = body.get("thinking_budget", kw.pop("thinking_budget", None))
+    kw_tb = kw.pop("thinking_budget", None)
+    tb = body.get("thinking_budget")
+    if tb is None:
+        tb = kw_tb
     thinking_budget = cfg.default_thinking_budget if tb is None else _num({"thinking_budget": tb}, "thinking_budget", 0, 0, None, int)
     seed = body.get("seed")
     d = getattr(cfg, "sampling_defaults", None) or {}
@@ -524,13 +538,91 @@ def make_handler(state: ApiState):
         def _client_gone(self) -> bool:
             return client_gone(self.connection)
 
-        def _drain(self):
+        def _drain(self) -> bool:
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                return False
+            cls = [c.strip() for c in (self.headers.get_all("Content-Length") or ()) if c is not None]
+            if not cls:
+                return True
+            if len(set(cls)) > 1:
+                self.close_connection = True
+                return False
             try:
-                n = int(self.headers.get("Content-Length", "0") or 0)
+                n = int(cls[0] or 0)
             except ValueError:
-                n = 0
-            if 0 < n <= MAX_BODY:
-                self.rfile.read(n)
+                self.close_connection = True
+                return False
+            if n < 0 or n > MAX_BODY:
+                self.close_connection = True
+                return False
+            if n > 0:
+                got = self.rfile.read(n)
+                if len(got) != n:
+                    self.close_connection = True
+                    return False
+            return True
+
+        def _read_chunked_body(self) -> tuple[Optional[bytes], Optional[int], Optional[str]]:
+            chunks = bytearray()
+            while True:
+                line = self.rfile.readline(65536)
+                if not line or not line.endswith(b"\n"):
+                    return None, 400, "malformed chunked request body"
+                size_part = line.split(b";", 1)[0].strip()
+                if not size_part:
+                    return None, 400, "malformed chunked request body"
+                try:
+                    chunk_len = int(size_part, 16)
+                except ValueError:
+                    return None, 400, "malformed chunked request body"
+                if chunk_len < 0:
+                    return None, 400, "malformed chunked request body"
+                if chunk_len == 0:
+                    trailer_bytes = 0
+                    while True:
+                        tline = self.rfile.readline(65536)
+                        if not tline:
+                            return None, 400, "malformed chunked request body"
+                        if tline in (b"\r\n", b"\n"):
+                            break
+                        trailer_bytes += len(tline)
+                        if trailer_bytes > 65536 or not tline.endswith(b"\n"):
+                            return None, 400, "malformed chunked request trailers"
+                    break
+                if len(chunks) + chunk_len > MAX_BODY:
+                    return None, 413, "request body too large"
+                data = self.rfile.read(chunk_len)
+                if len(data) != chunk_len:
+                    return None, 400, "truncated chunked request body"
+                chunks.extend(data)
+                crlf = self.rfile.readline(8)
+                if crlf not in (b"\r\n", b"\n"):
+                    return None, 400, "malformed chunked request body"
+            return bytes(chunks), None, None
+
+        def _read_post_body(self) -> tuple[Optional[bytes], Optional[int], Optional[str]]:
+            te_headers = self.headers.get_all("Transfer-Encoding") or ()
+            if te_headers:
+                codings = [c.strip().lower() for h in te_headers for c in h.split(",") if c.strip()]
+                if codings != ["chunked"]:
+                    return None, 400, "unsupported Transfer-Encoding"
+                if self.headers.get("Content-Length") is not None:
+                    self.close_connection = True             # RFC 9112: avoid framing ambiguity when both headers appear
+                return self._read_chunked_body()
+            cls = [c.strip() for c in (self.headers.get_all("Content-Length") or ()) if c is not None]
+            if len(set(cls)) > 1:
+                return None, 400, "conflicting Content-Length headers"
+            try:
+                n = int(cls[0] or 0) if cls else 0
+            except ValueError:
+                n = -1
+            if n < 0 or n > MAX_BODY:
+                return None, 413, "request body too large or length missing"
+            raw = self.rfile.read(n) if n > 0 else b""
+            if len(raw) != n:
+                return None, 400, "incomplete request body"
+            return raw, None, None
 
         def _own_hosts(self):
             port = self.server.server_address[1]
@@ -557,7 +649,8 @@ def make_handler(state: ApiState):
             auth = self.headers.get("Authorization") or ""
             ok = auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].encode(), str(cfg.api_key).encode())
             if not ok:
-                self._error(401, "invalid or missing API key", "authentication_error")
+                close = not self._drain()
+                self._error(401, "invalid or missing API key", "authentication_error", close=close)
             return not ok
 
         # ---- routes -----------------------------------------------------------------------------------------------------------
@@ -602,35 +695,29 @@ def make_handler(state: ApiState):
         def do_POST(self):
             why = self._refused(True)
             if why:
-                self._drain()
-                return self._error(403, "forbidden: " + why, "forbidden")
+                return self._error(403, "forbidden: " + why, "forbidden", close=not self._drain())
             if self._unauthorized():
-                self._drain()
                 return
             if self.path.split("?", 1)[0] != "/v1/chat/completions":
-                self._drain()
-                return self._error(404, "not found", "not_found")
+                return self._error(404, "not found", "not_found", close=not self._drain())
             runner = state.runner
             if runner is None:
-                self._drain()
+                close = not self._drain()
                 state.metrics.on_request_start()
                 state.metrics.on_request_end(errored=True)
-                return self._error(503, "the model is still loading", "unavailable")
-            try:
-                n = int(self.headers.get("Content-Length", "0") or 0)
-            except ValueError:
-                n = -1
-            if n < 0 or n > MAX_BODY:
+                return self._error(503, "the model is still loading", "unavailable", close=close)
+            raw_body, err_code, err_msg = self._read_post_body()
+            if err_code is not None:
                 state.metrics.on_request_start()
                 state.metrics.on_request_end(errored=True)
-                return self._error(413, "request body too large or length missing", "invalid_request_error", close=True)
+                return self._error(err_code, err_msg or "invalid request body", "invalid_request_error", close=True)
             state.metrics.on_request_start()
             errored = True
             try:
                 try:
-                    body = json.loads(self.rfile.read(n) or b"{}")
+                    body = json.loads(raw_body or b"{}")
                     params = parse_chat_request(body, cfg, images=getattr(runner, "vision", None) is not None)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     return self._error(400, "the request body is not valid JSON")
                 except RequestError as ex:
                     return self._error(400, str(ex))
@@ -705,9 +792,8 @@ def make_handler(state: ApiState):
             closed = [False]
             if sched is not None:
                 from .sched import ScheduledEngine
-                # a running stream finds out by writing; until its first piece of text (and for a reply without a stream) the
-                # socket is looked at
-                eng = ScheduledEngine(sched, client_gone=lambda: not started[0] and self._client_gone())
+                # Keep disconnect detection active both while queued/prefilling and during long silent/buffered phases.
+                eng = ScheduledEngine(sched, client_gone=self._client_gone)
 
             def generated(u):
                 """The request generates nothing more: its view of the scheduler is closed before the end of the answer goes out (the
@@ -739,7 +825,8 @@ def make_handler(state: ApiState):
                     start()
                     # the timings go with the last chunk, as with the llama.cpp server: the usage chunk when it is asked for,
                     # else the chunk with the finish reason
-                    if (body.get("stream_options") or {}).get("include_usage"):
+                    stream_opts = body.get("stream_options")
+                    if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
                         chunk(delta={}, finish=u.finish)
                         chunk(usage=usage_json(u), timings=timings_json(u))
                     else:
@@ -770,9 +857,23 @@ def make_handler(state: ApiState):
                                          timings=timings_json(u)))
                     return True
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                self.close_connection = True                   # the client went away: the engine was already stopped
+                self.close_connection = True                   # the client went away: reset single-request engine state cleanly
+                if eng is None:
+                    _rst = getattr(getattr(runner, "engine", None), "reset", None)
+                    if callable(_rst):
+                        try:
+                            _rst()
+                        except Exception:
+                            pass
                 return False
             except Exception as ex:                              # noqa: BLE001
+                if eng is None and not isinstance(ex, RequestError):
+                    _rst = getattr(getattr(runner, "engine", None), "reset", None)
+                    if callable(_rst):
+                        try:
+                            _rst()
+                        except Exception:
+                            pass
                 full = getattr(ex, "retry_after", None) is not None          # the scheduler's queue is full (QueueFull)
                 code = 400 if isinstance(ex, RequestError) else (503 if full else 500)
                 msg = str(ex)[:500] or type(ex).__name__

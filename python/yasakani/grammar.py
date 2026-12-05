@@ -25,6 +25,24 @@ _ESC_SIMPLE = frozenset('"\\/bfnrt')
 _ESC_MAP = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 _VALID_SCHEMA_TYPES = frozenset(("object", "array", "string", "number", "integer", "boolean", "null"))
 _NUM_FINISHABLE = frozenset(("zero", "int", "frac", "exp_dig"))
+_G4_QUOTE = '<|"|>'
+_G4_FORBID = "<tool_call|>"
+_G4_BARE_KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_G4_KEY_BAD_CHARS = frozenset('{}[]:,"\'< \t\r\n')
+
+
+def _is_g4_bare_key(k: str) -> bool:
+    return bool(k) and all(ord(c) >= 0x21 and c not in _G4_KEY_BAD_CHARS for c in k)
+
+
+def _g4_pend_next_chars(pend: str) -> Set[str]:
+    out: Set[str] = set()
+    if pend:
+        if _G4_QUOTE.startswith(pend) and len(pend) < len(_G4_QUOTE):
+            out.add(_G4_QUOTE[len(pend)])
+        if _G4_FORBID.startswith(pend) and len(pend) < len(_G4_FORBID):
+            out.add(_G4_FORBID[len(pend)])
+    return out
 
 MAX_STRUCT_WS = 16
 MAX_TRAILING_WS = 2
@@ -58,11 +76,12 @@ class SchemaGrammar:
         self._obj_props: Dict[int, Dict[str, int]] = {}
         self._ref_cache: Dict[str, int] = {}
         self._any_id: Optional[int] = None
+        self._g4_any_id: Optional[int] = None
         self._trailing_ws = max(0, int(trailing_ws))
         if root_node is not None:
             self._root_id = int(root_node)
             for nid, nd in enumerate(self._nodes_list):
-                if nd[0] == "obj":
+                if nd[0] in ("obj", "g4_obj"):
                     self._obj_props[nid] = dict(nd[1])
         else:
             if schema is None:
@@ -82,11 +101,25 @@ class SchemaGrammar:
     def _add_node(self, node: tuple) -> int:
         nid = len(self._nodes_list)
         self._nodes_list.append(node)
-        if node[0] == "obj":
+        if node[0] in ("obj", "g4_obj"):
             self._obj_props[nid] = dict(node[1])
         return nid
 
-    def _get_any_node(self) -> int:
+    def _get_any_node(self, *, g4: bool = False) -> int:
+        if g4:
+            if self._g4_any_id is not None:
+                return self._g4_any_id
+            nid = self._add_node(("union", ()))
+            self._g4_any_id = nid
+            str_id = self._add_node(("g4_str",))
+            num_id = self._add_node(("num", False))
+            t_id = self._add_node(("lit", "true"))
+            f_id = self._add_node(("lit", "false"))
+            n_id = self._add_node(("lit", "null"))
+            arr_id = self._add_node(("arr", nid, 0, None))
+            obj_id = self._add_node(("g4_obj", (), frozenset(), nid))
+            self._nodes_list[nid] = ("union", (obj_id, arr_id, str_id, num_id, t_id, f_id, n_id))
+            return nid
         if self._any_id is not None:
             return self._any_id
         # Reserve slot first so nested array/object refer back to it cleanly.
@@ -102,7 +135,7 @@ class SchemaGrammar:
         self._nodes_list[nid] = ("union", (obj_id, arr_id, str_id, num_id, t_id, f_id, n_id))
         return nid
 
-    def _compile_const_value(self, value) -> int:
+    def _compile_const_value(self, value, *, g4: bool = False) -> int:
         if value is None:
             return self._add_node(("lit", "null"))
         if isinstance(value, bool):
@@ -110,6 +143,8 @@ class SchemaGrammar:
         if isinstance(value, (int, float)):
             return self._add_node(("lit", json.dumps(value)))
         if isinstance(value, str):
+            if g4:
+                return self._add_node(("lit", _G4_QUOTE + value + _G4_QUOTE))
             raw = json.dumps(value, ensure_ascii=False)
             asc = json.dumps(value, ensure_ascii=True)
             if raw == asc:
@@ -122,42 +157,43 @@ class SchemaGrammar:
             for i, item in enumerate(value):
                 if i > 0:
                     parts.extend((ws, self._add_node(("char", ",")), ws))
-                parts.append(self._compile_const_value(item))
+                parts.append(self._compile_const_value(item, g4=g4))
             parts.extend((ws, self._add_node(("char", "]"))))
             return self._add_node(("seq", tuple(parts)))
         if isinstance(value, dict):
-            props = tuple((str(k), self._compile_const_value(v)) for k, v in value.items())
+            props = tuple((str(k), self._compile_const_value(v, g4=g4)) for k, v in value.items())
             req = frozenset(str(k) for k in value.keys())
-            return self._add_node(("obj", props, req, None))
+            return self._add_node(("g4_obj" if g4 else "obj", props, req, None))
         raise ValueError("unsupported constant value in schema: %r" % (value,))
 
-    def _compile_schema(self, schema: dict) -> int:
+    def _compile_schema(self, schema: dict, *, g4: bool = False) -> int:
         if not isinstance(schema, dict):
             raise ValueError("schema must be a JSON object")
         if "$ref" in schema:
             ref = schema["$ref"]
-            if ref in self._ref_cache:
-                return self._ref_cache[ref]
+            ref_key = ("g4:" + ref) if g4 else ref
+            if ref_key in self._ref_cache:
+                return self._ref_cache[ref_key]
             slot = self._add_node(("union", ()))
-            self._ref_cache[ref] = slot
+            self._ref_cache[ref_key] = slot
             target = _resolve_ref(self._root_schema, ref)
-            compiled = self._compile_schema(target)
+            compiled = self._compile_schema(target, g4=g4)
             self._nodes_list[slot] = ("union", (compiled,))
             return slot
         if "const" in schema:
-            return self._compile_const_value(schema["const"])
+            return self._compile_const_value(schema["const"], g4=g4)
         if "enum" in schema:
             vals = schema["enum"]
             if not isinstance(vals, list) or not vals:
                 raise ValueError("schema 'enum' must be a non-empty list")
-            alts = tuple(self._compile_const_value(v) for v in vals)
+            alts = tuple(self._compile_const_value(v, g4=g4) for v in vals)
             return alts[0] if len(alts) == 1 else self._add_node(("union", alts))
         for comb in ("anyOf", "oneOf"):
             if comb in schema:
                 branches = schema[comb]
                 if not isinstance(branches, list) or not branches:
                     raise ValueError("schema %r must be a non-empty list" % comb)
-                alts = tuple(self._compile_schema(b) for b in branches)
+                alts = tuple(self._compile_schema(b, g4=g4) for b in branches)
                 return alts[0] if len(alts) == 1 else self._add_node(("union", alts))
 
         stype = schema.get("type")
@@ -167,7 +203,7 @@ class SchemaGrammar:
             elif "items" in schema or "minItems" in schema or "maxItems" in schema:
                 stype = "array"
             else:
-                return self._get_any_node()
+                return self._get_any_node(g4=g4)
 
         if isinstance(stype, list):
             if not stype:
@@ -178,7 +214,7 @@ class SchemaGrammar:
                     raise ValueError("unsupported schema type %r" % (t,))
                 sub = dict(schema)
                 sub["type"] = t
-                alts.append(self._compile_schema(sub))
+                alts.append(self._compile_schema(sub, g4=g4))
             return alts[0] if len(alts) == 1 else self._add_node(("union", tuple(alts)))
 
         if not isinstance(stype, str) or stype not in _VALID_SCHEMA_TYPES:
@@ -189,7 +225,7 @@ class SchemaGrammar:
         if stype == "boolean":
             return self._add_node(("union", (self._add_node(("lit", "true")), self._add_node(("lit", "false")))))
         if stype == "string":
-            return self._add_node(("str",))
+            return self._add_node(("g4_str",) if g4 else ("str",))
         if stype == "integer":
             return self._add_node(("num", True))
         if stype == "number":
@@ -205,14 +241,14 @@ class SchemaGrammar:
                 raise ValueError("schema 'minItems' (%d) exceeds 'maxItems' (%d)" % (raw_min, raw_max))
             items = schema.get("items")
             if items is None or items is True:
-                item_id = self._get_any_node()
+                item_id = self._get_any_node(g4=g4)
             elif items is False:
                 if raw_min > 0:
                     raise ValueError("schema with items=false and minItems>0 is unsatisfiable")
                 raw_max = 0
-                item_id = self._get_any_node()
+                item_id = self._get_any_node(g4=g4)
             elif isinstance(items, dict):
-                item_id = self._compile_schema(items)
+                item_id = self._compile_schema(items, g4=g4)
             else:
                 raise ValueError("schema 'items' must be a schema object or boolean")
             return self._add_node(("arr", item_id, raw_min, raw_max))
@@ -232,9 +268,9 @@ class SchemaGrammar:
             if addl is False:
                 addl_id: Optional[int] = None
             elif addl is True or addl is None:
-                addl_id = self._get_any_node()
+                addl_id = self._get_any_node(g4=g4)
             elif isinstance(addl, dict):
-                addl_id = self._compile_schema(addl)
+                addl_id = self._compile_schema(addl, g4=g4)
             else:
                 raise ValueError("schema 'additionalProperties' must be a boolean or schema object")
             prop_items: List[Tuple[str, int]] = []
@@ -242,13 +278,13 @@ class SchemaGrammar:
             for k, v in raw_props.items():
                 if not isinstance(k, str):
                     raise ValueError("property names must be strings")
-                prop_items.append((k, self._compile_schema(v) if isinstance(v, dict) else self._get_any_node()))
+                prop_items.append((k, self._compile_schema(v, g4=g4) if isinstance(v, dict) else self._get_any_node(g4=g4)))
                 prop_names.add(k)
             for rk in raw_req:
                 if rk not in prop_names:
-                    prop_items.append((rk, addl_id if addl_id is not None else self._get_any_node()))
+                    prop_items.append((rk, addl_id if addl_id is not None else self._get_any_node(g4=g4)))
                     prop_names.add(rk)
-            return self._add_node(("obj", tuple(prop_items), req_set, addl_id))
+            return self._add_node(("g4_obj" if g4 else "obj", tuple(prop_items), req_set, addl_id))
         raise ValueError("unsupported schema type %r" % (stype,))
 
     # ---- FSM expansion & stepping ----------------------------------------------------------------------------------
@@ -273,6 +309,8 @@ class SchemaGrammar:
             return [(("CHAR", nd[1]), cont)]
         if kind == "str":
             return [(("STR_OPEN", False), cont)]
+        if kind == "g4_str":
+            return [(("LIT", _G4_QUOTE, 0), (("G4_STR_ENTER", False),) + cont)]
         if kind == "num":
             return [(("NUM", nd[1], "start"), cont)]
         if kind == "ws":
@@ -294,7 +332,7 @@ class SchemaGrammar:
             return out
         if kind == "arr":
             return [(("CHAR", "["), (("ARR_FIRST", node_id),) + cont)]
-        if kind == "obj":
+        if kind in ("obj", "g4_obj"):
             return [(("CHAR", "{"), (("OBJ_FIRST", node_id),) + cont)]
         return []
 
@@ -305,13 +343,34 @@ class SchemaGrammar:
         return out
 
     def _emit_obj_key(self, node_id: int, seen: FrozenSet[str], cont: tuple, visited: Set[tuple]) -> List[tuple]:
-        _, props, req, addl_id = self._nodes_list[node_id]
+        kind, props, req, addl_id = self._nodes_list[node_id]
+        if kind == "g4_obj":
+            if addl_id is None:
+                out: List[tuple] = []
+                for k, _ in props:
+                    if k not in seen:
+                        kcont = (("OBJ_FIXED_KEY", node_id, seen, k),) + cont
+                        if _is_g4_bare_key(k):
+                            out.append((("LIT", k, 0), kcont))
+                        if _G4_QUOTE not in k and _G4_FORBID not in k:
+                            out.append((("LIT", _G4_QUOTE + k + _G4_QUOTE, 0), kcont))
+                return out
+            capture = bool(props) or bool(req)
+            done_cont = (("OBJ_KEY_DONE", node_id, seen),) + cont
+            return [
+                (("G4_KEY_START", capture), done_cont),
+                (("LIT", _G4_QUOTE, 0), (("G4_STR_ENTER", capture),) + done_cont),
+            ]
         if addl_id is None:
-            out: List[tuple] = []
+            out = []
             for k, _ in props:
                 if k not in seen:
+                    kcont = (("OBJ_FIXED_KEY", node_id, seen, k),) + cont
                     raw = json.dumps(k, ensure_ascii=False)
-                    out.append((("LIT", raw, 0), (("OBJ_FIXED_KEY", node_id, seen, k),) + cont))
+                    asc = json.dumps(k, ensure_ascii=True)
+                    out.append((("LIT", raw, 0), kcont))
+                    if asc != raw:
+                        out.append((("LIT", asc, 0), kcont))
             return out
         capture = bool(props) or bool(req)
         return [(("STR_OPEN", capture), (("OBJ_KEY_DONE", node_id, seen),) + cont)]
@@ -330,6 +389,9 @@ class SchemaGrammar:
         if tag == "WS_ENTER":
             _, node_id = top
             return self._enter_node(node_id, rest, visited)
+        if tag == "G4_STR_ENTER":
+            cap = bool(top[1])
+            return [(("G4_STR_BODY", cap, "" if cap else None, ""), rest)]
         if tag == "CHAR_THEN":
             _, ch, next_action = top
             return [(("CHAR", ch), (next_action,) + rest)]
@@ -485,6 +547,33 @@ class SchemaGrammar:
             if len(nhx) == 4:
                 return [(("STR_BODY", cap, (buf + chr(int(nhx, 16))) if cap else None), cont)]
             return [(("STR_HEX", cap, buf, nhx), cont)]
+        if ft == "G4_STR_BODY":
+            _, cap, buf, pend = frame
+            if ord(ch) < 0x20 and ch not in "\t\r\n":
+                return []
+            s = pend + ch
+            if s == _G4_QUOTE:
+                return self._finish_cont(cont, buf if cap else None, visited)
+            if s == _G4_FORBID:
+                return []
+            if _G4_QUOTE.startswith(s) or _G4_FORBID.startswith(s):
+                return [(("G4_STR_BODY", cap, buf, s), cont)]
+            if ch == "<":
+                return [(("G4_STR_BODY", cap, (buf + pend) if cap else None, "<"), cont)]
+            return [(("G4_STR_BODY", cap, (buf + s) if cap else None, ""), cont)]
+        if ft == "G4_KEY_START":
+            if ch not in _G4_BARE_KEY_CHARS:
+                return []
+            cap = frame[1]
+            return [(("G4_KEY_BODY", cap, ch if cap else None), cont)]
+        if ft == "G4_KEY_BODY":
+            _, cap, buf = frame
+            out = []
+            if ch in _G4_BARE_KEY_CHARS:
+                out.append((("G4_KEY_BODY", cap, (buf + ch) if cap else None), cont))
+            for nxt in self._finish_cont(cont, buf if cap else None, set()):
+                out.extend(self._step_thread(nxt, ch, visited))
+            return out
         if ft == "NUM":
             _, int_only, sub = frame
             out: List[tuple] = []
@@ -602,6 +691,22 @@ class SchemaGrammar:
         if ft == "STR_HEX":
             chars.update(_HEX_CHARS)
             return False, False
+        if ft == "G4_STR_BODY":
+            chars.add("<")
+            chars.update(_g4_pend_next_chars(frame[3]))
+            return False, False
+        if ft == "G4_KEY_START":
+            chars.update(_G4_BARE_KEY_CHARS)
+            return False, False
+        if ft == "G4_KEY_BODY":
+            chars.update(_G4_BARE_KEY_CHARS)
+            any_str = False
+            any_cap = False
+            for nxt in self._finish_cont(cont, None, set()):
+                s, c = self._thread_first_chars(nxt, chars)
+                any_str = any_str or s
+                any_cap = any_cap or c
+            return any_str, any_cap
         if ft == "NUM":
             _, int_only, sub = frame
             if sub == "start":
@@ -648,6 +753,21 @@ class SchemaGrammar:
             any_cap = any_cap or c
         return frozenset(chars), any_str, any_cap
 
+    def state_g4_str_info(self, state: GrammarState) -> Tuple[bool, FrozenSet[str], bool]:
+        """Return ``(allows_g4_str_body, conflict_first_chars, pure_uncaptured_g4_str)``."""
+        any_g4 = False
+        conflicts: Set[str] = set()
+        pure = bool(state)
+        for frame, _ in state:
+            if frame[0] == "G4_STR_BODY":
+                any_g4 = True
+                if frame[1] or frame[3]:
+                    pure = False
+                    conflicts.update(_g4_pend_next_chars(frame[3]))
+            else:
+                pure = False
+        return any_g4, frozenset(conflicts), (pure and any_g4)
+
 
 class JsonGrammar(SchemaGrammar):
     """Grammar accepting any valid JSON object ``{...}`` (for ``response_format: {"type": "json_object"}``)."""
@@ -661,7 +781,7 @@ def tool_choice_grammar(tools: Sequence[dict], tool_choice: Optional[object] = "
     """Build a constrained grammar enforcing a valid tool call for ``tools``.
 
     - Qwen3.8 (``is_gemma4=False``): ``<tool_call>\\n{"name": "<allowed>", "arguments": {...}}\\n</tool_call>``
-    - Gemma 4 (``is_gemma4=True``): ``<|call>call:<name>{...}<call|>``
+    - Gemma 4 (``is_gemma4=True``): ``<|tool_call>call:<name>{key:<|"|>val<|"|>,...}<tool_call|>``
     """
     if not tools:
         raise ValueError("tool_choice_grammar requires at least one tool")
@@ -690,6 +810,7 @@ def tool_choice_grammar(tools: Sequence[dict], tool_choice: Optional[object] = "
     builder._obj_props = {}
     builder._ref_cache = {}
     builder._any_id = None
+    builder._g4_any_id = None
     builder._trailing_ws = 0
     builder._root_schema = {}
 
@@ -704,19 +825,19 @@ def tool_choice_grammar(tools: Sequence[dict], tool_choice: Optional[object] = "
                 p_schema["type"] = "object"
             builder._root_schema = p_schema
             builder._ref_cache = {}
-            args_id = builder._compile_schema(p_schema)
+            args_id = builder._compile_schema(p_schema, g4=is_gemma4)
         else:
-            args_id = builder._compile_schema({"type": "object"})
+            args_id = builder._compile_schema({"type": "object"}, g4=is_gemma4)
 
         if is_gemma4:
             parts = (
-                builder._add_node(("lit", "<|call>call:" + name)),
+                builder._add_node(("lit", "<|tool_call>call:" + name)),
                 args_id,
-                builder._add_node(("lit", "<call|>")),
+                builder._add_node(("lit", "<tool_call|>")),
             )
             branches.append(builder._add_node(("seq", parts)))
         else:
-            name_lit = json.dumps(name, ensure_ascii=False)
+            name_node = builder._compile_const_value(name)
             parts = (
                 builder._add_node(("lit", "<tool_call>\n")),
                 ws,
@@ -726,7 +847,7 @@ def tool_choice_grammar(tools: Sequence[dict], tool_choice: Optional[object] = "
                 ws,
                 builder._add_node(("char", ":")),
                 ws,
-                builder._add_node(("lit", name_lit)),
+                name_node,
                 ws,
                 builder._add_node(("char", ",")),
                 ws,
@@ -844,6 +965,9 @@ class TokenMaskCache:
         safe_str: List[int] = []
         str_special: List[Tuple[int, str]] = []
         str_special_by_suffix: Dict[str, List[int]] = {}
+        safe_g4: List[int] = []
+        g4_angle: List[Tuple[int, str]] = []
+        g4_angle_by_suffix: Dict[str, List[int]] = {}
         for tid, s in enumerate(self.texts):
             if tid in special or not s or "\ufffd" in s:
                 continue
@@ -857,10 +981,22 @@ class TokenMaskCache:
                     str_special.append((tid, s))
                     suf = s[idx:]
                     str_special_by_suffix.setdefault(suf, []).append(tid)
+            aidx = s.find("<")
+            if aidx < 0:
+                if all(ord(c) >= 0x20 or c in "\t\r\n" for c in s):
+                    safe_g4.append(tid)
+            else:
+                if all(ord(c) >= 0x20 or c in "\t\r\n" for c in s[:aidx]):
+                    g4_angle.append((tid, s))
+                    g4_angle_by_suffix.setdefault(s[aidx:], []).append(tid)
         self.safe_str_char_ids = np.asarray(safe_str, dtype=np.int32)
         self.str_special = str_special
         self.str_special_by_suffix = [(suf, np.asarray(ids, dtype=np.int32)) for suf, ids in str_special_by_suffix.items()]
-        self._state_cache: Dict[Tuple[int, GrammarState, Tuple[int, ...], bool], np.ndarray] = {}
+        self.safe_g4_str_ids = np.asarray(safe_g4, dtype=np.int32)
+        self.g4_str_angle = g4_angle
+        self.g4_str_angle_by_suffix = [(suf, np.asarray(ids, dtype=np.int32)) for suf, ids in g4_angle_by_suffix.items()]
+        self._cache_lock = threading.Lock()
+        self._state_cache: "weakref.WeakKeyDictionary[object, Dict[Tuple[GrammarState, Tuple[int, ...], bool], np.ndarray]]" = weakref.WeakKeyDictionary()
         self._cache_limit = 4096
 
     def token_text(self, token_id: int) -> str:
@@ -872,12 +1008,24 @@ class TokenMaskCache:
                           extra_ids: Sequence[int] = ()) -> np.ndarray:
         """Return sorted unique int32 token IDs that validly advance ``state`` (plus EOS when accepting)."""
         eos_key = tuple(int(x) for x in eos_ids)
-        ckey = (id(grammar), state, eos_key, bool(ignore_eos))
-        cached = self._state_cache.get(ckey) if not extra_ids else None
-        if cached is not None:
-            return cached
+        subkey = (state, eos_key, bool(ignore_eos))
+        if not extra_ids:
+            with self._cache_lock:
+                try:
+                    bucket = self._state_cache.get(grammar)
+                except TypeError:
+                    bucket = None
+                if bucket is not None:
+                    cached = bucket.get(subkey)
+                    if cached is not None:
+                        return cached
 
         specific, any_safe_str, any_cap = grammar.state_first_chars(state)
+        g4_info_fn = getattr(grammar, "state_g4_str_info", None)
+        if g4_info_fn is not None:
+            any_g4_str, g4_conflict_chars, pure_uncaptured_g4 = g4_info_fn(state)
+        else:
+            any_g4_str, g4_conflict_chars, pure_uncaptured_g4 = False, frozenset(), False
         parts: List[np.ndarray] = []
         picked: List[int] = []
         seen_tids: Set[int] = set()
@@ -896,11 +1044,33 @@ class TokenMaskCache:
                         picked.append(tid)
                         seen_tids.add(tid)
 
+        if any_g4_str:
+            if self.safe_g4_str_ids.size:
+                if not g4_conflict_chars:
+                    parts.append(self.safe_g4_str_ids)
+                else:
+                    conflict_tids = [tid for ch in g4_conflict_chars for tid, _ in self.by_first_char.get(ch, ())]
+                    if conflict_tids:
+                        parts.append(np.setdiff1d(self.safe_g4_str_ids, np.asarray(conflict_tids, dtype=np.int32), assume_unique=False))
+                    else:
+                        parts.append(self.safe_g4_str_ids)
+            if pure_uncaptured_g4:
+                for suf, arr in self.g4_str_angle_by_suffix:
+                    if grammar.advance(state, suf) is not None:
+                        parts.append(arr)
+            else:
+                for tid, text in self.g4_str_angle:
+                    if grammar.advance(state, text) is not None:
+                        picked.append(tid)
+                        seen_tids.add(tid)
+
         for ch in specific:
             if any_safe_str and ch in ('"', "\\"):
                 # Tokens starting with '"' or '\\' are already covered by str_special / str_special_by_suffix
                 # unless another non-string branch also accepts them with control chars, which str_special includes too
                 # because s[:0] == "" has no control chars!
+                continue
+            if any_g4_str and ch == "<":
                 continue
             for tid, text in self.by_first_char.get(ch, ()):
                 if tid in seen_tids:
@@ -932,9 +1102,18 @@ class TokenMaskCache:
             res = np.unique(np.concatenate(parts))
 
         if not extra_ids:
-            if len(self._state_cache) >= self._cache_limit:
-                self._state_cache.clear()
-            self._state_cache[ckey] = res
+            with self._cache_lock:
+                try:
+                    total = sum(len(b) for b in self._state_cache.values())
+                    if total >= self._cache_limit:
+                        self._state_cache.clear()
+                    bucket = self._state_cache.get(grammar)
+                    if bucket is None:
+                        bucket = {}
+                        self._state_cache[grammar] = bucket
+                    bucket[subkey] = res
+                except TypeError:
+                    pass
         return res
 
 

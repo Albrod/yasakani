@@ -168,6 +168,11 @@ class MockQwen4CDll:
         self.support_vision = support_vision
         self.fail_create_msg = fail_create_msg
         self.draft_chunk = max(1, int(draft_chunk))
+        self.fail_prefill_code: Optional[int] = None
+        self.fail_prefill_partial: int = 0
+        self.fail_selfcheck_code: Optional[int] = None
+        self.draft_zero_tokens: bool = False
+        self.last_step_draft_stop_ids: Optional[Tuple[int, ...]] = None
 
         self._next_handle = 0x1000
         self._instances: Dict[int, _MockEngineState] = {}
@@ -280,9 +285,17 @@ class MockQwen4CDll:
             if n_ids <= 0 or not ids_ptr:
                 self._set_err(b"empty prefill")
                 return qnat.STATUS_ERR_INVALID_ARG
+            st.cancelled = False
             if st.pos + n_ids > st.max_ctx:
                 self._set_err(b"context overflow")
                 return qnat.STATUS_ERR_CTX_FULL
+            if self.fail_prefill_code is not None:
+                adv = min(int(n_ids), max(0, int(self.fail_prefill_partial)))
+                for i in range(adv):
+                    st.fed.append(int(ids_ptr[i]))
+                st.pos += adv
+                self._set_err(b"simulated mid-prefill failure/cancel")
+                return int(self.fail_prefill_code)
             for i in range(int(n_ids)):
                 st.fed.append(int(ids_ptr[i]))
             st.pos += int(n_ids)
@@ -320,7 +333,19 @@ class MockQwen4CDll:
             st = self._get(h)
             if st is None:
                 return qnat.STATUS_ERR_INVALID_ARG
-            stop_set = {int(stop_ptr[i]) for i in range(int(n_stop))} if (stop_ptr and n_stop > 0) else set()
+            if st.cancelled:
+                self._set_err(b"Cancelled")
+                return qnat.STATUS_ERR_CANCELLED
+            stop_tuple = tuple(int(stop_ptr[i]) for i in range(int(n_stop))) if (stop_ptr and n_stop > 0) else ()
+            self.last_step_draft_stop_ids = stop_tuple
+            stop_set = set(stop_tuple)
+            if self.draft_zero_tokens:
+                if out_info:
+                    out_info.contents.n_tokens = 0
+                    out_info.contents.n_drafted = 0
+                    out_info.contents.n_accepted = 0
+                    out_info.contents.stopped = 0
+                return qnat.STATUS_OK
             st.fed.append(int(frontier_tok))
             st.pos += 1
             # Emit up to min(draft_chunk, max_draft, max_out) tokens
@@ -374,7 +399,13 @@ class MockQwen4CDll:
                 return qnat.STATUS_ERR_INVALID_ARG
             st.pos = 0
             st.fed.clear()
+            st.cancelled = False
             st.script_pos = 0
+            if self.fail_selfcheck_code is not None:
+                st.fed.append(int(prompt_ptr[0]))
+                st.pos = 1
+                self._set_err(b"simulated selfcheck failure")
+                return int(self.fail_selfcheck_code)
             for i in range(int(n_prompt)):
                 st.fed.append(int(prompt_ptr[i]))
             st.pos = int(n_prompt)
@@ -639,6 +670,14 @@ class MockQwen4CDll:
                 if st.pos + int(n_ids) > st.max_ctx:
                     self._set_err(b"prefill_multimodal exceeds max_ctx")
                     return qnat.STATUS_ERR_CTX_FULL
+                st.cancelled = False
+                if self.fail_prefill_code is not None:
+                    adv = min(int(n_ids), max(0, int(self.fail_prefill_partial)))
+                    for i in range(adv):
+                        st.fed.append(int(ids_ptr[i]))
+                    st.pos += adv
+                    self._set_err(b"simulated multimodal prefill failure")
+                    return int(self.fail_prefill_code)
                 ids = [int(ids_ptr[i]) for i in range(int(n_ids))]
                 placeholders = sum(1 for t in ids if t in (qtok.IMAGE_PAD_ID, qtok.VIDEO_PAD_ID))
                 if placeholders != int(n_vis_toks):
@@ -1174,6 +1213,81 @@ class TestCAbiAndNativeWrapper(unittest.TestCase):
             qnat.Qwen4NativeLib(cdll=_IncompleteDll())
         self.assertIn("yskn_q4_create", str(ctx2.exception))
 
+    def test_v063_c2_c3_h4_native_ple_mmap_desync_cancel_livelock_and_init_cleanup(self):
+        # 1. C-2: ple_mode="mmap" passes PLE_MMAP (3) cleanly through C ABI
+        m = MockQwen4CDll(script=[100, 200, 300, qtok.IM_END_ID], draft_chunk=2)
+        lib = qnat.Qwen4NativeLib(cdll=m)
+        with qnat.Qwen4Engine("m.yq4", "p.ple4", max_ctx=4096, ple_mode="mmap", draft_mode="dflash2", lib=lib) as eng:
+            self.assertEqual(eng.ple_mode, qnat.PLE_MMAP)
+            self.assertEqual(eng.ple_mode_name, "mmap")
+
+            # 2. C-3: Multi-chunk prefill cancel/error resets both C++ pos_ and Python _fed_ids (zero desync!)
+            m.fail_prefill_code = qnat.STATUS_ERR_CANCELLED
+            m.fail_prefill_partial = 3
+            with self.assertRaises(qnat.Qwen4Error):
+                eng.prefill([10, 20, 30, 40, 50])
+            self.assertEqual(eng.fed_ids, ())
+            self.assertEqual(eng.position(), 0)
+            self.assertGreaterEqual(m.stats["reset"], 1)
+
+            # Same for selfcheck failure
+            m.fail_prefill_code = None
+            m.fail_selfcheck_code = qnat.STATUS_ERR_CUDA
+            with self.assertRaises(qnat.Qwen4Error):
+                eng.selfcheck([10, 20], n_steps=4)
+            self.assertEqual(eng.fed_ids, ())
+            self.assertEqual(eng.position(), 0)
+            m.fail_selfcheck_code = None
+
+            # 3. H-4: cancel() followed by exact-match read_prompt() MUST clear C++ cancel_flag_ so step_draft() succeeds!
+            nxt, cached = eng.read_prompt([1, 2, 3, 4])
+            self.assertEqual((nxt, cached), (100, 0))
+            eng.cancel()
+            eng.clear_cancel()
+            # Without fix, exact-match shortcut skipped prefill/reset leaving C++ cancel_flag_=true -> step_draft -8 livelock!
+            nxt2, _ = eng.read_prompt([1, 2, 3, 4])
+            emitted, _, _, _ = eng.step_draft(nxt2, max_draft=4, stop_ids=qtok.EOS_IDS)
+            self.assertGreaterEqual(len(emitted), 1)
+
+            # 4. Direct prefill_multimodal sets _fed_mm_sig so text read_prompt resets instead of aliasing MRoPE state
+            eng.reset()
+            mm_ids = [10, qtok.VISION_START_ID, qtok.IMAGE_PAD_ID, qtok.VISION_END_ID]
+            emb = np.zeros((1, qnat.VISION_OUT_DIM), dtype=np.uint16)
+            eng.prefill_multimodal(mm_ids, emb, image_grids_thw=[(1, 2, 2)])
+            self.assertIsNotNone(eng._fed_mm_sig)
+            rst_before = m.stats["reset"]
+            eng.read_prompt(mm_ids)
+            self.assertGreater(m.stats["reset"], rst_before)
+
+            # Multimodal prefill failure also resets state cleanly
+            m.fail_prefill_code = qnat.STATUS_ERR_CANCELLED
+            m.fail_prefill_partial = 2
+            with self.assertRaises(qnat.Qwen4Error):
+                eng.prefill_multimodal(mm_ids, emb, image_grids_thw=[(1, 2, 2)])
+            self.assertEqual(eng.fed_ids, ())
+            self.assertEqual(eng.position(), 0)
+            self.assertIsNone(eng._fed_mm_sig)
+            m.fail_prefill_code = None
+
+            # 5. step_draft with n_tokens == 0 MUST NOT append frontier_tok to _fed_ids
+            eng.reset()
+            eng.prefill([7, 8])
+            fed_before = eng.fed_ids
+            m.draft_zero_tokens = True
+            emitted0, _, _, _ = eng.step_draft(99, max_draft=4)
+            self.assertEqual(emitted0, [])
+            self.assertEqual(eng.fed_ids, fed_before)
+            m.draft_zero_tokens = False
+
+        # 6. __init__ exception after yskn_q4_create frees handle (no VRAM/handle leak)
+        m2 = MockQwen4CDll(script=[1])
+        lib2 = qnat.Qwen4NativeLib(cdll=m2)
+        with mock.patch("yasakani.qwen4_native.np.empty", side_effect=MemoryError("simulated alloc fail")):
+            with self.assertRaises(MemoryError):
+                qnat.Qwen4Engine("m.yq4", "p.ple4", max_ctx=1024, lib=lib2)
+        self.assertEqual(m2.stats["create"], 1)
+        self.assertEqual(m2.stats["free"], 1)
+
 
 # =====================================================================================================================
 # 3. VRAM + Host RAM Automatic Planner Tests (qwen4_gpu_plan.py)
@@ -1326,6 +1440,56 @@ class TestGpuAndRamAutoPlan(unittest.TestCase):
         self.assertIsNotNone(ram)
         assert ram is not None
         self.assertGreater(ram.total_mib, 1024)
+
+    def test_v063_h5_c2_gpu_plan_calibration_64k_q8_ple4_mmap_and_max_ctx_validation(self):
+        # 1. 64K (65536) tier is in CONTEXT_TIERS
+        self.assertIn(65_536, qplan.CONTEXT_TIERS)
+        self.assertEqual(qplan.CONTEXT_TIERS, (1_048_576, 524_288, 262_144, 131_072, 65_536, 32_768))
+
+        # 2. 16 GB GPU (15.04 GiB free) + recommended P3 (12.64 GiB) + Vision Q8 (0.59 GiB) + DFlash2 Q8 (0.43 GiB)
+        #    MUST SUCCEED (no Qwen4PlanError!) and achieve >= 64K ctx!
+        p16_full = qplan.plan_qwen4(
+            vram_total_mib=16384,
+            vram_free_mib=int(round(15.04 * 1024)),
+            ram_total_mib=32768,
+            ram_avail_mib=24576,
+            profile="P3",
+            drafter="dflash2_q8",
+            vision="q8",
+            os_name="nt",
+        )
+        self.assertEqual(p16_full.profile.code, "P3")
+        self.assertGreaterEqual(p16_full.max_ctx, 65_536)
+        self.assertEqual(p16_full.draft_mode_code, qnat.DRAFT_DFLASH2)
+
+        # Without resident vision (text-only / on-demand unloaded), 16 GB (15.04 GiB free) + P3 + DFlash2 Q8 gets 128K!
+        p16_df = qplan.plan_qwen4(
+            vram_total_mib=16384,
+            vram_free_mib=int(round(15.04 * 1024)),
+            ram_total_mib=32768,
+            ram_avail_mib=24576,
+            profile="P3",
+            drafter="q8",
+            vision=False,
+            os_name="nt",
+        )
+        self.assertGreaterEqual(p16_df.max_ctx, 131_072)
+        # 3. draft_mode_code recognizes bare "q8" drafter!
+        self.assertEqual(p16_df.draft_mode_code, qnat.DRAFT_DFLASH2)
+
+        # 4. C-2: PLE_MMAP prefers .ple4 (9.84 GiB) over .ple8 (19.07 GiB) when both are present
+        p_mmap_both = qplan.plan_ple_mode(16384, 8192, requested_mode="mmap", available_ple_files=["q.ple8", "q.ple4"])
+        self.assertEqual(p_mmap_both.mode_code, qnat.PLE_MMAP)
+        self.assertEqual(p_mmap_both.file_suffix, ".ple4")
+        p_mmap_only8 = qplan.plan_ple_mode(16384, 8192, requested_mode="mmap", available_ple_files=["q.ple8"])
+        self.assertEqual(p_mmap_only8.file_suffix, ".ple8")
+
+        # 5. max_ctx <= 0 explicitly rejected
+        for bad_ctx in (0, -1, -32768):
+            with self.assertRaises(ValueError):
+                qplan.plan_qwen4(vram_total_mib=24576, vram_free_mib=23000, max_ctx=bad_ctx)
+            with self.assertRaises(ValueError):
+                qplan.cache_vram_mib(bad_ctx)
 
 
 # =====================================================================================================================
@@ -1978,6 +2142,122 @@ class TestRunnerAndOpenAiServer(unittest.TestCase):
             self.assertEqual(s1, s2)
         finally:
             self._stop_server(httpd, eng)
+
+    def test_v063_c5_h2_h3_dflash2_ignore_eos_thinking_stage_and_required_tool_fallback(self):
+        # 1. C-5: Default temperature is 0.0 (enables full DFlash2 speed out of the box)
+        self.assertEqual(qrun.QWEN4_DEFAULT_TEMPERATURE, 0.0)
+        cfg = yserver.ServerConfig(port=0, model_id="qwen4-35b-a3b", qwen4=True)
+        self.assertEqual(cfg.sampling_defaults["temperature"], 0.0)
+
+        # 2. C-5: ignore_eos=True STILL uses DFlash2 step_draft with stop_ids=() (yasakani bench speedup!)
+        tok_a = self.tok.tokenize_segment(" hello", allow_special=False)[0]
+        script = [tok_a, qtok.IM_END_ID, tok_a, tok_a, tok_a, tok_a, tok_a, tok_a, tok_a, tok_a]
+        m = MockQwen4CDll(script=script, draft_chunk=3)
+        lib = qnat.Qwen4NativeLib(cdll=m)
+        with qnat.Qwen4Engine("m.yq4", "p.ple4", max_ctx=256, draft_mode=qnat.DRAFT_DFLASH2, lib=lib) as eng:
+            runner = qrun.Qwen4Runner(eng, self.fmt)
+            p_bench = qrun.ChatParams(
+                messages=[{"role": "user", "content": "bench"}],
+                max_tokens=8,
+                temperature=0.0,
+                ignore_eos=True,
+                template_kwargs={"enable_thinking": False},
+            )
+            u_bench = runner.run(p_bench, lambda k, v: None)
+            self.assertGreater(m.stats["step_draft"], 0)
+            self.assertEqual(m.last_step_draft_stop_ids, ())
+            self.assertEqual(u_bench.completion_tokens, 8)
+
+            # 3. H-2: _run_thinking_stage with response_format enforces max_ctx - 1 (no context full crash!)
+            w_tok = self.tok.tokenize_segment(" hmm", allow_special=False)[0]
+            m.logits_hook = lambda st, lg: (lg.__setitem__(w_tok, 12.0) or w_tok)
+            eng.reset()
+            p_ctx = qrun.ChatParams(
+                messages=[{"role": "user", "content": "think forever"}],
+                max_tokens=500,  # exceeds eng.max_ctx=256!
+                temperature=0.0,
+                response_format={"type": "json_object"},
+            )
+            u_ctx = runner.run(p_ctx, lambda k, v: None)
+            self.assertEqual(u_ctx.finish, "length")
+            self.assertLess(u_ctx.prompt_tokens + u_ctx.completion_tokens, eng.max_ctx)
+
+            # 4. H-2: _run_thinking_stage hit EOS at budget boundary does NOT inject </think> and finishes "stop"
+            m.logits_hook = None
+            m.set_script([w_tok, w_tok, qtok.IM_END_ID])
+            eng.reset()
+            p_eos = qrun.ChatParams(
+                messages=[{"role": "user", "content": "stop early"}],
+                max_tokens=32,
+                thinking_budget=3,
+                temperature=0.0,
+                response_format={"type": "json_object"},
+            )
+            emitted_eos: List[Tuple[str, Any]] = []
+            u_eos = runner.run(p_eos, lambda k, v: emitted_eos.append((k, v)))
+            self.assertEqual(u_eos.finish, "stop")
+            self.assertEqual([v for k, v in emitted_eos if k == "content"], [])
+
+            # 5. H-3: tool_choice="required" with unclosed <think> closes </think> BEFORE <tool_call>,
+            #    preserves completion_tokens >= reasoning_tokens, and never exceeds max_tokens!
+            tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}]
+            xml_ids = self.tok.tokenize_segment("\n<function=ping>\n</function>\n", allow_special=False) + [qtok.TOOL_CALL_CLOSE_ID]
+            fb_state = {"seen_fed": None, "k": 0}
+
+            def unclosed_think_hook(st: _MockEngineState, lg: np.ndarray) -> int:
+                if st.fed.count(qtok.TOOL_CALL_OPEN_ID) >= 2:
+                    if fb_state["seen_fed"] is None:
+                        fb_state["seen_fed"] = list(st.fed)
+                    k = fb_state["k"]
+                    fb_state["k"] += 1
+                    tok = xml_ids[k] if k < len(xml_ids) else qtok.TOOL_CALL_CLOSE_ID
+                    lg[tok] = 15.0
+                    return tok
+                # Emit 4 reasoning tokens then EOS (never emitting </think>!)
+                idx = st.script_pos
+                st.script_pos += 1
+                tok = w_tok if idx < 4 else qtok.IM_END_ID
+                lg[tok] = 12.0
+                return tok
+
+            m.logits_hook = unclosed_think_hook
+            eng.reset()
+            p_req = qrun.ChatParams(
+                messages=[{"role": "user", "content": "call ping"}],
+                tools=tools,
+                tool_choice="required",
+                max_tokens=40,
+                temperature=0.0,
+            )
+            evs_req: List[Tuple[str, Any]] = []
+            u_req = runner.run(p_req, lambda k, v: evs_req.append((k, v)))
+            self.assertEqual(u_req.finish, "tool_calls")
+            self.assertEqual(u_req.tool_calls, 1)
+            self.assertGreaterEqual(u_req.completion_tokens, u_req.reasoning_tokens)
+            self.assertLessEqual(u_req.completion_tokens, 40)
+            self.assertIsNotNone(fb_state["seen_fed"])
+            # Verify </think> immediately precedes the injected <tool_call> (never inside unclosed <think>!)
+            assert fb_state["seen_fed"] is not None
+            self.assertEqual(fb_state["seen_fed"][-2:], [qtok.THINK_CLOSE_ID, qtok.TOOL_CALL_OPEN_ID])
+
+            # 6. H-3: tool_choice="required" cancelled mid-generation does NOT run fallback!
+            fb_called = {"yes": False}
+
+            def cancel_hook(st: _MockEngineState, lg: np.ndarray) -> int:
+                if st.fed.count(qtok.TOOL_CALL_OPEN_ID) >= 2:
+                    fb_called["yes"] = True
+                lg[w_tok] = 12.0
+                return w_tok
+
+            m.logits_hook = cancel_hook
+            eng.reset()
+
+            def cancel_emit(kind, item):
+                eng.cancel()
+
+            u_can = runner.run(p_req, cancel_emit)
+            self.assertFalse(fb_called["yes"])
+            self.assertEqual(u_can.tool_calls, 0)
 
 
 # =====================================================================================================================
@@ -2898,6 +3178,112 @@ class TestVisionAndMultimodal(unittest.TestCase):
         self.assertIn("abi=1", binfo)
         self.assertIn("vision=1", binfo)
         self.assertIn("mrope3d=1", binfo)
+
+    @unittest.skipUnless(HAVE_QWEN4_TOK and _HAVE_PIL, "Qwen4 tokenizer or Pillow not installed")
+    def test_v063_h2_h4_vision_tool_reorder_cache_overwrite_and_auto_unload_finally(self):
+        tok = get_our_tokenizer()
+        fmt = qtok.Qwen4ChatFormatter(tok)
+        script = tok.tokenize_segment("Matched!", allow_special=False) + [qtok.IM_END_ID]
+        mock_dll = MockQwen4CDll(script=script, support_vision=True)
+        lib = qnat.Qwen4NativeLib(cdll=mock_dll)
+
+        # 1. H-2: Out-of-order role:"tool" multi-image messages with DIFFERENT image sizes!
+        #    Assistant called c1 then c2, but tool results arrive c2 (96x64 red -> 6 tokens) BEFORE c1 (32x32 blue -> 1 token).
+        uri_c1_blue = _make_png_data_uri(32, 32, (10, 40, 240))   # grid (1, 2, 2) -> 1 token
+        uri_c2_red = _make_png_data_uri(96, 64, (240, 20, 20))    # grid (1, 4, 6) -> 6 tokens
+        msgs = [
+            {"role": "user", "content": "Inspect both screenshots."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "shot", "arguments": '{"id": 1}'}},
+                    {"id": "c2", "type": "function", "function": {"name": "shot", "arguments": '{"id": 2}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c2", "content": [{"type": "text", "text": "C2:"}, {"type": "image_url", "image_url": {"url": uri_c2_red}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "C1:"}, {"type": "image_url", "image_url": {"url": uri_c1_blue}}]},
+        ]
+        with qnat.Qwen4Engine("m.yq4", "p.ple4", max_ctx=4096, lib=lib) as eng:
+            runner = qrun.Qwen4Runner(eng, fmt, vision_path="q4_vision_q8.yskn")
+            prep = runner.prepare_checked(
+                qrun.ChatParams(messages=msgs, temperature=0.0, max_tokens=16, template_kwargs={"enable_thinking": False})
+            )
+            # Post-reorder order MUST be [c1 (1,2,2), c2 (1,4,6)] — NOT [c2, c1]!
+            self.assertEqual([img.grid_thw for img in prep.images], [(1, 2, 2), (1, 4, 6)])
+            ids = prep[0].tolist()
+            # First image block must have 1 <|image_pad|>, second must have 6 <|image_pad|>!
+            runs: List[int] = []
+            i = 0
+            while i < len(ids):
+                if ids[i] == qtok.IMAGE_PAD_ID:
+                    j = i
+                    while j < len(ids) and ids[j] == qtok.IMAGE_PAD_ID:
+                        j += 1
+                    runs.append(j - i)
+                    i = j
+                else:
+                    i += 1
+            self.assertEqual(runs, [1, 6])
+            # Full run passes exact MRoPE validation inside MockQwen4CDll._prefill_multimodal
+            out: List[str] = []
+            u = runner.run(
+                qrun.ChatParams(messages=msgs, temperature=0.0, max_tokens=16, template_kwargs={"enable_thinking": False}),
+                lambda k, v: out.append(v) if k == "content" else None,
+                prepared=prep,
+            )
+            self.assertEqual("".join(out), "Matched!")
+            self.assertEqual(u.vision, {"images": 2, "image_tokens": 7})
+            st = next(iter(mock_dll._instances.values()))
+            self.assertEqual(st.last_mm_grids, [(1, 2, 2), (1, 4, 6)])
+
+            # 2. H-4: encode_with_cache duplicate key overwrite does NOT leak _cache_bytes
+            vcfg = runner.vision
+            vcfg.clear_cache()
+            img0 = prep.images[0]
+            e1 = vcfg.encode_with_cache(eng, img0)
+            bytes_after_1 = vcfg._cache_bytes
+            self.assertEqual(bytes_after_1, e1.nbytes)
+            # Simulate concurrent race where key is already in cache when second thread inserts
+            key = f"{vcfg.vision_path}|{img0.digest}"
+            orig_get = vcfg._cache.get
+            calls = {"n": 0}
+
+            class _RaceDict(type(vcfg._cache)):
+                def get(self, k, default=None):
+                    calls["n"] += 1
+                    # First lookup (fast hit check) misses; second lookup (inside insert lock) finds existing entry!
+                    if calls["n"] == 1:
+                        return default
+                    return super().get(k, default)
+
+            race_cache = _RaceDict(vcfg._cache)
+            vcfg._cache = race_cache
+            vcfg.encode_with_cache(eng, img0)
+            self.assertEqual(vcfg._cache_bytes, bytes_after_1)
+
+            # 3. H-4: auto_unload=True unloads vision even if encoding fails on 2nd image (try...finally)
+            runner2 = qrun.Qwen4Runner(eng, fmt, vision_path="q4_vision_q8.yskn", vision_auto_unload=True)
+            eng.unload_vision()
+            self.assertFalse(eng.vision_loaded)
+            orig_enc = eng.encode_rgb_u8
+            enc_calls = {"n": 0}
+
+            def fail_on_second(rgb):
+                enc_calls["n"] += 1
+                if enc_calls["n"] == 2:
+                    raise qnat.Qwen4Error("simulated vision OOM on image 2")
+                return orig_enc(rgb)
+
+            eng.encode_rgb_u8 = fail_on_second  # type: ignore[method-assign]
+            with self.assertRaises(qnat.Qwen4Error):
+                runner2.run(
+                    qrun.ChatParams(messages=msgs, temperature=0.0, max_tokens=16, template_kwargs={"enable_thinking": False}),
+                    lambda k, v: None,
+                    prepared=prep,
+                )
+            self.assertFalse(eng.vision_loaded, "auto_unload must unload vision in finally even on encode error")
+            eng.encode_rgb_u8 = orig_enc  # type: ignore[method-assign]
 
 
 if __name__ == "__main__":

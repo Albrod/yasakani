@@ -400,6 +400,15 @@ class Qwen4NativeLib:
                 self.dll = C.CDLL(str(self.path))
             except OSError as ex:
                 raise Qwen4Error(f"failed to load Qwen4 library {self.path}: {ex}") from ex
+            try:
+                from . import _native as _nat_mod
+                _nat_mod._LOADED.append(str(self.path))
+            except Exception:
+                try:
+                    import yasakani._native as _nat_mod  # type: ignore[import-not-found]
+                    _nat_mod._LOADED.append(str(self.path))
+                except Exception:
+                    pass
 
         self.fn: Dict[str, Any] = {}
         missing: List[str] = []
@@ -521,7 +530,12 @@ class Qwen4Engine:
         self._f = self.lib.fn
         self._lock = threading.RLock()
         self._cancelled = False
+        self._had_cancel = False
         self._handle: Any = None
+        self._fed_ids: List[int] = []
+        self._fed_mm_sig: Optional[Tuple[Any, ...]] = None
+        self._last_pred: Optional[int] = None
+        self._vision_path: Optional[str] = None
 
         kv_code = KV_ROTG4 if kv_mode in (KV_ROTG4, "rotg4") else (KV_BF16 if kv_mode in (KV_BF16, "bf16") else int(kv_mode))
         ple_code = PLE_MODE_BY_NAME[ple_mode] if isinstance(ple_mode, str) else int(ple_mode)
@@ -552,41 +566,41 @@ class Qwen4Engine:
             raise Qwen4Error(f"failed to initialize Qwen4 engine: {msg}")
         self._handle = handle
 
-        self.max_ctx = int(max_ctx)
-        self.kv_mode = kv_code
-        self.use_graph = bool(use_graph)
-        self.draft_mode = draft_code
-        self.draft_block_size = 8 if draft_code == DRAFT_DFLASH2 else (2 if draft_code == DRAFT_MTP else 0)
-        self.vram_bytes = 0
-        self.host_ple_bytes = 0
-        self.fixed_state_bytes = FIXED_STATE_BYTES
-        self.vocab_size = VOCAB_SIZE
+        try:
+            self.max_ctx = int(max_ctx)
+            self.kv_mode = kv_code
+            self.use_graph = bool(use_graph)
+            self.draft_mode = draft_code
+            self.draft_block_size = 8 if draft_code == DRAFT_DFLASH2 else (2 if draft_code == DRAFT_MTP else 0)
+            self.vram_bytes = 0
+            self.host_ple_bytes = 0
+            self.fixed_state_bytes = FIXED_STATE_BYTES
+            self.vocab_size = VOCAB_SIZE
 
-        if "yskn_q4_vocab_size" in self._f:
-            v = int(self._f["yskn_q4_vocab_size"](self._handle))
-            if v > 0:
-                self.vocab_size = v
-        if "yskn_q4_info_get" in self._f:
-            info = Qwen4Info(struct_size=C.sizeof(Qwen4Info))
-            rc = int(self._f["yskn_q4_info_get"](self._handle, C.byref(info)))
-            if rc == STATUS_OK:
-                if info.vocab_size > 0:
-                    self.vocab_size = int(info.vocab_size)
-                if info.max_ctx > 0:
-                    self.max_ctx = int(info.max_ctx)
-                self.kv_mode = int(info.kv_mode)
-                self.draft_mode = int(info.draft_mode)
-                self.draft_block_size = int(info.draft_block_size)
-                self.vram_bytes = int(info.vram_bytes)
-                self.host_ple_bytes = int(info.host_ple_bytes)
-                if info.fixed_state_bytes > 0:
-                    self.fixed_state_bytes = int(info.fixed_state_bytes)
+            if "yskn_q4_vocab_size" in self._f:
+                v = int(self._f["yskn_q4_vocab_size"](self._handle))
+                if v > 0:
+                    self.vocab_size = v
+            if "yskn_q4_info_get" in self._f:
+                info = Qwen4Info(struct_size=C.sizeof(Qwen4Info))
+                rc = int(self._f["yskn_q4_info_get"](self._handle, C.byref(info)))
+                if rc == STATUS_OK:
+                    if info.vocab_size > 0:
+                        self.vocab_size = int(info.vocab_size)
+                    if info.max_ctx > 0:
+                        self.max_ctx = int(info.max_ctx)
+                    self.kv_mode = int(info.kv_mode)
+                    self.draft_mode = int(info.draft_mode)
+                    self.draft_block_size = int(info.draft_block_size)
+                    self.vram_bytes = int(info.vram_bytes)
+                    self.host_ple_bytes = int(info.host_ple_bytes)
+                    if info.fixed_state_bytes > 0:
+                        self.fixed_state_bytes = int(info.fixed_state_bytes)
 
-        self._logits_buf = np.empty(self.vocab_size, dtype=np.float32)
-        self._fed_ids: List[int] = []
-        self._fed_mm_sig: Optional[Tuple[Any, ...]] = None
-        self._last_pred: Optional[int] = None
-        self._vision_path: Optional[str] = None
+            self._logits_buf = np.empty(self.vocab_size, dtype=np.float32)
+        except Exception:
+            self.close()
+            raise
 
     def _need_open(self) -> None:
         if not self._handle:
@@ -597,6 +611,20 @@ class Qwen4Engine:
             detail = self.lib.last_error()
             msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
             raise Qwen4Error(msg)
+
+    def _reset_after_error(self) -> None:
+        """Reset both native C++ state and Python mirror after a failed/cancelled multi-chunk operation."""
+        self._fed_ids.clear()
+        self._fed_mm_sig = None
+        self._last_pred = None
+        h = self._handle
+        if h:
+            try:
+                rc = int(self._f["yskn_q4_reset"](h))
+                if rc == STATUS_OK:
+                    self._had_cancel = False
+            except Exception:
+                pass
 
     @property
     def kv_bytes_per_tok(self) -> int:
@@ -803,23 +831,29 @@ class Qwen4Engine:
                     f"prefill_multimodal overflow: pos={len(self._fed_ids)} + {id_arr.size} > max_ctx={self.max_ctx}"
                 )
             nxt = C.c_int32(0)
-            rc = int(
-                self._f["yskn_q4_prefill_multimodal"](
-                    self._handle,
-                    _i32_ptr(id_arr),
-                    int(id_arr.size),
-                    vis_ptr,
-                    n_vis_toks,
-                    img_ptr,
-                    len(img_list),
-                    vid_ptr,
-                    len(vid_list),
-                    C.byref(nxt),
+            try:
+                rc = int(
+                    self._f["yskn_q4_prefill_multimodal"](
+                        self._handle,
+                        _i32_ptr(id_arr),
+                        int(id_arr.size),
+                        vis_ptr,
+                        n_vis_toks,
+                        img_ptr,
+                        len(img_list),
+                        vid_ptr,
+                        len(vid_list),
+                        C.byref(nxt),
+                    )
                 )
-            )
-            self._check(rc, "yskn_q4_prefill_multimodal")
+                self._check(rc, "yskn_q4_prefill_multimodal")
+            except Exception:
+                self._reset_after_error()
+                raise
             self._fed_ids.extend(int(x) for x in id_arr.tolist())
+            self._fed_mm_sig = ("mm_direct", len(self._fed_ids), tuple(img_list), tuple(vid_list))
             self._last_pred = int(nxt.value)
+            self._had_cancel = False
             return self._last_pred
 
     @property
@@ -841,9 +875,11 @@ class Qwen4Engine:
             self._fed_mm_sig = None
             self._last_pred = None
             self._cancelled = False
+            self._had_cancel = False
 
     def cancel(self) -> None:
         self._cancelled = True
+        self._had_cancel = True
         h = self._handle
         if h and "yskn_q4_cancel" in self._f:
             self._f["yskn_q4_cancel"](h)
@@ -888,10 +924,15 @@ class Qwen4Engine:
                     f"prefill overflow: pos={len(self._fed_ids)} + {arr.size} > max_ctx={self.max_ctx}"
                 )
             nxt = C.c_int32(0)
-            rc = int(self._f["yskn_q4_prefill"](self._handle, _i32_ptr(arr), int(arr.size), C.byref(nxt)))
-            self._check(rc, "yskn_q4_prefill")
+            try:
+                rc = int(self._f["yskn_q4_prefill"](self._handle, _i32_ptr(arr), int(arr.size), C.byref(nxt)))
+                self._check(rc, "yskn_q4_prefill")
+            except Exception:
+                self._reset_after_error()
+                raise
             self._fed_ids.extend(int(x) for x in arr.tolist())
             self._last_pred = int(nxt.value)
+            self._had_cancel = False
             return self._last_pred
 
     def step(self, tok_id: int, *, use_graph: Optional[bool] = None) -> int:
@@ -944,11 +985,14 @@ class Qwen4Engine:
             n_tok = int(info.n_tokens)
             emitted = [int(out_arr[i]) for i in range(max(0, min(n_tok, max_out)))]
             # Engine committed frontier_tok plus any accepted drafts preceding the final emitted token.
-            # When stopped on an accepted draft, emitted[-1] is the stop token (not fed).
-            self._fed_ids.append(int(frontier_tok))
-            if len(emitted) > 1:
-                self._fed_ids.extend(emitted[:-1])
-            self._last_pred = emitted[-1] if emitted else None
+            # When n_tokens == 0, nothing was committed; do NOT advance _fed_ids.
+            if emitted:
+                self._fed_ids.append(int(frontier_tok))
+                if len(emitted) > 1:
+                    self._fed_ids.extend(emitted[:-1])
+                self._last_pred = emitted[-1]
+            else:
+                self._last_pred = None
             return emitted, int(info.n_drafted), int(info.n_accepted), bool(info.stopped)
 
     def get_logits(self, *, copy: bool = True) -> np.ndarray:
@@ -980,8 +1024,9 @@ class Qwen4Engine:
             while lcp < lim and fed[lcp] == ids[lcp]:
                 lcp += 1
 
-            # Case 1: Exact match with live state — reuse cached prediction directly (0 prefill work!)
-            if lcp == len(fed) == len(ids) and self._last_pred is not None:
+            # Case 1: Exact match with live state — reuse cached prediction directly (0 prefill work!),
+            # UNLESS cancel() was called since the last reset/prefill (which leaves C++ cancel_flag_ armed).
+            if not self._had_cancel and lcp == len(fed) == len(ids) and self._last_pred is not None:
                 return int(self._last_pred), len(ids)
 
             # Case 2: Prompt strictly extends live state — prefill only the suffix!
@@ -1028,7 +1073,7 @@ class Qwen4Engine:
                 lim = min(len(fed), len(ids))
                 while lcp < lim and fed[lcp] == ids[lcp]:
                     lcp += 1
-                if lcp == len(fed) == len(ids) and self._last_pred is not None:
+                if not self._had_cancel and lcp == len(fed) == len(ids) and self._last_pred is not None:
                     return int(self._last_pred), len(ids)
                 if (
                     lcp == len(fed)
@@ -1079,23 +1124,28 @@ class Qwen4Engine:
         n_chks = C.c_int32(0)
         with self._lock:
             self._need_open()
-            rc = int(
-                self._f["yskn_q4_selfcheck"](
-                    self._handle,
-                    _i32_ptr(p_arr),
-                    int(p_arr.size),
-                    int(n_steps),
-                    _i32_ptr(gen_arr),
-                    chk_arr,
-                    int(max_chks),
-                    C.byref(n_chks),
+            try:
+                rc = int(
+                    self._f["yskn_q4_selfcheck"](
+                        self._handle,
+                        _i32_ptr(p_arr),
+                        int(p_arr.size),
+                        int(n_steps),
+                        _i32_ptr(gen_arr),
+                        chk_arr,
+                        int(max_chks),
+                        C.byref(n_chks),
+                    )
                 )
-            )
-            self._check(rc, "yskn_q4_selfcheck")
+                self._check(rc, "yskn_q4_selfcheck")
+            except Exception:
+                self._reset_after_error()
+                raise
             # selfcheck mutates/resets engine state; clear our mirror to stay safe.
             self._fed_ids.clear()
             self._fed_mm_sig = None
             self._last_pred = None
+            self._had_cancel = False
             chks = [
                 {
                     "layer": int(chk_arr[i].layer),
@@ -1108,12 +1158,28 @@ class Qwen4Engine:
             return [int(x) for x in gen_arr.tolist()], chks
 
     def close(self) -> None:
-        with self._lock:
-            if self._handle:
-                self._f["yskn_q4_free"](self._handle)
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            h = getattr(self, "_handle", None)
+            if h:
                 self._handle = None
+                self._f["yskn_q4_free"](h)
+            return
+        with lock:
+            if getattr(self, "_handle", None):
+                h = self._handle
+                self._handle = None
+                self._f["yskn_q4_free"](h)
                 self._fed_ids.clear()
+                self._fed_mm_sig = None
                 self._last_pred = None
+                self._had_cancel = False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> "Qwen4Engine":
         return self

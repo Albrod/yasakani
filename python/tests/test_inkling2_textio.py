@@ -88,6 +88,42 @@ class Inkling2TextIoTest(unittest.TestCase):
         self.assertEqual(calls, [{"name": "get_weather", "arguments": {"city": "Taipei"}}])
         self.assertGreater(stream.reasoning_tokens, 0)
 
+    def test_inkling2_output_stream_header_tool_name_fallback(self) -> None:
+        """Inkling2OutputStream falls back to the block header name when the JSON body omits 'name'."""
+        vocab = [
+            "<|message_model|>",          # 0
+            "<|content_invoke_tool_json|>",  # 1
+            "<|end_message|>",            # 2
+            "<|content_model_end_sampling|>",  # 3
+            "get_weather",                # 4
+            '{"args":{"city":"Tokyo"}}',  # 5
+            '{"city":"Osaka"}',           # 6
+        ]
+
+        class _Tok:
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(vocab[i] for i in ids)
+
+        class _Fmt:
+            tok = _Tok()
+            msg_model = 0
+            tool_call_open = 1
+            im_end = 2
+            think_start = -1
+            content_text = -1
+            def decode(self, ids):
+                return self.tok.decode(ids)
+
+        # Case 1: {"args": ...} without "name"
+        st1 = Inkling2OutputStream(_Fmt(), hidden_ids=(3,))
+        evs1 = st1.feed(np.array([0, 4, 1, 5, 2, 3], np.int32), final=True)
+        self.assertEqual(evs1, [("tool_call", {"name": "get_weather", "arguments": {"city": "Tokyo"}})])
+
+        # Case 2: bare arguments object {"city": "Osaka"} without "name" or "args"
+        st2 = Inkling2OutputStream(_Fmt(), hidden_ids=(3,))
+        evs2 = st2.feed(np.array([0, 4, 1, 6, 2, 3], np.int32), final=True)
+        self.assertEqual(evs2, [("tool_call", {"name": "get_weather", "arguments": {"city": "Osaka"}})])
+
 
 if __name__ == "__main__":
     unittest.main()

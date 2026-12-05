@@ -2140,6 +2140,30 @@ class StartCmdTests(unittest.TestCase):
                     else:
                         self.assertNotEqual(after, "", out)                            # the line of `pause` (in Windows' language)
 
+    def test_preserves_caller_cwd_for_relative_args(self):
+        """START.cmd must not `cd /d %~dp0`, so relative --model-dir paths resolve from the caller's CWD."""
+        self.assertNotIn(b"cd /d", START_CMD.read_bytes().lower())
+        d = self.tmp / "launcher_dir"
+        caller = self.tmp / "caller_cwd"
+        d.mkdir()
+        caller.mkdir()
+        shutil.copyfile(str(START_CMD), str(d / "START.cmd"))
+        (d / "quickstart.py").write_text(
+            "import os, sys\nprint('CWD=' + os.getcwd())\nprint('ARGS=' + '|'.join(sys.argv[1:]))\n",
+            encoding="ascii",
+        )
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        r = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(d / "START.cmd"), "--model-dir", "rel_model"],
+            cwd=str(caller), stdin=subprocess.DEVNULL, capture_output=True, timeout=120, env=env,
+        )
+        out = (r.stdout + r.stderr).decode("ascii", "replace")
+        if "Python 3.10 or newer was not found" in out:
+            self.skipTest("no Python on PATH for START.cmd")
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("CWD=" + str(caller.resolve()), out)
+        self.assertIn("ARGS=--model-dir|rel_model", out)
+
     def test_everything_after_quickstart_is_one_block(self):
         """An update replaces START.cmd while it runs: cmd.exe must have read all that follows quickstart.py before it starts."""
         lines = START_CMD.read_bytes().split(b"\r\n")

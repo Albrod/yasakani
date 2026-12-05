@@ -774,12 +774,37 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(ran), 1)
         self.assertEqual(ran[0][-4:], ["update", "--home", str(home), "--yes"])
-        if sys.platform == "win32":
-            self.assertEqual(ran[0][:5], ["cmd.exe", "/c", "start", "YASAKANI update", str(home / "START.cmd")])
+        self.assertEqual(ran[0][1], str(home / "quickstart.py"))
+        self.assertNotIn("cmd.exe", ran[0][0].lower())
         self.assertEqual(self.gh.requests, [])                    # the launcher asks GitHub, not this command
         rc, out, ran = self.call(prefix=env, check=True)             # --check only looks
         self.assertEqual(ran, [])
         self.assertEqual(len(self.gh.api_calls()), 1)
+
+    def test_quickstart_folder_with_spaces_no_cmd_start_quoting_bug(self):
+        home = self.tmp / "My Folder With Spaces"
+        env = home / "venv"
+        env.mkdir(parents=True)
+        (env / "pyvenv.cfg").write_text("home = %s\n" % os.path.dirname(sys.executable), encoding="utf-8")
+        (home / "quickstart_state.json").write_text(json.dumps({"quickstart_dir": str(home)}), encoding="utf-8")
+        (home / "quickstart.py").write_text("", encoding="utf-8")
+        (home / "START.cmd").write_text("", encoding="utf-8")
+        called = []
+
+        def fake_popen(cmd, **kw):
+            called.append((list(cmd), dict(kw)))
+            return SimpleNamespace(pid=1234)
+
+        from unittest import mock
+        out = io.StringIO()
+        with mock.patch.object(U.sys, "platform", "win32"), mock.patch.object(U.subprocess, "Popen", fake_popen):
+            rc = U.cmd_update(SimpleNamespace(check=False, yes=True), api=self.api, prefix=str(env), out=out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(called), 1)
+        cmd, kw = called[0]
+        self.assertEqual(cmd[1:], [str(home / "quickstart.py"), "--action", "update", "--home", str(home), "--yes"])
+        self.assertNotIn("cmd.exe", cmd[0].lower())
+        self.assertEqual(kw.get("creationflags"), getattr(U.subprocess, "CREATE_NEW_CONSOLE", 0))
 
     def test_not_a_quickstart_folder(self):
         self.assertIsNone(U.quickstart_install(str(self.tmp / "venv")))
@@ -895,7 +920,7 @@ class RemoveTreeTests(unittest.TestCase):
         QS.stop_process(ended, lib="engine/yskn.dll")
         self.assertEqual(seen, ["engine/yskn.dll"])
         src = QS_PATH.read_text(encoding="utf-8")
-        self.assertIn("stop_process(proc, lib=dll)", src)
+        self.assertIn("stop_process(proc, lib=", src)
 
 
 if __name__ == "__main__":

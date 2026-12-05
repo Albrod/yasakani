@@ -81,7 +81,7 @@ YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) 
     handle->device = dev;
     handle->default_use_graph = params->use_graph ? 1 : 0;
     handle->eng = std::make_unique<yskn_q4::EngineQwen4>(
-        params->yq4_path, params->ple_path, max_ctx, use_rotg4, draft_path);
+        params->yq4_path, params->ple_path, max_ctx, use_rotg4, draft_path, params->ple_mode);
     return handle.release();
   } catch (const std::exception& ex) {
     map_exception(ex);

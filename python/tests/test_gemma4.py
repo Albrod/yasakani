@@ -92,6 +92,79 @@ class Gemma4Tests(unittest.TestCase):
         self.assertEqual(reason, "Step 1.")
         self.assertEqual(answer, "Final answer.")
 
+    def test_gemma4_tool_call_parser_and_filter_syntax(self):
+        from yasakani.textio import ToolCallFilter, parse_gemma4_tool_call
+
+        call = parse_gemma4_tool_call(
+            'call:complex_fn{city:<|"|>Tokyo "City"\nLine 2<|"|>,num:2,ratio:-1.5,flag:true,off:false,'
+            'empty:null,nested:{a:<|"|>b<|"|>,arr:[<|"|>x<|"|>,1,2]},<|"|>k:1<|"|>:<|"|>v<|"|>}'
+        )
+        self.assertEqual(call, {
+            "name": "complex_fn",
+            "arguments": {
+                "city": 'Tokyo "City"\nLine 2',
+                "num": 2,
+                "ratio": -1.5,
+                "flag": True,
+                "off": False,
+                "empty": None,
+                "nested": {"a": "b", "arr": ["x", 1, 2]},
+                "k:1": "v",
+            },
+        })
+
+        # Streamed <|tool_call>...<tool_call|> with literal <tool_call|> inside a <|"|> string
+        tf = ToolCallFilter([], is_gemma4=True)
+        raw = 'Preface.\n<|tool_call>call:write{text:<|"|>tag <tool_call|> inside<|"|>}<tool_call|>'
+        evs = []
+        for i in range(0, len(raw), 5):
+            evs.extend(tf.push(raw[i:i + 5]))
+        evs.extend(tf.flush())
+        self.assertEqual([v for k, v in evs if k == "tool_call"], [{"name": "write", "arguments": {"text": "tag <tool_call|> inside"}}])
+        self.assertEqual("".join(v for k, v in evs if k == "content"), "Preface.")
+
+    def test_gemma4_thinking_budget_and_eos_hidden_after_loop_and_editbench(self):
+        from types import SimpleNamespace
+        from tests.test_grammar import MockEngine, MockFormatter, MockTokenizer
+        from yasakani import editbench
+        from yasakani.chat import ChatParams, ChatRunner
+
+        tok = MockTokenizer()
+        fmt = MockFormatter(tok, is_gemma4=True)
+        # Stage 1: Gemma 4 enters <|channel>thought\n + 12 reasoning tokens (exceeding budget=5),
+        # then _finish_after_loop generates "Answer<turn|>" — <turn|> must NOT leak!
+        stage1 = tok.encode_chars("<|channel>thought\nABCDEFGHIJKL")
+        stage2 = tok.encode_chars("Answer<turn|>")
+        eng = MockEngine(tok, is_gemma4=True, spec_script=stage1)
+        orig_gen = eng.generate
+
+        def scripted_gen(prompt, max_new, **kw):
+            eng.spec_script = stage1 if eng.generate_calls == 0 else stage2
+            return orig_gen(prompt, max_new, **kw)
+
+        eng.generate = scripted_gen
+        runner = ChatRunner(eng, fmt, seed0=1)
+        ev = []
+        u = runner.run(
+            ChatParams(messages=[{"role": "user", "content": "hi"}], max_tokens=64, thinking_budget=5,
+                       template_kwargs={"enable_thinking": True}),
+            lambda k, v: ev.append((k, v)),
+        )
+        content = "".join(v for k, v in ev if k == "content")
+        self.assertEqual(content, "Answer")
+        self.assertNotIn("<turn|>", content)
+        self.assertIsNotNone(u.loop_guard)
+        self.assertEqual(u.loop_guard["kind"], "budget")
+
+        # editbench.run_task also passes hidden_ids=eos_ids so <turn|> never leaks
+        eng2 = MockEngine(tok, is_gemma4=True, spec_script=tok.encode_chars("ok<turn|>"))
+        eng2.reset = lambda: None
+        runner2 = ChatRunner(eng2, fmt, seed0=1)
+        task = SimpleNamespace(name="t", title="t", messages=[{"role": "user", "content": "hi"}],
+                               expected="ok", max_tokens=32)
+        row = editbench.run_task(runner2, task, think=False, run=1)
+        self.assertTrue(row["same"])
+
 
 if __name__ == "__main__":
     unittest.main()
