@@ -440,12 +440,13 @@ class PageTests(unittest.TestCase):
         self.assertRegex(p, r'<button class="attach" id="attach" type="button" hidden></button>')
         self.assertIn('<input type="file" id="pick" accept="image/*" multiple hidden>', p)
         self.assertIn("$('attach').hidden = !vision;", p)
-        self.assertIn("vision = !!(first && first.vision === true);", p)        # only an explicit true from /v1/models
-        self.assertIn("if (up) await loadVision(); else { vision = false; clearImages(); }", p)
+        self.assertIn("if (first && typeof first.vision === 'boolean') vision = first.vision;", p)
+        self.assertIn("else vision = cfg.vision_enabled === true;", p)
+        self.assertIn("if (up) await loadVision(); else { vision = cfg.vision_enabled === true; if (!vision) clearImages(); }", p)
         self.assertIn("const images = vision ? attached.slice() : [];", p)
         for fn in ("addImages", "$('box').addEventListener('paste'", "$('composer').addEventListener('drop'"):
             self.assertIn(fn, p)
-        self.assertIn("if (!vision || !files) return;", p)
+        self.assertIn("if (!vision) { showVisionBanner(); return; }", p)
 
     def test_size_limits_and_messages(self):
         p = self.page
@@ -455,9 +456,10 @@ class PageTests(unittest.TestCase):
         for part in (p[ja:en], p[en:]):
             for key in ("attach", "attach_title", "img_remove", "img_big", "img_type", "img_many", "img_read", "img_total", "img_sent"):
                 self.assertRegex(part, r"\b%s: '" % key)
-        self.assertIn("readAsDataURL", p)                                       # the original bytes, no canvas re-encode
-        self.assertNotIn("toDataURL", p)
-        self.assertNotIn("<img", p)                                             # the page's CSP has no img-src: names, not thumbnails
+        self.assertIn("readAsDataURL", p)                                       # original bytes kept for PNG/JPEG/GIF
+        self.assertIn("img-src 'self' data: blob:", p)                          # v0.6.4 CSP allows local data/blob thumbnails
+        self.assertIn(r"NATIVE_IMG_MIME = /^image\/(png|jpe?g|gif)$/i", p)
+        self.assertIn("convertImageToPngDataUrl", p)                            # v0.6.4 auto-converts WebP/non-native formats to PNG
 
     def test_launcher_body_limit_matches(self):
         qs = (PAGE.parent / "quickstart.py").read_text(encoding="utf-8")
