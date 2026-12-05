@@ -842,6 +842,9 @@ def make_handler(state: ApiState):
                         body["loop_omega"] = cfg.loop_omega
                         body["loop_think_only"] = cfg.loop_think_only
                     sched = state.sched
+                    q4cache = getattr(getattr(state.runner, "engine", None), "conv_cache", None) if sched is None else None
+                    if q4cache is not None:                        # Qwen4 --conv-cache-mib (one request at a time)
+                        body["conv_cache"] = q4cache.status()
                     if sched is not None:                          # --parallel N: the context above is that of every request
                         st = sched.status()
                         body.update(parallel=st["parallel"], slots_busy=st["slots_busy"], slots_idle=st["slots_idle"], queued=st["queued"])

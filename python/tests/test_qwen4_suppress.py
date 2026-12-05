@@ -55,7 +55,8 @@ class Qwen4SuppressLoaderTests(unittest.TestCase):
         abi_txt = (Path(__file__).resolve().parents[2] / "include" / "yskn_qwen4_abi.h").read_text(encoding="utf-8")
         for sym in qnat.SUPPRESS_SIGNATURES:
             self.assertIn(sym, abi_txt)
-        all_25 = list(qnat.REQUIRED_SIGNATURES) + list(qnat.OPTIONAL_SIGNATURES)
+        all_25 = [s for s in list(qnat.REQUIRED_SIGNATURES) + list(qnat.OPTIONAL_SIGNATURES)
+                  if s not in qnat.STATE_SIGNATURES and s not in qnat.PINNED_SIGNATURES]   # the conversation cache adds its own
         self.assertEqual(len(all_25), 25)
 
     def test_load_qwen4_suppress_tokens_formats_and_guards(self):

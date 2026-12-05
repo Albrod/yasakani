@@ -1483,6 +1483,7 @@ _LEGACY_QWEN4_EXPORTS = {
     "_qwen4_cmd_info": "cmd_info",
     "_qwen4_cmd_verify": "cmd_verify",
     "_qwen4_cmd_serve": "cmd_serve",
+    "_qwen4_setup_conv_cache": "setup_conv_cache",
     "_qwen4_cmd_chat": "cmd_chat",
     "_qwen4_cmd_bench": "cmd_bench",
     "_qwen4_cmd_selfcheck": "cmd_selfcheck",
@@ -1574,7 +1575,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--conv-cache-mib", type=int, default=None, metavar="MIB",
                     help="with --parallel (experimental): host memory (pinned) that keeps the conversations which lose their place "
                          "to other requests, so that their next turn continues them instead of reading them again (a conversation "
-                         "of 32K tokens takes about 0.8 GiB).  0 (the default, or $YASAKANI_CONV_CACHE_MIB): off")
+                         "of 32K tokens takes about 0.8 GiB).  Qwen4-35B-A3B (one request at a time): the conversation in the "
+                         "engine is kept when a request for another one comes (32K tokens: about 0.25 GiB).  "
+                         "0 (the default, or $YASAKANI_CONV_CACHE_MIB): off")
     _add_parallel_hidden(sp)
     _add_vision_args(sp)
     sp.set_defaults(func=cmd_serve)
