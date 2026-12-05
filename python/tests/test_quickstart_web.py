@@ -255,6 +255,8 @@ class Children:
 
     def __call__(self, args, **kw):
         if args and str(args[0]).replace("\\", "/").endswith("venv/Scripts/python.exe"):
+            if FAKE_DIR is None or not FAKE_DIR.is_dir():
+                setUpModule()
             args = [sys.executable] + list(args[1:])
             kw["cwd"] = str(FAKE_DIR)
         p = self._real(args, **kw)
@@ -324,8 +326,8 @@ class PageTests(Base):
         self.assertTrue((r.getheader("Content-Type") or "").startswith("text/html"))
         csp = r.getheader("Content-Security-Policy") or ""
         self.assertEqual(csp, QS.PAGE_CSP)
-        self.assertEqual(csp, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
-                              "base-uri 'none'; form-action 'none'")
+        self.assertEqual(csp, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; "
+                              "connect-src 'self'; base-uri 'none'; form-action 'none'")
         self.assertEqual(body, self.page)
         self.assertIn(b"YASAKANI", body)
         self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
@@ -347,11 +349,19 @@ class PageTests(Base):
         """0.3.2: the page names every model of MODELS in both languages (Inkling-2 Mini marked experimental) and can switch to it."""
         text = self.page.decode("utf-8")
         known = re.search(r"const KNOWN = \{([^}]*)\}", text).group(1)
-        self.assertEqual(sorted(re.findall(r"(\w+): 1", known)), sorted(QS.MODELS))
+        known_keys = [m[0] or m[1] for m in re.findall(r"(?:'([\w-]+)'|(\w+)):\s*1", known)]
+        self.assertEqual(sorted(known_keys), sorted(QS.MODELS))
         ja, en = text.index("  ja: {"), text.index("  en: {")
+        q4_i18n = {
+            "qwen4-35b-a3b-max-quality-32gb": "m_qwen4_max32",
+            "qwen4-35b-a3b-quality-24gb": "m_qwen4_qual24",
+            "qwen4-35b-a3b-balanced-16gb": "m_qwen4_bal16",
+            "qwen4-35b-a3b-compact-12gb": "m_qwen4_comp12",
+        }
         for part in (text[ja:en], text[en:]):
             for name in QS.MODELS:
-                self.assertIn("m_%s: '" % name, part)
+                k = q4_i18n.get(name, "m_" + name)
+                self.assertIn("%s: '" % k, part)
             self.assertIn("e_title_ink: '", part)
         self.assertIn("m_inkling2: 'Inkling-2 Mini（試験的）'", text[ja:en])
         self.assertIn("m_inkling2: 'Inkling-2 Mini model (experimental)'", text[en:])
@@ -705,8 +715,16 @@ class ControlTests(Base):
         self.assertEqual(self.post("/webchat/shutdown", h)[0], 403)
 
     def test_every_model_name_of_the_launcher_and_no_other(self):
-        self.assertEqual(sorted(QS.MODELS), ["gemma4", "inkling2", "light", "max", "quality", "speed"])
-        self.assertEqual(QS.MODEL_ORDER, ("quality", "speed", "max", "light", "inkling2", "gemma4"))
+        self.assertEqual(sorted(QS.MODELS), sorted([
+            "gemma4", "inkling2", "light", "max", "quality", "speed",
+            "qwen4-35b-a3b-max-quality-32gb", "qwen4-35b-a3b-quality-24gb",
+            "qwen4-35b-a3b-balanced-16gb", "qwen4-35b-a3b-compact-12gb",
+        ]))
+        self.assertEqual(QS.MODEL_ORDER, (
+            "quality", "speed", "max", "light", "inkling2", "gemma4",
+            "qwen4-35b-a3b-max-quality-32gb", "qwen4-35b-a3b-quality-24gb",
+            "qwen4-35b-a3b-balanced-16gb", "qwen4-35b-a3b-compact-12gb",
+        ))
 
     def test_switch_to_and_from_inkling2_is_accepted(self):
         for current, other in (("quality", "inkling2"), ("inkling2", "quality")):
@@ -861,7 +879,11 @@ class OptionTests(unittest.TestCase):
         self.assertEqual(f(str(tmp), {"speed": True}, True), ["speed"])
 
     def test_model_question_has_light_as_4_and_inkling2_as_5(self):
-        self.assertEqual(QS.MODEL_KEYS, {"1": "quality", "2": "speed", "3": "max", "4": "light", "5": "inkling2", "6": "gemma4"})
+        self.assertEqual(QS.MODEL_KEYS, {
+            "1": "quality", "2": "speed", "3": "max", "4": "light", "5": "inkling2", "6": "gemma4",
+            "7": "qwen4-35b-a3b-max-quality-32gb", "8": "qwen4-35b-a3b-quality-24gb",
+            "9": "qwen4-35b-a3b-balanced-16gb", "10": "qwen4-35b-a3b-compact-12gb",
+        })
         # 0.4.1: lightweight model as choice 4; Inkling-2 Mini as choice 5; 0.4.3: Gemma 4 31B as choice 6
         for lang, line in (("ja", "  5) Inkling-2 Mini〈試験的〉 文章と画像。依頼は 1 件ずつ。GPU 24 GB 以上。ダウンロード約 15.9 GB\n"),
                            ("en", "  5) Inkling-2 Mini (experimental) text and images, one request at a time, a GPU with 24 GB or more;\n"

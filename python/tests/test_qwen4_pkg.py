@@ -2675,8 +2675,15 @@ class TestQwen4PackageIntegration(unittest.TestCase):
         qs = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(qs)
 
-        # Existing 6 models must stay untouched
-        self.assertEqual(qs.MODEL_ORDER, ("quality", "speed", "max", "light", "inkling2", "gemma4"))
+        # Existing 6 models stay first, followed by the 4 one-click Qwen4-35B-A3B tiers
+        self.assertEqual(
+            qs.MODEL_ORDER,
+            (
+                "quality", "speed", "max", "light", "inkling2", "gemma4",
+                "qwen4-35b-a3b-max-quality-32gb", "qwen4-35b-a3b-quality-24gb",
+                "qwen4-35b-a3b-balanced-16gb", "qwen4-35b-a3b-compact-12gb",
+            ),
+        )
         self.assertEqual(qs.QWEN4_PROFILE_ORDER, ("p1_max32", "p2_lnord4", "p3_lnord3", "p4_lnord2"))
         self.assertEqual(qs.QWEN4_HF_REPO, "yasakani-dev/Qwen4-35B-A3B-YASAKANI")
         self.assertEqual(

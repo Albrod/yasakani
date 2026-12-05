@@ -54,9 +54,9 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.6.3"
-ENGINE_ZIP = "yasakani-0.6.3-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.3/" + ENGINE_ZIP
+QS_VERSION = "0.6.4"
+ENGINE_ZIP = "yasakani-0.6.4-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.4/" + ENGINE_ZIP
 ENGINE_SHA256 = "96a40059012aef82f456264d597207a5a6cf945bb3d6507e16054f6af2836434"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
@@ -83,10 +83,10 @@ LOOP_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VER
 LOOP_META_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VERSION, LOOP_META)
 
 # ---- Integrated DeepSeek Harness (zero-telemetry local agent workspace)
-HARNESS_VERSION = "0.6.3"
+HARNESS_VERSION = "0.6.4"
 HARNESS_ZIP = "yasakani-harness-%s.zip" % HARNESS_VERSION
 HARNESS_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v%s/%s" % (QS_VERSION, HARNESS_ZIP)
-HARNESS_SHA256 = "6aea4a8fb04788af0f884bd289d52ca95ce8ce24f48aac7e144227424e22a33b"
+HARNESS_SHA256 = "57573677e50f9b001e0246af9ddccb2562c9c07cd12f07ec44d9c091cd85ed19"
 DSH_VERSION = "0.2.1-rc.2"
 DSH_NODE_MIN = 24
 DSH_NODE_VERSION = "v24.16.0"
@@ -131,8 +131,8 @@ GPU_SETTLE_SECONDS, GPU_SETTLE_MIB = 15.0, 1024      # a model switch waits this
 FAIL_GRACE = 5.0                    # seconds the page's server waits for a page to ask after `yasakani serve` ended by itself
 END_GRACE = 2.0                     # seconds the page's server stays after Enter or the end of the server, so the page can say so
 REOPEN_SECONDS = 10.0               # a model switch: how long the page's port is tried again
-PAGE_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
-            "base-uri 'none'; form-action 'none'")
+PAGE_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; "
+            "connect-src 'self'; base-uri 'none'; form-action 'none'")
 # The files of the published Inkling-2 Mini folder of 0.3.2 (revision 8de37e99..., name: bytes).  The download size of the model
 # question and of the download message is the sum of this list with INK2_IMAGE's files added or in their place.
 INK2_FOLDER_SIZES = {
@@ -166,6 +166,63 @@ def ink2_download_bytes(image=None):
     return sum(sizes.values())
 
 
+QWEN4_ARCH = "qwen4_moe"
+QWEN4_HF_REPO = "yasakani-dev/Qwen4-35B-A3B-YASAKANI"
+QWEN4_ADDON_FILES = {
+    "ple4": "qwen4.ple4",
+    "ple8": "qwen4.ple8",
+    "dflash2": "q4_dflash2_q8.yskn",
+    "vision": "qwen4_vision_q8.yskn",
+}
+QWEN4_CONTAINER_MAGICS = (b"YQK4", b"YQ4\x00")
+QWEN4_DFLASH2_MAGIC = b"YQD2"
+QWEN4_VISION_MAGIC = b"YQV4"
+# Exact byte sizes and SHA-256 digests from yasakani-dev/Qwen4-35B-A3B-YASAKANI (SHA256SUMS.txt + HF tree).
+QWEN4_HF_FILES = {
+    "qwen4-35b-a3b-max-quality-32gb.yskn": (19206526656, "084a903ea4a3607d26a20ed2fb0e04db0b7f7a87e99bbc3867133d4737e5fb39"),
+    "qwen4-35b-a3b-high-quality-24gb.yskn": (17657362816, "b9b11cecd44f733b3c14b06ef0f600408880016dfbbfdc6a0af5793f9be6105e"),
+    "qwen4-35b-a3b-quality-16gb.yskn": (13567261056, "ecf13fd7747135a328b6410b4c9337298f97171027bea65f0c633357420989bc"),
+    "qwen4-35b-a3b-speed-light-12gb.yskn": (9360832896, "803f4ef5ef1c29cafc99161d4bdc08009eb2983dfff32f073a015867ba6e91bd"),
+    "qwen4.ple4": (10560237056, "76763c3b4f09ed2e1a29b4dfd83221a006fb7a747baf6da3dc489096ff9802a8"),
+    "qwen4.ple8": (20480459264, "9a4b10e2c63b3e5ef2405c53e9c2b6f306d509e9352f58c31a0afe4009c8f3ba"),
+    "q4_dflash2_q8.yskn": (420457088, "6acd12a6eb3d4b8c1d3c7dbec9fc54d99647d47348d2be569670193b85e94c89"),
+    "qwen4_vision_q8.yskn": (479587648, "05bc7f4a6deec99933ea115c9521aa2f0b5af28da6a958b8b050d54680a0a0eb"),
+    "tiktoken.model": (4827458, "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"),
+    "tokenizer_config.json": (7334, "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"),
+    "config.json": (3831, "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"),
+    "generation_config.json": (201, "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"),
+    "preprocessor_config.json": (476, "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"),
+    "processor_config.json": (132, "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"),
+    "encoding_qwen4.py": (31642, "87779bb0f88dae1a3be428138ca02ea7d4b827fcd41005f1c24a12eac927fd32"),
+    "processing_qwen4.py": (31336, "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8"),
+    "qwen4_detector.py": (7781, "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05"),
+    "tokenization_qwen4.py": (14370, "e0c51e62841fe03a8b064d8057f0af17e8645c4329398ac40698d9778de65e70"),
+    "LICENSE": (11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
+}
+QWEN4_SHARED_BASE_FILES = (
+    "tiktoken.model", "tokenizer_config.json", "config.json", "generation_config.json",
+    "preprocessor_config.json", "processor_config.json", "encoding_qwen4.py",
+    "processing_qwen4.py", "qwen4_detector.py", "tokenization_qwen4.py", "LICENSE",
+)
+QWEN4_LARGE_SHARED_FILES = (
+    QWEN4_ADDON_FILES["ple4"], QWEN4_ADDON_FILES["ple8"],
+    QWEN4_ADDON_FILES["dflash2"], QWEN4_ADDON_FILES["vision"],
+)
+QWEN4_SHARED_ALL_FILES = QWEN4_SHARED_BASE_FILES + QWEN4_LARGE_SHARED_FILES
+QWEN4_MODEL_ORDER = (
+    "qwen4-35b-a3b-max-quality-32gb",
+    "qwen4-35b-a3b-quality-24gb",
+    "qwen4-35b-a3b-balanced-16gb",
+    "qwen4-35b-a3b-compact-12gb",
+)
+QWEN4_MODEL_TO_PROFILE = {
+    "qwen4-35b-a3b-max-quality-32gb": "p1_max32",
+    "qwen4-35b-a3b-quality-24gb": "p2_lnord4",
+    "qwen4-35b-a3b-balanced-16gb": "p3_lnord3",
+    "qwen4-35b-a3b-compact-12gb": "p4_lnord2",
+}
+QWEN4_PROFILE_TO_MODEL = {v: k for k, v in QWEN4_MODEL_TO_PROFILE.items()}
+
 MODELS = {
     "quality": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-quality", "need_gb": 16},
     "speed": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-speed", "need_gb": 14},
@@ -178,11 +235,50 @@ MODELS = {
                  "revision": (INK2_IMAGE or {}).get("revision") or "8de37e9980397da63b050fe008493a35f1c483e9",
                  "need_gb": 17, "get_gb": "%.1f" % (ink2_download_bytes(INK2_IMAGE) / 1e9), "model_id": "inkling-2-mini-quality"},
     "gemma4": {"repo": "yasakani-dev/Gemma-4-31B-YASAKANI-3bit", "need_gb": 16, "model_id": "gemma-4-31b-it-3bit"},
+    # 0.6.4: Qwen4-35B-A3B 4 production LNORD tiers (1-click setup + zero-duplicate shared sidecars in <home>/qwen4_shared/).
+    "qwen4-35b-a3b-max-quality-32gb": {
+        "repo": QWEN4_HF_REPO, "arch": QWEN4_ARCH, "profile": "p1_max32",
+        "weights_file": "qwen4-35b-a3b-max-quality-32gb.yskn",
+        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-max-quality-32gb.yskn"][0],
+        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-max-quality-32gb.yskn"][1],
+        "min_vram_mib": 30000, "target_vram_gb": 32,
+        "need_gb": 32, "get_gb": "19.2", "model_id": "qwen4-35b-a3b-max-quality-32gb",
+    },
+    "qwen4-35b-a3b-quality-24gb": {
+        "repo": QWEN4_HF_REPO, "arch": QWEN4_ARCH, "profile": "p2_lnord4",
+        "weights_file": "qwen4-35b-a3b-high-quality-24gb.yskn",
+        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-high-quality-24gb.yskn"][0],
+        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-high-quality-24gb.yskn"][1],
+        "min_vram_mib": 23000, "target_vram_gb": 24,
+        "need_gb": 30, "get_gb": "17.7", "model_id": "qwen4-35b-a3b-quality-24gb",
+    },
+    "qwen4-35b-a3b-balanced-16gb": {
+        "repo": QWEN4_HF_REPO, "arch": QWEN4_ARCH, "profile": "p3_lnord3",
+        "weights_file": "qwen4-35b-a3b-quality-16gb.yskn",
+        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-quality-16gb.yskn"][0],
+        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-quality-16gb.yskn"][1],
+        "min_vram_mib": 15000, "target_vram_gb": 16,
+        "need_gb": 26, "get_gb": "13.6", "model_id": "qwen4-35b-a3b-balanced-16gb",
+    },
+    "qwen4-35b-a3b-compact-12gb": {
+        "repo": QWEN4_HF_REPO, "arch": QWEN4_ARCH, "profile": "p4_lnord2",
+        "weights_file": "qwen4-35b-a3b-speed-light-12gb.yskn",
+        "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-speed-light-12gb.yskn"][0],
+        "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-speed-light-12gb.yskn"][1],
+        "min_vram_mib": 11500, "target_vram_gb": 12,
+        "need_gb": 22, "get_gb": "9.4", "model_id": "qwen4-35b-a3b-compact-12gb",
+    },
 }
-MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2", "gemma4")   # the order of the model question (1..6)
-MODEL_KEYS = {str(i + 1): name for i, name in enumerate(MODEL_ORDER)}     # the answers of the model question
-MODEL_FILE_GB = {"quality": "12.4", "speed": "10.3", "max": "15.7", "light": "8.4",
-                 "inkling2": MODELS["inkling2"]["get_gb"], "gemma4": "12.6"}
+MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2", "gemma4") + QWEN4_MODEL_ORDER   # the order of the model question (1..10)
+MODEL_KEYS = {str(i + 1): name for i, name in enumerate(MODEL_ORDER)}                        # the answers of the model question
+MODEL_FILE_GB = {
+    "quality": "12.4", "speed": "10.3", "max": "15.7", "light": "8.4",
+    "inkling2": MODELS["inkling2"]["get_gb"], "gemma4": "12.6",
+    "qwen4-35b-a3b-max-quality-32gb": "19.2",
+    "qwen4-35b-a3b-quality-24gb": "17.7",
+    "qwen4-35b-a3b-balanced-16gb": "13.6",
+    "qwen4-35b-a3b-compact-12gb": "9.4",
+}
 TEST_MODEL_SRC = "YASAKANI_QS_TEST_MODEL_SRC_"      # + the model's name in capitals: tests only, a folder instead of the download
 ACTIONS = ("auto", "menu", "bench", "compare", "web", "chat", "serve", "none", "update", "rollback")
 MENU = {"1": "web", "2": "bench", "3": "compare", "4": "chat", "5": "serve", "7": "update"}   # "6" and anything else: quit
@@ -232,31 +328,24 @@ GEMMA4_OVERHEAD_MIB = 4300
 GEMMA4_DEFAULT_CONTEXT = 65536
 
 # Qwen4-35B-A3B MoE (4 production LNORD profiles + Host-RAM PLE + DFlash2 Q8 + Vision Q8; mirrors yasakani/qwen4_gpu_plan.py).
-QWEN4_ARCH = "qwen4_moe"
-QWEN4_HF_REPO = "yasakani-dev/Qwen4-35B-A3B-YASAKANI"
-QWEN4_ADDON_FILES = {
-    "ple4": "qwen4.ple4",
-    "ple8": "qwen4.ple8",
-    "dflash2": "q4_dflash2_q8.yskn",
-    "vision": "qwen4_vision_q8.yskn",
-}
-QWEN4_CONTAINER_MAGICS = (b"YQK4", b"YQ4\x00")
-QWEN4_DFLASH2_MAGIC = b"YQD2"
-QWEN4_VISION_MAGIC = b"YQV4"
 QWEN4_PROFILES = {
     "p1_max32": {"code": "P1", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-max-quality-32gb.yskn",
+                 "model_key": "qwen4-35b-a3b-max-quality-32gb",
                  "weights_gib": 17.89, "base_vram_gib": 18.53, "vram_1m_df_gib": 24.49,
                  "target_vram_gb": 32, "min_vram_mib": 30000, "target_ctx": 1048576,
                  "moe": "LNORD K=8", "core": "Q8_32"},
     "p2_lnord4": {"code": "P2", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-high-quality-24gb.yskn",
+                  "model_key": "qwen4-35b-a3b-quality-24gb",
                   "weights_gib": 16.44, "base_vram_gib": 17.09, "vram_1m_df_gib": 23.05,
                   "target_vram_gb": 24, "min_vram_mib": 23000, "target_ctx": 1048576,
                   "moe": "LNORD K=8", "core": "LNORD K=8"},
     "p3_lnord3": {"code": "P3", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-quality-16gb.yskn",
+                  "model_key": "qwen4-35b-a3b-balanced-16gb",
                   "weights_gib": 12.64, "base_vram_gib": 13.28, "vram_1m_df_gib": None,
                   "target_vram_gb": 16, "min_vram_mib": 15000, "target_ctx": 262144,
                   "moe": "LNORD K=6", "core": "LNORD K=8"},
     "p4_lnord2": {"code": "P4", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-speed-light-12gb.yskn",
+                  "model_key": "qwen4-35b-a3b-compact-12gb",
                   "weights_gib": 8.72, "base_vram_gib": 9.36, "vram_1m_df_gib": None,
                   "target_vram_gb": 12, "min_vram_mib": 11500, "target_ctx": 131072,
                   "moe": "LNORD K=4", "core": "LNORD K=6"},
@@ -266,8 +355,8 @@ QWEN4_ROTG4_BYTES_PER_TOKEN = 5760
 QWEN4_BF16_BYTES_PER_TOKEN = 21120
 QWEN4_FIXED_STATE_MIB = 61.55
 QWEN4_ROTG4_SIDECAR_MIB = 11.8
-QWEN4_OVERHEAD_MIB = 1229
-QWEN4_TIGHT_12GB_OVERHEAD_MIB = 973
+QWEN4_OVERHEAD_MIB = 460
+QWEN4_TIGHT_12GB_OVERHEAD_MIB = 430
 QWEN4_TIGHT_12GB_MARGIN_MIB = 358
 QWEN4_PLE_FP8_GIB = 19.07
 QWEN4_PLE_Q4_GIB = 9.84
@@ -277,7 +366,7 @@ QWEN4_PLE_Q4_MIN_AVAIL_GIB = 12.0
 QWEN4_DFLASH2_GIB = 0.43
 QWEN4_VISION_Q8_DISK_GIB = 0.45
 QWEN4_VISION_Q8_GIB = 0.59
-QWEN4_CONTEXT_TIERS = (1048576, 524288, 262144, 131072, 32768)
+QWEN4_CONTEXT_TIERS = (1048576, 524288, 262144, 131072, 65536, 32768)
 
 # ---- the NVIDIA driver (0.1.4).  yskn.dll carries the CUDA 13.2 runtime (linked in, there is no separate runtime DLL).  Under CUDA minor
 # version compatibility a program built with any CUDA 13.x toolkit runs on a driver of the R580 branch or newer, which reports CUDA 13.0
@@ -421,6 +510,19 @@ T = {
         "en": "The context length of Gemma 4 31B is chosen from the free GPU memory each time it starts ({n} tokens with what is "
               "free now; at most 65,536).",
     },
+    "ctx_qwen4": {
+        "ja": "Qwen4-35B-A3B の文脈の長さは、起動のたびに GPU の空きメモリから決めます（いまの空きで {n} トークン。最大 1,048,576）。",
+        "en": "The context length of Qwen4-35B-A3B is chosen from the free GPU memory each time it starts ({n} tokens with what is "
+              "free now; at most 1,048,576).",
+    },
+    "q4_vram_32": {
+        "ja": "このモデル（Qwen4 Max-Quality）には GPU のメモリが 32 GB 以上要ります。24 GB 帯は qwen4-35b-a3b-quality-24gb などを選んでください。",
+        "en": "This model (Qwen4 Max-Quality) needs a GPU with 32 GB or more. On 24 GB cards choose qwen4-35b-a3b-quality-24gb.",
+    },
+    "path_short_ok": {
+        "ja": "英数字以外の文字を含むパスを検出したため、安全な ASCII パス（{p}）で実行します。",
+        "en": "Detected non-ASCII characters in folder path; running via ASCII path ({p}).",
+    },
     "ctx_auto": {
         "ja": "文脈の長さは、起動のたびに GPU の空きメモリから決めます（いまの空きで {n} トークン。最大 262,144）。",
         "en": "The context length is chosen from the free GPU memory each time the model starts ({n} tokens with what is free now; "
@@ -452,6 +554,10 @@ T = {
               "  5) Inkling-2 Mini〈試験的〉 " + ("文章と画像" if INK2_IMAGE else "文章だけ") + "。依頼は 1 件ずつ。GPU 24 GB 以上。"
               "ダウンロード約 " + MODELS["inkling2"]["get_gb"] + " GB\n"
               "  6) Gemma 4 31B〈3-bit・試験的〉 31B Dense・依頼は 1 件ずつ。GPU 24 GB 以上。ファイル 12.6 GB（ダウンロード約 14.3 GB）\n"
+              "  7) Qwen4-35B-A3B 最高品質 (32 GB · 1M)  LNORD MoE・重み 17.9 GiB（共通ファイル共有）\n"
+              "  8) Qwen4-35B-A3B 高品質 (24 GB · 1M)    LNORD MoE・重み 16.4 GiB（共通ファイル共有）\n"
+              "  9) Qwen4-35B-A3B バランス (16 GB · 256K) LNORD MoE・重み 12.6 GiB（共通ファイル共有）\n"
+              " 10) Qwen4-35B-A3B コンパクト (12 GB · 128K) LNORD MoE・重み 8.7 GiB（共通ファイル共有）\n"
               "番号を入れて Enter [{d}]: ",
         "en": "Which model?\n"
               "  1) quality model (recommended)  close to the original. 12.4 GB file\n"
@@ -463,6 +569,10 @@ T = {
               + ", one request at a time, a GPU with 24 GB or more;\n"
               "                                  about " + MODELS["inkling2"]["get_gb"] + " GB download\n"
               "  6) Gemma 4 31B (3-bit, experimental) 31B Dense, one request at a time, 24 GB+ GPU; 12.6 GB file (about 14.3 GB download)\n"
+              "  7) Qwen4-35B-A3B Max-Quality (32 GB, 1M)  LNORD MoE, 17.9 GiB weights (shared sidecars)\n"
+              "  8) Qwen4-35B-A3B Quality (24 GB, 1M)      LNORD MoE, 16.4 GiB weights (shared sidecars)\n"
+              "  9) Qwen4-35B-A3B Balanced (16 GB, 256K)   LNORD MoE, 12.6 GiB weights (shared sidecars)\n"
+              " 10) Qwen4-35B-A3B Compact (12 GB, 128K)    LNORD MoE, 8.7 GiB weights (shared sidecars)\n"
               "Type the number and press Enter [{d}]: ",
     },
     "picked": {"ja": "モデル: {m}", "en": "Model: {m}"},
@@ -504,6 +614,10 @@ T = {
     "m_light": {"ja": "軽量モデル", "en": "lightweight model"},
     "m_inkling2": {"ja": "Inkling-2 Mini（試験的）", "en": "Inkling-2 Mini model (experimental)"},
     "m_gemma4": {"ja": "Gemma 4 31B（3-bit・試験的）", "en": "Gemma 4 31B (3-bit, experimental)"},
+    "m_qwen4-35b-a3b-max-quality-32gb": {"ja": "Qwen4-35B-A3B 最高品質 (32 GB · 1M)", "en": "Qwen4-35B-A3B Max-Quality (32 GB, 1M)"},
+    "m_qwen4-35b-a3b-quality-24gb": {"ja": "Qwen4-35B-A3B 高品質 (24 GB · 1M)", "en": "Qwen4-35B-A3B Quality (24 GB, 1M)"},
+    "m_qwen4-35b-a3b-balanced-16gb": {"ja": "Qwen4-35B-A3B バランス (16 GB · 256K)", "en": "Qwen4-35B-A3B Balanced (16 GB, 256K)"},
+    "m_qwen4-35b-a3b-compact-12gb": {"ja": "Qwen4-35B-A3B コンパクト (12 GB · 128K)", "en": "Qwen4-35B-A3B Compact (12 GB, 128K)"},
     "checks_done": {"ja": "点検は済んでいます（飛ばします）。", "en": "The checks were done before (skipped)."},
     "checks_skipped": {"ja": "--skip-checks なので点検はしません（出力が正しいかは確かめていません）。",
                        "en": "The checks are not run (--skip-checks): the output has not been checked."},
@@ -1045,6 +1159,253 @@ class SetupCancelled(Exception):
     """Raised when a browser-initiated download or setup task is cancelled cleanly."""
 
 
+class MovingSpeedTracker:
+    """Sliding-window throughput (MB/s) and ETA estimator for smooth download progress."""
+
+    def __init__(self, window_sec=6.0, clock=time.monotonic):
+        self.window_sec = max(0.5, float(window_sec))
+        self._clock = clock
+        self._samples = []  # list of (t, bytes_done)
+
+    def reset(self, bytes_done=0, now=None):
+        t = self._clock() if now is None else float(now)
+        self._samples = [(t, int(bytes_done))]
+
+    def update(self, bytes_done, bytes_total=0, now=None):
+        t = self._clock() if now is None else float(now)
+        cur = int(bytes_done)
+        if not self._samples:
+            self._samples.append((t, cur))
+            return 0.0, None
+        # Keep the last sample just outside the window as anchor so dt spans up to window_sec.
+        cutoff = t - self.window_sec
+        keep_from = 0
+        for i in range(len(self._samples) - 1):
+            if self._samples[i + 1][0] <= cutoff:
+                keep_from = i + 1
+            else:
+                break
+        if keep_from > 0:
+            self._samples = self._samples[keep_from:]
+        self._samples.append((t, cur))
+        t0, b0 = self._samples[0]
+        dt = max(0.05, t - t0)
+        delta = max(0, cur - b0)
+        bps = delta / dt
+        mbps = bps / float(1024 * 1024)
+        tot = int(bytes_total or 0)
+        if tot > 0 and cur >= tot:
+            eta = 0.0
+        elif tot > cur and bps > 0.0:
+            eta = (tot - cur) / bps
+        else:
+            eta = None
+        return mbps, eta
+
+
+def sha256_of_progress(path, progress=None, cancel_event=None, filename=None, chunk_size=4 << 20):
+    """Compute SHA-256 of ``path`` with periodic progress callbacks and cancellation checks."""
+    h = hashlib.sha256()
+    total = os.path.getsize(path)
+    done = 0
+    fname = filename or os.path.basename(path)
+    last_cb = 0.0
+    if progress is not None:
+        progress(0, total, 0.0 if total > 0 else 100.0, fname)
+    with open(path, "rb") as f:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SetupCancelled("cancelled during verification")
+            b = f.read(chunk_size)
+            if not b:
+                break
+            h.update(b)
+            done += len(b)
+            now = time.monotonic()
+            if progress is not None and (now - last_cb >= 0.2 or done >= total):
+                pct = (done * 100.0 / total) if total > 0 else 100.0
+                progress(done, total, min(100.0, pct), fname)
+                last_cb = now
+    if progress is not None and total == 0:
+        progress(0, 0, 100.0, fname)
+    return h.hexdigest()
+
+
+def windows_short_path(path, get_short=None, plat=None):
+    """Return Windows 8.3 ASCII short path for ``path`` when available, else None."""
+    if not path or not is_windows(plat):
+        return None
+    if get_short is not None:
+        try:
+            res = get_short(path)
+            if res:
+                res.encode("ascii")
+                return res
+        except (OSError, UnicodeEncodeError, ValueError):
+            return None
+        return None
+    try:
+        import ctypes
+        # Resolve existing prefix if the leaf does not exist yet
+        target = os.path.abspath(path)
+        tail = []
+        probe = target
+        while probe and not os.path.exists(probe):
+            parent, part = os.path.split(probe)
+            if not part or parent == probe:
+                break
+            tail.append(part)
+            probe = parent
+        if not probe or not os.path.exists(probe):
+            return None
+        buf_len = ctypes.windll.kernel32.GetShortPathNameW(probe, None, 0)
+        if buf_len <= 0:
+            return None
+        buf = ctypes.create_unicode_buffer(buf_len + 1)
+        got = ctypes.windll.kernel32.GetShortPathNameW(probe, buf, buf_len + 1)
+        if got <= 0:
+            return None
+        cand = os.path.join(buf.value, *reversed(tail)) if tail else buf.value
+        cand.encode("ascii")
+        return cand
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def ascii_runtime_staging_dir(base_name="yasakani_runtime", environ=None, plat=None):
+    """Find a writable ASCII staging directory on Windows when 8.3 short paths are disabled."""
+    env = os.environ if environ is None else environ
+    cands = []
+    if is_windows(plat):
+        for var in ("YASAKANI_ASCII_STAGE", "LOCALAPPDATA", "PROGRAMDATA", "PUBLIC"):
+            v = (env.get(var) or "").strip()
+            if v:
+                cands.append(v if var == "YASAKANI_ASCII_STAGE" else os.path.join(v, base_name))
+        sys_drive = (env.get("SystemDrive") or "C:").rstrip("\\/") + "\\"
+        cands.append(os.path.join(sys_drive, base_name))
+    else:
+        cands.append(os.path.join("/tmp", base_name))
+    for cand in cands:
+        try:
+            cand.encode("ascii")
+        except UnicodeEncodeError:
+            continue
+        return cand
+    return None
+
+
+def resolve_ascii_runtime_path(path, fallback_root=None, get_short=None, environ=None, plat=None):
+    """Resolve ``path`` to an ASCII-safe runtime path on Windows (8.3 short path, else ASCII staging).
+
+    Returns ``(resolved_path, mode)`` where ``mode`` is:
+      - ``"ascii"``: path was already plain ASCII
+      - ``"short"``: converted via Windows 8.3 short path
+      - ``"staged"``: relocated under an ASCII staging directory
+      - ``"failed"``: non-ASCII and no ASCII fallback was available
+    """
+    abs_p = os.path.abspath(path)
+    try:
+        abs_p.encode("ascii")
+        return abs_p, "ascii"
+    except UnicodeEncodeError:
+        pass
+    if is_windows(plat):
+        short = windows_short_path(abs_p, get_short=get_short, plat=plat)
+        if short:
+            return short, "short"
+        stage = fallback_root or ascii_runtime_staging_dir(environ=environ, plat=plat)
+        if stage:
+            try:
+                stage.encode("ascii")
+                tag = hashlib.sha256(abs_p.encode("utf-8")).hexdigest()[:10]
+                return os.path.join(stage, "run_" + tag), "staged"
+            except UnicodeEncodeError:
+                pass
+    return abs_p, "failed"
+
+
+def prepare_download_env(base_env, storage_dir):
+    """Direct HF_HUB_CACHE, PIP_CACHE_DIR, and TEMP/TMP under ``<storage_dir>/downloads/``."""
+    env = dict(base_env if base_env is not None else os.environ)
+    dl_root = os.path.join(os.path.abspath(storage_dir), "downloads")
+    hf_cache = os.path.join(dl_root, "hf_cache")
+    pip_cache = os.path.join(dl_root, "pip_cache")
+    tmp_dir = os.path.join(dl_root, "tmp")
+    for d in (dl_root, hf_cache, pip_cache, tmp_dir):
+        os.makedirs(d, exist_ok=True)
+    env["HF_HUB_CACHE"] = hf_cache
+    env["PIP_CACHE_DIR"] = pip_cache
+    env["TEMP"] = tmp_dir
+    env["TMP"] = tmp_dir
+    return env
+
+
+def get_storage_dir(home, st=None):
+    """Active storage root for models/, qwen4_shared/, and downloads/ (defaults to ``home``)."""
+    custom = (st or {}).get("storage_dir") if isinstance(st, dict) else None
+    if isinstance(custom, str) and custom.strip():
+        cand = os.path.abspath(custom.strip())
+        if os.path.isdir(cand):
+            return cand
+    return os.path.abspath(home)
+
+
+def validate_and_set_storage_dir(path, st=None, save=None, plat=None, get_short=None):
+    """Validate that ``path`` is a writable directory, persist ``storage_dir`` into ``st``, and report free space."""
+    if not isinstance(path, str) or not path.strip():
+        return False, {"ok": False, "error": "storage path must be a non-empty directory path"}
+    raw = os.path.abspath(os.path.expanduser(path.strip()))
+    if os.path.exists(raw) and not os.path.isdir(raw):
+        return False, {"ok": False, "error": "path exists and is not a directory: " + raw}
+    try:
+        os.makedirs(raw, exist_ok=True)
+    except OSError as ex:
+        return False, {"ok": False, "error": "cannot create storage directory: %s" % ex}
+    resolved = raw
+    if is_windows(plat):
+        try:
+            raw.encode("ascii")
+        except UnicodeEncodeError:
+            short = windows_short_path(raw, get_short=get_short, plat=plat)
+            if short:
+                resolved = short
+            else:
+                return False, {
+                    "ok": False,
+                    "error": "storage path contains non-ASCII characters and Windows 8.3 short paths are disabled: " + raw,
+                }
+    probe = os.path.join(resolved, ".yasakani_write_test_%d_%d" % (os.getpid(), threading.get_ident()))
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"ok")
+        os.remove(probe)
+    except OSError as ex:
+        try:
+            if os.path.exists(probe):
+                os.remove(probe)
+        except OSError:
+            pass
+        return False, {"ok": False, "error": "storage directory is not writable: %s" % ex}
+    try:
+        free_bytes = shutil.disk_usage(resolved).free
+    except OSError as ex:
+        return False, {"ok": False, "error": "cannot query disk space: %s" % ex}
+    if isinstance(st, dict):
+        st["storage_dir"] = resolved
+        if save is not None:
+            save()
+    return True, {
+        "ok": True,
+        "storage_dir": resolved,
+        "free_bytes": free_bytes,
+        "free_gib": round(free_bytes / float(1 << 30), 2),
+        "free_gb": round(free_bytes / 1e9, 1),
+        "models_dir": os.path.join(resolved, "models"),
+        "qwen4_shared_dir": qwen4_shared_dir(resolved),
+        "downloads_dir": os.path.join(resolved, "downloads"),
+    }
+
+
 def download(url, dst, progress=None, cancel_event=None):
     tmp = dst + ".part"
     existing = os.path.getsize(tmp) if (progress is not None or cancel_event is not None) and os.path.isfile(tmp) else 0
@@ -1068,7 +1429,10 @@ def download(url, dst, progress=None, cancel_event=None):
         clen = int(r.headers.get("Content-Length") or 0)
         total = (offset + clen) if clen else 0
         done, shown = offset, -1
-        t0, last_cb = time.monotonic(), 0.0
+        tracker = MovingSpeedTracker()
+        tracker.reset(offset)
+        last_cb = 0.0
+        os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
         with open(tmp, mode) as f:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1080,9 +1444,7 @@ def download(url, dst, progress=None, cancel_event=None):
                 done += len(b)
                 now = time.monotonic()
                 if progress is not None and (now - last_cb >= 0.25 or (total and done >= total)):
-                    elapsed = max(0.05, now - t0)
-                    mbps = (done - offset) / (1024 * 1024) / elapsed
-                    eta = ((total - done) / ((done - offset) / elapsed)) if (total and done > offset) else None
+                    mbps, eta = tracker.update(done, total, now=now)
                     progress(done, total, mbps, eta)
                     last_cb = now
                 pct = int(done * 100 / total) if total else -1
@@ -1273,13 +1635,14 @@ def package_commands(vpy, edir):
     return pip + ["%s[%s]" % (edir, ENGINE_EXTRAS), "huggingface_hub"], pip + [edir, "huggingface_hub"]
 
 
-def install_package(ui, vpy, edir, call=subprocess.call):
+def install_package(ui, vpy, edir, call=subprocess.call, env=None):
     """Step 4: the package into the environment of ``vpy``, with its extras; when that fails, once more without them (text works,
     one line says how to add Pillow later).  -> True (with the extras), False (without), None (both failed: pip_fail)."""
     full, plain = package_commands(vpy, edir)
-    if call(full) == 0:
+    kw = {"env": env} if env is not None else {}
+    if call(full, **kw) == 0:
         return True
-    if call(plain) != 0:
+    if call(plain, **kw) != 0:
         return None
     ui.say("pillow_none", p=vpy)
     return False
@@ -1294,18 +1657,592 @@ def pillow_ok(vpy, call=subprocess.call):
         return False
 
 
-def add_pillow(vpy, call=subprocess.call):
+def add_pillow(vpy, call=subprocess.call, env=None):
     """Adds PILLOW_REQ to the environment of ``vpy`` (the image file was asked for).  -> the exit code of pip."""
     try:
-        return call([vpy, "-m", "pip", "install", "--disable-pip-version-check", PILLOW_REQ])
+        kw = {"env": env} if env is not None else {}
+        return call([vpy, "-m", "pip", "install", "--disable-pip-version-check", PILLOW_REQ], **kw)
     except OSError:
         return 1
 
 
-def fetch_model(ui, vpy, env, model, mdir, call=subprocess.call, environ=None):
+def check_vision_pillow(vpy=None, call=subprocess.call, vision_enabled=False):
+    """Check Pillow (PIL) availability when Vision is enabled without crashing non-vision flows."""
+    if vpy and os.path.isfile(vpy):
+        ok = pillow_ok(vpy, call=call)
+        cmd = '"%s" -m pip install Pillow' % vpy
+    else:
+        try:
+            import importlib.util as _ilu
+            ok = _ilu.find_spec("PIL") is not None
+        except Exception:  # noqa: BLE001
+            ok = False
+        cmd = "python -m pip install Pillow"
+    if not vision_enabled or ok:
+        return {
+            "vision_enabled": bool(vision_enabled),
+            "pillow_ok": bool(ok),
+            "status": "ok",
+            "install_cmd": cmd,
+            "message": "",
+            "message_ja": "",
+        }
+    return {
+        "vision_enabled": True,
+        "pillow_ok": False,
+        "status": "missing_pillow",
+        "install_cmd": cmd,
+        "message": "Pillow (PIL) is required for image input (text works without it). Run: " + cmd,
+        "message_ja": "画像入力には Pillow (PIL) が必要です（テキスト会話はそのまま使えます）。次を実行してください: " + cmd,
+    }
+
+
+def is_qwen4_model_key(model):
+    """True when ``model`` is one of the 4 registered Qwen4-35B-A3B tiers in MODELS."""
+    return isinstance(model, str) and model in MODELS and MODELS[model].get("arch") == QWEN4_ARCH
+
+
+def model_fits_vram(model, total_mib=None, quality_fits=None, speed_fits=None, max32_fits=None):
+    """VRAM tier check for all registered models (including the 4 Qwen4-35B-A3B tiers)."""
+    if model not in MODELS:
+        return False
+    if total_mib is not None:
+        if quality_fits is None:
+            quality_fits = total_mib >= QUALITY_MIN_TOTAL_MIB
+        if speed_fits is None:
+            speed_fits = total_mib >= MIN_TOTAL_MIB
+        if max32_fits is None:
+            max32_fits = total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB
+    else:
+        if quality_fits is None:
+            quality_fits = True
+        if speed_fits is None:
+            speed_fits = True
+        if max32_fits is None:
+            max32_fits = True
+    if is_qwen4_model_key(model):
+        req = MODELS[model].get("min_vram_mib", COMPACT_MIN_TOTAL_MIB)
+        if total_mib is not None:
+            return total_mib >= req
+        if req >= FULL_CONTEXT_MIN_TOTAL_MIB:
+            return bool(max32_fits and quality_fits)
+        if req >= QUALITY_MIN_TOTAL_MIB:
+            return bool(quality_fits)
+        if req >= MIN_TOTAL_MIB:
+            return bool(speed_fits)
+        return True
+    return bool(quality_fits or (speed_fits and model == "speed") or model == "light")
+
+
+def qwen4_shared_dir(storage_dir):
+    """Shared Qwen4 sidecars directory strictly outside ``<storage_dir>/models/``."""
+    return os.path.join(os.path.abspath(storage_dir), "qwen4_shared")
+
+
+def select_qwen4_ple_file(ram=None):
+    """Pick ``qwen4.ple8`` (20.5 GB) only when Host RAM supports fp8_pinned (>=22 GiB avail & >=30 GiB total); else ``qwen4.ple4`` (10.6 GB)."""
+    ple = plan_qwen4_ple(ram=ram)
+    return QWEN4_ADDON_FILES["ple8"] if ple.get("file") == ".ple8" else QWEN4_ADDON_FILES["ple4"]
+
+
+def qwen4_ple_cli_args(mdir=None, ram=None, environ=None):
+    """Return ``["--ple-mode", "mmap"]`` when Host RAM requires mmap (e.g. <22 GiB total RAM), unless overridden by env."""
+    env = os.environ if environ is None else environ
+    if (env.get("YASAKANI_Q4_PLE_MODE") or "").strip():
+        return []
+    avail_ple = None
+    if mdir and os.path.isdir(mdir):
+        qinfo = inspect_qwen4_folder(mdir)
+        if qinfo:
+            files = [f for f in (qinfo.get("ple8"), qinfo.get("ple4")) if f]
+            if files:
+                avail_ple = files
+    ple = plan_qwen4_ple(ram=ram, available_ple_files=avail_ple)
+    if ple.get("mode") == "mmap":
+        return ["--ple-mode", "mmap"]
+    return []
+
+
+def _qwen4_file_size_ok(path, filename):
+    if not os.path.isfile(path):
+        return False
+    spec = QWEN4_HF_FILES.get(filename)
+    try:
+        sz = os.path.getsize(path)
+    except OSError:
+        return False
+    if spec is None:
+        return sz > 0
+    return sz == spec[0]
+
+
+def reverse_seed_qwen4_shared(storage_dir, target_files=None, verify_sha=True, progress=None, cancel_event=None, link_fn=os.link):
+    """Scan existing folders under ``<storage_dir>/models/*`` and seed matching Qwen4 sidecars into ``<storage_dir>/qwen4_shared/``."""
+    shared = qwen4_shared_dir(storage_dir)
+    models_root = os.path.join(os.path.abspath(storage_dir), "models")
+    if not os.path.isdir(models_root):
+        return []
+    want = tuple(target_files) if target_files is not None else QWEN4_SHARED_ALL_FILES
+    seeded = []
+    try:
+        subdirs = [os.path.join(models_root, d) for d in sorted(os.listdir(models_root))
+                   if os.path.isdir(os.path.join(models_root, d))]
+    except OSError:
+        return []
+    for fn in want:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SetupCancelled("cancelled during reverse-seeding")
+        dst = os.path.join(shared, fn)
+        if _qwen4_file_size_ok(dst, fn):
+            continue
+        spec = QWEN4_HF_FILES.get(fn)
+        expected_sha = spec[1] if spec else None
+        for sd in subdirs:
+            cand = os.path.join(sd, fn)
+            if not _qwen4_file_size_ok(cand, fn):
+                continue
+            if verify_sha and expected_sha:
+                got = sha256_of_progress(cand, progress=progress, cancel_event=cancel_event, filename=fn)
+                if got.lower() != expected_sha.lower():
+                    continue
+            os.makedirs(shared, exist_ok=True)
+            if os.path.lexists(dst):
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+            try:
+                link_fn(cand, dst)
+            except OSError:
+                tmp = dst + ".seed.tmp"
+                shutil.copy2(cand, tmp)
+                os.replace(tmp, dst)
+            seeded.append(fn)
+            break
+    return seeded
+
+
+def _find_reverse_seed_candidate(storage_dir, filename):
+    """Return an existing file under ``<storage_dir>/models/*`` matching ``filename`` and expected byte size, or None."""
+    models_root = os.path.join(os.path.abspath(storage_dir), "models")
+    if not os.path.isdir(models_root):
+        return None
+    try:
+        for d in sorted(os.listdir(models_root)):
+            sd = os.path.join(models_root, d)
+            if not os.path.isdir(sd):
+                continue
+            cand = os.path.join(sd, filename)
+            if _qwen4_file_size_ok(cand, filename):
+                return cand
+    except OSError:
+        pass
+    return None
+
+
+def plan_qwen4_download(storage_dir, model_key, ram=None, include_dflash2=True, include_vision=True):
+    """Compute exact files to download, reverse-seed, or reuse from ``qwen4_shared/`` for a Qwen4 tier."""
+    m = MODELS[model_key]
+    profile_key = m["profile"]
+    weights_file = m["weights_file"]
+    ple_file = select_qwen4_ple_file(ram=ram)
+    shared = qwen4_shared_dir(storage_dir)
+    mdir = os.path.join(os.path.abspath(storage_dir), "models", model_key)
+
+    shared_needed = list(QWEN4_SHARED_BASE_FILES) + [ple_file]
+    if include_dflash2:
+        shared_needed.append(QWEN4_ADDON_FILES["dflash2"])
+    if include_vision:
+        shared_needed.append(QWEN4_ADDON_FILES["vision"])
+
+    files_to_download = []
+    files_to_seed = []
+    files_already_cached = []
+    total_bytes = 0
+    cached_bytes = 0
+    shared_total_bytes = 0
+    shared_cached_bytes = 0
+
+    # 1. Weights file (per-tier)
+    w_size, w_sha = QWEN4_HF_FILES[weights_file]
+    total_bytes += w_size
+    w_dst = os.path.join(mdir, weights_file)
+    if _qwen4_file_size_ok(w_dst, weights_file):
+        files_already_cached.append(weights_file)
+        cached_bytes += w_size
+    else:
+        files_to_download.append({
+            "filename": weights_file, "dest": w_dst, "size_bytes": w_size,
+            "sha256": w_sha, "shared": False,
+        })
+
+    # 2. Shared sidecars & tokenizer/config files
+    for fn in shared_needed:
+        sz, sha = QWEN4_HF_FILES[fn]
+        total_bytes += sz
+        shared_total_bytes += sz
+        s_dst = os.path.join(shared, fn)
+        if _qwen4_file_size_ok(s_dst, fn):
+            files_already_cached.append(fn)
+            cached_bytes += sz
+            shared_cached_bytes += sz
+        else:
+            cand = _find_reverse_seed_candidate(storage_dir, fn)
+            if cand is not None:
+                files_to_seed.append({
+                    "filename": fn, "src": cand, "dst": s_dst, "size_bytes": sz, "sha256": sha,
+                })
+                cached_bytes += sz
+                shared_cached_bytes += sz
+            else:
+                files_to_download.append({
+                    "filename": fn, "dest": s_dst, "size_bytes": sz,
+                    "sha256": sha, "shared": True,
+                })
+
+    net_bytes = sum(item["size_bytes"] for item in files_to_download)
+    net_gib = round(net_bytes / float(1 << 30), 2)
+    w_gib = round(w_size / float(1 << 30), 2)
+    shared_total_gib = round(shared_total_bytes / float(1 << 30), 2)
+    shared_rem_bytes = max(0, shared_total_bytes - shared_cached_bytes)
+    ple_short = "FP8 .ple8" if ple_file.endswith(".ple8") else "Q4 .ple4"
+    if shared_rem_bytes == 0 and shared_total_bytes > 0:
+        shared_note = (
+            "Shared sidecars (%.1f GiB, %s + DFlash2 + Vision) already cached in qwen4_shared/ — "
+            "only %.2f GiB weights needed." % (shared_total_gib, ple_short, 0.0 if _qwen4_file_size_ok(w_dst, weights_file) else w_gib)
+        )
+        shared_note_ja = (
+            "共通ファイル（約 %.1f GiB・%s・DFlash2・Vision）は qwen4_shared/ に保存済みのため、"
+            "重み（%.2f GiB）のみ追加取得します。" % (shared_total_gib, ple_short, 0.0 if _qwen4_file_size_ok(w_dst, weights_file) else w_gib)
+        )
+    else:
+        shared_note = (
+            "Includes %.1f GiB shared sidecars (%s + DFlash2 + Vision) stored once in qwen4_shared/ "
+            "and reused with zero duplication across all Qwen4 tiers." % (shared_total_gib, ple_short)
+        )
+        shared_note_ja = (
+            "共通ファイル約 %.1f GiB（%s・DFlash2・Vision）は qwen4_shared/ に 1 回だけ保存され、"
+            "他の Qwen4 ティアでも重複なしで再利用されます。" % (shared_total_gib, ple_short)
+        )
+    req_free = net_bytes + (1 << 30) if net_bytes > 0 else (256 << 20)
+    return {
+        "model_key": model_key,
+        "profile": profile_key,
+        "repo": m["repo"],
+        "mdir": mdir,
+        "shared_dir": shared,
+        "weights_file": weights_file,
+        "ple_file": ple_file,
+        "dflash2_file": QWEN4_ADDON_FILES["dflash2"] if include_dflash2 else None,
+        "vision_file": QWEN4_ADDON_FILES["vision"] if include_vision else None,
+        "shared_files": shared_needed,
+        "files_to_download": files_to_download,
+        "files_to_seed": files_to_seed,
+        "files_already_cached": files_already_cached,
+        "total_bytes": total_bytes,
+        "cached_bytes": cached_bytes,
+        "net_download_bytes": net_bytes,
+        "net_download_gib": net_gib,
+        "required_free_bytes": req_free,
+        "required_free_gib": round(req_free / float(1 << 30), 2),
+        "shared_note": shared_note,
+        "shared_note_ja": shared_note_ja,
+    }
+
+
+def link_qwen4_sidecars(storage_dir, mdir, filenames, link_fn=os.link):
+    """Hardlink shared Qwen4 files from ``<storage_dir>/qwen4_shared/`` into ``mdir``.
+
+    If ``os.link`` fails (e.g., exFAT or cross-device), copies small metadata/tokenizer files
+    (needed directly in ``mdir`` by ``Qwen4Tokenizer``) and returns relative paths
+    (``../../qwen4_shared/<file>``) for large binary sidecars so zero gigabytes are duplicated.
+    """
+    shared = qwen4_shared_dir(storage_dir)
+    os.makedirs(mdir, exist_ok=True)
+    rel_paths = {}
+    large_set = set(QWEN4_LARGE_SHARED_FILES)
+    for fn in filenames:
+        src = os.path.join(shared, fn)
+        if not os.path.isfile(src):
+            continue
+        dst = os.path.join(mdir, fn)
+        if os.path.isfile(dst):
+            try:
+                if os.path.samefile(src, dst) or os.path.getsize(dst) == os.path.getsize(src):
+                    rel_paths[fn] = fn
+                    continue
+            except OSError:
+                pass
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+        try:
+            link_fn(src, dst)
+            rel_paths[fn] = fn
+        except OSError:
+            if fn in large_set:
+                rel = os.path.relpath(src, mdir).replace("\\", "/")
+                rel_paths[fn] = rel
+            else:
+                shutil.copy2(src, dst)
+                rel_paths[fn] = fn
+    return rel_paths
+
+
+def write_qwen4_manifest(mdir, model_key, rel_paths=None, sha256_map=None, ple_file=None, dflash2_file=None,
+                         vision_file=None, selfcheck_src=None, storage_dir=None):
+    """Write a complete ``yasakani.json`` manifest for a Qwen4-35B-A3B tier folder (and copy ``selfcheck.json`` if present)."""
+    m = MODELS[model_key]
+    weights_file = m["weights_file"]
+    rels = dict(rel_paths or {})
+    files_obj = {"weights": weights_file}
+
+    def _resolve_rel(fn):
+        if not fn:
+            return None
+        if fn in rels:
+            return rels[fn]
+        if os.path.isfile(os.path.join(mdir, fn)):
+            return fn
+        return None
+
+    ple_rel = _resolve_rel(ple_file)
+    if ple_rel is None:
+        for cand_ple in (QWEN4_ADDON_FILES["ple4"], QWEN4_ADDON_FILES["ple8"]):
+            ple_rel = _resolve_rel(cand_ple)
+            if ple_rel is not None:
+                ple_file = cand_ple
+                break
+    if ple_rel:
+        files_obj["ple"] = ple_rel
+        if ple_file and ple_file.endswith(".ple8"):
+            files_obj["ple8"] = ple_rel
+        elif ple_file and ple_file.endswith(".ple4"):
+            files_obj["ple4"] = ple_rel
+
+    df_rel = _resolve_rel(dflash2_file or QWEN4_ADDON_FILES["dflash2"])
+    if df_rel:
+        files_obj["draft"] = df_rel
+        files_obj["dflash2"] = df_rel
+
+    vis_rel = _resolve_rel(vision_file or QWEN4_ADDON_FILES["vision"])
+    if vis_rel:
+        files_obj["vision"] = vis_rel
+
+    for k, fn in (("tokenizer", "tiktoken.model"), ("tokenizer_config", "tokenizer_config.json"),
+                  ("config", "config.json"), ("chat_template", "encoding_qwen4.py")):
+        r = _resolve_rel(fn)
+        if r:
+            files_obj[k] = r
+
+    sha_out = {}
+    known_sha = dict(sha256_map or {})
+    all_tracked = [weights_file] + [fn for fn in QWEN4_SHARED_ALL_FILES if _resolve_rel(fn) is not None]
+    for fn in all_tracked:
+        rel = weights_file if fn == weights_file else _resolve_rel(fn)
+        if not rel:
+            continue
+        full = os.path.normpath(os.path.join(mdir, rel))
+        if not os.path.isfile(full):
+            continue
+        digest = known_sha.get(fn) or known_sha.get(rel)
+        if not digest and fn in QWEN4_HF_FILES:
+            digest = QWEN4_HF_FILES[fn][1]
+        if digest:
+            sha_out[rel] = digest.lower()
+
+    manifest = {
+        "format_version": 1,
+        "architecture": QWEN4_ARCH,
+        "arch": QWEN4_ARCH,
+        "model_id": m.get("model_id") or model_key,
+        "profile": m["profile"],
+        "max_ctx": 1048576,
+        "weights": weights_file,
+        "ple": ple_rel,
+        "dflash2": df_rel,
+        "vision": vis_rel,
+        "chat_template": files_obj.get("chat_template") or "encoding_qwen4.py",
+        "files": files_obj,
+        "sha256": sha_out,
+    }
+    os.makedirs(mdir, exist_ok=True)
+    dst = os.path.join(mdir, "yasakani.json")
+    tmp = dst + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, sort_keys=False)
+        f.write("\n")
+    os.replace(tmp, dst)
+
+    # Copy/link selfcheck.json if supplied or present in shared/bundle dir
+    sc_cands = []
+    if selfcheck_src:
+        sc_cands.append(selfcheck_src)
+    if storage_dir:
+        sdir = qwen4_shared_dir(storage_dir)
+        sc_cands.append(os.path.join(sdir, "selfcheck_%s.json" % m["profile"]))
+        sc_cands.append(os.path.join(sdir, "selfcheck.json"))
+    for sc in sc_cands:
+        if sc and os.path.isfile(sc):
+            sc_dst = os.path.join(mdir, "selfcheck.json")
+            if os.path.abspath(sc) != os.path.abspath(sc_dst):
+                shutil.copy2(sc, sc_dst)
+            break
+    return manifest
+
+
+def qwen4_hf_file_url(filename, repo=QWEN4_HF_REPO):
+    return "https://huggingface.co/%s/resolve/main/%s" % (repo, filename)
+
+
+def fetch_qwen4_model(ui, storage_dir, model, mdir, ram=None, include_dflash2=True, include_vision=True,
+                      fetch=download, progress_cb=None, cancel_event=None, link_fn=os.link, verify_sha=True,
+                      environ=None):
+    """Download a Qwen4-35B-A3B tier with zero-duplicate shared sidecars, reverse-seeding, disk check, and SHA-256 verification."""
+    env_map = os.environ if environ is None else environ
+    var_exact = TEST_MODEL_SRC + model.upper()
+    var_norm = TEST_MODEL_SRC + re.sub(r"[^A-Z0-9]+", "_", model.upper())
+    src = env_map.get(var_exact) or env_map.get(var_norm)
+    if src:
+        used_var = var_exact if env_map.get(var_exact) else var_norm
+        ui.say("model_test_src", p=src, v=used_var)
+        copy_model_files(src, mdir)
+        if not os.path.isfile(os.path.join(mdir, "yasakani.json")):
+            write_qwen4_manifest(mdir, model, storage_dir=storage_dir)
+        return 0
+
+    def emit(**kw):
+        if progress_cb is not None:
+            progress_cb(**kw)
+
+    def on_verify_prog(done, total, pct, fname):
+        emit(phase="verifying", verify_file=fname, verify_pct=round(pct, 1),
+             bytes_done=done, bytes_total=total, percent=round(pct, 1),
+             mbps=0.0, speed_mbps=0.0, eta_sec=None, eta_s=None,
+             message="Verifying %s (%.0f%%)..." % (fname, pct))
+
+    # 1. Reverse-seed any existing sidecars from local <storage_dir>/models/* into <storage_dir>/qwen4_shared/
+    emit(phase="linking", percent=0.0, message="Scanning local Qwen4 folders for reusable shared files...")
+    reverse_seed_qwen4_shared(storage_dir, verify_sha=verify_sha, progress=on_verify_prog,
+                              cancel_event=cancel_event, link_fn=link_fn)
+
+    # 2. Plan net download & check free disk space BEFORE downloading anything
+    plan = plan_qwen4_download(storage_dir, model, ram=ram,
+                               include_dflash2=include_dflash2, include_vision=include_vision)
+    to_dl = plan["files_to_download"]
+    net_total = plan["net_download_bytes"]
+    try:
+        free_bytes = shutil.disk_usage(storage_dir).free
+    except OSError:
+        free_bytes = None
+    if free_bytes is not None and free_bytes < plan["required_free_bytes"]:
+        need_gb = max(1, int(round(plan["required_free_bytes"] / 1e9)))
+        raise RuntimeError(
+            self_or_ui_disk_msg(ui, need_gb, free_bytes, plan["required_free_bytes"])
+        )
+
+    # 3. Download missing files (shared sidecars -> qwen4_shared/, weights -> mdir/)
+    os.makedirs(mdir, exist_ok=True)
+    os.makedirs(plan["shared_dir"], exist_ok=True)
+    tracker = MovingSpeedTracker()
+    tracker.reset(0)
+    completed_bytes = 0
+    files_total = len(to_dl)
+    downloaded_items = []
+    if to_dl:
+        ui.say("model_get", r=plan["repo"], g="%.1f" % (net_total / 1e9))
+    for idx, item in enumerate(to_dl):
+        if cancel_event is not None and cancel_event.is_set():
+            raise SetupCancelled("cancelled")
+        fn = item["filename"]
+        dst = item["dest"]
+        url = qwen4_hf_file_url(fn, repo=plan["repo"])
+        base_done = completed_bytes
+
+        def on_file_prog(fdone, ftotal, _fmbps, _feta, _fn=fn, _base=base_done, _idx=idx):
+            agg_done = _base + fdone
+            mbps, eta = tracker.update(agg_done, net_total)
+            pct = min(99.9, (agg_done * 100.0 / net_total)) if net_total > 0 else 100.0
+            emit(
+                phase="downloading",
+                current_file=_fn,
+                files_done=_idx,
+                files_total=files_total,
+                bytes_done=agg_done,
+                bytes_total=net_total,
+                percent=round(pct, 1),
+                mbps=round(mbps, 2),
+                speed_mbps=round(mbps, 2),
+                eta_sec=(round(eta, 1) if eta is not None else None),
+                eta_s=(round(eta, 1) if eta is not None else None),
+                verify_file=None,
+                verify_pct=0.0,
+                message="Downloading %s (%d/%d)..." % (_fn, _idx + 1, files_total),
+            )
+
+        emit(phase="downloading", current_file=fn, files_done=idx, files_total=files_total,
+             bytes_done=completed_bytes, bytes_total=net_total,
+             percent=round((completed_bytes * 100.0 / net_total) if net_total > 0 else 0.0, 1),
+             message="Downloading %s (%d/%d)..." % (fn, idx + 1, files_total))
+        fetch(url, dst, progress=on_file_prog, cancel_event=cancel_event)
+        completed_bytes += os.path.getsize(dst) if os.path.isfile(dst) else item["size_bytes"]
+        downloaded_items.append(item)
+
+    # 4. SHA-256 verification of downloaded files with live progress
+    verified_shas = {}
+    if verify_sha and downloaded_items:
+        for item in downloaded_items:
+            fn = item["filename"]
+            dst = item["dest"]
+            want_sha = item["sha256"]
+            got_sha = sha256_of_progress(dst, progress=on_verify_prog, cancel_event=cancel_event, filename=fn)
+            if want_sha and got_sha.lower() != want_sha.lower():
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                raise RuntimeError("SHA-256 mismatch for %s (expected %s, got %s)" % (fn, want_sha[:16], got_sha[:16]))
+            verified_shas[fn] = got_sha.lower()
+
+    # 5. Link shared sidecars into mdir (hardlink, falling back to ../../qwen4_shared/<file> for large sidecars)
+    emit(phase="linking", percent=98.0, mbps=0.0, speed_mbps=0.0, eta_sec=0.0, eta_s=0.0,
+         verify_file=None, verify_pct=100.0, message="Linking shared Qwen4 sidecars...")
+    rel_paths = link_qwen4_sidecars(storage_dir, mdir, plan["shared_files"], link_fn=link_fn)
+
+    # 6. Generate valid yasakani.json (and copy selfcheck.json if available)
+    write_qwen4_manifest(
+        mdir, model, rel_paths=rel_paths, sha256_map=verified_shas,
+        ple_file=plan["ple_file"], dflash2_file=plan["dflash2_file"],
+        vision_file=plan["vision_file"], storage_dir=storage_dir,
+    )
+    return 0
+
+
+def self_or_ui_disk_msg(ui, need_gb, free_bytes, req_bytes):
+    free_gib = free_bytes / float(1 << 30)
+    req_gib = req_bytes / float(1 << 30)
+    base = ui.t("disk_short", n=need_gb) if ui is not None else ("Not enough free disk space (need %d GB)." % need_gb)
+    return "%s (free %.1f GiB, required %.1f GiB)" % (base, free_gib, req_gib)
+
+
+def fetch_model(ui, vpy, env, model, mdir, call=subprocess.call, environ=None, storage_dir=None, ram=None,
+                progress_cb=None, cancel_event=None, fetch=download):
     """Step 5: downloads ``model`` into ``mdir`` (once more without Xet when the first try fails).  -> 0, or the exit code of the
     download.  Tests only: when the environment has TEST_MODEL_SRC + the model's name in capitals, the files of that folder are
     linked or copied instead and Hugging Face is not asked."""
+    if is_qwen4_model_key(model):
+        sdir = storage_dir or os.path.dirname(os.path.dirname(os.path.abspath(mdir)))
+        try:
+            return fetch_qwen4_model(
+                ui, sdir, model, mdir, ram=ram, fetch=fetch,
+                progress_cb=progress_cb, cancel_event=cancel_event, environ=environ,
+            )
+        except SetupCancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            print("%s: %s" % (type(e).__name__, e), flush=True)
+            return 1
     var = TEST_MODEL_SRC + model.upper()
     src = (os.environ if environ is None else environ).get(var)
     if src:
@@ -1644,18 +2581,19 @@ def offer_image_part(ui, st, save, vpy, env, home, mdir, ask_now, forced, image=
     return True
 
 
-def installed_models(home, downloaded, quality_fits, isfile=os.path.isfile, speed_fits=True):
+def installed_models(home, downloaded, quality_fits, isfile=os.path.isfile, speed_fits=True, max32_fits=True):
     """The models the page can switch between: those the quickstart downloaded into this home (models_downloaded of the state, and
     the folder is still there) that fit this GPU, in the order of the model question."""
     return [name for name in MODEL_ORDER
             if (downloaded or {}).get(name)
-            and (quality_fits or (speed_fits and name == "speed") or name == "light")
+            and model_fits_vram(name, quality_fits=quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
             and isfile(os.path.join(home, "models", name, "yasakani.json"))]
 
 
-def compatible_models(quality_fits, speed_fits=True):
+def compatible_models(quality_fits, speed_fits=True, max32_fits=True):
     """The models of MODEL_ORDER that fit this GPU (whether downloaded already or not)."""
-    return [name for name in MODEL_ORDER if quality_fits or (speed_fits and name == "speed") or name == "light"]
+    return [name for name in MODEL_ORDER
+            if model_fits_vram(name, quality_fits=quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)]
 
 
 def parse_gpus(text, fields=GPU_FIELDS):
@@ -1867,7 +2805,13 @@ def detect_host_ram():
 
 
 def plan_qwen4_ple(ram=None, available_ple_files=None):
-    """Select Layer-1 PLE N-gram Host RAM tier (.ple8 19.07 GiB / .ple4 9.84 GiB / NVMe mmap)."""
+    """Select Layer-1 PLE N-gram Host RAM tier (.ple8 19.07 GiB / .ple4 9.84 GiB / NVMe mmap).
+
+    - Total RAM >= 30 GiB and available >= 22 GiB (with .ple8): fp8_pinned (.ple8)
+    - Total RAM >= 22 GiB and available >= 12 GiB (with .ple4): q4_pinned (.ple4)
+    - Total RAM < 22 GiB (e.g. 16 GB PCs) or available < 12 GiB: mmap with smaller .ple4 (10.56 GB)
+      so 16 GB RAM PCs never download 20.5 GB .ple8 or OOM.
+    """
     r = detect_host_ram() if ram is None else ram
     tot_gib = (r["total_mib"] / 1024.0) if (isinstance(r, dict) and r.get("total_mib") is not None) else None
     avail_gib = (r["available_mib"] / 1024.0) if (isinstance(r, dict) and r.get("available_mib") is not None) else None
@@ -1880,11 +2824,13 @@ def plan_qwen4_ple(ram=None, available_ple_files=None):
                 "file": ".ple4" if has_ple4 else ".ple8",
                 "host_gib": QWEN4_PLE_Q4_GIB if has_ple4 else QWEN4_PLE_MMAP_GIB,
                 "pinned": bool(has_ple4)}
+    if tot_gib is not None and tot_gib < QWEN4_PLE_FP8_MIN_AVAIL_GIB:
+        return {"mode": "mmap", "file": ".ple4" if has_ple4 else ".ple8", "host_gib": QWEN4_PLE_MMAP_GIB, "pinned": False}
     if has_ple8 and avail_gib >= QWEN4_PLE_FP8_MIN_AVAIL_GIB and (tot_gib is None or tot_gib >= 30.0):
         return {"mode": "fp8_pinned", "file": ".ple8", "host_gib": QWEN4_PLE_FP8_GIB, "pinned": True}
     if has_ple4 and avail_gib >= QWEN4_PLE_Q4_MIN_AVAIL_GIB:
         return {"mode": "q4_pinned", "file": ".ple4", "host_gib": QWEN4_PLE_Q4_GIB, "pinned": True}
-    return {"mode": "mmap", "file": ".ple8" if has_ple8 else ".ple4", "host_gib": QWEN4_PLE_MMAP_GIB, "pinned": False}
+    return {"mode": "mmap", "file": ".ple4" if has_ple4 else ".ple8", "host_gib": QWEN4_PLE_MMAP_GIB, "pinned": False}
 
 
 def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False, vision_q8=False, kv_mode="rotg4"):
@@ -2158,6 +3104,27 @@ def discover_qwen4_folders(home):
     return out
 
 
+def _unfit_reasons(model_key, total_mib, free_mib, min_vram_gb=None):
+    """Return ``(unfit_reason_en, unfit_reason_ja)`` explaining why a model does not fit this GPU."""
+    tot_gb = (total_mib / 1024.0) if total_mib is not None else None
+    free_gib = (free_mib / 1024.0) if free_mib is not None else None
+    if min_vram_gb is not None and total_mib is not None:
+        if tot_gb < min_vram_gb - 1.5:
+            return (
+                "Requires %d GB GPU VRAM (this GPU has %.1f GB)." % (min_vram_gb, tot_gb),
+                "%d GB 以上の GPU VRAM が必要です（この GPU は %.1f GB）。" % (min_vram_gb, tot_gb),
+            )
+    if free_gib is not None:
+        return (
+            "Not enough free GPU VRAM now (%.1f GiB free; close other GPU apps and click Re-scan)." % free_gib,
+            "現在の GPU 空きメモリが不足しています（空き %.1f GiB。他の GPU アプリを閉じて再スキャンしてください）。" % free_gib,
+        )
+    return (
+        "Does not fit available GPU VRAM.",
+        "利用可能な GPU VRAM に収まりません。",
+    )
+
+
 def build_qwen4_profiles(home=None, gpu=None, ram=None):
     """Build the 4 production Qwen4-35B-A3B profiles (32/24/16/12 GB) with VRAM+Host RAM auto-planning & folder detection."""
     g = dict(gpu or {})
@@ -2175,6 +3142,7 @@ def build_qwen4_profiles(home=None, gpu=None, ram=None):
     out = []
     for key in QWEN4_PROFILE_ORDER:
         p = QWEN4_PROFILES[key]
+        mkey = p.get("model_key") or QWEN4_PROFILE_TO_MODEL.get(key)
         if free is not None:
             est_ctx = estimate_qwen4_context(free, key, total_mib=total)
             addons_ctx = estimate_qwen4_context(free, key, total_mib=total, dflash2=True, vision_q8=True)
@@ -2184,8 +3152,23 @@ def build_qwen4_profiles(home=None, gpu=None, ram=None):
             addons_ctx = p["target_ctx"]
             fits = True
         local = by_prof.get(key)
+        if not fits:
+            unfit_en, unfit_ja = _unfit_reasons(mkey or key, total, free, min_vram_gb=p["target_vram_gb"])
+        else:
+            unfit_en, unfit_ja = "", ""
+        if home and mkey:
+            dl_plan = plan_qwen4_download(home, mkey, ram=r)
+            net_gib = 0.0 if local is not None else dl_plan["net_download_gib"]
+            sh_note = dl_plan["shared_note"]
+            sh_note_ja = dl_plan["shared_note_ja"]
+        else:
+            ple_sz = QWEN4_PLE_FP8_GIB if ple["file"] == ".ple8" else QWEN4_PLE_Q4_GIB
+            net_gib = 0.0 if local is not None else round(p["weights_gib"] + ple_sz + QWEN4_DFLASH2_GIB + QWEN4_VISION_Q8_DISK_GIB, 2)
+            sh_note = "Shared sidecars (PLE/DFlash2/Vision) stored once in qwen4_shared/ and reused across tiers."
+            sh_note_ja = "共通ファイル（PLE・DFlash2・Vision）は qwen4_shared/ に 1 回だけ保存され、他のティアで再利用されます。"
         out.append({
             "key": key,
+            "model_key": mkey,
             "code": p["code"],
             "repo": p["repo"],
             "file": p["file"],
@@ -2197,6 +3180,11 @@ def build_qwen4_profiles(home=None, gpu=None, ram=None):
             "moe": p["moe"],
             "core": p["core"],
             "fits": fits,
+            "unfit_reason": unfit_en,
+            "unfit_reason_ja": unfit_ja,
+            "shared_note": sh_note,
+            "shared_note_ja": sh_note_ja,
+            "net_download_gib": net_gib,
             "recommended": (key == rec),
             "est_context": est_ctx if fits else 0,
             "addons_context": addons_ctx if fits else 0,
@@ -2834,13 +3822,18 @@ class WebSession:
     request of the page nor the Enter key in the console ever waits for the engine."""
 
     def __init__(self, model, proc=None, engine_port=None, installed=(), on_ready=None, clock=time.monotonic, available=(),
-                 loop_passes=1, loop_installed=False, setup_mode=False, model_id=None):
+                 loop_passes=1, loop_installed=False, setup_mode=False, model_id=None, baseline_used_mib=None,
+                 switch_stage=None, vision_enabled=False, is_qwen4=False):
         self.model, self.proc, self.engine_port = model, proc, engine_port
         self.installed = tuple(installed)               # the models the page can switch between (empty: no switching)
         self.available = tuple(available)               # compatible models for this GPU, downloaded or downloadable from the page
         self.loop_passes = int(loop_passes or 1)
         self.loop_installed = bool(loop_installed)
         self.setup_mode = bool(setup_mode)
+        self.baseline_used_mib = baseline_used_mib
+        self.switch_stage = switch_stage
+        self.vision_enabled = bool(vision_enabled)
+        self.is_qwen4 = bool(is_qwen4 or is_qwen4_model_key(model))
         self.on_ready, self._clock = on_ready, clock
         self.t0 = clock()                               # `yasakani serve` was started just before
         self.ready = False                              # /health said "ok" once
@@ -2849,8 +3842,15 @@ class WebSession:
         self.max_context = None
         self.leaving = None                             # "stopping" or "switching": the launcher itself ends this run
         self.phase = None                               # "checking": the checks of a model switch run (open_check_server)
+        self.progress = {}                              # optional live progress fields during switch download/verify/link
         self.told_failed = threading.Event()            # a page was told "failed"
         self._thread = None
+
+    def set_progress(self, **kw):
+        if "phase" in kw and kw["phase"]:
+            self.phase = kw["phase"]
+            self.switch_stage = kw["phase"]
+        self.progress.update(kw)
 
     def elapsed(self):
         return round(max(0.0, self._clock() - self.t0), 1)
@@ -2865,11 +3865,20 @@ class WebSession:
         return "ready" if self.ready else "loading"
 
     def status(self):
-        s = {"state": self.state(), "elapsed": self.elapsed(), "model": self.model}
+        st = self.state()
+        s = {"state": st, "elapsed": self.elapsed(), "model": self.model}
         if self.loop_passes > 1:
             s["loop_passes"] = self.loop_passes
         if self.phase:
             s["phase"] = self.phase                     # only while there is something to add to the state
+        if self.progress:
+            s["switching"] = (st == "switching")
+            s["switch_stage"] = self.switch_stage or self.phase
+            for k in ("percent", "bytes_done", "bytes_total", "mbps", "speed_mbps",
+                      "eta_sec", "eta_s", "verify_file", "verify_pct", "current_file",
+                      "files_done", "files_total", "message"):
+                if k in self.progress:
+                    s[k] = self.progress[k]
         return s
 
     def leave(self, state):
@@ -2958,6 +3967,57 @@ class GpuWatch:
             return dict(self._value)
 
 
+def planning_gpu_snapshot(gpu, live_gpu=None, session=None, baseline_used_mib=None):
+    """Build ``(display_gpu, planning_gpu, eff_baseline_mib)`` without self-VRAM starvation.
+
+    When YASAKANI's own ``yasakani serve`` holds GPU memory, ``display_gpu`` keeps the live
+    ``used_mib`` for the VRAM meter while ``planning_gpu`` uses ``baseline_used_mib`` (pre-server
+    VRAM) so other switchable models are never falsely blocked as "insufficient VRAM".
+    """
+    disp = dict(gpu or {})
+    if live_gpu:
+        if live_gpu.get("used_mib") is not None:
+            disp["used"] = live_gpu["used_mib"]
+            disp["used_mib"] = live_gpu["used_mib"]
+        elif live_gpu.get("used") is not None:
+            disp["used"] = live_gpu["used"]
+            disp["used_mib"] = live_gpu["used"]
+        if live_gpu.get("total_mib") is not None and disp.get("total") is None:
+            disp["total"] = live_gpu["total_mib"]
+        elif live_gpu.get("total") is not None and disp.get("total") is None:
+            disp["total"] = live_gpu["total"]
+        if live_gpu.get("name") and not disp.get("name"):
+            disp["name"] = live_gpu["name"]
+        if live_gpu.get("driver") and not disp.get("driver"):
+            disp["driver"] = live_gpu["driver"]
+
+    live_used = disp.get("used") if disp.get("used") is not None else disp.get("used_mib")
+    sess_base = getattr(session, "baseline_used_mib", None) if session is not None else None
+    base = sess_base if sess_base is not None else baseline_used_mib
+    server_active = bool(
+        session is not None
+        and not getattr(session, "setup_mode", False)
+        and getattr(session, "leaving", None) is None
+        and (
+            getattr(session, "engine_port", None) is not None
+            or (getattr(session, "proc", None) is not None and session.proc.poll() is None)
+        )
+    )
+    plan_gpu = dict(disp)
+    if server_active:
+        if base is not None:
+            plan_used = min(int(live_used), int(base)) if live_used is not None else int(base)
+        elif live_used is not None and int(live_used) > 4096:
+            # No explicit pre-load baseline captured while our own server holds VRAM: assume typical desktop baseline.
+            plan_used = 1024
+        else:
+            plan_used = live_used
+        plan_gpu["used"] = plan_used
+        plan_gpu["used_mib"] = plan_used
+    eff_base = base if base is not None else (plan_gpu.get("used") if plan_gpu.get("used") is not None else live_used)
+    return disp, plan_gpu, eff_base
+
+
 def recommended_model(total_mib):
     """Best default model key for a GPU's total VRAM (MiB)."""
     if total_mib is not None and total_mib < MIN_TOTAL_MIB:
@@ -2969,6 +4029,16 @@ def recommended_model(total_mib):
 
 def model_est_context(model, gpu=None, home=None):
     """Estimated max context tokens for ``model`` given ``gpu`` info dict (total/used/cc)."""
+    if is_qwen4_model_key(model):
+        prof_key = MODELS[model]["profile"]
+        if not gpu or gpu.get("total") is None:
+            return QWEN4_PROFILES[prof_key]["target_ctx"]
+        total = int(gpu["total"])
+        used = int(gpu["used"]) if gpu.get("used") is not None else 800
+        free = max(0, total - used)
+        if total < MODELS[model].get("min_vram_mib", COMPACT_MIN_TOTAL_MIB):
+            return 0
+        return estimate_qwen4_context(free, prof_key, total_mib=total)
     if not gpu or gpu.get("total") is None:
         if model == "inkling2":
             return INK2_DEFAULT_CONTEXT
@@ -2998,8 +4068,8 @@ def model_est_context(model, gpu=None, home=None):
     return n_ctx
 
 
-def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
-    """Hardware readiness payload for GET /webchat/setup/state."""
+def build_hardware_info(gpu=None, cuda=None, home=None, lang="en", baseline_used_mib=None):
+    """Hardware readiness payload for GET /webchat/setup/state and GET /webchat/state."""
     g = dict(gpu or {})
     total = g.get("total") if g.get("total") is not None else g.get("total_mib")
     used = g.get("used") if g.get("used") is not None else g.get("used_mib")
@@ -3007,18 +4077,27 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
     driver = g.get("driver")
     dv = driver_verdict(driver, cuda)
     verdict = gpu_verdict({"name": g.get("name") or "", "cc": cc, "total": total}) if g.get("name") else "unknown"
+    storage_root = os.path.abspath(home) if home else os.path.dirname(os.path.abspath(__file__))
     disk_free_gb = None
+    free_gib = None
     try:
-        disk_free_gb = round(shutil.disk_usage(home or os.path.dirname(os.path.abspath(__file__))).free / 1e9, 1)
+        free_b = shutil.disk_usage(storage_root).free
+        disk_free_gb = round(free_b / 1e9, 1)
+        free_gib = round(free_b / float(1 << 30), 2)
     except OSError:
         disk_free_gb = None
+        free_gib = None
     ram = detect_host_ram()
     ple = plan_qwen4_ple(ram)
+    plan_used = baseline_used_mib if baseline_used_mib is not None else used
+    plan_free_mib = max(0, int(total) - int(plan_used)) if (total is not None and plan_used is not None) else None
     return {
         "os": "linux" if is_linux() else "windows",
         "platform": sys.platform,
         "python_version": sys.version.split()[0],
+        "storage_dir": storage_root,
         "disk_free_gb": disk_free_gb,
+        "free_gib": free_gib,
         "driver_verdict": dv,
         "driver_label": driver_label(driver, cuda, lang),
         "gpu": {
@@ -3026,6 +4105,8 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
             "cc": ("%d.%d" % cc) if isinstance(cc, tuple) and len(cc) == 2 else (str(cc) if cc else None),
             "total_mib": total,
             "used_mib": used,
+            "baseline_used_mib": baseline_used_mib if baseline_used_mib is not None else used,
+            "planning_free_mib": plan_free_mib,
             "driver": driver,
             "verdict": verdict,
         },
@@ -3034,6 +4115,8 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
             "available_mib": ram["available_mib"] if ram else None,
             "total_gb": round(ram["total_mib"] / 1024.0, 1) if ram else None,
             "available_gb": round(ram["available_mib"] / 1024.0, 1) if ram else None,
+            "total_gib": round(ram["total_mib"] / 1024.0, 2) if ram else None,
+            "available_gib": round(ram["available_mib"] / 1024.0, 2) if ram else None,
             "ple_mode": ple["mode"],
             "ple_file": ple["file"],
             "ple_host_gib": ple["host_gib"],
@@ -3041,15 +4124,17 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
     }
 
 
-def build_setup_models(home=None, gpu=None, st=None, session=None):
-    """All 6 models in MODEL_ORDER with fit, size, context estimate, and installation status."""
+def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
+    """All models in MODEL_ORDER with fit, unfit_reason, shared_note, net_download_gib, context estimate, and status."""
     g = dict(gpu or {})
     total = g.get("total") if g.get("total") is not None else g.get("total_mib")
     used = g.get("used") if g.get("used") is not None else g.get("used_mib")
+    free = max(0, int(total) - (int(used) if used is not None else 800)) if total is not None else None
     norm_gpu = {"name": g.get("name") or "", "cc": g.get("cc"), "total": total, "used": used}
-    speed_fits = total is None or total >= MIN_TOTAL_MIB
-    quality_fits = total is None or total >= QUALITY_MIN_TOTAL_MIB
     rec = recommended_model(total)
+    r = detect_host_ram() if ram is None else ram
+    ple = plan_qwen4_ple(r)
+    q4_rec_prof = recommend_qwen4_profile(total, free)
     downloaded = (st or {}).get("models_downloaded") or {}
     checked = (st or {}).get("models_ok") or {}
     sess_inst = set(session.installed) if session is not None else set()
@@ -3057,25 +4142,81 @@ def build_setup_models(home=None, gpu=None, st=None, session=None):
     out = []
     for key in MODEL_ORDER:
         info = MODELS[key]
-        fits = bool(quality_fits or (speed_fits and key == "speed") or key == "light")
+        is_q4 = is_qwen4_model_key(key)
+        tier_fits = model_fits_vram(key, total_mib=total)
+        est_ctx = model_est_context(key, norm_gpu, home=home) if tier_fits else 0
+        min_ctx = INK2_MIN_CONTEXT if key == "inkling2" else MIN_CONTEXT
+        if total is None:
+            fits = True
+        elif not tier_fits:
+            fits = False
+        elif is_q4:
+            fits = est_ctx >= MIN_CONTEXT
+        else:
+            fits = est_ctx >= min_ctx
+        if not fits:
+            if is_q4:
+                req_gb = info.get("target_vram_gb")
+            elif key in ("quality", "max", "inkling2", "gemma4"):
+                req_gb = 24
+            elif key == "speed":
+                req_gb = 16
+            else:
+                req_gb = 12
+            unfit_en, unfit_ja = _unfit_reasons(key, total, free, min_vram_gb=req_gb)
+        else:
+            unfit_en, unfit_ja = "", ""
         has_dir = bool(home and os.path.isfile(os.path.join(home, "models", key, "yasakani.json")))
         inst = bool(key in sess_inst or (downloaded.get(key) and has_dir) or has_dir)
         size_gb = float(MODEL_FILE_GB.get(key) or info.get("get_gb") or max(1, info["need_gb"] - 1))
+        shared_note = ""
+        shared_note_ja = ""
+        if is_q4:
+            prof_key = info["profile"]
+            if home:
+                dl_plan = plan_qwen4_download(home, key, ram=r)
+                net_gib = 0.0 if inst else dl_plan["net_download_gib"]
+                shared_note = dl_plan["shared_note"]
+                shared_note_ja = dl_plan["shared_note_ja"]
+            else:
+                ple_sz = QWEN4_PLE_FP8_GIB if ple["file"] == ".ple8" else QWEN4_PLE_Q4_GIB
+                w_gib = QWEN4_PROFILES[prof_key]["weights_gib"]
+                net_gib = 0.0 if inst else round(w_gib + ple_sz + QWEN4_DFLASH2_GIB + QWEN4_VISION_Q8_DISK_GIB, 2)
+                shared_note = "Shared sidecars (PLE/DFlash2/Vision) stored once in qwen4_shared/ and reused across all Qwen4 tiers."
+                shared_note_ja = "共通ファイル（PLE・DFlash2・Vision）は qwen4_shared/ に 1 回だけ保存され、他の Qwen4 ティアでも再利用されます。"
+        else:
+            net_gib = 0.0 if inst else round(size_gb / 1.073741824, 2)
+        lbl_ja = T.get("m_" + key, {}).get("ja", key)
+        lbl_en = T.get("m_" + key, {}).get("en", key)
         out.append({
             "key": key,
             "repo": info["repo"],
             "model_id": info.get("model_id", DEFAULT_MODEL_ID),
+            "arch": info.get("arch") or ("inkling2" if key == "inkling2" else ("gemma4" if key == "gemma4" else "qwen3.8")),
+            "is_qwen4": is_q4,
+            "profile": info.get("profile") if is_q4 else None,
+            "label": lbl_en,
+            "label_ja": lbl_ja,
             "size_gb": size_gb,
             "need_gb": info["need_gb"],
+            "net_download_gib": net_gib,
             "fits": fits,
+            "unfit_reason": unfit_en,
+            "unfit_reason_ja": unfit_ja,
+            "shared_note": shared_note,
+            "shared_note_ja": shared_note_ja,
             "recommended": (key == rec),
+            "qwen4_recommended": bool(is_q4 and info.get("profile") == q4_rec_prof),
             "installed": inst,
             "checked": bool(checked.get(key)),
             "current": (key == cur),
-            "est_context": model_est_context(key, norm_gpu, home=home) if fits else 0,
-            "vision": (key == "inkling2" and bool(INK2_IMAGE and ENGINE_IMAGE)),
+            "est_context": est_ctx if fits else 0,
+            "vision": bool(is_q4 or (key == "inkling2" and bool(INK2_IMAGE and ENGINE_IMAGE))),
             "loop_supported": (key in LOOP_MODELS),
             "experimental": (key in ("inkling2", "gemma4")),
+            "ple_mode": ple["mode"] if is_q4 else None,
+            "ple_file": ple["file"] if is_q4 else None,
+            "ple_host_gib": ple["host_gib"] if is_q4 else None,
         })
     return out
 
@@ -3094,19 +4235,26 @@ def _dir_bytes(path):
 
 
 class SetupManager:
-    """Browser-driven first-run setup & model installer with live progress and safe cancellation."""
+    """Browser-driven first-run setup & model installer with live progress, storage config, rescan, and safe cancellation."""
 
     def __init__(self, ui, a, home, state_path=None, st=None, save=None, gpu=None, gpu_watch=None, verdict="other",
-                 cuda=None, pin=None, qs_dir=None, worker=None):
+                 cuda=None, pin=None, qs_dir=None, worker=None, baseline_used_mib=None, switch_cancel_cb=None):
         self.ui, self.a, self.home = ui, a, home
         self.state_path = state_path or os.path.join(home, "quickstart_state.json")
         self.st = st if st is not None else load_state(self.state_path)
         self.save = save or (lambda: save_state(self.state_path, self.st))
+        self.storage_dir = get_storage_dir(home, self.st)
         self.gpu = dict(gpu or {})
         self.gpu_watch = gpu_watch
         self.verdict, self.cuda, self.pin = verdict, cuda, pin
         self.qs_dir = qs_dir or os.path.dirname(os.path.abspath(__file__))
         self._custom_worker = worker
+        self.baseline_used_mib = (
+            baseline_used_mib
+            if baseline_used_mib is not None
+            else (self.gpu.get("used") if self.gpu.get("used") is not None else self.gpu.get("used_mib"))
+        )
+        self._switch_cancel_cb = switch_cancel_cb
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._proc = None
@@ -3125,7 +4273,14 @@ class SetupManager:
             "bytes_done": 0,
             "bytes_total": 0,
             "speed_mbps": 0.0,
+            "mbps": 0.0,
             "eta_s": None,
+            "eta_sec": None,
+            "verify_file": None,
+            "verify_pct": 0.0,
+            "current_file": None,
+            "files_done": 0,
+            "files_total": 0,
             "message": "",
             "checks": {"info": "pending", "verify": "pending", "selfcheck": "pending"},
             "cancel_requested": False,
@@ -3139,11 +4294,19 @@ class SetupManager:
         if any(ok.values()):
             return False
         cur = self.st.get("model")
-        if cur and os.path.isfile(os.path.join(self.home, "models", cur, "yasakani.json")):
+        if cur and os.path.isfile(os.path.join(self.storage_dir, "models", cur, "yasakani.json")):
             return False
         return True
 
     def _update(self, **kw):
+        if "mbps" in kw and "speed_mbps" not in kw:
+            kw["speed_mbps"] = kw["mbps"]
+        elif "speed_mbps" in kw and "mbps" not in kw:
+            kw["mbps"] = kw["speed_mbps"]
+        if "eta_sec" in kw and "eta_s" not in kw:
+            kw["eta_s"] = kw["eta_sec"]
+        elif "eta_s" in kw and "eta_sec" not in kw:
+            kw["eta_sec"] = kw["eta_s"]
         with self._lock:
             self._task.update(kw)
 
@@ -3151,28 +4314,107 @@ class SetupManager:
         with self._lock:
             self._task["checks"] = dict(self._task["checks"], **{name: status})
 
-    def state(self, session=None):
-        g = dict(self.gpu)
+    def rescan(self, session=None):
+        """Re-probe GPU VRAM, Host RAM, free disk space, and local models."""
+        live = None
         if self.gpu_watch is not None:
-            live = self.gpu_watch.get()
-            if live.get("used_mib") is not None:
-                g["used"] = live["used_mib"]
-            if live.get("total_mib") is not None and g.get("total") is None:
-                g["total"] = live["total_mib"]
-            if live.get("name") and not g.get("name"):
-                g["name"] = live["name"]
-            if live.get("driver") and not g.get("driver"):
-                g["driver"] = live["driver"]
+            live = self.gpu_watch.get(fresh=True)
+            if live.get("total_mib") is not None:
+                self.gpu["total"] = live["total_mib"]
+            if live.get("name"):
+                self.gpu["name"] = live["name"]
+            if live.get("driver"):
+                self.gpu["driver"] = live["driver"]
+            server_active = bool(
+                session is not None
+                and not getattr(session, "setup_mode", False)
+                and getattr(session, "leaving", None) is None
+                and getattr(session, "engine_port", None) is not None
+            )
+            if live.get("used_mib") is not None and not server_active:
+                self.gpu["used"] = live["used_mib"]
+                self.baseline_used_mib = live["used_mib"]
+        st_payload = self.state(session=session)
+        st_payload["ok"] = True
+        return st_payload
+
+    def set_storage(self, path, session=None):
+        """Validate & update the active storage directory for models, qwen4_shared, and downloads."""
+        with self._lock:
+            if self._task["phase"] in ("engine", "venv", "model_download", "downloading", "linking", "loop_download", "verifying", "starting"):
+                return 409, {"ok": False, "error": "cannot change storage directory while a download/setup task is running"}
+        ok_s, res = validate_and_set_storage_dir(path, st=self.st, save=self.save)
+        if not ok_s:
+            return 400, res
+        self.storage_dir = res["storage_dir"]
+        full_state = self.state(session=session)
+        res["state"] = full_state
+        return 200, res
+
+    def _shared_summary(self):
+        sdir = qwen4_shared_dir(self.storage_dir)
+        present = []
+        total_b = 0
+        if os.path.isdir(sdir):
+            for fn in QWEN4_SHARED_ALL_FILES:
+                p = os.path.join(sdir, fn)
+                if os.path.isfile(p):
+                    present.append(fn)
+                    try:
+                        total_b += os.path.getsize(p)
+                    except OSError:
+                        pass
+        return {
+            "dir": sdir,
+            "files": present,
+            "total_gib": round(total_b / float(1 << 30), 2),
+        }
+
+    def state(self, session=None):
+        live = self.gpu_watch.get() if self.gpu_watch is not None else None
+        disp_gpu, plan_gpu, eff_base = planning_gpu_snapshot(
+            self.gpu, live_gpu=live, session=session, baseline_used_mib=self.baseline_used_mib,
+        )
         with self._lock:
             task = dict(self._task)
             task["checks"] = dict(self._task["checks"])
-        hw = build_hardware_info(g, self.cuda, self.home, self.ui.lang)
+        storage_root = self.storage_dir
+        hw = build_hardware_info(disp_gpu, self.cuda, storage_root, self.ui.lang, baseline_used_mib=eff_base)
+        ram_info = hw.get("ram") or {}
+        ram_arg = {"total_mib": ram_info["total_mib"], "available_mib": ram_info["available_mib"]} if ram_info.get("total_mib") is not None else None
+        cur_model = session.model if session is not None else self.st.get("model")
+        is_q4_active = bool(
+            (session is not None and getattr(session, "is_qwen4", False))
+            or is_qwen4_model_key(cur_model)
+            or (isinstance(cur_model, str) and cur_model.lower().startswith("qwen4"))
+        )
+        vision_on = bool(
+            (session is not None and getattr(session, "vision_enabled", False))
+            or is_q4_active
+            or (cur_model == "inkling2" and bool(INK2_IMAGE and ENGINE_IMAGE))
+        )
+        vpy = venv_python(os.path.join(self.home, "venv"))
+        pil_status = check_vision_pillow(vpy=vpy if os.path.isfile(vpy) else None, vision_enabled=vision_on)
+        is_switching = bool(session is not None and session.state() == "switching")
+        switch_stage = (getattr(session, "switch_stage", None) or getattr(session, "phase", None)) if is_switching else None
         return {
+            "ok": True,
             "needs_setup": self.needs_setup(),
+            "model_drawer_unlocked": True,
+            "storage_dir": storage_root,
+            "free_gib": hw.get("free_gib"),
+            "ram_gib": ram_info.get("total_gib"),
+            "vision_enabled": vision_on,
+            "vision_pillow": pil_status,
+            "is_qwen4": is_q4_active,
+            "switching": is_switching,
+            "switch_stage": switch_stage,
+            "qwen4_shared_dir": qwen4_shared_dir(storage_root),
+            "qwen4_shared": self._shared_summary(),
             "hardware": hw,
-            "models": build_setup_models(self.home, g, self.st, session=session),
-            "qwen4_profiles": build_qwen4_profiles(self.home, g, hw.get("ram")),
-            "qwen4_detected": discover_qwen4_folders(self.home),
+            "models": build_setup_models(storage_root, plan_gpu, self.st, session=session, ram=ram_arg),
+            "qwen4_profiles": build_qwen4_profiles(storage_root, plan_gpu, ram_arg),
+            "qwen4_detected": discover_qwen4_folders(storage_root),
             "loop_installed": loop_adapter_ready(self.home),
             "loop_size_mb": 251,
             "loop_max": LOOP_MAX,
@@ -3183,13 +4425,11 @@ class SetupManager:
         if not isinstance(model, str) or model not in MODELS:
             return 400, {"error": {"message": "invalid model: must be one of " + ", ".join(MODEL_ORDER), "type": "invalid_request_error"}}
         total = self.gpu.get("total")
-        if total is not None:
-            if total < MIN_TOTAL_MIB and model != "light":
-                return 400, {"error": {"message": "only lightweight model fits this GPU", "type": "invalid_request_error"}}
-            if total < QUALITY_MIN_TOTAL_MIB and model not in ("speed", "light"):
-                return 400, {"error": {"message": "this model requires 24 GB or more GPU memory", "type": "invalid_request_error"}}
+        if total is not None and not model_fits_vram(model, total_mib=total):
+            req_gb = MODELS[model].get("target_vram_gb") if is_qwen4_model_key(model) else (24 if model in ("quality", "max", "inkling2", "gemma4") else 16)
+            return 400, {"error": {"message": "this model requires %d GB or more GPU memory" % req_gb, "type": "invalid_request_error"}}
         with self._lock:
-            if self._task["phase"] in ("engine", "venv", "model_download", "loop_download", "verifying", "starting"):
+            if self._task["phase"] in ("engine", "venv", "model_download", "downloading", "linking", "loop_download", "verifying", "starting"):
                 return 409, {"error": {"message": "setup is already running", "type": "conflict"}}
             self._cancel.clear()
             self._task = self._empty_task()
@@ -3202,6 +4442,11 @@ class SetupManager:
 
     def cancel(self):
         self._cancel.set()
+        if self._switch_cancel_cb is not None:
+            try:
+                self._switch_cancel_cb()
+            except Exception:  # noqa: BLE001
+                pass
         with self._lock:
             self._task["cancel_requested"] = True
             proc = self._proc
@@ -3226,18 +4471,20 @@ class SetupManager:
                 return
             self._run_real(model, install_loop)
         except SetupCancelled:
-            self._update(phase="cancelled", speed_mbps=0.0, eta_s=None,
+            self._update(phase="cancelled", speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
                          message="Paused/cancelled. Partial files are kept and can be resumed.")
         except Exception as ex:  # noqa: BLE001
-            self._update(phase="error", speed_mbps=0.0, eta_s=None, error=str(ex) or type(ex).__name__,
-                         message=str(ex) or type(ex).__name__)
+            self._update(phase="error", speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
+                         error=str(ex) or type(ex).__name__, message=str(ex) or type(ex).__name__)
 
     def _run_real(self, model, install_loop):
         home = self.home
-        mdir = os.path.join(home, "models", model)
+        storage_root = self.storage_dir
+        mdir = os.path.join(storage_root, "models", model)
         edir = os.path.join(home, "engine")
         vdir = os.path.join(home, "venv")
         vpy = venv_python(vdir)
+        dl_env = prepare_download_env(os.environ, storage_root)
 
         # 1. Engine
         self._check_cancel()
@@ -3246,7 +4493,11 @@ class SetupManager:
             dll = find_linux_engine_lib(home, self.qs_dir)
             pkg_dir = find_linux_package_dir(home, self.qs_dir)
             if not os.path.isfile(dll):
-                raise RuntimeError(self.ui.t("linux_engine_missing", p=dll))
+                q4_so = find_qwen4_engine_lib(home, qs_dir=self.qs_dir) if is_qwen4_model_key(model) else None
+                if q4_so and os.path.isfile(q4_so):
+                    dll = q4_so
+                else:
+                    raise RuntimeError(self.ui.t("linux_engine_missing", p=dll))
         else:
             dll = os.path.join(edir, "yskn.dll")
             pkg_dir = edir
@@ -3257,19 +4508,21 @@ class SetupManager:
                     zpath, fetched = local, False
                 else:
                     try:
-                        free_gb = shutil.disk_usage(home).free / 1e9
+                        free_gb = shutil.disk_usage(storage_root).free / 1e9
                     except OSError:
                         free_gb = None
                     if free_gb is not None and free_gb < 2:
                         raise RuntimeError(self.ui.t("disk_short", n=2))
-                    os.makedirs(os.path.join(home, "downloads"), exist_ok=True)
-                    zpath, fetched = os.path.join(home, "downloads", ENGINE_ZIP), True
+                    os.makedirs(os.path.join(storage_root, "downloads"), exist_ok=True)
+                    zpath, fetched = os.path.join(storage_root, "downloads", ENGINE_ZIP), True
                     self._update(message="Downloading engine...")
 
                     def on_eng_prog(done, total, mbps, eta):
                         pct = (done / total * 100.0) if total else 0.0
                         self._update(bytes_done=done, bytes_total=total, percent=round(pct, 1),
-                                     speed_mbps=round(mbps, 2), eta_s=(round(eta, 1) if eta is not None else None))
+                                     speed_mbps=round(mbps, 2), mbps=round(mbps, 2),
+                                     eta_s=(round(eta, 1) if eta is not None else None),
+                                     eta_sec=(round(eta, 1) if eta is not None else None))
 
                     download(ENGINE_URL, zpath, progress=on_eng_prog, cancel_event=self._cancel)
                 self._check_cancel()
@@ -3286,8 +4539,8 @@ class SetupManager:
 
         # 2. Python environment
         self._check_cancel()
-        self._update(phase="venv", percent=15.0, bytes_done=0, bytes_total=0, speed_mbps=0.0, eta_s=None,
-                     message="Preparing Python environment...")
+        self._update(phase="venv", percent=15.0, bytes_done=0, bytes_total=0, speed_mbps=0.0, mbps=0.0,
+                     eta_s=None, eta_sec=None, message="Preparing Python environment...")
         linux_fp = ""
         if is_linux():
             need_venv, linux_fp = linux_venv_needs_update(vpy, pkg_dir, self.st)
@@ -3295,11 +4548,11 @@ class SetupManager:
             need_venv = not (self.st.get("venv_ok") and os.path.isfile(vpy))
         if need_venv:
             if not os.path.isfile(vpy):
-                rc_v = self._run_proc([sys.executable, "-m", "venv", vdir])
+                rc_v = self._run_proc([sys.executable, "-m", "venv", vdir], env=dl_env)
                 if rc_v != 0:
                     raise RuntimeError("Failed to create Python venv (exit code %d)" % rc_v)
             self._check_cancel()
-            extras = install_package(self.ui, vpy, pkg_dir, call=self._run_proc)
+            extras = install_package(self.ui, vpy, pkg_dir, call=self._run_proc, env=dl_env)
             if extras is None:
                 raise RuntimeError("Failed to install yasakani package")
             self.st["venv_ok"] = True
@@ -3310,7 +4563,7 @@ class SetupManager:
             self.st["linux_pkg_fp"] = linux_fp
             self.save()
 
-        env = dict(os.environ)
+        env = dict(dl_env)
         env["YASAKANI_DLL"] = dll
         env["YASAKANI_MODEL_DIR"] = mdir
         if self.pin:
@@ -3320,46 +4573,68 @@ class SetupManager:
         self._check_cancel()
         got_models = self.st.setdefault("models_downloaded", {})
         have_model = os.path.isfile(os.path.join(mdir, "yasakani.json"))
-        est_total = int(float(MODEL_FILE_GB.get(model) or (MODELS[model]["need_gb"] - 1)) * 1e9)
-        if not (got_models.get(model) and have_model):
-            self._update(phase="model_download", percent=0.0, bytes_done=_dir_bytes(mdir), bytes_total=est_total,
-                         speed_mbps=0.0, eta_s=None, message="Downloading " + MODELS[model]["repo"] + "...")
-            var = TEST_MODEL_SRC + model.upper()
-            src = os.environ.get(var)
-            if src:
-                copy_model_files(src, mdir)
-            else:
-                need_gb = MODELS[model]["need_gb"]
-                try:
-                    free_gb = shutil.disk_usage(home).free / 1e9
-                except OSError:
-                    free_gb = None
-                if free_gb is not None and free_gb < need_gb:
-                    raise RuntimeError(self.ui.t("disk_short", n=need_gb))
-                os.makedirs(mdir, exist_ok=True)
-                cmd = download_command(vpy, model, mdir)
-                rc = self._run_download_proc(cmd, env, mdir, est_total)
-                if rc != 0:
-                    self._check_cancel()
-                    env2 = dict(env, HF_HUB_DISABLE_XET="1")
-                    rc = self._run_download_proc(cmd, env2, mdir, est_total)
-                if rc != 0:
-                    raise RuntimeError("Model download failed (exit code %d)" % rc)
-            got_models[model] = True
-            self.save()
+        if is_qwen4_model_key(model):
+            if not (got_models.get(model) and have_model):
+                fetch_qwen4_model(
+                    self.ui, storage_root, model, mdir,
+                    progress_cb=self._update, cancel_event=self._cancel,
+                )
+                got_models[model] = True
+                self.save()
+            # Ensure Pillow if Vision sidecar is present (non-fatal if offline)
+            q4_info = inspect_qwen4_folder(mdir)
+            if q4_info and q4_info.get("vision") and os.path.isfile(vpy) and not pillow_ok(vpy):
+                add_pillow(vpy, call=self._run_proc, env=env)
+        else:
+            est_total = int(float(MODEL_FILE_GB.get(model) or (MODELS[model]["need_gb"] - 1)) * 1e9)
+            if not (got_models.get(model) and have_model):
+                self._update(phase="model_download", percent=0.0, bytes_done=_dir_bytes(mdir), bytes_total=est_total,
+                             speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
+                             message="Downloading " + MODELS[model]["repo"] + "...")
+                var = TEST_MODEL_SRC + model.upper()
+                src = os.environ.get(var)
+                if src:
+                    copy_model_files(src, mdir)
+                else:
+                    need_gb = MODELS[model]["need_gb"]
+                    try:
+                        free_gb = shutil.disk_usage(storage_root).free / 1e9
+                    except OSError:
+                        free_gb = None
+                    if free_gb is not None and free_gb < need_gb:
+                        raise RuntimeError(self.ui.t("disk_short", n=need_gb))
+                    os.makedirs(mdir, exist_ok=True)
+                    cmd = download_command(vpy, model, mdir)
+                    rc = self._run_download_proc(cmd, env, mdir, est_total)
+                    if rc != 0:
+                        self._check_cancel()
+                        env2 = dict(env, HF_HUB_DISABLE_XET="1")
+                        rc = self._run_download_proc(cmd, env2, mdir, est_total)
+                    if rc != 0:
+                        raise RuntimeError("Model download failed (exit code %d)" % rc)
+                got_models[model] = True
+                self.save()
+
+        if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+            q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=self.qs_dir, environ=env)
+            if q4_lib:
+                env["YASAKANI_QWEN4_DLL"] = q4_lib
 
         # 4. Optional Loop adapter
         loop_passes = 1
         if install_loop and model in LOOP_MODELS:
             self._check_cancel()
             self._update(phase="loop_download", percent=0.0, bytes_done=0, bytes_total=251 * 1024 * 1024,
-                         speed_mbps=0.0, eta_s=None, message="Downloading Looped reasoning adapter (~251 MB)...")
+                         speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
+                         message="Downloading Looped reasoning adapter (~251 MB)...")
 
             def fetch_loop(url, dst):
                 def on_lp(done, total, mbps, eta):
                     pct = (done / total * 100.0) if total else 0.0
                     self._update(bytes_done=done, bytes_total=total, percent=round(pct, 1),
-                                 speed_mbps=round(mbps, 2), eta_s=(round(eta, 1) if eta is not None else None))
+                                 speed_mbps=round(mbps, 2), mbps=round(mbps, 2),
+                                 eta_s=(round(eta, 1) if eta is not None else None),
+                                 eta_sec=(round(eta, 1) if eta is not None else None))
 
                 download(url, dst, progress=on_lp, cancel_event=self._cancel)
 
@@ -3369,22 +4644,31 @@ class SetupManager:
 
         # 5. Verification (info, verify, selfcheck)
         self._check_cancel()
-        self._update(phase="verifying", percent=90.0, bytes_done=0, bytes_total=0, speed_mbps=0.0, eta_s=None,
-                     message="Running verification checks...")
+        self._update(phase="verifying", percent=90.0, bytes_done=0, bytes_total=0, speed_mbps=0.0, mbps=0.0,
+                     eta_s=None, eta_sec=None, message="Running verification checks...")
         ok_map = self.st.setdefault("models_ok", {})
+        q4_dir = is_qwen4_model_dir(mdir)
         if getattr(self.a, "skip_checks", False) or ok_map.get(model):
             for c in ("info", "verify", "selfcheck"):
                 self._set_check(c, "pass")
         else:
+            ple_args = qwen4_ple_cli_args(mdir, environ=env) if q4_dir else []
             for idx, cmd in enumerate(("info", "verify", "selfcheck")):
                 self._check_cancel()
                 self._set_check(cmd, "running")
-                self._update(percent=90.0 + idx * 3.0, message="Running yasakani " + cmd + "...")
+                self._update(percent=90.0 + idx * 3.0, verify_file=cmd, verify_pct=0.0,
+                             message="Running yasakani " + cmd + "...")
                 args = [vpy, "-m", "yasakani", cmd, "--model-dir", mdir]
                 if cmd != "verify":
-                    args += ["--dll", dll]
+                    eff_dll = resolve_command_dll(mdir, dll, home=home, qs_dir=self.qs_dir, environ=env)
+                    if eff_dll:
+                        args += ["--dll", eff_dll]
+                if cmd == "selfcheck" and ple_args:
+                    args += ple_args
                 rc = self._run_proc(args, env=env)
-                if rc == 3 and cmd == "selfcheck" and self.verdict != "tested":
+                if rc == 2 and q4_dir and cmd in ("verify", "selfcheck"):
+                    self._set_check(cmd, "skipped")
+                elif rc == 3 and cmd == "selfcheck" and self.verdict != "tested":
                     self._set_check(cmd, "warn")
                 elif rc != 0:
                     self._set_check(cmd, "fail")
@@ -3398,7 +4682,8 @@ class SetupManager:
         self.save()
         self.selected_model = model
         self.selected_loop = loop_passes
-        self._update(phase="ready", percent=100.0, speed_mbps=0.0, eta_s=0.0, message="Setup complete!")
+        self._update(phase="ready", percent=100.0, speed_mbps=0.0, mbps=0.0, eta_s=0.0, eta_sec=0.0,
+                     verify_file=None, verify_pct=100.0, message="Setup complete!")
         self.done_event.set()
 
     def _run_proc(self, cmd, env=None, **kw):
@@ -3430,8 +4715,8 @@ class SetupManager:
         proc = subprocess.Popen(cmd, env=env)
         with self._lock:
             self._proc = proc
-        t0 = time.monotonic()
-        start_bytes = _dir_bytes(mdir)
+        tracker = MovingSpeedTracker()
+        tracker.reset(_dir_bytes(mdir))
         try:
             while proc.poll() is None:
                 if self._cancel.is_set():
@@ -3442,14 +4727,12 @@ class SetupManager:
                         proc.kill()
                     raise SetupCancelled("cancelled during model download")
                 cur = _dir_bytes(mdir)
-                now = time.monotonic()
-                dt = max(0.2, now - t0)
-                delta = max(0, cur - start_bytes)
-                mbps = (delta / (1024 * 1024)) / dt
+                mbps, eta = tracker.update(cur, est_total)
                 pct = min(99.5, (cur / est_total * 100.0)) if est_total > 0 else 0.0
-                eta = ((est_total - cur) / (delta / dt)) if (est_total > cur and delta > 0) else None
                 self._update(bytes_done=cur, bytes_total=est_total, percent=round(pct, 1),
-                             speed_mbps=round(mbps, 2), eta_s=(round(eta, 1) if eta is not None else None))
+                             speed_mbps=round(mbps, 2), mbps=round(mbps, 2),
+                             eta_s=(round(eta, 1) if eta is not None else None),
+                             eta_sec=(round(eta, 1) if eta is not None else None))
                 time.sleep(0.4)
             return proc.returncode
         finally:
@@ -3694,7 +4977,11 @@ def strip_dsh_web_search_tools(body_bytes):
 
 
 def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
-    """Start a tiny loopback relay between DeepSeek Harness and `yasakani serve` that strips `web_search` from tools."""
+    """Start a tiny loopback relay between DeepSeek Harness and `yasakani serve` that strips `web_search` from tools.
+
+    Enforces loopback ``Host`` (127.0.0.1 / localhost / [::1] on the bound port), same-origin ``Origin`` (when sent),
+    and ``Sec-Fetch-Site`` (same-origin / none) to block DNS rebinding and cross-site CSRF.
+    """
     port = pick_port(preferred_port or (int(engine_port) + 20), avoid=tuple(avoid) + (engine_port,))
 
     class RelayHandler(BaseHTTPRequestHandler):
@@ -3705,6 +4992,48 @@ def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
 
         def log_message(self, *args):
             pass
+
+        def _refused(self):
+            bound_port = self.server.server_address[1]
+            own_hosts = (
+                "127.0.0.1:%d" % bound_port,
+                "localhost:%d" % bound_port,
+                "[::1]:%d" % bound_port,
+            )
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in own_hosts:
+                return "host"
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                own_origins = tuple("http://" + h for h in own_hosts)
+                if origin.strip().lower() not in own_origins:
+                    return "origin"
+            sfs = self.headers.get("Sec-Fetch-Site")
+            if sfs is not None and sfs.strip().lower() not in ("same-origin", "none"):
+                return "site"
+            return None
+
+        def _send_forbidden(self, why):
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                n = 0
+            if 0 < n <= MAX_BODY:
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+            err = json.dumps({"error": {"message": "forbidden: " + why, "type": "forbidden"}}).encode("utf-8")
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(err)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(err)
 
         def _read_body(self):
             te = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -3734,6 +5063,9 @@ def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
             return self.rfile.read(n) if n else b""
 
         def _forward(self, method):
+            why = self._refused()
+            if why:
+                return self._send_forbidden(why)
             body = None
             if method in ("POST", "PUT", "PATCH"):
                 body = self._read_body()
@@ -4415,7 +5747,7 @@ class DshManager:
 
 
 def make_web_handler(page, conf, engine_port, web_port, update=None, control=None, session=None, gpu=None, checknow=None,
-                     setup=None, diag_fn=None, dsh=None):
+                     setup=None, diag_fn=None, dsh=None, switch_cancel_cb=None):
     """The handler of the browser chat: the page, its settings, and paths passed on to `yasakani serve`.
 
     Like `yasakani serve`, it answers only requests that name this address in ``Host`` and, if they carry an ``Origin``, come from
@@ -4439,12 +5771,45 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
         # built for every request: the tokens, the GPU memory and what the engine reported change while the page is open
         conf_mid = conf.get("model_id")
         initial_mid = conf_mid if (isinstance(conf_mid, str) and MODEL_ID_OK.fullmatch(conf_mid)) else DEFAULT_MODEL_ID
+        storage_root = setup.storage_dir if setup is not None else conf.get("storage_dir")
+        free_gib = None
+        if storage_root:
+            try:
+                free_gib = round(shutil.disk_usage(storage_root).free / float(1 << 30), 2)
+            except OSError:
+                free_gib = None
+        ram_now = detect_host_ram()
+        ram_gib = round(ram_now["total_mib"] / 1024.0, 2) if ram_now else None
+        cur_m = session.model if session is not None else conf.get("model")
+        is_q4 = bool(
+            conf.get("is_qwen4")
+            or conf.get("qwen4")
+            or (session is not None and getattr(session, "is_qwen4", False))
+            or is_qwen4_model_key(cur_m)
+            or (isinstance(initial_mid, str) and initial_mid.lower().startswith("qwen4"))
+        )
+        vis_on = bool(
+            conf.get("vision_enabled")
+            or (session is not None and getattr(session, "vision_enabled", False))
+            or is_q4
+            or (cur_m == "inkling2" and bool(INK2_IMAGE and ENGINE_IMAGE))
+        )
+        is_switching = bool(session is not None and session.state() == "switching")
+        sw_stage = (getattr(session, "switch_stage", None) or getattr(session, "phase", None)) if is_switching else None
         c = dict(conf, api_base=api_base, model_id=initial_mid, max_context_tokens=None, models_installed=[],
                  control_token=control.token if control is not None else None,
                  gpu=gpu.get() if gpu is not None else {"name": None, "driver": None, "total_mib": None, "used_mib": None},
                  os="linux" if is_linux() else "windows",
                  setup_available=(setup is not None),
                  needs_setup=bool(setup is not None and setup.needs_setup()),
+                 model_drawer_unlocked=True,
+                 storage_dir=storage_root,
+                 free_gib=free_gib,
+                 ram_gib=ram_gib,
+                 vision_enabled=vis_on,
+                 is_qwen4=is_q4,
+                 switching=is_switching,
+                 switch_stage=sw_stage,
                  diag_available=(control is not None),
                  dsh_available=(dsh is not None))
         rel = update.rel if update is not None else None
@@ -4469,26 +5834,63 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                                           "gb": MODEL_FILE_GB.get(m, "")} for m in session.available]
         return json.dumps(c).encode("utf-8")
 
-    def setup_state_bytes():
+    def setup_state_dict(fresh_gpu=False):
         if setup is not None:
-            return json.dumps(setup.state(session=session)).encode("utf-8")
-        g = gpu.get() if gpu is not None else {}
-        hw = build_hardware_info(g, None, None, conf.get("lang") or "en")
-        payload = {
+            return setup.rescan(session=session) if fresh_gpu else setup.state(session=session)
+        live = gpu.get(fresh=fresh_gpu) if gpu is not None else {}
+        disp_gpu, plan_gpu, eff_base = planning_gpu_snapshot(
+            live, live_gpu=live, session=session,
+            baseline_used_mib=getattr(session, "baseline_used_mib", None) if session is not None else None,
+        )
+        storage_root = conf.get("storage_dir") or os.path.dirname(os.path.abspath(__file__))
+        hw = build_hardware_info(disp_gpu, None, storage_root, conf.get("lang") or "en", baseline_used_mib=eff_base)
+        ram_info = hw.get("ram") or {}
+        ram_arg = {"total_mib": ram_info["total_mib"], "available_mib": ram_info["available_mib"]} if ram_info.get("total_mib") is not None else None
+        cur_m = session.model if session is not None else conf.get("model")
+        is_q4 = bool(
+            conf.get("is_qwen4")
+            or conf.get("qwen4")
+            or (session is not None and getattr(session, "is_qwen4", False))
+            or is_qwen4_model_key(cur_m)
+        )
+        vis_on = bool(
+            conf.get("vision_enabled")
+            or (session is not None and getattr(session, "vision_enabled", False))
+            or is_q4
+            or (cur_m == "inkling2" and bool(INK2_IMAGE and ENGINE_IMAGE))
+        )
+        is_switching = bool(session is not None and session.state() == "switching")
+        sw_stage = (getattr(session, "switch_stage", None) or getattr(session, "phase", None)) if is_switching else None
+        return {
+            "ok": True,
             "needs_setup": False,
+            "model_drawer_unlocked": True,
+            "storage_dir": storage_root,
+            "free_gib": hw.get("free_gib"),
+            "ram_gib": ram_info.get("total_gib"),
+            "vision_enabled": vis_on,
+            "vision_pillow": check_vision_pillow(vision_enabled=vis_on),
+            "is_qwen4": is_q4,
+            "switching": is_switching,
+            "switch_stage": sw_stage,
+            "qwen4_shared_dir": qwen4_shared_dir(storage_root),
             "hardware": hw,
-            "models": build_setup_models(None, g, None, session=session),
-            "qwen4_profiles": build_qwen4_profiles(None, g, hw.get("ram")),
+            "models": build_setup_models(None, plan_gpu, None, session=session, ram=ram_arg),
+            "qwen4_profiles": build_qwen4_profiles(None, plan_gpu, ram_arg),
             "qwen4_detected": [],
             "loop_installed": bool(session.loop_installed) if session is not None else False,
             "loop_size_mb": 251,
             "loop_max": LOOP_MAX,
             "task": {"phase": "idle", "model": None, "install_loop": False, "percent": 0.0,
-                     "bytes_done": 0, "bytes_total": 0, "speed_mbps": 0.0, "eta_s": None, "message": "",
+                     "bytes_done": 0, "bytes_total": 0, "speed_mbps": 0.0, "mbps": 0.0,
+                     "eta_s": None, "eta_sec": None, "verify_file": None, "verify_pct": 0.0,
+                     "current_file": None, "files_done": 0, "files_total": 0, "message": "",
                      "checks": {"info": "pending", "verify": "pending", "selfcheck": "pending"},
                      "cancel_requested": False, "error": None},
         }
-        return json.dumps(payload).encode("utf-8")
+
+    def setup_state_bytes():
+        return json.dumps(setup_state_dict(fresh_gpu=False)).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -4582,7 +5984,7 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                 return self._send(200, "text/html; charset=utf-8", page, (("Content-Security-Policy", PAGE_CSP),))
             if path == "/webchat/config":
                 return self._send(200, "application/json; charset=utf-8", config_bytes())
-            if path == "/webchat/setup/state":
+            if path in ("/webchat/setup/state", "/webchat/state"):
                 return self._send(200, "application/json; charset=utf-8", setup_state_bytes())
             if path == "/webchat/dsh/state" and dsh is not None:
                 return self._send(200, "application/json; charset=utf-8", json.dumps(dsh.state()).encode("utf-8"))
@@ -4621,6 +6023,12 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                 return self._check_now()
             if control is not None and path == "/webchat/diag/run":
                 return self._diag_run()
+            if control is not None and path == "/webchat/setup/rescan":
+                return self._setup_rescan()
+            if control is not None and path == "/webchat/setup/storage":
+                return self._setup_storage()
+            if control is not None and path == "/webchat/setup/switch_cancel":
+                return self._setup_switch_cancel()
             if control is not None and setup is not None and path == "/webchat/setup/start":
                 return self._setup_start()
             if control is not None and setup is not None and path == "/webchat/setup/cancel":
@@ -4713,6 +6121,54 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
             task = setup.cancel()
             self._send(200, "application/json; charset=utf-8", json.dumps({"status": "cancelling", "task": task}).encode("utf-8"))
 
+        def _setup_rescan(self):
+            if self._read_control_body() is None:
+                return
+            if not control.valid(self.headers.get(ControlRequest.HEADER)):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            res = setup_state_dict(fresh_gpu=True)
+            self._send(200, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
+
+        def _setup_storage(self):
+            body = self._read_control_body()
+            if body is None:
+                return
+            if not control.valid(self.headers.get(ControlRequest.HEADER)):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            try:
+                j = json.loads(body.decode("utf-8")) if body else None
+            except (ValueError, RecursionError):
+                j = None
+            if not isinstance(j, dict) or not isinstance(j.get("path"), str):
+                return self._send(400, "application/json; charset=utf-8",
+                                  json.dumps({"ok": False, "error": "body must be JSON object with \"path\""}).encode("utf-8"), close=True)
+            if setup is not None:
+                code, payload = setup.set_storage(j["path"], session=session)
+            else:
+                ok_s, payload = validate_and_set_storage_dir(j["path"])
+                code = 200 if ok_s else 400
+                if ok_s:
+                    conf["storage_dir"] = payload["storage_dir"]
+            self._send(code, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
+
+        def _setup_switch_cancel(self):
+            if self._read_control_body() is None:
+                return
+            if not control.valid(self.headers.get(ControlRequest.HEADER)):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            if switch_cancel_cb is not None:
+                try:
+                    switch_cancel_cb()
+                except Exception:  # noqa: BLE001
+                    pass
+            task = setup.cancel() if setup is not None else None
+            if session is not None:
+                session.switch_stage = "cancelled"
+            payload = {"ok": True, "status": "cancelling", "switching": False, "switch_stage": "cancelled"}
+            if task is not None:
+                payload["task"] = task
+            self._send(200, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
+
         def _dsh_start(self):
             body = self._read_control_body()
             if body is None:
@@ -4764,7 +6220,12 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                                        "invalid_request_error", close=True)
                 if name == session.model and (want_loop is None or want_loop == session.loop_passes):
                     return self._error(409, "that model is in use already", "conflict", close=True)
-                if name != session.model and name not in session.installed and not (want_dl and name in session.available):
+                drawer_allowed = False
+                if setup is not None and session.model == "custom":
+                    has_local = os.path.isfile(os.path.join(setup.storage_dir, "models", name, "yasakani.json"))
+                    fits_gpu = model_fits_vram(name, total_mib=setup.gpu.get("total"))
+                    drawer_allowed = bool(fits_gpu and (has_local or want_dl))
+                if name != session.model and name not in session.installed and not (want_dl and name in session.available) and not drawer_allowed:
                     return self._error(409, "that model is not downloaded on this computer", "conflict", close=True)
             if not control.take(self.headers.get(ControlRequest.HEADER), "switch" if switch else "shutdown", name, want_dl, want_loop):
                 return self._error(403, "forbidden: token", "forbidden", close=True)
@@ -5084,23 +6545,29 @@ def page_settings(ui, name):
     return {"lang": ui.lang, "model": name, "version": QS_VERSION, "repo": REPO_URL, "support": SUPPORT_URL}
 
 
-def open_check_server(ui, port, model, installed=(), gpu=None, phase="checking", available=()):
+def open_check_server(ui, port, model, installed=(), gpu=None, phase="checking", available=(),
+                      cancel_event=None, setup=None):
     """A model switch to a model that is being downloaded or never passed the checks runs those steps first.  No `yasakani serve`
     runs during that time, and a page that waits at its address could not know why nothing answers.  This minimal server takes the
     page's port for that time: GET /webchat/status answers state "switching" with "phase" ("downloading" or "checking"), the seconds
-    since that step began and the new model's name.  It has no engine behind it (the paths that are passed on answer 503) and takes
-    no button of the page (control_token is null, the control paths do not exist).  -> the server, or None when the page file or the
-    port cannot be had (the console shows the progress either way).  The caller closes it with close_page_server() right before the
-    next step or browser chat starts on that port."""
+    since that step began and the new model's name.  It has no engine behind it (the paths that are passed on answer 503).
+    When ``cancel_event`` is omitted, control_token is null and control paths do not exist; when ``cancel_event`` is given,
+    POST /webchat/setup/switch_cancel is enabled to cancel the in-flight switch cleanly."""
     page = read_page()[0]
     if page is None or not port:
         return None
-    session = WebSession(model, installed=installed, available=available)
+    session = WebSession(model, installed=installed, available=available, switch_stage=phase)
     session.leave("switching")
     session.phase = phase
-    httpd = open_page_server(lambda p: make_web_handler(page, page_settings(ui, model), None, p, None, None, session, gpu),
-                             port, REOPEN_SECONDS)
+    ctrl = ControlRequest() if cancel_event is not None else None
+    cb = cancel_event.set if cancel_event is not None else None
+    httpd = open_page_server(
+        lambda p: make_web_handler(page, page_settings(ui, model), None, p, None, ctrl, session, gpu,
+                                   setup=setup, switch_cancel_cb=cb),
+        port, REOPEN_SECONDS,
+    )
     if httpd is not None:
+        httpd._web_session = session
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
 
@@ -5204,6 +6671,8 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
     update = UpdateRequest(update_rel) if update_rel or (check_now and control) else None
     checknow = UpdateCheckNow(check_now, update) if check_now and control else None
     before = gpu.get(fresh=True)["used_mib"] if gpu is not None else None     # the GPU memory in use before this model is loaded
+    if setup is not None and before is not None:
+        setup.baseline_used_mib = before
     ui.say("web_boot")
     qs_dir = os.path.dirname(os.path.abspath(__file__))
     dsh_home = os.path.abspath(a.home) if getattr(a, "home", None) else qs_dir
@@ -5213,18 +6682,30 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
     if eff_dll:
         serve_cmd += ["--dll", eff_dll]
     serve_cmd += ["--port", str(eport)]
+    if q4_info is not None:
+        serve_cmd += qwen4_ple_cli_args(mdir, environ=env)
     eff_loop = int(loop_passes or 1) if (model in LOOP_MODELS and loop_adapter and q4_info is None) else 1
     if eff_loop > 1:
         serve_cmd += ["--loop", str(eff_loop), "--loop-adapter", loop_adapter]
     proc = subprocess.Popen(serve_cmd, env=env)
     name = "custom" if a.model_dir else model
     q4_mid = q4_info["model_id"] if (q4_info is not None and MODEL_ID_OK.fullmatch(q4_info["model_id"])) else None
+    is_q4 = bool(q4_info is not None or is_qwen4_model_key(model))
+    vis_on = bool(
+        (q4_info is not None and q4_info.get("vision"))
+        or (model == "inkling2" and ink2_has_image(mdir))
+    )
     session = WebSession(name, proc, eport, () if a.model_dir else installed,
                          on_ready=lambda seconds: ui.say("web_loaded", s="%.0f" % seconds),
                          available=() if a.model_dir else available,
                          loop_passes=eff_loop, loop_installed=bool(loop_installed),
-                         model_id=q4_mid)
+                         model_id=q4_mid, baseline_used_mib=before,
+                         vision_enabled=vis_on, is_qwen4=is_q4)
     conf = page_settings(ui, name)
+    conf["is_qwen4"] = is_q4
+    conf["vision_enabled"] = vis_on
+    if setup is not None:
+        conf["storage_dir"] = setup.storage_dir
     if q4_info is not None:
         conf["qwen4"] = q4_info
         if q4_mid:
@@ -5331,8 +6812,9 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="YASAKANI quickstart")
     ap.add_argument("--model", choices=sorted(MODELS),
-                    help="skip the question: quality, speed, max, light, inkling2 (Inkling-2 Mini, experimental) or "
-                         "gemma4 (Gemma 4 31B, 3-bit, experimental)")
+                    help="skip the question: quality, speed, max, light, inkling2 (Inkling-2 Mini, experimental), "
+                         "gemma4 (Gemma 4 31B, 3-bit, experimental), or Qwen4-35B-A3B tiers "
+                         "(qwen4-35b-a3b-max-quality-32gb / quality-24gb / balanced-16gb / compact-12gb)")
     ap.add_argument("--model-dir", help="use this model folder instead of downloading one")
     ap.add_argument("--engine-zip", help="use this engine zip instead of downloading it (its SHA-256 is still checked)")
     ap.add_argument("--harness-zip", help="use this DeepSeek Harness zip when starting the integrated agent screen")
@@ -5397,14 +6879,17 @@ def main(argv=None):
         ui.say("old_python", v=sys.version.split()[0])
         return 2
     home = os.path.abspath(a.home or os.path.dirname(os.path.abspath(__file__)))
-    try:
-        home.encode("ascii")
-    except UnicodeEncodeError:
+    home_ascii, home_mode = resolve_ascii_runtime_path(home)
+    if home_mode == "short":
+        ui.say("path_short_ok", p=home_ascii)
+        home = home_ascii
+    elif home_mode != "ascii":
         ui.say("bad_path", p=home)
         return 2
     os.makedirs(home, exist_ok=True)
     state_path = os.path.join(home, "quickstart_state.json")
     st = load_state(state_path)
+    storage_dir = get_storage_dir(home, st)
     n = 7
 
     def save():
@@ -5488,6 +6973,7 @@ def main(argv=None):
         ui.say("driver_ok", d=dlabel)
     speed_fits = gpu["total"] is None or gpu["total"] >= MIN_TOTAL_MIB
     quality_fits = gpu["total"] is None or gpu["total"] >= QUALITY_MIN_TOTAL_MIB
+    max32_fits = gpu["total"] is None or gpu["total"] >= FULL_CONTEXT_MIN_TOTAL_MIB
     gpu_watch = GpuWatch(gpu)                           # the page shows this GPU's memory while it is open
 
     # 2. model
@@ -5495,18 +6981,23 @@ def main(argv=None):
     ok = st.setdefault("models_ok", {})
     model = a.model
     if not speed_fits and not a.model_dir:
-        if model in MODELS and model != "light":        # 12 GB cards (< 15,000 MiB) only fit the lightweight model
+        if model in MODELS and not model_fits_vram(model, total_mib=gpu["total"]):
             ui.say("light_no")
             return 2
-        model = "light"
-        ui.say("light_only")
+        if not model:
+            model = "light"
+            ui.say("light_only")
     elif not quality_fits and not a.model_dir:
-        if model in MODELS and model not in ("speed", "light"):  # 16 GB cards fit speed or light
+        if model in MODELS and not model_fits_vram(model, total_mib=gpu["total"]):
             ui.say("quality_no")
             return 2
         if not model:
             model = "speed"
             ui.say("speed_only")
+    elif not max32_fits and not a.model_dir:
+        if model in MODELS and not model_fits_vram(model, total_mib=gpu["total"]):
+            ui.say("q4_vram_32")
+            return 2
     # --action auto: straight to the page in the browser when this model passed the checks in an earlier run, else as the menu
     was_auto = (a.action == "auto")
     direct = direct_start(a.action, model or st.get("model"), ok, a.model_dir)
@@ -5546,13 +7037,21 @@ def main(argv=None):
             return None
         if model == "inkling2":                 # the context of chat and serve: the fast path on RTX 30 / 40 / 50 cards (0.3.4)
             n_ctx = estimate_ink2_context(gpu["total"] - used, fast=ink2_fast_expected(gpu.get("cc")),
-                                          vision=ink2_vision_planned(os.path.join(home, "models", model), INK2_IMAGE))
+                                          vision=ink2_vision_planned(os.path.join(storage_dir, "models", model), INK2_IMAGE))
             if n_ctx == quiet:
                 pass
             elif n_ctx <= 0:
                 ui.say("ctx_short", u=used)
             elif n_ctx < INK2_DEFAULT_CONTEXT:
                 ui.say("ctx_ink", n="{:,}".format(n_ctx))
+            return n_ctx
+        if is_qwen4_model_key(model):
+            prof_k = MODELS[model]["profile"]
+            n_ctx = estimate_qwen4_context(gpu["total"] - used, prof_k, total_mib=gpu["total"])
+            if n_ctx < MIN_CONTEXT:
+                ui.say("ctx_short", u=used)
+            elif n_ctx < QWEN4_PROFILES[prof_k]["target_ctx"]:
+                ui.say("ctx_qwen4", n="{:,}".format(n_ctx))
             return n_ctx
         if gpu["total"] >= FULL_CONTEXT_MIN_TOTAL_MIB:
             return
@@ -5571,14 +7070,16 @@ def main(argv=None):
             if head_off:
                 ui.say("ctx_head")
 
-    mdir = os.path.abspath(a.model_dir) if a.model_dir else os.path.join(home, "models", model)
-    q4_picked = inspect_qwen4_folder(mdir) if a.model_dir else None
-    ui.say("picked", m=q4_picked["model_id"] if q4_picked else ui.t("m_" + model))
-    try:
-        mdir.encode("ascii")
-    except UnicodeEncodeError:
+    storage_dir = get_storage_dir(home, st)
+    mdir = os.path.abspath(a.model_dir) if a.model_dir else os.path.join(storage_dir, "models", model)
+    mdir_ascii, mdir_mode = resolve_ascii_runtime_path(mdir)
+    if mdir_mode == "short":
+        mdir = mdir_ascii
+    elif mdir_mode != "ascii":
         ui.say("bad_path", p=mdir)
         return 2
+    q4_picked = inspect_qwen4_folder(mdir) if a.model_dir else None
+    ui.say("picked", m=q4_picked["model_id"] if q4_picked else ui.t("m_" + model))
     # an install of the image file of Inkling-2 Mini that was stopped (window closed, power lost): finished or undone first,
     # so that the note below counts the folder as the repair leaves it
     fixed = repair_image_install(mdir, ddir=image_download_dir(home)) if model == "inkling2" and not a.model_dir else None
@@ -5586,8 +7087,14 @@ def main(argv=None):
         ui.say("img_undone")
     noted = context_note(gpu["used"])
     have_model = os.path.isfile(os.path.join(mdir, "yasakani.json"))
-    need = 2 if (a.model_dir or have_model) else MODELS[model]["need_gb"]
-    free = shutil.disk_usage(home).free / 1e9
+    if a.model_dir or have_model:
+        need = 2
+    elif is_qwen4_model_key(model):
+        q4_dl_plan = plan_qwen4_download(storage_dir, model)
+        need = max(2, int(round(q4_dl_plan["required_free_bytes"] / 1e9)))
+    else:
+        need = MODELS[model]["need_gb"]
+    free = shutil.disk_usage(storage_dir).free / 1e9
     ui.say("disk", f=free, n=need)
     if free < need:
         ui.say("disk_short", n=need)
@@ -5675,10 +7182,10 @@ def main(argv=None):
             st["linux_pkg_fp"] = linux_fp
         save_state(state_path, st)
 
-    env = dict(os.environ)
+    env = prepare_download_env(os.environ, storage_dir)
     env["YASAKANI_DLL"] = dll
     env["YASAKANI_MODEL_DIR"] = mdir
-    if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+    if (is_qwen4_model_dir(mdir) or is_qwen4_model_key(model)) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
         q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env)
         if q4_lib:
             env["YASAKANI_QWEN4_DLL"] = q4_lib
@@ -5692,12 +7199,16 @@ def main(argv=None):
     if not fresh:
         ui.say("model_have", p=mdir)
     else:
-        rc = fetch_model(ui, vpy, env, model, mdir)
+        rc = fetch_model(ui, vpy, env, model, mdir, storage_dir=storage_dir)
         if rc != 0:
             ui.say("dl_fail", e="exit code %d" % rc)
             return 5
         got[model] = True
         save_state(state_path, st)
+    if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+        q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env)
+        if q4_lib:
+            env["YASAKANI_QWEN4_DLL"] = q4_lib
     asked = False                       # the image file was asked for and is there (offer_image_part, or --image-file)
     if a.image_file and (a.model_dir or model != "inkling2"):
         ui.say("img_not_dir" if a.model_dir else "img_not_model")
@@ -5720,6 +7231,12 @@ def main(argv=None):
         # once the image file is in place (the install above, or a download of the image revision into a folder that step 2
         # counted without it: the state file was lost) the server loads it too: the note of step 2 is said again when it changes
         context_note(gpu["used"], quiet=noted)
+    elif is_qwen4_model_dir(mdir):
+        q4_cur = inspect_qwen4_folder(mdir)
+        if extras is not True and q4_cur and q4_cur.get("vision") and not pillow_ok(vpy, call=subprocess.call):
+            ui.say("pillow_add")
+            if add_pillow(vpy, call=subprocess.call, env=env) != 0:
+                ui.say("pillow_need", p=vpy)
 
     def yk(cmd, *extra):
         args = [vpy, "-m", "yasakani", cmd, "--model-dir", mdir]
@@ -5727,6 +7244,8 @@ def main(argv=None):
             eff_dll = resolve_command_dll(mdir, dll, home=home, qs_dir=qs_dir, environ=env)
             if eff_dll:
                 args += ["--dll", eff_dll]
+        if cmd in ("serve", "chat", "bench", "selfcheck") and is_qwen4_model_dir(mdir) and "--ple-mode" not in extra:
+            args += qwen4_ple_cli_args(mdir, environ=env)
         args += list(extra)
         print()
         ui.say("run", c=cmd)
@@ -5779,8 +7298,11 @@ def main(argv=None):
                 f.write("#!/usr/bin/env bash\n# Source this in a shell, then run: yasakani chat   (or serve, bench, info ...)\n")
                 f.write('export YASAKANI_DLL="%s"\nexport YASAKANI_MODEL_DIR="%s"\nexport PATH="%s:$PATH"\n'
                         % (dll, mdir, venv_bin_dir(vdir)))
-                if is_qwen4_model_dir(mdir) and env.get("YASAKANI_QWEN4_DLL"):
-                    f.write('export YASAKANI_QWEN4_DLL="%s"\n' % env["YASAKANI_QWEN4_DLL"])
+                if is_qwen4_model_dir(mdir):
+                    if env.get("YASAKANI_QWEN4_DLL"):
+                        f.write('export YASAKANI_QWEN4_DLL="%s"\n' % env["YASAKANI_QWEN4_DLL"])
+                    if qwen4_ple_cli_args(mdir, environ=env):
+                        f.write('export YASAKANI_Q4_PLE_MODE="mmap"\n')
                 if pin:
                     f.write('export CUDA_VISIBLE_DEVICES="%s"\n' % pin)
                 if loop_passes > 1 and loop_path and model in LOOP_MODELS:
@@ -5794,8 +7316,11 @@ def main(argv=None):
             f.write("@echo off\nrem Run this in a command prompt, then type: yasakani chat   (or serve, bench, info ...)\n")
             f.write('set "YASAKANI_DLL=%s"\nset "YASAKANI_MODEL_DIR=%s"\nset "PATH=%s;%%PATH%%"\n'
                     % (dll, mdir, os.path.join(vdir, "Scripts")))
-            if is_qwen4_model_dir(mdir) and env.get("YASAKANI_QWEN4_DLL"):
-                f.write('set "YASAKANI_QWEN4_DLL=%s"\n' % env["YASAKANI_QWEN4_DLL"])
+            if is_qwen4_model_dir(mdir):
+                if env.get("YASAKANI_QWEN4_DLL"):
+                    f.write('set "YASAKANI_QWEN4_DLL=%s"\n' % env["YASAKANI_QWEN4_DLL"])
+                if qwen4_ple_cli_args(mdir, environ=env):
+                    f.write('set "YASAKANI_Q4_PLE_MODE=mmap"\n')
             if pin:
                 f.write('set "CUDA_VISIBLE_DEVICES=%s"\n' % pin)
             if loop_passes > 1 and loop_path and model in LOOP_MODELS:
@@ -5858,10 +7383,12 @@ def main(argv=None):
             reopen = setup_reopen
             setup_reopen = None
             while True:                                 # once more for every model or loop mode the page switches to
-                inst = [] if a.model_dir else installed_models(home, got, quality_fits, speed_fits=speed_fits)
-                avail = [] if a.model_dir else compatible_models(quality_fits, speed_fits=speed_fits)
+                storage_dir = get_storage_dir(home, st)
+                inst = [] if a.model_dir else installed_models(storage_dir, got, quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
+                avail = [] if a.model_dir else compatible_models(quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
                 eff_lp = loop_passes if (not a.model_dir and model in LOOP_MODELS and loop_path) else 1
-                live_setup = None if a.model_dir else SetupManager(ui, a, home, state_path, st, save, gpu, gpu_watch, verdict, cuda, pin, qs_dir)
+                live_setup = SetupManager(ui, a, home, state_path, st, save, gpu, gpu_watch, verdict, cuda, pin, qs_dir,
+                                          baseline_used_mib=gpu.get("used"))
                 rc = run_web(ui, a, vpy, env, mdir, dll, model, pending, gpu_watch, inst, reopen, check_now, available=avail,
                              loop_passes=eff_lp, loop_adapter=loop_path, loop_installed=bool(loop_path), setup=live_setup)
                 pending = getattr(a, "web_update", None) or pending     # also a release the page's "check for updates" found
@@ -5870,16 +7397,19 @@ def main(argv=None):
                 # The page waits at its address.  What the steps above did for the first model, for this one: download it if not
                 # downloaded yet, run the checks if it never passed them, then remember it and write the settings file.  Then
                 # `yasakani serve` again, on the page's port.  While downloading or checking, open_check_server tells the page so.
-                back, reopen = (model, mdir, loop_passes), a.web_port_used
+                back, reopen = (model, mdir, loop_passes, a.model_dir), a.web_port_used
+                storage_dir = get_storage_dir(home, st)
                 next_model = a.web_switch
                 req_loop = getattr(a, "web_switch_loop", None)
-                same_model = (next_model == model)
+                same_model = (not a.model_dir and next_model == model)
                 if req_loop is not None:
                     next_loop = int(req_loop) if next_model in LOOP_MODELS else 1
                 else:
                     next_loop = loop_passes if next_model in LOOP_MODELS else 1
+                a.model_dir = None
                 model = next_model
-                mdir = os.path.join(home, "models", model)
+                mdir = os.path.join(storage_dir, "models", model)
+                env = prepare_download_env(env, storage_dir)
                 env["YASAKANI_MODEL_DIR"] = mdir
                 if next_loop > 1 and not loop_adapter_ready(home):
                     told_lp = open_check_server(ui, reopen, model, inst, gpu_watch, phase="downloading", available=avail)
@@ -5889,7 +7419,7 @@ def main(argv=None):
                         if told_lp is not None:
                             close_page_server(told_lp)
                     if not ok_lp:
-                        model, mdir, loop_passes = back
+                        model, mdir, loop_passes, a.model_dir = back
                         env["YASAKANI_MODEL_DIR"] = mdir
                         continue
                 elif next_loop > 1:
@@ -5904,34 +7434,62 @@ def main(argv=None):
                 print()
                 ui.say("picked", m=ui.t("m_" + model))
                 if not (got.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json"))):
-                    need_gb = MODELS[model]["need_gb"]
-                    free_gb = shutil.disk_usage(home).free / 1e9
+                    if is_qwen4_model_key(model):
+                        q4_plan = plan_qwen4_download(storage_dir, model)
+                        need_gb = max(1, int(round(q4_plan["required_free_bytes"] / 1e9)))
+                    else:
+                        need_gb = MODELS[model]["need_gb"]
+                    free_gb = shutil.disk_usage(storage_dir).free / 1e9
                     ui.say("disk", f=free_gb, n=need_gb)
                     if free_gb < need_gb:
                         ui.say("disk_short", n=need_gb)
-                        ui.say("dl_switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]))
-                        model, mdir, loop_passes = back
+                        ui.say("dl_switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]) if back[0] in MODELS else back[0])
+                        model, mdir, loop_passes, a.model_dir = back
                         env["YASAKANI_MODEL_DIR"] = mdir
                         continue
-                    told_dl = open_check_server(ui, reopen, model, inst, gpu_watch, phase="downloading", available=avail)
+                    sw_cancel = threading.Event()
+                    told_dl = open_check_server(ui, reopen, model, inst, gpu_watch, phase="downloading", available=avail,
+                                                cancel_event=sw_cancel, setup=live_setup)
+                    sw_sess = getattr(told_dl, "_web_session", None) if told_dl is not None else None
+
+                    def _sw_prog(**kw):
+                        live_setup._update(**kw)
+                        if sw_sess is not None:
+                            sw_sess.set_progress(**kw)
+
+                    dl_cancelled = False
                     try:
-                        dl_rc = fetch_model(ui, vpy, env, model, mdir)
+                        dl_rc = fetch_model(ui, vpy, env, model, mdir, storage_dir=storage_dir,
+                                            progress_cb=_sw_prog, cancel_event=sw_cancel)
                         if dl_rc == 0 and model == "inkling2" and INK2_IMAGE and ink2_has_image(mdir) and not pillow_ok(vpy):
                             ui.say("pillow_add")
                             add_pillow(vpy)
+                        elif dl_rc == 0 and is_qwen4_model_dir(mdir):
+                            q4_i = inspect_qwen4_folder(mdir)
+                            if q4_i and q4_i.get("vision") and not pillow_ok(vpy):
+                                ui.say("pillow_add")
+                                add_pillow(vpy, env=env)
+                    except SetupCancelled:
+                        dl_rc = 1
+                        dl_cancelled = True
                     finally:
                         if told_dl is not None:
                             close_page_server(told_dl)
-                    if dl_rc != 0 or not os.path.isfile(os.path.join(mdir, "yasakani.json")):
-                        ui.say("dl_fail", e="exit code %d" % dl_rc)
-                        ui.say("dl_switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]))
-                        model, mdir, loop_passes = back
+                    if dl_cancelled or dl_rc != 0 or not os.path.isfile(os.path.join(mdir, "yasakani.json")):
+                        if not dl_cancelled:
+                            ui.say("dl_fail", e="exit code %d" % dl_rc)
+                        ui.say("dl_switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]) if back[0] in MODELS else back[0])
+                        model, mdir, loop_passes, a.model_dir = back
                         env["YASAKANI_MODEL_DIR"] = mdir
                         continue
                     got[model] = True
                     save_state(state_path, st)
+                if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+                    q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env)
+                    if q4_lib:
+                        env["YASAKANI_QWEN4_DLL"] = q4_lib
                 context_note(gpu_watch.get(fresh=True)["used_mib"])
-                inst2 = installed_models(home, got, quality_fits, speed_fits=speed_fits)
+                inst2 = installed_models(storage_dir, got, quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
                 told = None if checks_done() else open_check_server(ui, reopen, model, inst2, gpu_watch, available=avail)
                 try:
                     rc = run_checks()
@@ -5942,8 +7500,8 @@ def main(argv=None):
                     # The state file and the settings file name a model only after it passed the checks, so they still name the
                     # model before.  The page goes on with that one.
                     print()
-                    ui.say("switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]))
-                    model, mdir, loop_passes = back
+                    ui.say("switch_back", m=ui.t("m_" + model), o=ui.t("m_" + back[0]) if back[0] in MODELS else back[0])
+                    model, mdir, loop_passes, a.model_dir = back
                     env["YASAKANI_MODEL_DIR"] = mdir
                     continue
                 st["model"] = model

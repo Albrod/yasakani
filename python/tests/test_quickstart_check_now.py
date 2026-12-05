@@ -387,7 +387,7 @@ class PageTests(W.Base):
         self.assertIn('<span id="ver_v"></span>', row)
         self.assertIn('<button class="btn2" id="chk_upd" type="button" hidden></button>', row)
         self.assertIn('id="chk_note"', row)
-        self.assertIn("fetch('/webchat/check_update', { method: 'POST', headers: { 'X-YASAKANI-Control': token }", text)
+        self.assertIn("fetchWithControlToken('/webchat/check_update'", text)
         self.assertIn("const show = controls && cfg.update_check_now === true && !cfg.update && !quiet();", text)
         self.assertIsNone(re.search(r"<[^>]+\son[a-z]+\s*=", text), "an inline handler")
         self.assertIn("$('chk_upd').addEventListener('click'", text)

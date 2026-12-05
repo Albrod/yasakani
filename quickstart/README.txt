@@ -1,4 +1,4 @@
-YASAKANI quickstart 0.6.3
+YASAKANI quickstart 0.6.4
 =========================
 
 日本語
@@ -9,8 +9,10 @@ Windows 11 および Linux（NVIDIA RTX 1 枚）で、YASAKANI をすぐに試�
   - Windows: この zip を C:\yasakani のような英数字だけの場所に展開し、START.cmd をダブルクリックします。
   - Linux: リポジトリ直下の ./START.sh を実行します（Python 3.10 以上とビルド済み libyskn.so または YASAKANI_DLL を使用）。
   1. 初回起動時は、黒い画面で番号を入力しなくてもブラウザーのセットアップウィザード（#setup）が自動で開きます。
-     ハードウェア確認・6 モデル選択（品質 / 最速 / 最高品質 / 軽量〔12 GB〜〕 / Inkling-2 Mini〔試験的〕 / Gemma 4 31B〔3-bit・試験的〕）・
-     進捗バー付きダウンロード（中断・再開対応）・点検（info・verify・selfcheck）まで画面内で完結します。
+     ハードウェア確認・全 10 モデル選択（Qwen4-35B-A3B 4 ティア〔32 GB 最高品質 / 24 GB 高品質 / 16 GB バランス / 12 GB コンパクト〕・
+     品質 / 最速 / 最高品質 / 軽量〔12 GB〜〕 / Inkling-2 Mini〔試験的〕 / Gemma 4 31B〔3-bit・試験的〕）・
+     保存先フォルダー変更・ハードウェア再スキャン・進捗バー付きダウンロード（速度・残り時間・SHA-256 検証・中断再開対応）・
+     点検（info・verify・selfcheck）まで画面内で完結します。
   2. 点検まで済むと、次からは START.cmd（または ./START.sh）を開くだけで、ブラウザーのチャット画面が直接開きます。
      従来のコンソールメニューを出す時は、コマンドプロンプトや端末で START.cmd --menu（または ./START.sh --menu）と打ちます。
 
@@ -18,7 +20,9 @@ START.cmd / START.sh がすること
   - このパソコンの確認（Python 3.10 以上、GPU、NVIDIA のドライバー 580 以上、空き容量）
   - Windows ではエンジンの zip を公開ページからダウンロードして SHA-256 を確認（Linux では libyskn.so を自動検出）
   - このフォルダーの中に専用の Python 環境（venv）を作ってパッケージを導入
-  - モデル（約 8.4〜15.9 GB）を Hugging Face からダウンロード（レジューム対応）
+  - モデル（従来モデル約 8.4〜15.9 GB、Qwen4-35B-A3B 本体約 8.7〜17.9 GiB＋共有サイドカー）を Hugging Face からダウンロード（レジューム対応）
+  - Qwen4-35B-A3B の共通ファイル（PLE・DFlash2・Vision・トークナイザー）は qwen4_shared/ に 1 回だけ保存し、他の Qwen4 ティアと重複ゼロで共有
+  - ホスト RAM に応じて PLE を自動選択（RAM 22 GiB 以上は高精度 .ple8、16 GB 帯など 22 GiB 未満は省メモリ .ple4＋--ple-mode mmap）
   - 点検（yasakani info・verify・selfcheck）
   - ローカル専用（127.0.0.1）のブラウザー GUI と OpenAI 互換 API サーバーを起動
 
@@ -47,10 +51,12 @@ START.cmd / START.sh がすること
     ・「エージェント & API（#agent）」：DeepSeek Harness 1 クリック起動（テレメトリ・プラグイン管理・DeepSeek クラウド連携の 20 プラグイン無効化＋
       追加 VRAM ゼロ）、ツール呼び出しプレイグラウンド（内蔵モックツール・カスタム JSON ツール・tool_choice・1 クリックでモック結果を返して続行）、
       Python SDK・curl・Claude Code・Continue / Cursor / Open WebUI 向けの設定スニペットをそのままコピーできます。
-    ・「セットアップ（#setup）」＆モデルドロワー：ハードウェア確認や全 6 モデルの導入・切り替え・更新確認、および Qwen4-35B-A3B の 4 プロファイル計画を行えます。
-    ・Qwen4-35B-A3B（LNORD MoE・32/24/16/12 GB 向け 4 プロファイル）：Layer-1 PLE（.ple8 / .ple4）をホスト RAM へ逃がし、
-      単体 GPU 1 枚で最大 1M RotG4 文脈・DFlash2 先読み・Vision Q8（画像入力）に対応します。変換済みフォルダーは
-      START.cmd --model-dir <フォルダー>（Linux では ./START.sh --model-dir <フォルダー>）で起動でき、models/ 配下にあれば #setup で自動検出します。
+    ・「セットアップ（#setup）」＆モデルドロワー：ハードウェア確認・再スキャン・保存先フォルダー変更・全 10 モデルの 1 クリック導入と切り替え・更新確認を行えます。
+    ・Qwen4-35B-A3B（LNORD MoE・32/24/16/12 GB 向け 4 ティア）：Layer-1 PLE（.ple8 / .ple4）をホスト RAM へ逃がし、
+      単体 GPU 1 枚で最大 1M RotG4 文脈・DFlash2 先読み・Vision Q8（画像入力、Pillow 自動確認）に対応します。
+      #setup・モデルドロワー・--model qwen4-35b-a3b-balanced-16gb 等から 1 クリック導入でき、共通サイドカーは
+      models/ の外にある qwen4_shared/ に 1 回だけ保存してハードリンク（非対応ドライブでは相対パス参照）で共有します。
+      手元の変換済みフォルダーも START.cmd --model-dir <フォルダー>（Linux では ./START.sh --model-dir <フォルダー>）で起動でき、モデルドロワーから他モデルへの切替も可能です。
     終わる時は画面の「終了」ボタンを押すか、起動ウィンドウで Enter を押します。START.cmd が正常に終わると黒い画面は自動で閉じ、エラー時のみキー待ちになります。
   - 入れた物は全てこのフォルダーの中に置きます。パソコン全体には何も入れません。やめる時はこのフォルダーを消すだけです。
   - Windows の配布ファイルにはコード署名がありません。警告が出たら発行元と入手先を確認したうえで実行してください。
@@ -75,9 +81,11 @@ A starter for running YASAKANI locally on Windows 11 or Linux with one NVIDIA RT
 How to use
   - Windows: unpack this zip to a plain ASCII path such as C:\yasakani and double-click START.cmd.
   - Linux: run ./START.sh from the repository root (requires Python 3.10+ and built libyskn.so or YASAKANI_DLL).
-  1. On first run, the browser Setup Wizard (#setup) opens automatically with no terminal prompts: check GPU/driver/disk,
-     pick any of the 6 models (quality, speed, max, light [12 GB+], Inkling-2 Mini [experimental], Gemma 4 31B [3-bit experimental]),
-     watch resumable download progress, inspect verification badges (info, verify, selfcheck), and launch straight into Chat.
+  1. On first run, the browser Setup Wizard (#setup) opens automatically with no terminal prompts: check GPU/driver/RAM/disk,
+     pick any of the 10 models (4 Qwen4-35B-A3B tiers [32 GB max-quality, 24 GB quality, 16 GB balanced, 12 GB compact],
+     plus quality, speed, max, light [12 GB+], Inkling-2 Mini [experimental], Gemma 4 31B [3-bit experimental]),
+     change the storage folder or re-scan hardware anytime, watch resumable download & SHA-256 verification progress
+     (with moving-average MB/s and ETA), inspect verification badges (info, verify, selfcheck), and launch straight into Chat.
   2. Once checks have passed, double-clicking START.cmd (or running ./START.sh) opens the browser workspace directly.
      For the classic console menu, run START.cmd --menu (or ./START.sh --menu).
 
@@ -85,7 +93,9 @@ What START.cmd / START.sh does
   - checks this computer (Python 3.10+, NVIDIA GPU, driver 580+, free disk space)
   - on Windows: downloads the engine zip from GitHub Releases and checks SHA-256 (on Linux: detects libyskn.so)
   - creates a private Python venv inside this folder and installs the yasakani package
-  - downloads the selected model (about 8.4 to 15.9 GB) from Hugging Face with resume support
+  - downloads the selected model (about 8.4 to 15.9 GB for Qwen3.8/Inkling-2/Gemma 4, or 8.7 to 17.9 GiB weights + shared sidecars for Qwen4-35B-A3B) from Hugging Face with resume support
+  - stores shared Qwen4-35B-A3B sidecars (PLE, DFlash2, Vision, tokenizer) once in qwen4_shared/ outside models/ so switching tiers uses zero duplicate downloads
+  - automatically picks Host RAM PLE mode (>= 22 GiB RAM: .ple8; < 22 GiB RAM such as 16 GB PCs: smaller .ple4 + --ple-mode mmap)
   - runs integrity checks (yasakani info, verify, selfcheck)
   - launches the local-only (127.0.0.1) browser workspace and OpenAI-compatible API server
 
@@ -111,10 +121,12 @@ Good to know
     - Agent & API (#agent): 1-click zero-telemetry DeepSeek Harness launcher (20 telemetry, plugin-manager & DeepSeek-cloud plugins disabled, zero extra VRAM),
       interactive Tool-Use Playground (built-in mock tools, custom JSON tools, tool_choice, 1-click mock tool continuation),
       and copyable snippets for Python OpenAI SDK, curl, Claude Code, and Continue / Cursor / Open WebUI.
-    - Setup (#setup) & Model drawer: inspect hardware, switch installed models, download & switch new models, check for updates, and view Qwen4-35B-A3B profile plans.
-    - Qwen4-35B-A3B (LNORD MoE, 4 profiles for 32/24/16/12 GB GPUs): offloads Layer-1 PLE (.ple8 / .ple4) to Host RAM so one GPU
-      supports up to 1M RotG4 context plus optional DFlash2 speculative decoding and Vision Q8 image input. Launch any local converted
-      folder via START.cmd --model-dir <folder> (or ./START.sh --model-dir <folder>); folders placed under models/ are auto-detected in #setup.
+    - Setup (#setup) & Model drawer: inspect and re-scan hardware, change the storage folder, 1-click download and switch any of the 10 models (including all 4 Qwen4-35B-A3B tiers), and check for updates.
+    - Qwen4-35B-A3B (LNORD MoE, 4 tiers for 32/24/16/12 GB GPUs): offloads Layer-1 PLE (.ple8 / .ple4) to Host RAM so one GPU
+      supports up to 1M RotG4 context plus optional DFlash2 speculative decoding and Vision Q8 image input (checks Pillow availability).
+      Install in 1 click from #setup, the Model drawer, or --model qwen4-35b-a3b-balanced-16gb; shared sidecars live once in qwen4_shared/
+      and are hardlinked (or referenced via relative paths in yasakani.json on exFAT/cross-device drives) with automatic reverse-seeding from existing local folders.
+      Launch any custom converted folder via START.cmd --model-dir <folder> (or ./START.sh --model-dir <folder>); the Model drawer stays unlocked for switching.
     To stop, click Quit in the page or press Enter in the launcher window. When START.cmd ends cleanly the window closes automatically.
   - Everything stays inside this folder; nothing is installed system-wide. Delete the folder to remove it.
   - Windows release files are not code-signed. Verify the publisher and source before running if SmartScreen prompts.

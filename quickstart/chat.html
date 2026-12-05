@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>YASAKANI</title>
 <!--
@@ -365,8 +365,43 @@
     background: linear-gradient(180deg, var(--accent-dim) 0%, var(--panel) 56%);
     box-shadow: inset 0 2px 0 var(--accent), var(--accent-glow);
   }
-  .mcard.disabled { opacity: 0.44; cursor: not-allowed; }
-  .mcard.disabled:hover { transform: none; border-color: var(--line); background: var(--panel2); }
+  .mcard.disabled { opacity: 0.82; cursor: not-allowed; border-color: rgba(248, 113, 113, 0.28); }
+  .mcard.disabled:hover { transform: none; border-color: rgba(248, 113, 113, 0.28); background: var(--panel2); }
+  .mcard-unfit {
+    font-size: 11.5px; line-height: 1.45; color: var(--err); background: var(--err-bg);
+    border: 1px solid rgba(248, 113, 113, 0.24); border-radius: 8px; padding: 6px 9px;
+  }
+  .mcard-note {
+    font-size: 11.5px; line-height: 1.45; color: var(--info); background: var(--info-bg);
+    border: 1px solid rgba(147, 197, 253, 0.22); border-radius: 8px; padding: 5px 9px;
+  }
+  .storage-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+    margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12px;
+  }
+  .storage-bar code {
+    font-family: var(--mono); font-size: 11.5px; background: var(--code-bg);
+    border: 1px solid var(--line); border-radius: 7px; padding: 3px 8px; color: var(--ink);
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .load-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .load-pbar { height: 5px; background: var(--panel3); border-radius: 99px; overflow: hidden; margin: 7px 0 4px; }
+  .load-pbar i { display: block; height: 100%; width: 0%; background: var(--accent-fill); border-radius: 99px; transition: width 0.25s ease; }
+  .load-meta { font-family: var(--mono); font-size: 11.5px; color: var(--ink2); font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .md-sw-box {
+    background: var(--panel); border: 1px solid var(--line2); border-radius: 11px;
+    padding: 11px 13px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .md-sw-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; font-weight: 700; }
+  #m_list .m-item {
+    padding: 9px 11px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; margin-bottom: 7px; display: flex; flex-direction: column; gap: 5px;
+  }
+  #m_list .m-item.vision-hi { border-color: var(--info); box-shadow: 0 0 0 1px var(--info-bg); }
+  #m_list .m-item.unfit { border-color: rgba(248, 113, 113, 0.28); }
+  #m_list .m-item-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  #m_list .m-item-sub { font-size: 11.5px; color: var(--ink2); line-height: 1.45; }
+  #m_list .m-item-unfit { font-size: 11.5px; color: var(--err); line-height: 1.45; }
   .mcard.info-only { cursor: default; }
   .mcard.info-only:hover { transform: none; border-color: var(--line); background: var(--panel2); }
   .mcard.info-only.selected:hover { border-color: var(--focus-line); background: linear-gradient(180deg, var(--accent-dim) 0%, var(--panel) 56%); }
@@ -823,6 +858,7 @@
     padding: 9px 12px; font-size: 13.5px; color: var(--ink);
   }
   .modal-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .modal-msg { margin: 0; font-size: 13px; color: var(--ink2); line-height: 1.6; white-space: pre-wrap; }
   .modal-acts { display: flex; justify-content: flex-end; gap: 8px; }
   .toast {
     position: fixed; right: 22px; bottom: 44px; z-index: 70;
@@ -830,6 +866,69 @@
     border-radius: 10px; padding: 8px 15px; font-size: 12.5px; font-weight: 700;
     box-shadow: var(--shadow); pointer-events: none;
   }
+
+  /* ---- Context Meter, Jump-to-Bottom, Vision Banner, Thumbnails, Continue, Preview ---- */
+  .ctx-meter {
+    display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; border-radius: 9px;
+    background: var(--panel); border: 1px solid var(--line); box-shadow: var(--edge);
+    font-family: var(--mono); font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--ink2);
+    white-space: nowrap;
+  }
+  .ctx-meter.warn { border-color: var(--warn); color: var(--warn); }
+  .ctx-meter.err { border-color: var(--err); color: var(--err); }
+  .ctx-bar { width: 46px; height: 5px; background: var(--panel3); border-radius: 99px; overflow: hidden; flex-shrink: 0; }
+  .ctx-bar i { display: block; height: 100%; width: 0%; background: var(--accent-fill); transition: width 0.25s ease; }
+  .ctx-meter.warn .ctx-bar i { background: var(--warn); }
+  .ctx-meter.err .ctx-bar i { background: var(--err); }
+
+  .jump-bottom {
+    position: absolute; left: 50%; bottom: 132px; transform: translateX(-50%); z-index: 25;
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 99px;
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line2);
+    box-shadow: var(--shadow), var(--edge); font-size: 12px; font-weight: 700; cursor: pointer;
+    transition: border-color 0.15s, background 0.15s, transform 0.14s;
+  }
+  .jump-bottom:hover { border-color: var(--accent); background: var(--panel2); transform: translateX(-50%) translateY(-1px); }
+
+  .vision-banner {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px;
+    background: var(--warn-bg); border: 1px solid rgba(229, 192, 123, 0.35); border-radius: 10px;
+    padding: 8px 12px; margin-bottom: 8px; font-size: 12.5px; color: var(--ink);
+  }
+  .vision-banner-acts { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+  .chip-thumb {
+    width: 24px; height: 24px; border-radius: 5px; object-fit: cover; flex-shrink: 0;
+    border: 1px solid var(--line); background: var(--code-bg);
+  }
+  .msg-imgs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .msg-img-card {
+    display: flex; flex-direction: column; gap: 3px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 9px; padding: 5px; max-width: 180px;
+  }
+  .msg-img-thumb {
+    display: block; max-width: 168px; max-height: 132px; width: auto; height: auto;
+    border-radius: 6px; object-fit: contain; background: var(--code-bg);
+  }
+  .msg-img-cap {
+    font-size: 10.5px; font-family: var(--mono); color: var(--dim);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  .continue-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px;
+    padding: 8px 12px; border-radius: 10px; background: var(--warn-bg);
+    border: 1px solid rgba(229, 192, 123, 0.3); font-size: 12.5px; color: var(--warn);
+  }
+  .continue-btn { font-size: 12px; padding: 4px 12px; }
+
+  .cb-preview {
+    border-top: 1px solid var(--line); background: #ffffff; padding: 0;
+  }
+  .cb-iframe {
+    display: block; width: 100%; height: 280px; border: 0; background: #ffffff;
+  }
+  .cb-act.on { border-color: var(--accent); background: var(--accent-fill); color: var(--on-accent); font-weight: 700; }
 
   @media (max-width: 1120px) {
     header.appbar { flex-wrap: wrap; padding: 8px 12px; gap: 6px 10px; }
@@ -911,8 +1010,13 @@
 </div>
 <div class="load-strip" id="load" hidden>
   <div class="col-wide">
-    <div class="lt" id="load_text"></div>
+    <div class="load-top">
+      <div class="lt" id="load_text"></div>
+      <button class="btn2 danger" id="load_cancel" type="button" hidden></button>
+    </div>
     <div class="track" id="load_bar"><i></i></div>
+    <div class="load-pbar" id="load_pbar_wrap" hidden><i id="load_pbar"></i></div>
+    <div class="load-meta" id="load_meta" hidden></div>
     <div class="lh" id="load_hint"></div>
   </div>
 </div>
@@ -932,9 +1036,19 @@
       <div class="card">
         <div class="card-title">
           <span id="wiz_hw_title"></span>
-          <span class="badge green" id="wiz_drv_badge"></span>
+          <div class="line">
+            <button class="btn2" id="wiz_rescan_btn" type="button"></button>
+            <span class="badge green" id="wiz_drv_badge"></span>
+          </div>
         </div>
         <div class="hw-grid" id="wiz_hw_grid"></div>
+        <div class="storage-bar" id="wiz_storage_bar">
+          <span class="k" id="wiz_storage_lbl" style="font-weight:700;color:var(--ink2)"></span>
+          <code id="wiz_storage_path">–</code>
+          <span class="badge dim" id="wiz_storage_free" hidden></span>
+          <button class="btn2" id="wiz_storage_btn" type="button" style="font-size:12px;padding:4px 10px"></button>
+          <span class="hint bad" id="wiz_storage_err" style="margin:0"></span>
+        </div>
       </div>
 
       <div class="card">
@@ -978,6 +1092,7 @@
           <span id="wiz_prog_bytes"></span>
           <span id="wiz_prog_speed"></span>
         </div>
+        <div class="hint" id="wiz_prog_verify" style="font-family:var(--mono);margin-top:6px" hidden></div>
         <div class="check-badges" id="wiz_checks"></div>
         <div style="margin-top:14px" id="wiz_ready_bar" hidden>
           <button class="btn" id="wiz_go_chat" type="button"></button>
@@ -1011,17 +1126,29 @@
         <span class="preset-badge" id="preset_badge"></span>
         <span class="badge blue" id="rf_badge" hidden>JSON</span>
         <div class="chat-toolbar-right">
+          <div class="ctx-meter" id="ctx_meter" hidden>
+            <span class="ctx-bar"><i id="ctx_meter_bar"></i></span>
+            <span id="ctx_meter_txt">CTX 0</span>
+          </div>
           <button class="icon-btn" id="open_settings" type="button"></button>
         </div>
       </div>
 
       <main id="main"><div class="col" id="log"></div></main>
+      <button class="jump-bottom" id="jump_bottom" type="button" hidden><span aria-hidden="true">↓</span><span id="jump_bottom_txt"></span></button>
 
       <div class="composer" id="composer">
         <div class="col">
           <div class="branch-banner" id="branch_banner" hidden>
             <span id="branch_banner_txt"></span>
             <button class="link" id="branch_cancel" type="button"></button>
+          </div>
+          <div class="vision-banner" id="vision_banner" role="status" hidden>
+            <span id="vision_banner_txt"></span>
+            <div class="vision-banner-acts">
+              <button class="btn2" id="vision_switch_btn" type="button" style="font-size:12px;padding:4px 10px"></button>
+              <button class="icon-btn" id="vision_banner_close" type="button" style="padding:3px 8px">✕</button>
+            </div>
           </div>
           <div class="imgnote" id="imgnote" role="status" hidden></div>
           <div class="chips" id="chips" hidden></div>
@@ -1106,7 +1233,10 @@
 
       <div class="card" id="speed_card">
         <div class="card-title">
-          <span id="sp_title"></span>
+          <div class="line">
+            <span id="sp_title"></span>
+            <span class="badge blue" id="sp_q4_badge" hidden>Qwen4 MoE</span>
+          </div>
           <span class="hint" id="sp_state" style="margin:0"></span>
         </div>
         <p class="hint" id="sp_lead" style="margin:0 0 12px"></p>
@@ -1228,6 +1358,7 @@
 
           <div class="line">
             <button class="btn" id="ag_send" type="button"></button>
+            <button class="btn stop" id="ag_stop" type="button" hidden></button>
             <button class="btn2" id="ag_run_mock" type="button" hidden></button>
             <button class="btn2" id="ag_clear" type="button"></button>
             <span class="hint" id="ag_status" style="margin:0"></span>
@@ -1355,8 +1486,33 @@
     <button class="icon-btn" id="close_model" type="button">✕</button>
   </div>
   <div class="drawer-body">
+    <div class="md-sw-box" id="md_sw_prog" hidden>
+      <div class="md-sw-top">
+        <span id="md_sw_msg"></span>
+        <button class="btn2 danger" id="md_sw_cancel" type="button" style="font-size:11.5px;padding:3px 9px"></button>
+      </div>
+      <div class="pbar-wrap" style="margin:2px 0"><div class="pbar-fill" id="md_sw_pbar"></div></div>
+      <div class="load-meta" id="md_sw_meta"></div>
+    </div>
     <div class="kv"><div class="k" id="md_l_state"></div><div class="v" id="m_state"></div></div>
-    <div class="kv"><div class="k" id="md_l_models"></div><div class="v"><div id="m_list"></div><p class="hint bad" id="m_note"></p><p class="hint" id="m_hint"></p></div></div>
+    <div class="kv">
+      <div class="k">
+        <div id="md_l_models"></div>
+        <button class="btn2" id="md_rescan_btn" type="button" style="margin-top:8px;font-size:11.5px;padding:4px 9px"></button>
+      </div>
+      <div class="v"><div id="m_list"></div><p class="hint bad" id="m_note"></p><p class="hint" id="m_hint"></p></div>
+    </div>
+    <div class="kv" id="row_storage">
+      <div class="k" id="md_l_storage"></div>
+      <div class="v">
+        <div class="line">
+          <code id="md_storage_path">–</code>
+          <span class="badge dim" id="md_storage_free" hidden></span>
+          <button class="btn2" id="md_storage_btn" type="button" style="font-size:11.5px;padding:3px 9px"></button>
+        </div>
+        <p class="hint bad" id="md_storage_err"></p>
+      </div>
+    </div>
     <div class="kv" id="row_loop" hidden><div class="k" id="md_l_loop"></div><div class="v"><div class="line" id="loop_btns"></div><p class="hint" id="loop_hint"></p></div></div>
     <div class="kv"><div class="k" id="md_l_gpu"></div><div class="v"><span id="gpu_name"></span><span class="sub" id="gpu_drv"></span></div></div>
     <div class="kv"><div class="k" id="md_l_mem"></div><div class="v"><div class="mem" id="mem_bar" hidden><i id="mem_fill"></i></div><span id="mem_text"></span></div></div>
@@ -1374,6 +1530,14 @@
   <div class="modal-acts">
     <button class="btn2" id="im_cancel" type="button"></button>
     <button class="btn" id="im_ok" type="button"></button>
+  </div>
+</div>
+<div class="modal-card" id="confirm_modal" role="dialog" aria-modal="true" hidden>
+  <h4 id="cm_title"></h4>
+  <p class="modal-msg" id="cm_msg"></p>
+  <div class="modal-acts">
+    <button class="btn2" id="cm_cancel" type="button"></button>
+    <button class="btn danger" id="cm_ok" type="button"></button>
   </div>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
@@ -1554,6 +1718,51 @@ const TEXT = {
     theme_dark: 'Dark', theme_light: 'Light', theme_hc: 'High Contrast',
     spark_wait: 'GPU 計測待機中…', ag_running: '実行中…', ag_done: '完了', ag_calls: 'ツール呼出 {n} 件',
     sb_imp_err: '読込エラー: ', modal_ok: '保存', modal_cancel: 'キャンセル', toast_copied: 'コピーしました',
+    m_qwen4_max32: 'Qwen4-35B-A3B 最高品質 (32 GB · 1M)',
+    m_qwen4_qual24: 'Qwen4-35B-A3B 高品質 (24 GB · 1M)',
+    m_qwen4_bal16: 'Qwen4-35B-A3B バランス〈推奨〉(16 GB · 256K)',
+    m_qwen4_comp12: 'Qwen4-35B-A3B コンパクト (12 GB · 128K)',
+    m_desc_q4_max32: 'MoE LNORD K=8 + Dense Q8_32。32 GB GPU で 1M 文脈＋DFlash2＋Vision 同時搭載。',
+    m_desc_q4_qual24: 'MoE/Dense LNORD K=8。24 GB GPU 1 枚で 1M 文脈＋DFlash2＋Vision に対応。',
+    m_desc_q4_bal16: 'MoE LNORD K=6 + Dense K=8。16 GB GPU 推奨・256K 文脈＋Vision 対応。',
+    m_desc_q4_comp12: 'MoE LNORD K=4 + Dense K=6。12 GB GPU でも軽快動作・128K 文脈対応。',
+    wiz_rescan: '再スキャン', rescan_done: 'ハードウェアとモデル一覧を再スキャンしました',
+    storage_lbl: '保存先フォルダ', storage_change: '変更',
+    storage_prompt: 'モデル保存先フォルダのパスを入力:', storage_saved: '保存先フォルダを更新しました',
+    storage_free: '空き {g} GiB',
+    wiz_models_title_n: 'ステップ 2: モデルを選択（全 {n} モデル）',
+    wiz_unfit_generic: 'この PC の GPU VRAM またはホスト RAM が不足しているため選択できません。',
+    wiz_dl_net: '追加 DL 約 {g} GiB',
+    wiz_phase_dl: 'ダウンロード中', wiz_phase_verify: 'SHA-256 検証中',
+    wiz_phase_link: '共有ファイルをリンク中…', wiz_phase_ready: '準備完了',
+    cancel_btn: 'キャンセル', cancel_sent: 'キャンセルを要求しました',
+    md_unlocked_hint: '--model-dir 起動中でも、この一覧から対応モデルへ 1 クリックで切り替えできます。',
+    vision_inactive: '現在のモデルでは画像入力（Vision）が無効です。Vision 対応モデルに切り替えると画像を送信できます。',
+    vision_switch_btn: 'Vision モデルへ切替',
+    img_converted: '{m} を PNG に変換しました',
+    continue_btn: '続きを生成',
+    continue_prompt: '直前の応答が最大トークン数で途中終了しました。重複を避け、直前の文章・コードの続きからそのまま続けてください。',
+    ctx_meter_tip: 'コンテキスト使用量: {u} / {m} トークン ({p}%)',
+    ctx_meter_est: '推定コンテキスト使用量: 約 {u} トークン',
+    jump_bottom: '最新へ',
+    code_preview: 'プレビュー', code_hide_preview: 'プレビューを閉じる',
+    del_chat_title: '会話を削除しますか？',
+    del_chat_msg: '「{t}」を削除します。この操作は元に戻せません。',
+    del_msg_title: 'メッセージ分岐を削除しますか？',
+    del_msg_msg: 'このメッセージと配下の返信（計 {n} 件）を削除します。この操作は元に戻せません。',
+    del_confirm_ok: '削除する',
+    diag_st_ok: '正常', diag_st_warn: '注意', diag_st_err: '異常',
+    diag_st_run: '実行中', diag_st_wait: '待機', diag_st_skip: 'スキップ',
+    diag_lbl_engine_health: 'エンジン稼働状態', diag_lbl_gpu_driver: 'GPU / ドライバー',
+    diag_lbl_context_capacity: 'コンテキスト容量', diag_lbl_loopback_security: 'ローカル隔離セキュリティ',
+    diag_lbl_metrics_endpoint: 'Prometheus /metrics 計測',
+    dk_server_avg: 'サーバー平均', dk_draft_lbl: '先読み', dk_runs: '{n} 回',
+    dk_cached_tok: 'キャッシュ済', dk_cached: 'キャッシュ', dk_unavail: '取得不可',
+    dk_q4_acc_l: 'DFlash2 受容率 (Qwen4)', dk_q4_acc_sub: 'Qwen4 MoE（計測時のみ表示）',
+    dk_q4_tau_sub: 'Qwen4 MoE',
+    sp_lead_q4: 'Qwen4-35B-A3B MoE の通常生成速度と初回応答時間（TTFT）をブラウザー内で計測します。',
+    sp_note_q4: 'ブラウザー計測値です。Qwen3.8 専用の先読み編集ベンチは Qwen4 MoE では非表示にしています。',
+    ag_stop: '停止',
   },
   en: {
     title: 'YASAKANI', me: 'You', ai: 'YASAKANI',
@@ -1719,6 +1928,51 @@ const TEXT = {
     theme_dark: 'Dark', theme_light: 'Light', theme_hc: 'High Contrast',
     spark_wait: 'Waiting for GPU samples…', ag_running: 'Running…', ag_done: 'Done', ag_calls: '{n} tool_call(s)',
     sb_imp_err: 'Import error: ', modal_ok: 'Save', modal_cancel: 'Cancel', toast_copied: 'Copied to clipboard',
+    m_qwen4_max32: 'Qwen4-35B-A3B Max-Quality (32 GB · 1M)',
+    m_qwen4_qual24: 'Qwen4-35B-A3B Quality (24 GB · 1M)',
+    m_qwen4_bal16: 'Qwen4-35B-A3B Balanced (16 GB · 256K)',
+    m_qwen4_comp12: 'Qwen4-35B-A3B Compact (12 GB · 128K)',
+    m_desc_q4_max32: 'MoE LNORD K=8 + Dense Q8_32. Fits 1M context + DFlash2 + Vision on 32 GB GPUs.',
+    m_desc_q4_qual24: 'MoE/Dense LNORD K=8. High-quality 1M context + DFlash2 + Vision tier for 24 GB GPUs.',
+    m_desc_q4_bal16: 'MoE LNORD K=6 + Dense K=8. Recommended 16 GB tier with 256K context + Vision.',
+    m_desc_q4_comp12: 'MoE LNORD K=4 + Dense K=6. Fast, lightweight 12 GB tier with 128K context.',
+    wiz_rescan: 'Re-scan', rescan_done: 'Hardware and models re-scanned',
+    storage_lbl: 'Storage Folder', storage_change: 'Change',
+    storage_prompt: 'Enter model storage folder path:', storage_saved: 'Storage folder updated',
+    storage_free: '{g} GiB free',
+    wiz_models_title_n: 'Step 2: Choose a Model ({n} Available)',
+    wiz_unfit_generic: 'Insufficient GPU VRAM or Host RAM for this tier on this machine.',
+    wiz_dl_net: '~{g} GiB net DL',
+    wiz_phase_dl: 'Downloading', wiz_phase_verify: 'Verifying SHA-256',
+    wiz_phase_link: 'Linking shared files…', wiz_phase_ready: 'Ready',
+    cancel_btn: 'Cancel', cancel_sent: 'Cancellation requested',
+    md_unlocked_hint: 'Switching is unlocked even under --model-dir. Click any compatible model to switch or download.',
+    vision_inactive: 'Vision input is inactive on the current model. Switch to a Vision-capable model to send images.',
+    vision_switch_btn: 'Switch to Vision Model',
+    img_converted: 'Converted {m} to PNG',
+    continue_btn: 'Continue',
+    continue_prompt: 'Your previous response stopped at the token limit. Continue directly from where you left off without repeating earlier text.',
+    ctx_meter_tip: 'Context usage: {u} / {m} tokens ({p}%)',
+    ctx_meter_est: 'Estimated context usage: ~{u} tokens',
+    jump_bottom: 'Jump to bottom',
+    code_preview: 'Preview', code_hide_preview: 'Hide Preview',
+    del_chat_title: 'Delete conversation?',
+    del_chat_msg: 'Delete "{t}"? This action cannot be undone.',
+    del_msg_title: 'Delete message branch?',
+    del_msg_msg: 'Delete this message and its replies ({n} node(s) total)? This action cannot be undone.',
+    del_confirm_ok: 'Delete',
+    diag_st_ok: 'OK', diag_st_warn: 'Warning', diag_st_err: 'Error',
+    diag_st_run: 'Running', diag_st_wait: 'Pending', diag_st_skip: 'Skipped',
+    diag_lbl_engine_health: 'Engine Health', diag_lbl_gpu_driver: 'GPU & Driver',
+    diag_lbl_context_capacity: 'Context Capacity', diag_lbl_loopback_security: 'API Loopback Security',
+    diag_lbl_metrics_endpoint: 'Telemetry /metrics',
+    dk_server_avg: 'server avg', dk_draft_lbl: 'draft', dk_runs: '{n} runs',
+    dk_cached_tok: 'cached tok', dk_cached: 'cached', dk_unavail: 'unavailable',
+    dk_q4_acc_l: 'DFlash2 Acceptance (Qwen4)', dk_q4_acc_sub: 'Qwen4 MoE (shown when reported)',
+    dk_q4_tau_sub: 'Qwen4 MoE',
+    sp_lead_q4: 'Measure Qwen4-35B-A3B MoE generation throughput and TTFT directly in the browser.',
+    sp_note_q4: 'In-browser figure. Qwen3.8 look-ahead edit benchmarks do not apply to Qwen4 MoE.',
+    ag_stop: 'Stop',
   },
 };
 
@@ -1727,6 +1981,11 @@ const LABELS = {
   quit: 'quit', quit2: 'md_quit_go', t_chat: 'tab_chat', t_diag: 'tab_diag', t_agent: 'tab_agent', t_setup: 'tab_setup',
   ask_yes: 'q_yes', ask_no: 'q_no', btn_import: 'sb_import', btn_exp_json: 'sb_exp_json', btn_exp_jsonl: 'sb_exp_jsonl', export_md: 'sb_exp_md',
   open_settings: 'open_settings', branch_cancel: 'branch_cancel',
+  jump_bottom_txt: 'jump_bottom', vision_banner_txt: 'vision_inactive', vision_switch_btn: 'vision_switch_btn',
+  load_cancel: 'cancel_btn', md_sw_cancel: 'cancel_btn',
+  wiz_rescan_btn: 'wiz_rescan', md_rescan_btn: 'wiz_rescan',
+  wiz_storage_lbl: 'storage_lbl', md_l_storage: 'storage_lbl',
+  wiz_storage_btn: 'storage_change', md_storage_btn: 'storage_change',
   sd_title: 'sd_title', sd_presets_lbl: 'sd_presets', preset_save_btn: 'sd_save_preset', l_sys: 'sys_label', l_temp: 'temp_label',
   sd_budget_lbl: 'sd_budget', sd_stop_lbl: 'sd_stop', sd_rf_lbl: 'sd_rf', rf_text_l: 'rf_text', rf_obj_l: 'rf_obj', rf_sch_l: 'rf_sch',
   sd_schema_lbl: 'sd_schema', rf_example_btn: 'rf_example', sd_reset_btn: 'sd_reset', sd_done_btn: 'sd_done',
@@ -1742,7 +2001,7 @@ const LABELS = {
   dsh_title: 'dsh_title', dsh_priv_badge: 'dsh_priv_badge', dsh_lead: 'dsh_lead', dsh_think_lbl: 'dsh_think_lbl',
   dsh_open_link: 'dsh_open', dsh_copy_btn: 'dsh_copy', dsh_stop_btn: 'dsh_stop',
   ag_title: 'ag_title', ag_lead: 'ag_lead', ag_custom_lbl: 'ag_custom_lbl', ag_add_tool: 'ag_add_tool', ag_choice_lbl: 'ag_choice_lbl',
-  ag_temp_lbl: 'ag_temp_lbl', ag_prompt_lbl: 'ag_prompt_lbl', ag_send: 'ag_send', ag_run_mock: 'ag_run_mock', ag_clear: 'ag_clear',
+  ag_temp_lbl: 'ag_temp_lbl', ag_prompt_lbl: 'ag_prompt_lbl', ag_send: 'ag_send', ag_stop: 'ag_stop', ag_run_mock: 'ag_run_mock', ag_clear: 'ag_clear',
   api_title: 'api_title', api_lead: 'api_lead', api_l_base: 'api_base', api_l_model: 'api_model', api_l_key: 'api_key', api_key_v: 'api_key_v', api_local: 'api_local', c_base: 'copy', c_model: 'copy',
   md_title: 'md_title', md_l_state: 'md_state', md_l_models: 'md_models', md_l_loop: 'md_loop', md_l_gpu: 'md_gpu', md_l_mem: 'md_mem', md_l_ram: 'md_ram', md_l_ctx: 'md_ctx', md_l_ver: 'md_ver', md_l_quit: 'md_quit', md_quit_hint: 'md_quit_hint',
   lp_pop_title: 'lp_pop_title', lp_pop_note: 'lp_pop_note',
@@ -1753,10 +2012,24 @@ let langCode = (() => {
   return (navigator.language || 'en').toLowerCase().startsWith('ja') ? 'ja' : 'en';
 })();
 let L = TEXT[langCode];
-const t = (k, v) => String(L[k] !== undefined ? L[k] : k).replace(/\{(\w)\}/g, (m, a) => (v && a in v ? v[a] : m));
+const t = (k, v) => String(L[k] !== undefined ? L[k] : k).replace(/\{(\w+)\}/g, (m, a) => (v && a in v ? v[a] : m));
 const fmt = n => Number(n).toLocaleString('en-US');
 const cfg = { lang: null, model: 'custom', repo: 'https://github.com/yasakani-dev/yasakani', support: 'https://camp-fire.jp/projects/992233/view', loop_max: 3 };
-const KNOWN = { speed: 1, quality: 1, max: 1, light: 1, inkling2: 1, gemma4: 1 };
+const QWEN4_I18N = {
+  'qwen4-35b-a3b-max-quality-32gb': ['m_qwen4_max32', 'm_desc_q4_max32'],
+  'qwen4-35b-a3b-quality-24gb': ['m_qwen4_qual24', 'm_desc_q4_qual24'],
+  'qwen4-35b-a3b-balanced-16gb': ['m_qwen4_bal16', 'm_desc_q4_bal16'],
+  'qwen4-35b-a3b-compact-12gb': ['m_qwen4_comp12', 'm_desc_q4_comp12'],
+};
+const KNOWN = {
+  'qwen4-35b-a3b-max-quality-32gb': 1,
+  'qwen4-35b-a3b-quality-24gb': 1,
+  'qwen4-35b-a3b-balanced-16gb': 1,
+  'qwen4-35b-a3b-compact-12gb': 1,
+  speed: 1, quality: 1, max: 1, light: 1, inkling2: 1, gemma4: 1,
+};
+const isQwen4Key = k => typeof k === 'string' && /^qwen4/i.test(k);
+const isKnownModel = k => (typeof k === 'string' && ((k in KNOWN) || isQwen4Key(k)));
 const TABS = ['chat', 'diag', 'agent', 'setup'];
 const IMG_MAX = 11 * 1024 * 1024, IMG_COUNT = 4, BODY_MAX = 16 * 1024 * 1024;
 const FILE_MAX = 512 * 1024, FILE_COUNT = 6;
@@ -1768,7 +2041,7 @@ let loadBase = 0, loadAt = performance.now(), switchAt = 0, switchTo = '', switc
 let checking = false, downloading = false, ran = false, lostAt = 0, lostTries = 0, endText = '', wasSetupFlow = false;
 let tab = 'chat', said = '', updOff = false, benchDone = false;
 let pollTimer = null, gpuTimer = null, clockTimer = null, diagTimer = null, wizTimer = null, dshTimer = null, ticking = false, gap = false, pending = false;
-let checkingUpd = false;
+let checkingUpd = false, liveStatusProgress = null, highlightVisionInDrawer = false;
 const LOST_MS = 20000, SWITCH_MS = 60 * 60000, UPDATE_MS = 10 * 60000, ASK_MS = 10000, CHECK_MS = 20000;
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
@@ -1783,8 +2056,14 @@ function makeCrestSvg(cls) {
   return s;
 }
 function put(id, text) { const e = $(id); if (e && e.textContent !== text) e.textContent = text; }
-const modelName = k => {
+const modelName = (k, obj) => {
+  if (obj && typeof obj === 'object') {
+    const customLbl = langCode === 'ja' ? (obj.label_ja || obj.name_ja || obj.label) : (obj.label || obj.label_ja);
+    if (customLbl && !(k in QWEN4_I18N) && !(k in KNOWN)) return String(customLbl);
+  }
+  if (k in QWEN4_I18N) return t(QWEN4_I18N[k][0]);
   if (k in KNOWN) return t('m_' + k);
+  if (isQwen4Key(k)) return k;
   if (cfg.qwen4 && typeof cfg.qwen4 === 'object') {
     const qid = (typeof cfg.qwen4.model_id === 'string' && cfg.qwen4.model_id) || modelId() || 'Qwen4-35B-A3B';
     const prof = cfg.qwen4.profile ? ' (' + cfg.qwen4.profile + ')' : '';
@@ -1794,11 +2073,11 @@ const modelName = k => {
   if (k === 'custom' && mid && mid !== 'qwen3.8-27b') return mid;
   return t('m_custom');
 };
-const activeModelLabel = () => (cfg.model in KNOWN ? cfg.model : (modelId() || 'custom'));
+const activeModelLabel = () => (isKnownModel(cfg.model) ? cfg.model : (modelId() || 'custom'));
 const modelId = () => (typeof cfg.model_id === 'string' && cfg.model_id) || (health && health.model) || '';
 const inkling = () => cfg.model === 'inkling2' || /^inkling/i.test(modelId());
 const gemma4 = () => cfg.model === 'gemma4' || /^gemma-?4/i.test(modelId());
-const qwen4 = () => /^qwen4/i.test(modelId()) || !!cfg.qwen4;
+const qwen4 = () => cfg.is_qwen4 === true || isQwen4Key(cfg.model) || /^qwen4/i.test(modelId()) || !!cfg.qwen4;
 const emptyTitle = () => (inkling() ? L.e_title_ink : (gemma4() ? L.e_title_g4 : (qwen4() ? L.e_title_q4 : L.e_title)));
 const ctxLimit = () => Number(cfg.max_context_tokens) || (health && Number(health.max_context_tokens)) || 0;
 const waiting = () => phase === 'loading' || phase === 'switching';
@@ -1806,6 +2085,66 @@ const over = () => phase === 'failed' || phase === 'stopped' || phase === 'ended
 const quiet = () => over() || phase === 'updating';
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 const uid = pfx => (pfx || 'n') + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+
+// ---- Moving-average speed smoother & progress normalizer
+const speedWindow = [];
+function smoothMbps(rawMbps) {
+  if (typeof rawMbps !== 'number' || !Number.isFinite(rawMbps) || rawMbps <= 0) return 0;
+  speedWindow.push(rawMbps);
+  if (speedWindow.length > 6) speedWindow.shift();
+  let sum = 0;
+  for (const v of speedWindow) sum += v;
+  return sum / speedWindow.length;
+}
+function resetSpeedWindow() { speedWindow.length = 0; }
+function fmtEta(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) return '';
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h > 0 ? (h + ':' + String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0')) : (m + ':' + String(r).padStart(2, '0'));
+}
+function normProgress(src) {
+  if (!src || typeof src !== 'object') return null;
+  const rawPhase = String(src.phase || src.switch_stage || '');
+  const rawMbps = typeof src.mbps === 'number' ? src.mbps : (typeof src.speed_mbps === 'number' ? src.speed_mbps : 0);
+  const rawEta = typeof src.eta_sec === 'number' ? src.eta_sec : (typeof src.eta_s === 'number' ? src.eta_s : null);
+  const verifyFile = typeof src.verify_file === 'string' ? src.verify_file : '';
+  const verifyPct = typeof src.verify_pct === 'number' && Number.isFinite(src.verify_pct) ? src.verify_pct : null;
+  const bytesDone = Number(src.bytes_done) || 0;
+  const bytesTotal = Number(src.bytes_total) || 0;
+  let pct = typeof src.percent === 'number' && Number.isFinite(src.percent) ? src.percent : null;
+  if (rawPhase === 'verifying' && verifyPct !== null) pct = verifyPct;
+  else if (pct === null && bytesTotal > 0) pct = Math.min(100, (bytesDone / bytesTotal) * 100);
+  return {
+    phase: rawPhase,
+    switching: !!src.switching || src.state === 'switching',
+    switchStage: typeof src.switch_stage === 'string' ? src.switch_stage : rawPhase,
+    mbps: rawMbps,
+    etaSec: rawEta,
+    verifyFile,
+    verifyPct,
+    bytesDone,
+    bytesTotal,
+    percent: pct,
+    message: src.error || src.message || '',
+    cancelRequested: !!src.cancel_requested,
+  };
+}
+function diagStatusLabel(st) {
+  const s = String(st || '').toLowerCase();
+  if (s === 'green' || s === 'ok' || s === 'pass') return L.diag_st_ok;
+  if (s === 'yellow' || s === 'amber' || s === 'warn' || s === 'warning') return L.diag_st_warn;
+  if (s === 'red' || s === 'fail' || s === 'error') return L.diag_st_err;
+  if (s === 'running') return L.diag_st_run;
+  if (s === 'skip' || s === 'skipped') return L.diag_st_skip;
+  return L.diag_st_wait;
+}
+function fmtCompactTok(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  if (v >= 1000000) return (v / 1000000).toFixed(v >= 10000000 ? 0 : 1) + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(v >= 100000 ? 0 : 1) + 'K';
+  return String(v);
+}
 
 // ---- Theme System (Dark / Light / High-Contrast)
 const THEMES = ['dark', 'light', 'hc'];
@@ -1835,7 +2174,8 @@ const HL_LANGS = {
   py: 'python', python: 'python', js: 'js', jsx: 'js', ts: 'js', tsx: 'js', javascript: 'js', typescript: 'js',
   c: 'c', h: 'c', cpp: 'c', cxx: 'c', hpp: 'c', cu: 'c', cuh: 'c', cuda: 'c', 'c++': 'c',
   rs: 'rust', rust: 'rust', go: 'go', sh: 'bash', bash: 'bash', zsh: 'bash', shell: 'bash',
-  json: 'json', html: 'html', xml: 'html', css: 'css', sql: 'sql', yaml: 'yaml', yml: 'yaml',
+  ps1: 'powershell', pwsh: 'powershell', powershell: 'powershell',
+  json: 'json', html: 'html', htm: 'html', svg: 'html', xml: 'html', css: 'css', sql: 'sql', yaml: 'yaml', yml: 'yaml',
 };
 const HL_KW = {
   python: /^(?:and|as|assert|async|await|break|class|continue|def|del|elif|else|except|False|finally|for|from|global|if|import|in|is|lambda|None|nonlocal|not|or|pass|raise|return|True|try|while|with|yield)$/,
@@ -1844,17 +2184,18 @@ const HL_KW = {
   rust: /^(?:as|async|await|break|const|continue|crate|dyn|else|enum|extern|false|fn|for|if|impl|in|let|loop|match|mod|move|mut|pub|ref|return|self|Self|static|struct|super|trait|true|type|unsafe|use|where|while|i32|i64|u32|u64|usize|f32|f64|bool|str|String|Vec|Option|Result)$/,
   go: /^(?:break|case|chan|const|continue|default|defer|else|fallthrough|for|func|go|goto|if|import|interface|map|package|range|return|select|struct|switch|type|var|true|false|nil|int|int64|uint64|float64|string|bool|error|byte)$/,
   bash: /^(?:if|then|else|elif|fi|for|in|do|done|while|until|case|esac|function|local|export|unset|readonly|return|exit|set|echo|printf|cd|pwd|exec|source|true|false)$/,
+  powershell: /^(?:if|elseif|else|foreach|for|while|switch|function|param|return|try|catch|finally|throw|Invoke-RestMethod|ConvertTo-Json|ConvertFrom-Json|Write-Output|Set-Content|Get-Content|curl\.exe)$/i,
   sql: /^(?:SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|DROP|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|ASC|DESC|LIMIT|OFFSET|HAVING|AS|AND|OR|NOT|NULL|IS|IN|LIKE|DISTINCT|COUNT|SUM|AVG|MIN|MAX|CASE|WHEN|THEN|ELSE|END|UNION|ALL)$/i,
   css: /^(?:display|flex|grid|color|background|border|margin|padding|position|width|height|font|top|left|right|bottom|gap|overflow|z-index|opacity|transition|transform|animation|content|cursor|align-items|justify-content|border-radius|box-sizing)$/i,
 };
-const HL_EXT = { python: 'py', js: 'js', c: 'cpp', rust: 'rs', go: 'go', bash: 'sh', json: 'json', html: 'html', css: 'css', sql: 'sql', yaml: 'yaml' };
+const HL_EXT = { python: 'py', js: 'js', c: 'cpp', rust: 'rs', go: 'go', bash: 'sh', powershell: 'ps1', json: 'json', html: 'html', css: 'css', sql: 'sql', yaml: 'yaml' };
 function highlightLineInto(parent, line, langKey) {
   if (!line) return;
   const mode = HL_LANGS[(langKey || '').toLowerCase()] || '';
   if (!mode) { parent.appendChild(document.createTextNode(line)); return; }
   const kw = HL_KW[mode];
-  const re = mode === 'python' || mode === 'bash' || mode === 'yaml'
-    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|@[A-Za-z_]\w*|\b[A-Za-z_]\w*\b)/g
+  const re = mode === 'python' || mode === 'bash' || mode === 'yaml' || mode === 'powershell'
+    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:''|\\.|[^'\\])*'|\$[A-Za-z_][\w:]*|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|@[A-Za-z_]\w*|\b[A-Za-z_][\w.-]*\b)/g
     : mode === 'json'
       ? /("(?:\\.|[^"\\])*"\s*:|"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g
       : mode === 'sql'
@@ -1877,11 +2218,11 @@ function highlightLineInto(parent, line, langKey) {
       else if (tok[0] === '<' || tok === '>' || tok === '/>') cls = 'hl-kw';
       else if (tok[0] === '"' || tok[0] === "'") cls = 'hl-str';
       else cls = 'hl-fn';
-    } else if (tok.startsWith('//') || tok.startsWith('/*') || tok.startsWith('--') || (tok[0] === '#' && (mode === 'python' || mode === 'bash' || mode === 'yaml'))) {
+    } else if (tok.startsWith('//') || tok.startsWith('/*') || tok.startsWith('--') || (tok[0] === '#' && (mode === 'python' || mode === 'bash' || mode === 'yaml' || mode === 'powershell'))) {
       cls = 'hl-com';
     } else if (tok[0] === '"' || tok[0] === "'" || tok[0] === '`') {
       cls = 'hl-str';
-    } else if (tok[0] === '@' || /^\s*#/.test(tok)) {
+    } else if (tok[0] === '$' || tok[0] === '@' || /^\s*#/.test(tok)) {
       cls = 'hl-type';
     } else if (/^-?(?:0x|\d)/.test(tok)) {
       cls = 'hl-num';
@@ -1899,15 +2240,44 @@ function highlightLineInto(parent, line, langKey) {
 
 function codeBlock(code, lang) {
   const normLang = (lang || '').trim();
+  const lcLang = normLang.toLowerCase();
   const box = el('div', 'cb');
   const bar = el('div', 'cb-bar');
   bar.appendChild(el('span', 'cb-lang', normLang || 'text'));
   const btns = el('div', 'cb-btns');
+  const isSvg = lcLang === 'svg' || (lcLang === 'xml' && /^\s*<svg\b/i.test(code));
+  const isPreviewable = lcLang === 'html' || lcLang === 'htm' || isSvg;
+  let pvWrap = null;
+  if (isPreviewable) {
+    const pvBtn = el('button', 'cb-act', L.code_preview); pvBtn.type = 'button';
+    pvBtn.addEventListener('click', () => {
+      if (pvWrap) {
+        pvWrap.remove(); pvWrap = null;
+        pvBtn.textContent = L.code_preview;
+        pvBtn.classList.remove('on');
+        return;
+      }
+      pvWrap = el('div', 'cb-preview');
+      const frame = document.createElement('iframe');
+      frame.className = 'cb-iframe';
+      frame.setAttribute('sandbox', '');
+      frame.setAttribute('referrerpolicy', 'no-referrer');
+      frame.title = 'Sandboxed preview';
+      frame.srcdoc = isSvg
+        ? '<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:12px;background:#ffffff;color:#111111;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box">' + code + '</body></html>'
+        : (/<!doctype\b|<html\b/i.test(code) ? code : ('<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:12px;background:#ffffff;color:#111111;font-family:system-ui,sans-serif">' + code + '</body></html>'));
+      pvWrap.appendChild(frame);
+      box.appendChild(pvWrap);
+      pvBtn.textContent = L.code_hide_preview;
+      pvBtn.classList.add('on');
+    });
+    btns.appendChild(pvBtn);
+  }
   const lnBtn = el('button', 'cb-act', L.code_lines); lnBtn.type = 'button';
   lnBtn.addEventListener('click', () => box.classList.toggle('linenos'));
   const dlBtn = el('button', 'cb-act', L.code_dl); dlBtn.type = 'button';
   dlBtn.addEventListener('click', () => {
-    const ext = HL_EXT[HL_LANGS[normLang.toLowerCase()] || ''] || 'txt';
+    const ext = isSvg ? 'svg' : (HL_EXT[HL_LANGS[lcLang] || ''] || 'txt');
     downloadBlob(code, 'snippet.' + ext, 'text/plain;charset=utf-8');
   });
   const cpBtn = el('button', 'copy', L.copy); cpBtn.type = 'button';
@@ -1938,23 +2308,118 @@ function downloadBlob(text, filename, mime) {
   } catch (e) { return false; }
 }
 
-// ---- Markdown renderer (pure DOM nodes, safe escaped links)
+// ---- Markdown renderer (pure DOM nodes, safe escaped links, arithmetic & table-code guards)
 function codeInto(node, text) {
   text.split(/(`[^`\n]+`)/).forEach(seg => {
     if (seg.length > 2 && seg[0] === '`' && seg[seg.length - 1] === '`') node.appendChild(el('code', null, seg.slice(1, -1)));
     else if (seg) node.appendChild(document.createTextNode(seg));
   });
 }
+const MD_PREV_BLOCK = /[A-Za-z0-9)\]]/;
+const MD_NEXT_BLOCK = /[A-Za-z0-9(\[]/;
 function inlineInto(node, text) {
-  const safe = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1 ($2)');
-  safe.split(/(`[^`\n]+`|\*\*(?=\S)[^*\n]*?[^*\s]\*\*|\*(?=\S)[^*\n]*?[^*\s]\*)/).forEach(seg => {
-    if (seg.length > 4 && seg.startsWith('**') && seg.endsWith('**')) { const s = el('strong'); codeInto(s, seg.slice(2, -2)); node.appendChild(s); }
-    else if (seg.length > 2 && seg[0] === '*' && seg[seg.length - 1] === '*') { const s = el('em'); codeInto(s, seg.slice(1, -1)); node.appendChild(s); }
-    else codeInto(node, seg);
-  });
+  const safe = String(text || '').replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1 ($2)');
+  let i = 0, buf = '';
+  const flush = () => { if (buf) { node.appendChild(document.createTextNode(buf)); buf = ''; } };
+  while (i < safe.length) {
+    const ch = safe[i];
+    if (ch === '`') {
+      let tickLen = 1;
+      while (i + tickLen < safe.length && safe[i + tickLen] === '`') tickLen++;
+      const delim = '`'.repeat(tickLen);
+      const end = safe.indexOf(delim, i + tickLen);
+      if (end > i + tickLen) {
+        flush();
+        node.appendChild(el('code', null, safe.slice(i + tickLen, end)));
+        i = end + tickLen;
+        continue;
+      }
+    }
+    if (ch === '*' && safe[i + 1] === '*' && i + 2 < safe.length && !/\s/.test(safe[i + 2])) {
+      let end = -1, p = i + 2;
+      while (p < safe.length - 1) {
+        if (safe[p] === '`') {
+          const ce = safe.indexOf('`', p + 1);
+          if (ce > p) { p = ce + 1; continue; }
+        }
+        if (safe[p] === '*' && safe[p + 1] === '*' && !/\s/.test(safe[p - 1])) { end = p; break; }
+        p++;
+      }
+      if (end > i + 2) {
+        flush();
+        const s = el('strong');
+        codeInto(s, safe.slice(i + 2, end));
+        node.appendChild(s);
+        i = end + 2;
+        continue;
+      }
+    }
+    if (ch === '*' && safe[i + 1] !== '*') {
+      const prev = i > 0 ? safe[i - 1] : '';
+      const next = i + 1 < safe.length ? safe[i + 1] : '';
+      if (next && !/\s/.test(next) && !MD_PREV_BLOCK.test(prev)) {
+        let end = -1, p = i + 1;
+        while (p < safe.length) {
+          if (safe[p] === '`') {
+            const ce = safe.indexOf('`', p + 1);
+            if (ce > p) { p = ce + 1; continue; }
+          }
+          if (safe[p] === '*' && safe[p + 1] !== '*') {
+            const cPrev = safe[p - 1];
+            const cNext = p + 1 < safe.length ? safe[p + 1] : '';
+            if (!/\s/.test(cPrev) && !MD_NEXT_BLOCK.test(cNext)) { end = p; break; }
+          }
+          p++;
+        }
+        if (end > i + 1) {
+          const inner = safe.slice(i + 1, end);
+          if (!inner.includes('*')) {
+            flush();
+            const em = el('em');
+            codeInto(em, inner);
+            node.appendChild(em);
+            i = end + 1;
+            continue;
+          }
+        }
+      }
+    }
+    buf += ch;
+    i++;
+  }
+  flush();
 }
 const isRow = s => /^\s*\|.*\|\s*$/.test(s);
-const rowCells = s => s.trim().slice(1, -1).split('|').map(c => c.trim());
+function rowCells(s) {
+  const inner = s.trim().slice(1, -1);
+  const cells = [];
+  let cur = '', inCode = false, tickLen = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\' && !inCode && i + 1 < inner.length && inner[i + 1] === '|') {
+      cur += '|';
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      let n = 1;
+      while (i + n < inner.length && inner[i + n] === '`') n++;
+      if (!inCode) { inCode = true; tickLen = n; }
+      else if (n === tickLen) { inCode = false; tickLen = 0; }
+      cur += inner.slice(i, i + n);
+      i += n - 1;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
 const isRule = s => isRow(s) && rowCells(s).every(c => /^:?-+:?$/.test(c));
 function proseInto(node, part) {
   const lines = part.split('\n');
@@ -2040,7 +2505,7 @@ function closeInputModal(val) {
   if (!modalResolve) return;
   const r = modalResolve; modalResolve = null;
   $('input_modal').hidden = true;
-  if ($('settings_drawer').hidden && $('model_drawer').hidden) $('drawer_bg').hidden = true;
+  if ($('settings_drawer').hidden && $('model_drawer').hidden && $('confirm_modal').hidden) $('drawer_bg').hidden = true;
   r(val);
 }
 $('im_ok').addEventListener('click', () => closeInputModal($('im_input').value));
@@ -2049,6 +2514,28 @@ $('im_input').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); closeInputModal($('im_input').value); }
   else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeInputModal(null); }
 });
+let confirmResolve = null;
+function openConfirmModal(title, message, okLabel) {
+  return new Promise(resolve => {
+    confirmResolve = resolve;
+    put('cm_title', title);
+    put('cm_msg', message);
+    put('cm_ok', okLabel || L.del_confirm_ok);
+    put('cm_cancel', L.modal_cancel);
+    $('drawer_bg').hidden = false;
+    $('confirm_modal').hidden = false;
+    $('cm_cancel').focus();
+  });
+}
+function closeConfirmModal(ok) {
+  if (!confirmResolve) return;
+  const r = confirmResolve; confirmResolve = null;
+  $('confirm_modal').hidden = true;
+  if ($('settings_drawer').hidden && $('model_drawer').hidden && $('input_modal').hidden) $('drawer_bg').hidden = true;
+  r(!!ok);
+}
+$('cm_ok').addEventListener('click', () => closeConfirmModal(true));
+$('cm_cancel').addEventListener('click', () => closeConfirmModal(false));
 
 // ---- Copy delegation
 async function copyText(btn, node) {
@@ -2110,6 +2597,16 @@ async function dbGetAll() {
     return Array.isArray(arr) ? arr.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.at || 0) - (a.at || 0)) : [];
   } catch (e) { return []; }
 }
+function stripHeavyImageUris(chatObj) {
+  const clone = JSON.parse(JSON.stringify(chatObj));
+  for (const k in (clone.nodes || {})) {
+    const nd = clone.nodes[k];
+    if (nd && Array.isArray(nd.images)) {
+      nd.images = nd.images.map(im => ({ name: im.name || 'image', thumb: im.thumb || '', size: im.size || 0 }));
+    }
+  }
+  return clone;
+}
 async function dbPut(chatObj) {
   if (idb) {
     try {
@@ -2123,8 +2620,9 @@ async function dbPut(chatObj) {
     } catch (e) {}
   }
   try {
-    const arr = (await dbGetAll()).filter(x => x.id !== chatObj.id);
-    arr.unshift(chatObj);
+    const compact = stripHeavyImageUris(chatObj);
+    const arr = (await dbGetAll()).filter(x => x.id !== compact.id);
+    arr.unshift(compact);
     localStorage.setItem(FALLBACK_KEY, JSON.stringify(arr.slice(0, 60)));
   } catch (e) {}
 }
@@ -2177,7 +2675,7 @@ let savedChats = [];
 let activeChat = null;       // {id, title, at, pinned, tag, sys, nodes, rootChildren, activeRoot}
 let sbFilter = 'All', sbQuery = '';
 let branchParentId = undefined;  // undefined = normal append at leaf; null = new root branch; string = sibling under parentId
-let runtimeImageMap = new Map(); // nodeId -> [{name, uri}] (kept in memory only, never persisted to IndexedDB)
+let runtimeImageMap = new Map(); // nodeId -> [{name, uri, thumb, size}] (thumbnails also persisted on nodes in IndexedDB)
 
 function makeEmptyChat() {
   return { id: '', title: '', at: Date.now(), pinned: false, tag: 'General', sys: $('sys_prompt').value || '', nodes: {}, rootChildren: [], activeRoot: 0 };
@@ -2216,7 +2714,12 @@ function buildApiMessages(chat, upToParentId) {
   return slice.map(nd => {
     if (nd.role === 'user') {
       const full = buildFullPrompt(nd.text || '', nd.files || []);
-      const imgs = runtimeImageMap.get(nd.id) || [];
+      const storedImgs = Array.isArray(nd.images)
+        ? nd.images.filter(a => a && typeof (a.uri || a.thumb) === 'string' && (a.uri || a.thumb).startsWith('data:image/'))
+            .map(a => ({ name: a.name || 'image', uri: a.uri || a.thumb }))
+        : [];
+      const rawImgs = runtimeImageMap.get(nd.id) || storedImgs;
+      const imgs = vision ? rawImgs : [];
       if (imgs.length) {
         return { role: 'user', content: imgs.map(a => ({ type: 'image_url', image_url: { url: a.uri } })).concat(full ? [{ type: 'text', text: full }] : []) };
       }
@@ -2366,9 +2869,12 @@ function openDrawer(id) {
   closeDrawers();
   $('drawer_bg').hidden = false;
   $(id).hidden = false;
-  if (id === 'model_drawer' && !quiet()) loadConfig().then(refresh);
+  if (id === 'model_drawer' && !quiet()) {
+    Promise.all([loadConfig(), fetchSetupState()]).then(() => { modelsShown = null; refresh(); });
+  }
 }
 function closeDrawers() {
+  highlightVisionInDrawer = false;
   $('drawer_bg').hidden = true;
   $('settings_drawer').hidden = true;
   $('model_drawer').hidden = true;
@@ -2377,6 +2883,7 @@ function closeDrawers() {
 }
 $('drawer_bg').addEventListener('click', () => {
   if (!$('input_modal').hidden) { closeInputModal(null); return; }
+  if (!$('confirm_modal').hidden) { closeConfirmModal(false); return; }
   closeDrawers();
 });
 $('open_settings').addEventListener('click', () => openDrawer('settings_drawer'));
@@ -2454,6 +2961,8 @@ function paintSidebar() {
     const delB = el('button', 'sb-act', '✕'); delB.type = 'button'; delB.title = L.sb_delete;
     delB.addEventListener('click', async ev => {
       ev.stopPropagation();
+      const ok = await openConfirmModal(L.del_chat_title, t('del_chat_msg', { t: item.title || 'Chat' }), L.del_confirm_ok);
+      if (!ok) return;
       await dbDelete(item.id);
       savedChats = await dbGetAll();
       if (activeChat && activeChat.id === item.id) startNewChat();
@@ -2584,9 +3093,74 @@ $('pick_import').addEventListener('change', async e => {
   }
 });
 
-// ---- Tree Conversation Rendering & Branching
+// ---- Tree Conversation Rendering, Scroll-Yank Guard, Context Meter & Branching
 const nearBottom = () => { const m = $('main'); return m.scrollHeight - m.scrollTop - m.clientHeight < 140; };
 const toBottom = () => { const m = $('main'); m.scrollTop = m.scrollHeight; };
+let autoScrollSticky = true;
+function updateScrollGuard() {
+  const m = $('main');
+  if (!m) return;
+  const gapPx = m.scrollHeight - m.scrollTop - m.clientHeight;
+  const atBottom = gapPx < 90;
+  autoScrollSticky = atBottom;
+  const btn = $('jump_bottom');
+  if (btn) btn.hidden = atBottom || m.scrollHeight <= m.clientHeight + 120;
+}
+$('main').addEventListener('scroll', updateScrollGuard, { passive: true });
+$('jump_bottom').addEventListener('click', () => {
+  autoScrollSticky = true;
+  const m = $('main');
+  if (m && m.scrollTo) m.scrollTo({ top: m.scrollHeight, behavior: 'smooth' });
+  else toBottom();
+  $('jump_bottom').hidden = true;
+});
+
+function estimateChatTokens() {
+  const path = activePath(activeChat);
+  let baseTok = 0, exact = false, afterIdx = -1;
+  for (let i = path.length - 1; i >= 0; i--) {
+    const nd = path[i];
+    if (nd.role === 'assistant' && nd.stats && (nd.stats.promptTok || nd.stats.genTok)) {
+      baseTok = (Number(nd.stats.promptTok) || 0) + (Number(nd.stats.genTok) || 0);
+      exact = true;
+      afterIdx = i;
+      break;
+    }
+  }
+  let extraChars = 0;
+  if (!exact) {
+    extraChars += ($('sys_prompt').value || '').length;
+    for (const nd of path) {
+      extraChars += (nd.text || '').length;
+      if (nd.files) for (const f of nd.files) extraChars += (f.text || '').length;
+    }
+  } else {
+    for (let i = afterIdx + 1; i < path.length; i++) {
+      extraChars += (path[i].text || '').length;
+      if (path[i].files) for (const f of path[i].files) extraChars += (f.text || '').length;
+    }
+  }
+  const boxEl = $('box');
+  if (boxEl && boxEl.value) extraChars += boxEl.value.length;
+  for (const f of attachedFiles) extraChars += (f.text || '').length;
+  const extraTok = extraChars > 0 ? Math.ceil(extraChars / 3.2) : 0;
+  return { used: baseTok + extraTok, exact: exact && extraTok === 0 };
+}
+function paintContextMeter() {
+  const wrap = $('ctx_meter');
+  if (!wrap) return;
+  const maxCtx = ctxLimit();
+  const { used, exact } = estimateChatTokens();
+  if (!maxCtx && !used) { wrap.hidden = true; return; }
+  wrap.hidden = false;
+  const pct = maxCtx > 0 ? Math.min(100, (used / maxCtx) * 100) : 0;
+  const cls = maxCtx > 0 ? (pct >= 92 ? 'err' : pct >= 80 ? 'warn' : '') : '';
+  wrap.className = 'ctx-meter' + (cls ? ' ' + cls : '');
+  $('ctx_meter_bar').style.width = (maxCtx > 0 ? pct.toFixed(1) : '0') + '%';
+  const pfx = exact ? '' : '~';
+  put('ctx_meter_txt', maxCtx > 0 ? ('CTX ' + pfx + fmtCompactTok(used) + ' / ' + fmtCompactTok(maxCtx)) : ('CTX ' + pfx + fmtCompactTok(used)));
+  wrap.title = maxCtx > 0 ? t('ctx_meter_tip', { u: fmt(used), m: fmt(maxCtx), p: pct.toFixed(1) }) : t('ctx_meter_est', { u: fmt(used) });
+}
 
 function showEmpty() {
   const log = $('log'); log.textContent = '';
@@ -2611,6 +3185,9 @@ function showEmpty() {
   });
   box.appendChild(tries);
   log.appendChild(box);
+  $('jump_bottom').hidden = true;
+  autoScrollSticky = true;
+  paintContextMeter();
 }
 
 function makeBranchNav(siblings, currentIdx, onSwitch) {
@@ -2637,7 +3214,7 @@ function makeStampEl(stats) {
   return stamp;
 }
 
-function renderChatTree() {
+function renderChatTree(scrollToEnd) {
   const log = $('log'); log.textContent = '';
   const path = activePath(activeChat);
   if (!path.length) { showEmpty(); return; }
@@ -2662,7 +3239,27 @@ function renderChatTree() {
     const body = el('div', 'body');
     if (isMe) {
       if (nd.files && nd.files.length) body.appendChild(el('div', 'imgs', t('file_sent', { n: nd.files.length }) + ': ' + nd.files.map(f => f.name).join(', ')));
-      if (nd.imgNames && nd.imgNames.length) body.appendChild(el('div', 'imgs', t('img_sent', { n: nd.imgNames.length }) + ': ' + nd.imgNames.join(', ')));
+      const nodeImgs = runtimeImageMap.get(nd.id) || (Array.isArray(nd.images) ? nd.images : []);
+      if (nodeImgs.length) {
+        const gal = el('div', 'msg-imgs');
+        for (const im of nodeImgs) {
+          const src = im && (im.thumb || im.uri);
+          if (typeof src === 'string' && src.startsWith('data:image/')) {
+            const card = el('div', 'msg-img-card');
+            const pic = document.createElement('img');
+            pic.className = 'msg-img-thumb';
+            pic.src = src;
+            pic.alt = im.name || 'image';
+            pic.loading = 'lazy';
+            card.appendChild(pic);
+            if (im.name) card.appendChild(el('span', 'msg-img-cap', im.name));
+            gal.appendChild(card);
+          }
+        }
+        if (gal.childNodes.length) body.appendChild(gal);
+      } else if (nd.imgNames && nd.imgNames.length) {
+        body.appendChild(el('div', 'imgs', t('img_sent', { n: nd.imgNames.length }) + ': ' + nd.imgNames.join(', ')));
+      }
       body.appendChild(el('p', null, nd.text || ''));
     } else {
       if (nd.reasoning) {
@@ -2678,6 +3275,18 @@ function renderChatTree() {
     }
     turn.appendChild(body);
     if (!isMe && nd.stats) { const st = makeStampEl(nd.stats); if (st) turn.appendChild(st); }
+    if (!isMe && nd.finishReason === 'length') {
+      const cbar = el('div', 'continue-bar');
+      cbar.appendChild(el('span', null, L.cut));
+      const cbtn = el('button', 'btn2 continue-btn', L.continue_btn);
+      cbtn.type = 'button'; cbtn.dataset.act = 'continue'; cbtn.disabled = !ready || !!busy || !!bench;
+      cbtn.addEventListener('click', () => {
+        if (busy || bench || !ready) return;
+        continueFromAssistantNode(nd.id);
+      });
+      cbar.appendChild(cbtn);
+      turn.appendChild(cbar);
+    }
 
     const bar = el('div', 'tacts');
     const cp = el('button', null, L.act_copy); cp.type = 'button';
@@ -2707,7 +3316,20 @@ function renderChatTree() {
     const dl = el('button', null, L.act_del); dl.type = 'button'; dl.disabled = !!busy;
     dl.addEventListener('click', async () => {
       if (busy) return;
+      const nSub = countSubtreeNodes(nd.id);
+      const ok = await openConfirmModal(L.del_msg_title, t('del_msg_msg', { n: nSub }), L.del_confirm_ok);
+      if (!ok) return;
       deleteBranchNode(nd.id);
+      if (!activeChat.rootChildren.length) {
+        const deadId = activeChat.id;
+        activeChat = makeEmptyChat();
+        put('chat_title_now', '');
+        if (deadId) await dbDelete(deadId);
+        savedChats = await dbGetAll();
+        paintSidebar();
+        showEmpty();
+        return;
+      }
       renderChatTree();
       await persistActiveChat();
     });
@@ -2715,25 +3337,67 @@ function renderChatTree() {
     turn.appendChild(bar);
     log.appendChild(turn);
   });
-  toBottom();
+  paintContextMeter();
+  if (scrollToEnd !== false) { autoScrollSticky = true; toBottom(); $('jump_bottom').hidden = true; }
+  else updateScrollGuard();
 }
 
+function collectSubtreeIds(nodeId) {
+  const seen = new Set();
+  if (!activeChat || !activeChat.nodes || !activeChat.nodes[nodeId]) return seen;
+  const stack = [nodeId];
+  while (stack.length) {
+    const id = stack.pop();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const cur = activeChat.nodes[id];
+    if (cur && Array.isArray(cur.children)) {
+      for (const cid of cur.children) if (!seen.has(cid)) stack.push(cid);
+    }
+    for (const k in activeChat.nodes) {
+      if (!seen.has(k) && activeChat.nodes[k] && activeChat.nodes[k].parentId === id) stack.push(k);
+    }
+  }
+  return seen;
+}
+function countSubtreeNodes(nodeId) { return Math.max(1, collectSubtreeIds(nodeId).size); }
+
 function deleteBranchNode(nodeId) {
-  const nd = activeChat.nodes[nodeId];
+  const nd = activeChat && activeChat.nodes[nodeId];
   if (!nd) return;
+  const toDrop = collectSubtreeIds(nodeId);
   const parent = nd.parentId ? activeChat.nodes[nd.parentId] : null;
   const list = parent ? parent.children : activeChat.rootChildren;
   const idx = list.indexOf(nodeId);
   if (idx >= 0) list.splice(idx, 1);
   if (parent) parent.activeChild = Math.max(0, Math.min(parent.activeChild, list.length - 1));
   else activeChat.activeRoot = Math.max(0, Math.min(activeChat.activeRoot, list.length - 1));
-  const stack = [nodeId];
-  while (stack.length) {
-    const id = stack.pop();
-    const cur = activeChat.nodes[id];
-    if (cur && cur.children) stack.push(...cur.children);
+  // Also purge any rootChildren or child refs pointing into deleted set
+  activeChat.rootChildren = activeChat.rootChildren.filter(id => !toDrop.has(id) && !!activeChat.nodes[id]);
+  for (const id of toDrop) {
     delete activeChat.nodes[id];
     runtimeImageMap.delete(id);
+  }
+  // Sweep any zombie/unreachable nodes not reachable from remaining rootChildren
+  const reachable = new Set();
+  const q = activeChat.rootChildren.slice();
+  while (q.length) {
+    const id = q.pop();
+    if (!id || reachable.has(id) || !activeChat.nodes[id]) continue;
+    reachable.add(id);
+    const cur = activeChat.nodes[id];
+    if (Array.isArray(cur.children)) {
+      cur.children = cur.children.filter(cid => !!activeChat.nodes[cid]);
+      cur.activeChild = Math.max(0, Math.min(cur.activeChild || 0, Math.max(0, cur.children.length - 1)));
+      for (const cid of cur.children) q.push(cid);
+    }
+  }
+  for (const k of Object.keys(activeChat.nodes)) {
+    if (!reachable.has(k)) { delete activeChat.nodes[k]; runtimeImageMap.delete(k); }
+  }
+  if (branchParentId && !reachable.has(branchParentId)) {
+    branchParentId = undefined;
+    $('branch_banner').hidden = true;
   }
 }
 
@@ -2856,12 +3520,27 @@ async function send() {
   }
 
   const uId = uid('u');
-  const uNode = { id: uId, parentId, role: 'user', text, files, imgNames: images.map(a => a.name), children: [], activeChild: 0 };
+  const persistedImages = images.map(a => ({ name: a.name, thumb: a.thumb || a.uri, uri: a.uri, size: a.size || 0 }));
+  const uNode = { id: uId, parentId, role: 'user', text, files, imgNames: images.map(a => a.name), images: persistedImages, children: [], activeChild: 0 };
   activeChat.nodes[uId] = uNode;
-  if (images.length) runtimeImageMap.set(uId, images);
+  if (images.length) runtimeImageMap.set(uId, persistedImages);
   if (parentId === null) { activeChat.rootChildren.push(uId); activeChat.activeRoot = activeChat.rootChildren.length - 1; }
   else { activeChat.nodes[parentId].children.push(uId); activeChat.nodes[parentId].activeChild = activeChat.nodes[parentId].children.length - 1; }
 
+  await streamAssistantReply(uId, reqMessages);
+}
+
+async function continueFromAssistantNode(assistantNodeId) {
+  if (!activeChat || !activeChat.nodes[assistantNodeId] || busy || bench || !ready) return;
+  const prevMsgs = buildApiMessages(activeChat, assistantNodeId);
+  const sysText = $('sys_prompt').value.trim();
+  const text = L.continue_prompt;
+  const reqMessages = (sysText ? [{ role: 'system', content: sysText }] : []).concat(prevMsgs, [{ role: 'user', content: text }]);
+  const uId = uid('u');
+  const uNode = { id: uId, parentId: assistantNodeId, role: 'user', text, files: [], imgNames: [], images: [], children: [], activeChild: 0 };
+  activeChat.nodes[uId] = uNode;
+  activeChat.nodes[assistantNodeId].children.push(uId);
+  activeChat.nodes[assistantNodeId].activeChild = activeChat.nodes[assistantNodeId].children.length - 1;
   await streamAssistantReply(uId, reqMessages);
 }
 
@@ -2876,7 +3555,8 @@ async function regenerateForUserNode(userNodeId) {
 
 async function streamAssistantReply(userNodeId, reqMessages) {
   const chatRef = activeChat;
-  renderChatTree();
+  autoScrollSticky = true;
+  renderChatTree(true);
   const log = $('log');
   const turn = el('div', 'turn ai');
   const head = el('div', 'turn-head'); head.appendChild(makeCrestSvg('who-crest')); head.appendChild(el('div', 'who', L.ai)); turn.appendChild(head);
@@ -2892,7 +3572,7 @@ async function streamAssistantReply(userNodeId, reqMessages) {
   const paint = () => {
     if (!dirty && !tThinkStart) return;
     dirty = false;
-    const stick = nearBottom();
+    const stick = autoScrollSticky && nearBottom();
     if (reasoning && !think.parentNode) { body.insertBefore(think, body.firstChild); think.open = true; }
     if (reasoning) {
       const thinkSec = (((tThinkEnd || performance.now()) - (tThinkStart || tSend)) / 1000).toFixed(1);
@@ -2902,6 +3582,7 @@ async function streamAssistantReply(userNodeId, reqMessages) {
     }
     if (content) { if (!answer.parentNode) body.appendChild(answer); renderInto(answer, content); }
     if (stick) toBottom();
+    else updateScrollGuard();
   };
   const painter = setInterval(paint, 66);
   busy = new AbortController(); refresh(); meterStart();
@@ -2964,14 +3645,16 @@ async function streamAssistantReply(userNodeId, reqMessages) {
 
   if (content || reasoning) {
     const aId = uid('a');
-    const aNode = { id: aId, parentId: userNodeId, role: 'assistant', text: content, reasoning, thinkMs, stats, children: [], activeChild: 0 };
+    const aNode = { id: aId, parentId: userNodeId, role: 'assistant', text: content, reasoning, thinkMs, stats, finishReason: finish || null, children: [], activeChild: 0 };
     activeChat.nodes[aId] = aNode;
     activeChat.nodes[userNodeId].children.push(aId);
     activeChat.nodes[userNodeId].activeChild = activeChat.nodes[userNodeId].children.length - 1;
     await persistActiveChat();
-    renderChatTree();
+    const keepStick = autoScrollSticky && nearBottom();
+    const prevTop = $('main').scrollTop;
+    renderChatTree(keepStick);
+    if (!keepStick) { $('main').scrollTop = prevTop; updateScrollGuard(); }
     if (failed) { const lastTurn = $('log').lastElementChild; if (lastTurn) lastTurn.appendChild(el('div', 'note', failed)); }
-    else if (finish === 'length') { const lastTurn = $('log').lastElementChild; if (lastTurn) lastTurn.appendChild(el('div', 'note', L.cut)); }
   } else {
     if (failed) turn.appendChild(el('div', 'note', failed));
   }
@@ -2979,8 +3662,19 @@ async function streamAssistantReply(userNodeId, reqMessages) {
   if (tab === 'chat') $('box').focus();
 }
 
-// ---- Images & Code/Text Attachments (safe inline SVG chip icons)
+// ---- Images & Code/Text Attachments (Vision banner, Canvas->PNG fallback, IndexedDB thumbnails)
 function imgNote(text) { const n = $('imgnote'); n.textContent = text || ''; n.hidden = !text; }
+function showVisionBanner() {
+  $('vision_banner').hidden = false;
+  showToast(L.vision_inactive);
+}
+function hideVisionBanner() { $('vision_banner').hidden = true; }
+$('vision_banner_close').addEventListener('click', hideVisionBanner);
+$('vision_switch_btn').addEventListener('click', () => {
+  hideVisionBanner();
+  highlightVisionInDrawer = true;
+  openDrawer('model_drawer');
+});
 function makeChipIcon(isImg) {
   const s = svgEl('svg', { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5' });
   if (isImg) {
@@ -2997,10 +3691,19 @@ function paintImages() {
   const c = $('chips'); c.textContent = '';
   attached.forEach((a, k) => {
     const chip = el('span', 'chip');
-    chip.appendChild(makeChipIcon(true));
+    const previewSrc = a.thumb || a.uri;
+    if (previewSrc && previewSrc.startsWith('data:image/')) {
+      const pic = document.createElement('img');
+      pic.className = 'chip-thumb';
+      pic.src = previewSrc;
+      pic.alt = a.name || 'image';
+      chip.appendChild(pic);
+    } else {
+      chip.appendChild(makeChipIcon(true));
+    }
     chip.appendChild(el('span', null, a.name + (a.size ? ' (' + Math.round(a.size / 1024) + ' KB)' : '')));
     const x = el('button', null, '×'); x.type = 'button'; x.title = L.img_remove; x.setAttribute('aria-label', L.img_remove + ' ' + a.name);
-    x.addEventListener('click', () => { attached.splice(k, 1); paintImages(); setButton(); });
+    x.addEventListener('click', () => { attached.splice(k, 1); paintImages(); setButton(); paintContextMeter(); });
     chip.appendChild(x); c.appendChild(chip);
   });
   attachedFiles.forEach((f, k) => {
@@ -3008,7 +3711,7 @@ function paintImages() {
     chip.appendChild(makeChipIcon(false));
     chip.appendChild(el('span', null, f.name));
     const x = el('button', null, '×'); x.type = 'button'; x.title = L.img_remove; x.setAttribute('aria-label', L.img_remove + ' ' + f.name);
-    x.addEventListener('click', () => { attachedFiles.splice(k, 1); paintImages(); setButton(); });
+    x.addEventListener('click', () => { attachedFiles.splice(k, 1); paintImages(); setButton(); paintContextMeter(); });
     chip.appendChild(x); c.appendChild(chip);
   });
   c.hidden = !attached.length && !attachedFiles.length;
@@ -3021,6 +3724,64 @@ function readImage(file) {
     fr.onerror = () => done(null);
     fr.readAsDataURL(file);
   });
+}
+function loadImageElement(src) {
+  return new Promise(resolve => {
+    const pic = document.createElement('img');
+    pic.onload = () => resolve(pic);
+    pic.onerror = () => resolve(null);
+    pic.src = src;
+  });
+}
+async function convertImageToPngDataUrl(dataUri) {
+  const pic = await loadImageElement(dataUri);
+  if (!pic || !pic.naturalWidth || !pic.naturalHeight) return null;
+  const maxDim = 4096;
+  let w = pic.naturalWidth, h = pic.naturalHeight;
+  if (w > maxDim || h > maxDim) {
+    const sc = maxDim / Math.max(w, h);
+    w = Math.max(1, Math.round(w * sc));
+    h = Math.max(1, Math.round(h * sc));
+  }
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(pic, 0, 0, w, h);
+  try {
+    let out = cv.toDataURL('image/png');
+    if (out.length > IMG_MAX * 1.37) out = cv.toDataURL('image/jpeg', 0.92);
+    return out && out.startsWith('data:image/') ? out : null;
+  } catch (e) { return null; }
+}
+async function makeThumbDataUrl(dataUri) {
+  if (!dataUri || !dataUri.startsWith('data:image/')) return '';
+  if (dataUri.length <= 36000) return dataUri;
+  const pic = await loadImageElement(dataUri);
+  if (!pic || !pic.naturalWidth || !pic.naturalHeight) return '';
+  const maxSide = 320;
+  let w = pic.naturalWidth, h = pic.naturalHeight;
+  if (w > maxSide || h > maxSide) {
+    const sc = maxSide / Math.max(w, h);
+    w = Math.max(1, Math.round(w * sc));
+    h = Math.max(1, Math.round(h * sc));
+  }
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  if (!ctx) return '';
+  ctx.drawImage(pic, 0, 0, w, h);
+  try { return cv.toDataURL('image/jpeg', 0.82); } catch (e) { return ''; }
+}
+const IMG_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif|ico|jfif|tiff?)$/i;
+const NATIVE_IMG_MIME = /^image\/(png|jpe?g|gif)$/i;
+function isImageFile(f) { return !!(f && (/^image\//i.test(f.type || '') || IMG_EXT_RE.test(f.name || ''))); }
+function needsPngConvert(f, uri) {
+  const mime = (f && f.type) || '';
+  if (mime && !NATIVE_IMG_MIME.test(mime)) return true;
+  if (uri && !/^data:image\/(png|jpe?g|gif);/i.test(uri)) return true;
+  if (f && /\.webp$/i.test(f.name || '')) return true;
+  return false;
 }
 function readTextFile(file) {
   return new Promise(done => {
@@ -3037,17 +3798,28 @@ function readTextFile(file) {
   });
 }
 async function addImages(files) {
-  if (!vision || !files) return;
+  if (!files) return;
+  if (!vision) { showVisionBanner(); return; }
+  hideVisionBanner();
   let note = '';
   for (const f of Array.from(files)) {
-    const name = f.name || 'image';
-    if (!/^image\//.test(f.type || '')) { note = t('img_type', { m: name }); continue; }
+    let name = f.name || 'image.png';
+    if (!isImageFile(f)) { note = t('img_type', { m: name }); continue; }
     if (f.size > IMG_MAX) { note = t('img_big', { m: name, n: IMG_MAX / 1024 / 1024 }); continue; }
     if (attached.length >= IMG_COUNT) { note = t('img_many', { n: IMG_COUNT }); break; }
-    const uri = await readImage(f);
+    let uri = await readImage(f);
     if (!uri || !uri.startsWith('data:image/')) { note = t('img_read', { m: name }); continue; }
+    if (needsPngConvert(f, uri)) {
+      const converted = await convertImageToPngDataUrl(uri);
+      if (converted) {
+        uri = converted;
+        name = name.replace(/\.[^.]+$/, '') + '.png';
+        showToast(t('img_converted', { m: f.name || 'image' }));
+      }
+    }
     if (attached.length >= IMG_COUNT) { note = t('img_many', { n: IMG_COUNT }); break; }
-    attached.push({ name, uri, size: f.size || 0 });
+    const thumb = await makeThumbDataUrl(uri);
+    attached.push({ name, uri, thumb: thumb || uri, size: f.size || 0 });
   }
   imgNote(note); paintImages(); setButton();
 }
@@ -3056,9 +3828,9 @@ async function addTextFiles(files) {
   let note = '';
   for (const f of Array.from(files)) {
     const name = f.name || 'file.txt';
-    if (/^image\//.test(f.type || '')) {
+    if (isImageFile(f)) {
       if (vision) await addImages([f]);
-      else note = t('file_bin', { m: name });
+      else showVisionBanner();
       continue;
     }
     if (f.size > FILE_MAX) { note = t('file_big', { m: name, n: Math.round(FILE_MAX / 1024) }); continue; }
@@ -3070,15 +3842,21 @@ async function addTextFiles(files) {
     attachedFiles.push({ name, text, ext });
   }
   if (note) imgNote(note); else imgNote('');
-  paintImages(); setButton();
+  paintImages(); setButton(); paintContextMeter();
 }
-$('attach').addEventListener('click', () => { if (vision && ready) $('pick').click(); });
+$('attach').addEventListener('click', () => { if (vision && ready) $('pick').click(); else if (!vision) showVisionBanner(); });
 $('pick').addEventListener('change', async e => { await addImages(e.target.files); e.target.value = ''; $('box').focus(); });
 $('attach_file').addEventListener('click', () => { if (ready) $('pick_file').click(); });
 $('pick_file').addEventListener('change', async e => { await addTextFiles(e.target.files); e.target.value = ''; $('box').focus(); });
 $('box').addEventListener('paste', e => {
   const files = e.clipboardData && e.clipboardData.files;
-  if (vision && files && files.length) { e.preventDefault(); addImages(files); }
+  if (!files || !files.length) return;
+  const imgFiles = Array.from(files).filter(isImageFile);
+  if (imgFiles.length) {
+    e.preventDefault();
+    if (vision) addImages(imgFiles);
+    else showVisionBanner();
+  }
 });
 $('composer').addEventListener('dragover', e => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) { e.preventDefault(); $('composer').classList.add('dropping'); } });
 $('composer').addEventListener('dragleave', () => $('composer').classList.remove('dropping'));
@@ -3087,8 +3865,8 @@ $('composer').addEventListener('drop', e => {
   if (!e.dataTransfer) return;
   e.preventDefault();
   const all = Array.from(e.dataTransfer.files || []);
-  const imgs = all.filter(f => /^image\//.test(f.type || '')), others = all.filter(f => !/^image\//.test(f.type || ''));
-  if (imgs.length) { if (vision) addImages(imgs); else addTextFiles(imgs); }
+  const imgs = all.filter(isImageFile), others = all.filter(f => !isImageFile(f));
+  if (imgs.length) { if (vision) addImages(imgs); else showVisionBanner(); }
   if (others.length) addTextFiles(others);
 });
 
@@ -3097,28 +3875,171 @@ function setButton() {
   b.textContent = busy ? L.stop : L.send; b.classList.toggle('stop', !!busy);
   b.disabled = !busy && (!ready || !!bench || (!$('box').value.trim() && !attached.length && !attachedFiles.length));
 }
-function grow() { const b = $('box'); b.style.height = 'auto'; b.style.height = Math.min(b.scrollHeight + 2, window.innerHeight * 0.36) + 'px'; setButton(); }
+function grow() { const b = $('box'); b.style.height = 'auto'; b.style.height = Math.min(b.scrollHeight + 2, window.innerHeight * 0.36) + 'px'; setButton(); paintContextMeter(); }
 $('box').addEventListener('input', grow);
 $('box').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); } });
 $('send').addEventListener('click', () => { if (busy) busy.abort(); else send(); });
 $('think').addEventListener('change', () => { $('effort').disabled = !$('think').checked; });
 
 // ---- View 1: Setup Wizard Controller (#setup)
-let wizData = null, wizSelected = 'quality';
+let wizData = null, wizSelected = 'qwen4-35b-a3b-balanced-16gb';
+function modelDesc(m) {
+  if (!m) return '';
+  const descMap = {
+    quality: L.m_desc_quality, speed: L.m_desc_speed, max: L.m_desc_max,
+    light: L.m_desc_light, inkling2: L.m_desc_inkling2, gemma4: L.m_desc_g4,
+  };
+  const customDesc = langCode === 'ja' ? (m.description_ja || m.desc_ja || '') : (m.description || m.desc || '');
+  if (customDesc) return String(customDesc);
+  if (m.key in QWEN4_I18N) return t(QWEN4_I18N[m.key][1]);
+  return descMap[m.key] || '';
+}
+function modelUnfitText(m) {
+  if (!m || m.fits !== false) return '';
+  const txt = langCode === 'ja' ? (m.unfit_reason_ja || m.unfit_reason || '') : (m.unfit_reason || m.unfit_reason_ja || '');
+  return String(txt || L.wiz_unfit_generic);
+}
+function modelSharedNote(m) {
+  if (!m) return '';
+  const txt = langCode === 'ja' ? (m.shared_note_ja || m.shared_note || '') : (m.shared_note || m.shared_note_ja || '');
+  return String(txt || '');
+}
+function isModelInstalled(m) {
+  return !!(m && (m.installed === true || m.downloaded === true));
+}
+function paintStorageReadout() {
+  const dir = (wizData && wizData.storage_dir) || cfg.storage_dir || '';
+  const freeRaw = (wizData && typeof wizData.free_gib === 'number') ? wizData.free_gib
+    : (typeof cfg.free_gib === 'number' ? cfg.free_gib
+    : (wizData && wizData.hardware && typeof wizData.hardware.disk_free_gb === 'number' ? wizData.hardware.disk_free_gb : null));
+  const freeTxt = freeRaw != null && Number.isFinite(freeRaw) ? t('storage_free', { g: Number(freeRaw).toFixed(1) }) : '';
+  put('wiz_storage_path', dir || '–');
+  put('md_storage_path', dir || '–');
+  $('wiz_storage_free').hidden = !freeTxt;
+  if (freeTxt) put('wiz_storage_free', freeTxt);
+  $('md_storage_free').hidden = !freeTxt;
+  if (freeTxt) put('md_storage_free', freeTxt);
+  $('wiz_storage_btn').disabled = !controls || quiet();
+  $('md_storage_btn').disabled = !controls || quiet();
+  $('wiz_rescan_btn').disabled = !controls || quiet();
+  $('md_rescan_btn').disabled = !controls || quiet();
+}
 async function fetchSetupState() {
   try {
     const r = await get('/webchat/setup/state');
     if (!r.ok) return null;
     wizData = await r.json();
+    if (wizData && typeof wizData.storage_dir === 'string') cfg.storage_dir = wizData.storage_dir;
+    if (wizData && typeof wizData.free_gib === 'number') cfg.free_gib = wizData.free_gib;
+    if (wizData && typeof wizData.model_drawer_unlocked === 'boolean') cfg.model_drawer_unlocked = wizData.model_drawer_unlocked;
+    if (wizData && typeof wizData.is_qwen4 === 'boolean' && cfg.is_qwen4 === undefined) cfg.is_qwen4 = wizData.is_qwen4;
+    if (wizData && typeof wizData.vision_enabled === 'boolean' && !ready && cfg.vision_enabled === undefined) {
+      cfg.vision_enabled = wizData.vision_enabled;
+      vision = wizData.vision_enabled;
+    }
     if (wizData && Array.isArray(wizData.models)) {
-      const rec = wizData.models.find(m => m.recommended && m.fits) || wizData.models.find(m => m.fits);
-      if (!wizData.models.some(m => m.key === wizSelected && m.fits) && rec) wizSelected = rec.key;
+      const rec = wizData.models.find(m => (m.qwen4_recommended || m.recommended) && m.fits !== false) || wizData.models.find(m => m.fits !== false);
+      if (!wizData.models.some(m => m.key === wizSelected && m.fits !== false) && rec) wizSelected = rec.key;
     }
     paintSetup();
+    modelsShown = null;
+    paintModel();
     return wizData;
   } catch (e) { return null; }
 }
+async function triggerRescan(btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetchWithControlToken('/webchat/setup/rescan', {
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (r && r.ok) {
+      const j = await r.json().catch(() => ({}));
+      const st = (j && j.state && typeof j.state === 'object') ? j.state : j;
+      if (st && (Array.isArray(st.models) || st.hardware || st.storage_dir)) {
+        wizData = Object.assign({}, wizData || {}, st);
+      } else {
+        await fetchSetupState();
+      }
+      await loadConfig();
+      paintSetup();
+      modelsShown = null;
+      paintModel();
+      showToast(L.rescan_done);
+      return;
+    }
+    await loadConfig();
+    await fetchSetupState();
+    modelsShown = null;
+    paintModel();
+    showToast(L.rescan_done);
+  } catch (e) {
+    showToast(L.gone);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function promptChangeStorage(errId) {
+  const curDir = (wizData && wizData.storage_dir) || cfg.storage_dir || '';
+  const next = await openInputModal(L.storage_prompt, curDir, null);
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed) return;
+  if (errId) put(errId, '');
+  try {
+    const r = await fetchWithControlToken('/webchat/setup/storage', {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: trimmed }),
+    });
+    if (!r) { if (errId) put(errId, L.c_later); return; }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) {
+      const msg = (typeof j.error === 'string' && j.error) || (j.error && j.error.message) || ('HTTP ' + r.status);
+      if (errId) put(errId, msg);
+      showToast(msg);
+      return;
+    }
+    if (typeof j.storage_dir === 'string') { cfg.storage_dir = j.storage_dir; if (wizData) wizData.storage_dir = j.storage_dir; }
+    if (typeof j.free_gib === 'number') { cfg.free_gib = j.free_gib; if (wizData) wizData.free_gib = j.free_gib; }
+    if (j.state && typeof j.state === 'object') wizData = j.state;
+    await loadConfig();
+    await fetchSetupState();
+    modelsShown = null;
+    paintModel();
+    showToast(L.storage_saved);
+  } catch (e) {
+    if (errId) put(errId, L.gone);
+  }
+}
+async function cancelActiveSwitchOrSetup() {
+  try {
+    let r = await fetchWithControlToken('/webchat/setup/switch_cancel', {
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (!r || r.status === 404) {
+      r = await fetchWithControlToken('/webchat/setup/cancel', {
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+    }
+    if (r && r.ok) {
+      showToast(L.cancel_sent);
+      await fetchSetupState();
+      pollIn(500);
+    }
+  } catch (e) {}
+}
+$('wiz_rescan_btn').addEventListener('click', () => triggerRescan($('wiz_rescan_btn')));
+$('md_rescan_btn').addEventListener('click', () => triggerRescan($('md_rescan_btn')));
+$('wiz_storage_btn').addEventListener('click', () => promptChangeStorage('wiz_storage_err'));
+$('md_storage_btn').addEventListener('click', () => promptChangeStorage('md_storage_err'));
+$('load_cancel').addEventListener('click', cancelActiveSwitchOrSetup);
+$('md_sw_cancel').addEventListener('click', cancelActiveSwitchOrSetup);
+
 function paintSetup() {
+  paintStorageReadout();
   if (!wizData) return;
   const hw = wizData.hardware || {}, g = hw.gpu || {};
   const drvBadge = $('wiz_drv_badge');
@@ -3131,12 +4052,13 @@ function paintSetup() {
   const ramText = ram && ram.total_mib
     ? ((ram.available_gb != null ? ram.available_gb.toFixed(1) + ' / ' : '') + (ram.total_gb != null ? ram.total_gb.toFixed(1) : (ram.total_mib / 1024).toFixed(1)) + ' GB' + (ram.ple_mode ? ' · ' + ram.ple_mode : ''))
     : L.unknown;
+  const freeDisk = typeof wizData.free_gib === 'number' ? wizData.free_gib : hw.disk_free_gb;
   const items = [
     [L.wiz_hw_os, (hw.os === 'linux' ? 'Linux' : 'Windows') + ' · Python ' + (hw.python_version || '?')],
     [L.wiz_hw_gpu, (g.name || L.unknown) + (g.cc ? ' (CC ' + g.cc + ')' : '')],
     [L.wiz_hw_vram, g.total_mib ? ((g.used_mib != null ? (g.used_mib / 1024).toFixed(1) + ' / ' : '') + (g.total_mib / 1024).toFixed(1) + ' GB') : L.unknown],
     [L.wiz_hw_ram, ramText],
-    [L.wiz_hw_disk, hw.disk_free_gb != null ? hw.disk_free_gb.toFixed(1) + ' GB' : L.unknown],
+    [L.wiz_hw_disk, freeDisk != null ? Number(freeDisk).toFixed(1) + ' GB' : L.unknown],
   ];
   for (const [k, v] of items) {
     const box = el('div', 'hw-item');
@@ -3145,56 +4067,74 @@ function paintSetup() {
     hgrid.appendChild(box);
   }
 
+  const models = Array.isArray(wizData.models) ? wizData.models : [];
+  if (models.length) put('wiz_models_title', t('wiz_models_title_n', { n: models.length }));
   const mgrid = $('wiz_model_grid'); mgrid.textContent = '';
-  const descMap = { quality: L.m_desc_quality, speed: L.m_desc_speed, max: L.m_desc_max, light: L.m_desc_light, inkling2: L.m_desc_inkling2, gemma4: L.m_desc_g4 };
   const task = wizData.task || { phase: 'idle' };
-  const running = ['engine', 'venv', 'model_download', 'loop_download', 'verifying', 'starting'].includes(task.phase);
+  const prog = normProgress(task);
+  const running = ['engine', 'venv', 'model_download', 'downloading', 'loop_download', 'verifying', 'linking', 'starting'].includes(task.phase);
 
-  for (const m of (wizData.models || [])) {
-    const card = el('div', 'mcard' + (m.key === wizSelected ? ' selected' : '') + (!m.fits ? ' disabled' : ''));
+  for (const m of models) {
+    const fits = m.fits !== false;
+    const inst = isModelInstalled(m);
+    const card = el('div', 'mcard' + (m.key === wizSelected ? ' selected' : '') + (!fits ? ' disabled' : ''));
     const top = el('div', 'mcard-top');
-    top.appendChild(el('div', 'mcard-name', modelName(m.key)));
+    top.appendChild(el('div', 'mcard-name', modelName(m.key, m)));
     const bwrap = el('div', 'line');
-    if (m.recommended) bwrap.appendChild(el('span', 'badge gold', L.wiz_rec));
-    if (m.installed) bwrap.appendChild(el('span', 'badge green', L.wiz_inst));
-    else if (!m.fits) bwrap.appendChild(el('span', 'badge red', L.wiz_nofit));
+    if (m.recommended || m.qwen4_recommended) bwrap.appendChild(el('span', 'badge gold', L.wiz_rec));
+    if (m.current) bwrap.appendChild(el('span', 'badge green', L.md_cur));
+    else if (inst) bwrap.appendChild(el('span', 'badge green', L.wiz_inst));
+    else if (!fits) bwrap.appendChild(el('span', 'badge red', L.wiz_nofit));
     else bwrap.appendChild(el('span', 'badge blue', L.wiz_fits));
     top.appendChild(bwrap);
     card.appendChild(top);
-    card.appendChild(el('div', 'mcard-desc', descMap[m.key] || ''));
+    card.appendChild(el('div', 'mcard-desc', modelDesc(m)));
     const tags = el('div', 'mcard-tags');
+    if (isQwen4Key(m.key) || m.is_qwen4) tags.appendChild(el('span', 'badge dim', 'Qwen4 MoE'));
+    if (m.ple_file && m.ple_host_gib) tags.appendChild(el('span', 'badge dim', 'PLE ' + m.ple_file + ' ' + Number(m.ple_host_gib).toFixed(1) + 'G'));
     if (m.loop_supported) tags.appendChild(el('span', 'badge dim', 'LOOPthinking T=1..3'));
     if (m.vision) tags.appendChild(el('span', 'badge blue', 'Vision'));
     if (m.experimental) tags.appendChild(el('span', 'badge yellow', 'Experimental'));
     card.appendChild(tags);
+    const shNote = modelSharedNote(m);
+    if (shNote) card.appendChild(el('div', 'mcard-note', shNote));
+    if (!fits) card.appendChild(el('div', 'mcard-unfit', modelUnfitText(m)));
     const stats = el('div', 'mcard-stats');
-    stats.appendChild(el('span', null, m.size_gb.toFixed(1) + ' GB'));
+    const netDl = (typeof m.net_download_gib === 'number' && !inst) ? m.net_download_gib : null;
+    const szVal = typeof m.size_gb === 'number' ? m.size_gb : (typeof m.weights_gib === 'number' ? m.weights_gib : null);
+    const szTxt = netDl !== null ? t('wiz_dl_net', { g: netDl.toFixed(1) }) : (szVal !== null ? szVal.toFixed(1) + ' GB' : '–');
+    stats.appendChild(el('span', null, szTxt));
     stats.appendChild(el('span', null, m.est_context ? 'ctx ' + fmt(m.est_context) : '–'));
     card.appendChild(stats);
-    if (m.fits && !running) {
+    if (fits && !running) {
       card.addEventListener('click', () => { wizSelected = m.key; paintSetup(); });
     }
     mgrid.appendChild(card);
   }
 
+  const hasQ4InModels = models.some(m => m && (isQwen4Key(m.key) || m.is_qwen4));
   const q4Profs = Array.isArray(wizData.qwen4_profiles) ? wizData.qwen4_profiles : [];
   const q4Card = $('wiz_q4_card');
   if (q4Card) {
-    q4Card.hidden = !q4Profs.length;
-    if (q4Profs.length) {
+    // When v0.6.4 backend includes all 4 Qwen4 tiers in models[], hide legacy read-only card completely
+    q4Card.hidden = hasQ4InModels || !q4Profs.length;
+    if (!q4Card.hidden) {
       const p0 = q4Profs[0];
       put('wiz_q4_ple_badge', 'PLE ' + (p0.ple_file || '.ple8') + ' (' + Number(p0.ple_host_gib || 0).toFixed(2) + ' GB · ' + (p0.ple_mode || 'auto') + ')');
       const q4Grid = $('wiz_q4_grid'); q4Grid.textContent = '';
       const q4NameMap = { p1_max32: L.q4_p1_max32, p2_lnord4: L.q4_p2_lnord4, p3_lnord3: L.q4_p3_lnord3, p4_lnord2: L.q4_p4_lnord2 };
       const q4DescMap = { p1_max32: L.q4_desc_p1_max32, p2_lnord4: L.q4_desc_p2_lnord4, p3_lnord3: L.q4_desc_p3_lnord3, p4_lnord2: L.q4_desc_p4_lnord2 };
       for (const qp of q4Profs) {
-        const card = el('div', 'mcard info-only' + (qp.recommended ? ' selected' : '') + (!qp.fits ? ' disabled' : ''));
+        const canSelectProf = !!(qp.selectable || qp.model_key);
+        const fits = qp.fits !== false;
+        const cardCls = (canSelectProf ? 'mcard' : 'mcard info-only') + ((canSelectProf ? (qp.model_key === wizSelected) : qp.recommended) ? ' selected' : '') + (!fits ? ' disabled' : '');
+        const card = el('div', cardCls);
         const top = el('div', 'mcard-top');
         top.appendChild(el('div', 'mcard-name', q4NameMap[qp.key] || qp.key));
         const bwrap = el('div', 'line');
         if (qp.recommended) bwrap.appendChild(el('span', 'badge gold', L.wiz_rec));
-        if (qp.installed) bwrap.appendChild(el('span', 'badge green', L.wiz_q4_detected));
-        else if (!qp.fits) bwrap.appendChild(el('span', 'badge red', L.wiz_nofit));
+        if (qp.installed || qp.downloaded) bwrap.appendChild(el('span', 'badge green', L.wiz_q4_detected));
+        else if (!fits) bwrap.appendChild(el('span', 'badge red', L.wiz_nofit));
         else bwrap.appendChild(el('span', 'badge blue', L.wiz_fits));
         top.appendChild(bwrap);
         card.appendChild(top);
@@ -3202,10 +4142,11 @@ function paintSetup() {
         const tags = el('div', 'mcard-tags');
         tags.appendChild(el('span', 'badge dim', qp.target_vram_gb + ' GB GPU'));
         tags.appendChild(el('span', 'badge dim', 'PLE ' + (qp.ple_file || '.ple8') + ' ' + Number(qp.ple_host_gib || 0).toFixed(2) + 'G'));
-        if (qp.addons_fit) tags.appendChild(el('span', 'badge blue', 'DFlash2 + Vision Q8 (0.45G)'));
+        if (qp.addons_fit || qp.vision) tags.appendChild(el('span', 'badge blue', 'DFlash2 + Vision Q8'));
         if (qp.local_dir) tags.appendChild(el('span', 'badge green', 'models/' + qp.local_dir));
         card.appendChild(tags);
-        if (qp.local_dir) {
+        if (!fits) card.appendChild(el('div', 'mcard-unfit', modelUnfitText(qp)));
+        if (qp.local_dir && !canSelectProf) {
           const cmdRow = el('div', 'q4-cmd-row');
           const launchCmd = (hw.os === 'linux' ? './START.sh' : 'START.cmd') + ' --model-dir models/' + qp.local_dir;
           cmdRow.appendChild(el('code', null, launchCmd));
@@ -3215,35 +4156,39 @@ function paintSetup() {
           card.appendChild(cmdRow);
         }
         const stats = el('div', 'mcard-stats');
-        stats.appendChild(el('span', null, Number(qp.weights_gib).toFixed(2) + ' GB VRAM'));
+        stats.appendChild(el('span', null, Number(qp.weights_gib || 0).toFixed(2) + ' GB VRAM'));
         stats.appendChild(el('span', null, qp.est_context ? 'ctx ' + fmt(qp.est_context) : '–'));
         card.appendChild(stats);
+        if (canSelectProf && fits && !running) {
+          card.addEventListener('click', () => { wizSelected = qp.model_key; paintSetup(); });
+        }
         q4Grid.appendChild(card);
       }
     }
   }
 
-  const selObj = (wizData.models || []).find(m => m.key === wizSelected);
+  const selObj = models.find(m => m.key === wizSelected);
   const loopSupp = !!(selObj && selObj.loop_supported);
   $('wiz_loop_wrap').hidden = !loopSupp || !!wizData.loop_installed;
   $('wiz_loop_done').hidden = !loopSupp || !wizData.loop_installed;
   put('wiz_loop_done', L.wiz_loop_done);
   const startBtn = $('wiz_start_btn');
-  const canSwitchFromSetup = !!(controls && cfg.setup_available && (cfg.model in KNOWN));
+  const drawerUnlocked = cfg.model_drawer_unlocked !== false && wizData.model_drawer_unlocked !== false;
+  const canSwitchFromSetup = !!(controls && cfg.setup_available && (drawerUnlocked || isKnownModel(cfg.model)));
   if (wizData.needs_setup) {
     startBtn.textContent = L.wiz_start;
-    startBtn.disabled = running || !selObj || !selObj.fits || !controls || !cfg.setup_available;
+    startBtn.disabled = running || !selObj || selObj.fits === false || !controls || !cfg.setup_available;
   } else {
-    startBtn.textContent = selObj && selObj.installed ? L.wiz_switch_now : L.wiz_dl_switch;
-    startBtn.disabled = running || !selObj || !selObj.fits || !canSwitchFromSetup || (selObj && selObj.current) || !!busy || !!bench;
-    if (!canSwitchFromSetup && !(cfg.model in KNOWN)) put('wiz_err', L.md_custom);
+    startBtn.textContent = selObj && isModelInstalled(selObj) ? L.wiz_switch_now : L.wiz_dl_switch;
+    startBtn.disabled = running || !selObj || selObj.fits === false || !canSwitchFromSetup || (selObj && selObj.current) || !!busy || !!bench;
+    if (!canSwitchFromSetup && !isKnownModel(cfg.model)) put('wiz_err', L.md_custom);
   }
 
   const showProg = task.phase && task.phase !== 'idle';
   $('wiz_prog_card').hidden = !showProg;
-  if (showProg) {
-    const stepOrder = ['engine', 'venv', 'model_download', 'verifying', 'ready'];
-    const curIdx = task.phase === 'loop_download' ? 2 : task.phase === 'starting' ? 4 : stepOrder.indexOf(task.phase);
+  if (showProg && prog) {
+    const phaseMap = { engine: 0, venv: 1, model_download: 2, downloading: 2, loop_download: 2, linking: 2, verifying: 3, starting: 4, ready: 4 };
+    const curIdx = task.phase in phaseMap ? phaseMap[task.phase] : -1;
     const stepper = $('wiz_stepper'); stepper.textContent = '';
     L.wiz_steps.forEach((lbl, idx) => {
       let cls = 'step-box';
@@ -3252,29 +4197,40 @@ function paintSetup() {
       else if (idx === curIdx) cls += ' active';
       stepper.appendChild(el('div', cls, (idx + 1) + '. ' + lbl));
     });
-    $('wiz_pbar').style.width = Math.max(0, Math.min(100, Number(task.percent) || 0)).toFixed(1) + '%';
-    put('wiz_prog_msg', task.error || task.message || task.phase);
-    if (task.bytes_total > 0) {
-      put('wiz_prog_bytes', (task.bytes_done / 1e9).toFixed(2) + ' / ' + (task.bytes_total / 1e9).toFixed(2) + ' GB (' + (task.percent || 0).toFixed(1) + '%)');
-    } else put('wiz_prog_bytes', (task.percent || 0).toFixed(0) + '%');
+    const pctVal = Math.max(0, Math.min(100, prog.percent != null ? prog.percent : 0));
+    $('wiz_pbar').style.width = pctVal.toFixed(1) + '%';
+    const phaseLabel = task.phase === 'verifying' ? L.wiz_phase_verify : task.phase === 'linking' ? L.wiz_phase_link
+      : (task.phase === 'downloading' || task.phase === 'model_download') ? L.wiz_phase_dl : task.phase === 'ready' ? L.wiz_phase_ready : '';
+    put('wiz_prog_msg', prog.message || phaseLabel || task.phase);
+    if (prog.bytesTotal > 0) {
+      put('wiz_prog_bytes', (prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB (' + pctVal.toFixed(1) + '%)');
+    } else put('wiz_prog_bytes', pctVal.toFixed(0) + '%');
     let sp = '';
-    if (task.speed_mbps > 0) sp += task.speed_mbps.toFixed(1) + ' MB/s';
-    if (task.eta_s != null && task.eta_s > 0) {
-      const m = Math.floor(task.eta_s / 60), s = Math.floor(task.eta_s % 60);
-      sp += (sp ? ' · ETA ' : 'ETA ') + m + ':' + String(s).padStart(2, '0');
-    }
+    const avgMbps = prog.mbps > 0 ? smoothMbps(prog.mbps) : 0;
+    if (avgMbps > 0) sp += avgMbps.toFixed(1) + ' MB/s';
+    const etaStr = fmtEta(prog.etaSec);
+    if (etaStr) sp += (sp ? ' · ETA ' : 'ETA ') + etaStr;
     put('wiz_prog_speed', sp);
+    const vEl = $('wiz_prog_verify');
+    if (task.phase === 'verifying' && (prog.verifyFile || prog.verifyPct != null)) {
+      vEl.hidden = false;
+      vEl.textContent = L.wiz_phase_verify + (prog.verifyFile ? ': ' + prog.verifyFile : '') + (prog.verifyPct != null ? ' (' + prog.verifyPct.toFixed(1) + '%)' : '');
+    } else {
+      vEl.hidden = true;
+    }
     $('wiz_cancel_btn').hidden = !running;
-    $('wiz_cancel_btn').disabled = !!task.cancel_requested;
+    $('wiz_cancel_btn').disabled = !!prog.cancelRequested;
 
     const cbox = $('wiz_checks'); cbox.textContent = '';
     const ch = task.checks || {};
     for (const k of ['info', 'verify', 'selfcheck']) {
       const st = ch[k] || 'pending';
       const color = st === 'pass' ? 'green' : st === 'warn' ? 'yellow' : st === 'fail' ? 'red' : st === 'running' ? 'blue' : 'dim';
-      cbox.appendChild(el('span', 'badge ' + color, k + ': ' + st.toUpperCase()));
+      cbox.appendChild(el('span', 'badge ' + color, k + ': ' + diagStatusLabel(st)));
     }
     $('wiz_ready_bar').hidden = task.phase !== 'ready';
+  } else {
+    resetSpeedWindow();
   }
 }
 
@@ -3282,30 +4238,30 @@ $('wiz_start_btn').addEventListener('click', async () => {
   if (!wizData || !controls) return;
   put('wiz_err', '');
   const selObj = (wizData.models || []).find(m => m.key === wizSelected);
-  if (!selObj || !selObj.fits) return;
+  if (!selObj || selObj.fits === false) return;
   if (!wizData.needs_setup && phase !== 'setup') {
-    if (!cfg.setup_available || !(cfg.model in KNOWN)) { put('wiz_err', L.md_custom); return; }
-    const reqBody = selObj.installed ? { model: wizSelected } : { model: wizSelected, download: true };
+    const drawerUnlocked = cfg.model_drawer_unlocked !== false && wizData.model_drawer_unlocked !== false;
+    if (!cfg.setup_available || (!drawerUnlocked && !isKnownModel(cfg.model))) { put('wiz_err', L.md_custom); return; }
+    const inst = isModelInstalled(selObj);
+    const reqBody = inst ? { model: wizSelected } : { model: wizSelected, download: true };
     const wantLoop = !!(selObj.loop_supported && !$('wiz_loop_wrap').hidden && $('wiz_loop_chk').checked);
     if (wantLoop) reqBody.loop = 2;
+    resetSpeedWindow();
     const res = await control('/webchat/switch_model', reqBody, text => put('wiz_err', text));
     if (res.ok) {
-      phase = 'switching'; ready = false; downloading = !selObj.installed || (wantLoop && !wizData.loop_installed);
+      phase = 'switching'; ready = false; downloading = !inst || (wantLoop && !wizData.loop_installed);
       switchAt = performance.now(); switchTo = wizSelected; switchLoop = wantLoop ? 2 : 0;
-      showTab('chat'); pollIn(1000); refresh();
+      showTab('chat'); pollIn(800); refresh();
     } else if (!res.dropped) put('wiz_err', res.message || L.c_later);
     return;
   }
-  if (!cfg.control_token) await loadConfig();
-  const tok = cfg.control_token;
-  if (!tok) { put('wiz_err', L.c_later); return; }
+  resetSpeedWindow();
   try {
-    const r = await fetch('/webchat/setup/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-YASAKANI-Control': tok },
+    const r = await fetchWithControlToken('/webchat/setup/start', {
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: wizSelected, install_loop: !!$('wiz_loop_chk').checked }),
-      cache: 'no-store',
     });
+    if (!r) { put('wiz_err', L.c_later); return; }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { put('wiz_err', (j.error && j.error.message) || ('HTTP ' + r.status)); return; }
     await fetchSetupState();
@@ -3313,20 +4269,14 @@ $('wiz_start_btn').addEventListener('click', async () => {
   } catch (e) { put('wiz_err', L.gone); }
 });
 $('wiz_cancel_btn').addEventListener('click', async () => {
-  if (!cfg.control_token) await loadConfig();
-  const tok = cfg.control_token;
-  if (!tok) return;
-  try {
-    await fetch('/webchat/setup/cancel', { method: 'POST', headers: { 'X-YASAKANI-Control': tok }, cache: 'no-store' });
-    await fetchSetupState();
-  } catch (e) {}
+  await cancelActiveSwitchOrSetup();
 });
 $('wiz_go_chat').addEventListener('click', () => showTab('chat'));
 
 function scheduleWizPoll() {
   clearTimeout(wizTimer); wizTimer = null;
   if (tab !== 'setup' || quiet()) return;
-  const active = wizData && wizData.task && ['engine', 'venv', 'model_download', 'loop_download', 'verifying', 'starting'].includes(wizData.task.phase);
+  const active = wizData && wizData.task && ['engine', 'venv', 'model_download', 'downloading', 'loop_download', 'verifying', 'linking', 'starting'].includes(wizData.task.phase);
   wizTimer = setTimeout(async () => { await fetchSetupState(); scheduleWizPoll(); }, active ? 700 : 3000);
 }
 
@@ -3378,34 +4328,38 @@ function paintDiagnostics() {
     put('dk_vram_v', '–'); put('dk_vram_sub', ''); put('vram_pill_txt', 'VRAM –');
   }
   const latest = reqHistory[0];
-  put('dk_spd_v', latest && latest.tps ? latest.tps.toFixed(1) : '–');
-  put('dk_spd_sub', latest ? 'TTFT ' + Math.round(latest.ttftMs) + ' ms' : 'tok/s');
+  put('dk_spd_v', latest && Number.isFinite(latest.tps) && latest.tps > 0 ? latest.tps.toFixed(1) : '–');
+  put('dk_spd_sub', latest && Number.isFinite(latest.ttftMs) ? 'TTFT ' + Math.round(latest.ttftMs) + ' ms' : 'tok/s');
 
+  const isQ4 = qwen4();
   let sumDraft = 0, sumAcc = 0, sumTau = 0, cntTau = 0, sumPrompt = 0, sumCached = 0, sumAccPct = 0, cntAccPct = 0;
   for (const r of reqHistory) {
     sumDraft += r.draftN || 0; sumAcc += r.draftAcc || 0;
-    if (r.acceptPct != null) { sumAccPct += r.acceptPct; cntAccPct++; }
-    if (r.tau) { sumTau += r.tau; cntTau++; }
+    if (r.acceptPct != null && Number.isFinite(r.acceptPct)) { sumAccPct += r.acceptPct; cntAccPct++; }
+    if (r.tau && Number.isFinite(r.tau)) { sumTau += r.tau; cntTau++; }
     sumPrompt += r.promptTok || 0; sumCached += r.cachedTok || 0;
   }
-  const healthAcc = health && typeof health.draft_accept_rate === 'number' && health.draft_accept_rate > 0 ? health.draft_accept_rate * 100 : null;
+  const healthAcc = health && typeof health.draft_accept_rate === 'number' && Number.isFinite(health.draft_accept_rate) && health.draft_accept_rate > 0 ? health.draft_accept_rate * 100 : null;
   const accPct = sumDraft > 0 ? (sumAcc / sumDraft * 100) : (cntAccPct > 0 ? (sumAccPct / cntAccPct) : healthAcc);
-  put('dk_acc_v', accPct != null ? accPct.toFixed(1) + '%' : '–');
-  put('dk_acc_sub', sumDraft > 0 ? fmt(sumAcc) + ' / ' + fmt(sumDraft) : (accPct != null ? 'server avg' : 'draft'));
+  put('dk_acc_l', isQ4 ? L.dk_q4_acc_l : L.dk_acc);
+  const validAcc = accPct != null && Number.isFinite(accPct);
+  put('dk_acc_v', validAcc ? accPct.toFixed(1) + '%' : '–');
+  put('dk_acc_sub', sumDraft > 0 ? fmt(sumAcc) + ' / ' + fmt(sumDraft) : (validAcc ? L.dk_server_avg : (isQ4 ? L.dk_q4_acc_sub : L.dk_draft_lbl)));
   const ring = $('acc_ring_fg');
   const circ = 113.1;
-  ring.setAttribute('stroke-dashoffset', accPct != null ? (circ * (1 - Math.min(100, accPct) / 100)).toFixed(1) : String(circ));
+  ring.setAttribute('stroke-dashoffset', validAcc ? (circ * (1 - Math.min(100, Math.max(0, accPct)) / 100)).toFixed(1) : String(circ));
 
   const rawHealthTau = health ? (typeof health.tokens_per_pass === 'number' ? health.tokens_per_pass : health.avg_tau) : null;
-  const healthTau = typeof rawHealthTau === 'number' && rawHealthTau > 0 ? rawHealthTau : null;
+  const healthTau = typeof rawHealthTau === 'number' && Number.isFinite(rawHealthTau) && rawHealthTau > 0 ? rawHealthTau : null;
   const shownTau = cntTau ? (sumTau / cntTau) : healthTau;
-  put('dk_tau_v', shownTau != null ? shownTau.toFixed(2) : '–');
-  put('dk_tau_sub', cntTau ? cntTau + ' runs' : (healthTau != null ? 'server avg' : 'tok/pass'));
+  const validTau = shownTau != null && Number.isFinite(shownTau) && shownTau > 0;
+  put('dk_tau_v', validTau ? shownTau.toFixed(2) : '–');
+  put('dk_tau_sub', cntTau ? t('dk_runs', { n: cntTau }) : (validTau ? L.dk_server_avg : (isQ4 ? L.dk_q4_tau_sub : 'tok/pass')));
 
   const cachePct = sumPrompt > 0 ? (sumCached / sumPrompt * 100) : null;
   const healthCached = health && typeof health.cached_tokens_total === 'number' && health.cached_tokens_total > 0 ? health.cached_tokens_total : 0;
-  put('dk_cache_v', cachePct != null ? cachePct.toFixed(0) + '%' : (healthCached > 0 ? fmt(healthCached) : '–'));
-  put('dk_cache_sub', sumPrompt > 0 ? fmt(sumCached) + ' / ' + fmt(sumPrompt) + ' tok' : (healthCached > 0 ? 'cached tok' : 'cached'));
+  put('dk_cache_v', cachePct != null && Number.isFinite(cachePct) ? cachePct.toFixed(0) + '%' : (healthCached > 0 ? fmt(healthCached) : '–'));
+  put('dk_cache_sub', sumPrompt > 0 ? fmt(sumCached) + ' / ' + fmt(sumPrompt) + ' tok' : (healthCached > 0 ? L.dk_cached_tok : L.dk_cached));
 
   paintVramSparkline();
 
@@ -3416,40 +4370,55 @@ function paintDiagnostics() {
     for (const r of reqHistory) {
       const tr = el('tr');
       const cols = [r.at, r.model, 'T=' + r.loop, fmt(r.promptTok), fmt(r.cachedTok), fmt(r.genTok),
-        Math.round(r.ttftMs) + 'ms', r.tps ? r.tps.toFixed(1) : '–',
-        r.acceptPct != null ? r.acceptPct.toFixed(0) + '%' : '–', r.tau ? r.tau.toFixed(2) : '–'];
+        Math.round(r.ttftMs) + 'ms', r.tps && Number.isFinite(r.tps) ? r.tps.toFixed(1) : '–',
+        r.acceptPct != null && Number.isFinite(r.acceptPct) ? r.acceptPct.toFixed(0) + '%' : '–',
+        r.tau && Number.isFinite(r.tau) ? r.tau.toFixed(2) : '–'];
       for (const c of cols) tr.appendChild(el('td', null, c));
       tbody.appendChild(tr);
     }
   }
 }
 
-let lastDiagSummary = '';
+let lastDiagSummary = '', lastDiagResult = null;
+function diagCheckLabel(c) {
+  if (!c) return '';
+  if (langCode === 'ja' && c.label_ja) return String(c.label_ja);
+  const k = c.id ? ('diag_lbl_' + c.id) : '';
+  if (k && L[k]) return L[k];
+  return String(c.label || c.id || '');
+}
+function paintDiagCards() {
+  const box = $('diag_cards'); box.textContent = '';
+  if (!lastDiagResult || !Array.isArray(lastDiagResult.checks)) return;
+  for (const c of lastDiagResult.checks) {
+    const card = el('div', 'diag-card');
+    const top = el('div', 'diag-card-top');
+    top.appendChild(el('span', null, diagCheckLabel(c)));
+    const stKey = String(c.status || 'dim').toLowerCase();
+    const badgeCls = stKey === 'green' || stKey === 'ok' || stKey === 'pass' ? 'green'
+      : stKey === 'yellow' || stKey === 'amber' || stKey === 'warn' ? 'yellow'
+      : stKey === 'red' || stKey === 'fail' || stKey === 'error' ? 'red' : 'dim';
+    top.appendChild(el('span', 'badge ' + badgeCls, diagStatusLabel(c.status)));
+    card.appendChild(top);
+    const detail = langCode === 'ja' && c.detail_ja ? String(c.detail_ja) : String(c.detail || '');
+    card.appendChild(el('div', 'diag-card-detail', detail));
+    box.appendChild(card);
+  }
+}
 $('diag_run_btn').addEventListener('click', async () => {
   if (!controls || quiet()) return;
-  if (!cfg.control_token) await loadConfig();
-  const tok = cfg.control_token;
-  if (!tok) return;
   $('diag_run_btn').disabled = true; put('diag_run_btn', L.diag_running);
   try {
-    const r = await fetch('/webchat/diag/run', { method: 'POST', headers: { 'X-YASAKANI-Control': tok }, cache: 'no-store' });
+    const r = await fetchWithControlToken('/webchat/diag/run', {});
+    if (!r) { put('diag_run_hint', L.c_later); return; }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) {
       put('diag_run_hint', (j && j.error && j.error.message) || ('HTTP ' + r.status));
-      if (r.status === 403) await loadConfig();
       return;
     }
     put('diag_run_hint', L.diag_hint);
-    const box = $('diag_cards'); box.textContent = '';
-    for (const c of (j.checks || [])) {
-      const card = el('div', 'diag-card');
-      const top = el('div', 'diag-card-top');
-      top.appendChild(el('span', null, c.label));
-      top.appendChild(el('span', 'badge ' + c.status, c.status.toUpperCase()));
-      card.appendChild(top);
-      card.appendChild(el('div', 'diag-card-detail', c.detail));
-      box.appendChild(card);
-    }
+    lastDiagResult = j;
+    paintDiagCards();
     lastDiagSummary = j.summary || '';
     $('diag_copy').hidden = !lastDiagSummary;
   } catch (e) {
@@ -3469,10 +4438,10 @@ async function refreshMetrics() {
     const r = await get('/metrics');
     if (!r.ok) { put('metrics_status', 'HTTP ' + r.status); return; }
     lastMetricsText = await r.text();
-    put('metrics_status', 'OK (' + lastMetricsText.length + ' B)');
+    put('metrics_status', L.diag_st_ok + ' (' + lastMetricsText.length + ' B)');
     const box = $('metrics_box'); box.textContent = '';
     box.appendChild(codeBlock(lastMetricsText.slice(0, 12000), 'text'));
-  } catch (e) { put('metrics_status', 'unavailable'); }
+  } catch (e) { put('metrics_status', L.dk_unavail); }
 }
 $('metrics_refresh').addEventListener('click', refreshMetrics);
 $('metrics_card').addEventListener('toggle', () => { if ($('metrics_card').open && !lastMetricsText) refreshMetrics(); });
@@ -3505,10 +4474,15 @@ function peakRate(stamps) {
   return best;
 }
 function paintSpeed() {
+  const isQ4 = qwen4();
   const b = $('sp_go'), be = $('sp_edit');
   b.textContent = bench ? L.stop : benchDone ? L.sp_again : L.sp_run; b.classList.toggle('stop', !!bench);
   b.disabled = !bench && (!ready || !!busy);
-  be.textContent = L.sp_edit_run; be.disabled = !!bench || !ready || !!busy;
+  $('sp_q4_badge').hidden = !isQ4;
+  be.hidden = isQ4;
+  be.textContent = L.sp_edit_run; be.disabled = !!bench || !ready || !!busy || isQ4;
+  put('sp_lead', isQ4 ? L.sp_lead_q4 : L.sp_lead);
+  put('sp_note', isQ4 ? L.sp_note_q4 : L.sp_note);
   put('sp_why', bench ? '' : busy ? L.sp_busy : waiting() ? L.sp_wait : '');
 }
 async function measure(editMode) {
@@ -3630,7 +4604,7 @@ const BUILTIN_TOOLS = [
   },
 ];
 let customTools = [];
-let agMessages = [], agPendingCalls = [];
+let agMessages = [], agPendingCalls = [], agAbort = null;
 
 function paintAgentChoice() {
   const sel = $('ag_choice');
@@ -3689,7 +4663,7 @@ function paintAgentTrace() {
   $('ag_run_mock').hidden = !agPendingCalls.length;
 }
 async function runAgentTurn(appendUserPrompt) {
-  if (!ready || busy || bench) return;
+  if (!ready || busy || bench || agAbort) return;
   const activeTools = BUILTIN_TOOLS.concat(customTools).filter(x => x.enabled).map(x => x.def);
   if (appendUserPrompt) {
     const p = $('ag_prompt').value.trim();
@@ -3705,9 +4679,14 @@ async function runAgentTurn(appendUserPrompt) {
     tools: activeTools.length ? activeTools : undefined,
     tool_choice: activeTools.length ? toolChoice : undefined,
   };
-  $('ag_send').disabled = true; $('ag_run_mock').disabled = true; put('ag_status', L.ag_running);
+  agAbort = new AbortController();
+  $('ag_send').disabled = true; $('ag_run_mock').disabled = true; $('ag_stop').hidden = false;
+  put('ag_status', L.ag_running);
   try {
-    const r = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const r = await fetch('/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload), signal: agAbort.signal,
+    });
     if (!r.ok) throw await refusal(r);
     const j = await r.json();
     const msg = j.choices && j.choices[0] && j.choices[0].message;
@@ -3717,15 +4696,18 @@ async function runAgentTurn(appendUserPrompt) {
     }
     put('ag_status', agPendingCalls.length ? t('ag_calls', { n: agPendingCalls.length }) : L.ag_done);
   } catch (e) {
-    put('ag_status', e.message || L.gone);
+    put('ag_status', e && e.name === 'AbortError' ? L.stopped : (e.message || L.gone));
   } finally {
+    agAbort = null;
+    $('ag_stop').hidden = true;
     $('ag_send').disabled = false; $('ag_run_mock').disabled = false;
     paintAgentTrace();
   }
 }
 $('ag_send').addEventListener('click', () => runAgentTurn(true));
+$('ag_stop').addEventListener('click', () => { if (agAbort) agAbort.abort(); });
 $('ag_run_mock').addEventListener('click', async () => {
-  if (!agPendingCalls.length) return;
+  if (!agPendingCalls.length || agAbort) return;
   const all = BUILTIN_TOOLS.concat(customTools);
   for (const tc of agPendingCalls) {
     const name = tc.function && tc.function.name;
@@ -3739,7 +4721,7 @@ $('ag_run_mock').addEventListener('click', async () => {
   paintAgentTrace();
   await runAgentTurn(false);
 });
-$('ag_clear').addEventListener('click', () => { agMessages = []; agPendingCalls = []; put('ag_status', ''); paintAgentTrace(); });
+$('ag_clear').addEventListener('click', () => { if (agAbort) agAbort.abort(); agMessages = []; agPendingCalls = []; put('ag_status', ''); paintAgentTrace(); });
 
 // ---- External App Connect Snippets
 const ID_OK = /^[A-Za-z0-9][A-Za-z0-9._:\/@+-]{0,199}$/;
@@ -3770,21 +4752,43 @@ function paintApi() {
       ')',
       'print(resp.choices[0].message.content)',
     ].join('\n') },
-    { id: 'curl', label: 'curl', lang: 'bash', code: [
-      '# Linux / macOS / Git Bash',
-      'curl ' + base + '/chat/completions \\',
-      '  -H "Content-Type: application/json" \\',
-      "  -d '{\"model\":\"" + id + "\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}'",
+    { id: 'powershell', label: 'PowerShell', lang: 'powershell', code: [
+      '# Windows PowerShell (Invoke-RestMethod)',
+      '$body = @{',
+      '  model    = "' + id + '"',
+      '  messages = @(@{ role = "user"; content = "Hello from YASAKANI!" })',
+      '} | ConvertTo-Json -Depth 5',
+      '$resp = Invoke-RestMethod -Method Post -Uri "' + base + '/chat/completions" `',
+      '  -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body))',
+      '$resp.choices[0].message.content',
       '',
-      '# Windows Command Prompt',
-      'curl ' + base + '/chat/completions -H "Content-Type: application/json" ^',
+      '# PowerShell (curl.exe)',
+      'curl.exe -s "' + base + '/chat/completions" `',
+      '  -H "Content-Type: application/json" `',
       '  -d "{\\"model\\":\\"' + id + '\\",\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"Hello!\\"}]}"',
     ].join('\n') },
+    { id: 'curl', label: 'bash (curl)', lang: 'bash', code: [
+      '# Linux / macOS / Git Bash',
+      'curl -s ' + base + '/chat/completions \\',
+      '  -H "Content-Type: application/json" \\',
+      "  -d '{\"model\":\"" + id + "\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello from YASAKANI!\"}]}'",
+      '',
+      '# Streaming SSE',
+      'curl -N ' + base + '/chat/completions \\',
+      '  -H "Content-Type: application/json" \\',
+      "  -d '{\"model\":\"" + id + "\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}'",
+    ].join('\n') },
     { id: 'claude', label: 'Claude Code / Env', lang: 'bash', code: [
-      '# OpenAI-compatible CLI / Agent environment variables',
+      '# bash / zsh',
       'export OPENAI_BASE_URL="' + base + '"',
       'export OPENAI_API_KEY="local"',
       'export OPENAI_MODEL="' + id + '"',
+      '',
+      '# PowerShell',
+      '# $env:OPENAI_BASE_URL = "' + base + '"',
+      '# $env:OPENAI_API_KEY  = "local"',
+      '# $env:OPENAI_MODEL    = "' + id + '"',
+      '',
       '# Health & Prometheus telemetry',
       'curl ' + rootUrl + '/health',
       'curl ' + rootUrl + '/metrics',
@@ -3859,7 +4863,84 @@ function paintLoop(can, custom) {
   }
 }
 
+function buildDrawerModels() {
+  const byKey = new Map();
+  const addItem = raw => {
+    if (!raw || typeof raw !== 'object') return;
+    const key = String(raw.key || raw.name || '');
+    if (!key) return;
+    const prev = byKey.get(key) || { key };
+    const installed = (raw.installed === true || raw.downloaded === true) ? true
+      : (raw.installed === false || raw.downloaded === false) ? false
+      : (prev.installed !== undefined ? prev.installed : true);
+    const fits = raw.fits === false ? false : (prev.fits === false && raw.fits === undefined ? false : true);
+    const gb = typeof raw.net_download_gib === 'number' && !installed ? raw.net_download_gib.toFixed(1)
+      : (typeof raw.size_gb === 'number' ? raw.size_gb.toFixed(1)
+      : (typeof raw.weights_gib === 'number' ? raw.weights_gib.toFixed(1)
+      : (raw.gb ? String(raw.gb) : (prev.gb || ''))));
+    byKey.set(key, Object.assign({}, prev, raw, {
+      key,
+      name: key,
+      current: !!(raw.current || prev.current || key === cfg.model),
+      installed,
+      fits,
+      gb,
+      vision: !!(raw.vision || prev.vision),
+    }));
+  };
+  if (wizData && Array.isArray(wizData.models)) {
+    for (const m of wizData.models) addItem(m);
+  }
+  const srcList = Array.isArray(cfg.models_available) && cfg.models_available.length ? cfg.models_available
+                : (Array.isArray(cfg.models_installed) ? cfg.models_installed : []);
+  for (const m of srcList) addItem(m);
+  const rows = Array.from(byKey.values());
+  if (!rows.some(m => m.current) && cfg.model) {
+    rows.unshift({ key: cfg.model, name: cfg.model, current: true, installed: true, fits: true, gb: '', vision: !!vision });
+  }
+  return rows;
+}
+
+function activeSwitchProgress() {
+  if (liveStatusProgress) return liveStatusProgress;
+  if (wizData && wizData.task && ['engine', 'venv', 'model_download', 'downloading', 'loop_download', 'verifying', 'linking', 'starting'].includes(wizData.task.phase)) {
+    return normProgress(wizData.task);
+  }
+  return null;
+}
+
+function paintSwitchProgressInto(boxEl, msgId, barId, metaId, cancelBtnId, prog) {
+  if (!boxEl) return;
+  const show = !!(prog && (prog.switching || ['downloading', 'model_download', 'loop_download', 'verifying', 'linking', 'checking', 'starting'].includes(prog.phase)));
+  boxEl.hidden = !show;
+  if (!show) return;
+  const stageLbl = prog.phase === 'verifying' ? L.wiz_phase_verify
+    : prog.phase === 'linking' ? L.wiz_phase_link
+    : (prog.phase === 'downloading' || prog.phase === 'model_download') ? L.wiz_phase_dl
+    : prog.phase === 'ready' ? L.wiz_phase_ready : (prog.switchStage || prog.phase || '');
+  put(msgId, prog.message || stageLbl);
+  const pctVal = Math.max(0, Math.min(100, prog.percent != null ? prog.percent : 0));
+  if ($(barId)) $(barId).style.width = pctVal.toFixed(1) + '%';
+  const parts = [];
+  if (prog.phase === 'verifying' && (prog.verifyFile || prog.verifyPct != null)) {
+    parts.push((prog.verifyFile ? prog.verifyFile + ' ' : '') + (prog.verifyPct != null ? prog.verifyPct.toFixed(1) + '%' : ''));
+  } else {
+    if (prog.bytesTotal > 0) parts.push((prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB (' + pctVal.toFixed(1) + '%)');
+    else if (prog.percent != null) parts.push(pctVal.toFixed(0) + '%');
+    const avg = prog.mbps > 0 ? smoothMbps(prog.mbps) : 0;
+    if (avg > 0) parts.push(avg.toFixed(1) + ' MB/s');
+    const eta = fmtEta(prog.etaSec);
+    if (eta) parts.push('ETA ' + eta);
+  }
+  put(metaId, parts.join(' · '));
+  if ($(cancelBtnId)) {
+    $(cancelBtnId).hidden = !controls;
+    $(cancelBtnId).disabled = !!prog.cancelRequested;
+  }
+}
+
 function paintModel() {
+  paintStorageReadout();
   const g = cfg.gpu && typeof cfg.gpu === 'object' ? cfg.gpu : {};
   put('gpu_name', g.name ? String(g.name) : L.unknown);
   put('gpu_drv', g.driver ? t('md_driver', { v: String(g.driver) }) : '');
@@ -3886,39 +4967,49 @@ function paintModel() {
   const ctx = ctxLimit();
   put('ctx_v', waiting() ? L.md_ctx_wait : phase !== 'ready' ? '–' : ctx ? t('md_ctx_v', { n: fmt(ctx) }) : L.unknown);
   put('ver_v', cfg.version ? String(cfg.version) : L.unknown);
-  const custom = !(cfg.model in KNOWN);
-  const srcList = Array.isArray(cfg.models_available) && cfg.models_available.length ? cfg.models_available
-                : (Array.isArray(cfg.models_installed) ? cfg.models_installed : []);
-  const rows = srcList.filter(m => m && m.name in KNOWN)
-    .map(m => ({ name: m.name, current: !!m.current, installed: m.installed !== false, gb: m.gb ? String(m.gb) : '' }));
-  if (!rows.some(m => m.current) && cfg.model) rows.unshift({ name: cfg.model, current: true, installed: true, gb: '' });
+
+  paintSwitchProgressInto($('md_sw_prog'), 'md_sw_msg', 'md_sw_pbar', 'md_sw_meta', 'md_sw_cancel', activeSwitchProgress());
+
+  const drawerUnlocked = cfg.model_drawer_unlocked !== false && (!wizData || wizData.model_drawer_unlocked !== false);
+  const custom = !isKnownModel(cfg.model);
+  const lockedByCustom = custom && !drawerUnlocked;
+  const rows = buildDrawerModels();
   const coming = downloading ? L.md_dl : checking ? L.md_check : L.md_wait;
   for (const m of rows) {
     m.mark = phase === 'ready' ? (m.current ? L.md_cur : '') : phase === 'loading' ? (m.current ? coming : '')
-           : phase === 'switching' ? (m.name === switchTo ? coming : '') : '';
+           : phase === 'switching' ? (m.key === switchTo ? coming : '') : '';
   }
-  const can = controls && !custom && (phase === 'ready' || phase === 'loading') && !busy && !bench && !pending;
-  paintLoop(can, custom);
+  const can = controls && !lockedByCustom && (phase === 'ready' || phase === 'loading' || phase === 'setup') && !busy && !bench && !pending;
+  paintLoop(can && !custom, custom);
   const hasUninstalled = rows.some(r => !r.installed) || rows.length < Object.keys(KNOWN).length;
-  put('m_hint', custom ? L.md_custom : !controls ? L.md_old : busy || bench ? L.md_busy : hasUninstalled && !dead ? L.md_hint : '');
-  const key = JSON.stringify([rows, can, langCode]);
+  put('m_hint', lockedByCustom ? L.md_custom : !controls ? L.md_old : busy || bench ? L.md_busy : custom && drawerUnlocked ? L.md_unlocked_hint : hasUninstalled && !dead ? L.md_hint : '');
+  const key = JSON.stringify([rows.map(r => [r.key, r.current, r.installed, r.fits, r.gb, r.mark, r.vision, modelUnfitText(r), modelSharedNote(r)]), can, langCode, highlightVisionInDrawer]);
   if (key === modelsShown) return;
   modelsShown = key;
   const list = $('m_list'); list.textContent = '';
   for (const m of rows) {
-    const row = el('div', 'line');
+    const item = el('div', 'm-item' + (!m.fits ? ' unfit' : '') + (highlightVisionInDrawer && m.vision && m.fits ? ' vision-hi' : ''));
+    const row = el('div', 'm-item-row');
     const left = el('div', 'line');
-    left.appendChild(el('span', 'nm', modelName(m.name)));
-    if (m.gb) left.appendChild(el('span', 'sz', t('md_size', { g: m.gb })));
+    left.appendChild(el('span', 'nm', modelName(m.key, m)));
+    if (m.vision) left.appendChild(el('span', 'badge blue', 'Vision'));
+    if (m.installed && !m.current) left.appendChild(el('span', 'badge green', L.wiz_inst));
+    if (!m.fits) left.appendChild(el('span', 'badge red', L.wiz_nofit));
+    if (m.gb) left.appendChild(el('span', 'sz', typeof m.net_download_gib === 'number' && !m.installed ? t('wiz_dl_net', { g: m.net_download_gib.toFixed(1) }) : t('md_size', { g: m.gb })));
     row.appendChild(left);
     if (m.mark) row.appendChild(el('span', 'cur', m.mark));
     else if (!m.current) {
       const b = el('button', 'btn2', m.installed ? L.md_switch : L.md_dl_switch);
-      b.type = 'button'; b.dataset.model = m.name;
+      b.type = 'button'; b.dataset.model = m.key;
       if (!m.installed) b.dataset.download = '1';
-      b.disabled = !can; row.appendChild(b);
+      b.disabled = !can || !m.fits;
+      row.appendChild(b);
     }
-    list.appendChild(row);
+    item.appendChild(row);
+    const shNote = modelSharedNote(m);
+    if (shNote) item.appendChild(el('div', 'm-item-sub', shNote));
+    if (!m.fits) item.appendChild(el('div', 'm-item-unfit', modelUnfitText(m)));
+    list.appendChild(item);
   }
 }
 
@@ -3930,6 +5021,7 @@ function loadSeconds() {
 function paintStatus() {
   const n = loadSeconds();
   let cls = '', st = '', more = '', text = '', hint = '', bad = false;
+  const prog = activeSwitchProgress();
   if (phase === 'setup') {
     cls = 'wait'; st = L.st_setup; more = '';
   } else if (phase === 'ready') {
@@ -3940,11 +5032,15 @@ function paintStatus() {
   } else if (phase === 'loading' && !checking) {
     cls = 'wait'; st = t('st_loading', { n }); more = modelName(cfg.model); text = t('ld_load', { m: more, n }); hint = L.ld_hint;
   } else if (waiting()) {
-    const to = phase === 'switching' ? switchTo : cfg.model, m = typeof to === 'string' && to in KNOWN ? modelName(to) : '';
+    const to = phase === 'switching' ? switchTo : cfg.model, m = typeof to === 'string' && isKnownModel(to) ? modelName(to) : '';
     cls = 'wait';
-    st = t(downloading ? 'st_dl' : checking ? 'st_check' : 'st_switch', { n });
-    text = t((downloading ? 'ld_dl' : checking ? 'ld_check' : 'ld_switch') + (m ? '' : '0'), { m, n });
-    hint = downloading ? L.ld_dl_hint : checking ? L.ld_check_hint : L.ld_sw_hint;
+    const isVerifying = prog && prog.phase === 'verifying';
+    const isLinking = prog && prog.phase === 'linking';
+    st = isVerifying ? L.wiz_phase_verify : isLinking ? L.wiz_phase_link : t(downloading ? 'st_dl' : checking ? 'st_check' : 'st_switch', { n });
+    text = (prog && prog.message) || (isVerifying ? (L.wiz_phase_verify + (prog.verifyFile ? ': ' + prog.verifyFile : ''))
+      : isLinking ? L.wiz_phase_link
+      : t((downloading ? 'ld_dl' : checking ? 'ld_check' : 'ld_switch') + (m ? '' : '0'), { m, n }));
+    hint = downloading ? L.ld_dl_hint : (checking || isVerifying) ? L.ld_check_hint : L.ld_sw_hint;
   } else if (phase === 'failed') { cls = 'bad'; st = ran ? L.st_died : L.st_failed; text = ran ? L.ld_died : L.ld_failed; bad = true; }
   else if (phase === 'stopped') { st = L.st_stopped; text = L[endText] || L.ld_stopped; }
   else if (phase === 'ended') { bad = endText !== 'ld_ended'; cls = bad ? 'bad' : ''; st = L.st_ended; text = L[endText] || L.ld_ended; }
@@ -3955,14 +5051,42 @@ function paintStatus() {
   put('st', st); put('st_more', more); put('m_state', phase === 'ready' ? L.st_ready : st);
   const load = $('load');
   load.hidden = !text; load.classList.toggle('bad', bad);
-  put('load_text', text); $('load_bar').hidden = !hint; put('load_hint', hint); $('load_hint').hidden = !hint;
+  put('load_text', text);
+  const hasDetProg = !!(prog && prog.percent != null && prog.percent > 0 && !bad);
+  $('load_bar').hidden = !hint || hasDetProg;
+  $('load_pbar_wrap').hidden = !hasDetProg;
+  if (hasDetProg) $('load_pbar').style.width = Math.max(0, Math.min(100, prog.percent)).toFixed(1) + '%';
+  const metaParts = [];
+  if (prog && !bad) {
+    if (prog.phase === 'verifying' && (prog.verifyFile || prog.verifyPct != null)) {
+      metaParts.push(L.wiz_phase_verify + (prog.verifyFile ? ': ' + prog.verifyFile : '') + (prog.verifyPct != null ? ' (' + prog.verifyPct.toFixed(1) + '%)' : ''));
+    } else if (prog.phase === 'linking') {
+      metaParts.push(L.wiz_phase_link);
+    } else {
+      if (prog.bytesTotal > 0) metaParts.push((prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB');
+      const avg = prog.mbps > 0 ? smoothMbps(prog.mbps) : 0;
+      if (avg > 0) metaParts.push(avg.toFixed(1) + ' MB/s');
+      const eta = fmtEta(prog.etaSec);
+      if (eta) metaParts.push('ETA ' + eta);
+    }
+    if (prog.switchStage && prog.switchStage !== prog.phase) metaParts.push(prog.switchStage);
+  }
+  const metaTxt = metaParts.join(' · ');
+  $('load_meta').hidden = !metaTxt;
+  if (metaTxt) put('load_meta', metaTxt);
+  const canCancelLoad = !!(controls && !bad && (phase === 'switching' || downloading || checking || (prog && prog.switching)));
+  $('load_cancel').hidden = !canCancelLoad;
+  $('load_cancel').disabled = !!(prog && prog.cancelRequested);
+
+  put('load_hint', hint); $('load_hint').hidden = !hint;
   const box = $('box'), off = quiet();
   box.disabled = waiting() || phase === 'setup' || phase === 'failed' || phase === 'stopped' || phase === 'updating';
   box.placeholder = waiting() ? L.ph_wait : L.ph;
   for (const b of document.querySelectorAll('.tries button')) b.disabled = !ready;
   $('attach').hidden = !vision; $('attach').disabled = !ready || !!busy || !!bench;
+  if (vision) hideVisionBanner();
   $('attach_file').disabled = !ready || !!busy || !!bench;
-  for (const b of document.querySelectorAll('.tacts button[data-act="regen"], .tacts button[data-act="edit"]')) b.disabled = !ready || !!busy || !!bench;
+  for (const b of document.querySelectorAll('.tacts button[data-act="regen"], .tacts button[data-act="edit"], button.continue-btn[data-act="continue"]')) b.disabled = !ready || !!busy || !!bench;
   $('quit').hidden = !controls; $('row_quit').hidden = !controls;
   $('quit').disabled = off; $('quit2').disabled = off;
   const now = phase + (downloading ? '*' : checking ? '+' : '');
@@ -4038,19 +5162,15 @@ function paintDsh() {
   }));
 }
 $('dsh_start_btn').addEventListener('click', async () => {
-  if (!cfg.control_token) await loadConfig();
-  const tok = cfg.control_token;
-  if (!tok) return;
   dshAutoOpen = true;
   $('dsh_start_btn').disabled = true;
   $('dsh_start_btn').textContent = L.dsh_starting;
   try {
-    const r = await fetch('/webchat/dsh/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-YASAKANI-Control': tok },
+    const r = await fetchWithControlToken('/webchat/dsh/start', {
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ thinking: $('dsh_think').value || 'high' }),
-      cache: 'no-store',
     });
+    if (!r) { dshAutoOpen = false; paintDsh(); return; }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) {
       dshAutoOpen = false;
@@ -4069,13 +5189,10 @@ $('dsh_start_btn').addEventListener('click', async () => {
   scheduleDshPoll();
 });
 $('dsh_stop_btn').addEventListener('click', async () => {
-  if (!cfg.control_token) await loadConfig();
-  const tok = cfg.control_token;
-  if (!tok) return;
   dshAutoOpen = false;
   try {
-    const r = await fetch('/webchat/dsh/stop', { method: 'POST', headers: { 'X-YASAKANI-Control': tok }, cache: 'no-store' });
-    if (r.ok) dshState = await r.json();
+    const r = await fetchWithControlToken('/webchat/dsh/stop', {});
+    if (r && r.ok) dshState = await r.json();
   } catch (e) {}
   paintDsh();
 });
@@ -4084,7 +5201,7 @@ $('dsh_copy_btn').addEventListener('click', () => {
 });
 
 function refresh() {
-  paintStatus(); setButton(); paintSpeed(); paintApi(); paintModel(); paintDiagnostics(); paintDsh(); showUpdate(); paintCheck();
+  paintStatus(); setButton(); paintSpeed(); paintApi(); paintModel(); paintDiagnostics(); paintContextMeter(); paintDsh(); showUpdate(); paintCheck();
   const h = document.querySelector('#log .empty h1');
   if (h && h.textContent !== emptyTitle()) h.textContent = emptyTitle();
 }
@@ -4138,6 +5255,7 @@ function applyLanguage() {
   paintAgentTrace();
   paintSidebar();
   paintSetup();
+  paintDiagCards();
   paintDsh();
   const f = $('support'); f.textContent = '';
   for (const [tag, text, key] of L.sup) {
@@ -4167,15 +5285,35 @@ document.addEventListener('keydown', e => {
     if ($('settings_drawer').hidden) openDrawer('settings_drawer'); else closeDrawers();
   } else if (e.key === 'Escape') {
     if (!$('input_modal').hidden) { closeInputModal(null); return; }
+    if (!$('confirm_modal').hidden) { closeConfirmModal(false); return; }
     if (!$('loop_pop').hidden) { $('loop_pop').hidden = true; $('loop_pill').setAttribute('aria-expanded', 'false'); return; }
     if (!$('settings_drawer').hidden || !$('model_drawer').hidden) { closeDrawers(); return; }
   }
 });
 
-// ---- Launcher API: Config, Status, Vision, Health
+// ---- Launcher API: Config, Status, Vision, Health, Control Token Auto-Refresh
 async function get(path) {
   const c = new AbortController(), timer = setTimeout(() => c.abort(), ASK_MS);
   try { return await fetch(path, { cache: 'no-store', signal: c.signal }); } finally { clearTimeout(timer); }
+}
+async function fetchWithControlToken(path, opts) {
+  const o = Object.assign({ method: 'POST', cache: 'no-store' }, opts || {});
+  const sendOnce = tok => fetch(path, Object.assign({}, o, {
+    headers: Object.assign({}, o.headers || {}, { 'X-YASAKANI-Control': tok }),
+  }));
+  if (!cfg.control_token) await loadConfig();
+  let tok = cfg.control_token;
+  if (!tok) return null;
+  let r = await sendOnce(tok);
+  if (r.status === 403) {
+    cfg.control_token = null;
+    await loadConfig();
+    if (cfg.control_token && cfg.control_token !== tok) {
+      tok = cfg.control_token;
+      r = await sendOnce(tok);
+    }
+  }
+  return r;
 }
 async function loadConfig() {
   try {
@@ -4185,6 +5323,7 @@ async function loadConfig() {
     if (!c || typeof c !== 'object' || over()) return false;
     controls = 'control_token' in c;
     Object.assign(cfg, { control_token: null }, c);
+    if (typeof cfg.vision_enabled === 'boolean' && !ready) vision = cfg.vision_enabled;
     if (cfg.gpu) pushVramSample(cfg.gpu.used_mib, cfg.gpu.total_mib);
     return true;
   } catch (e) { return false; }
@@ -4193,8 +5332,9 @@ async function loadVision() {
   try {
     const r = await get('/v1/models'); const j = await r.json();
     const first = j && Array.isArray(j.data) ? j.data[0] : null;
-    vision = !!(first && first.vision === true);
-  } catch (e) { vision = false; }
+    if (first && typeof first.vision === 'boolean') vision = first.vision;
+    else vision = cfg.vision_enabled === true;
+  } catch (e) { vision = cfg.vision_enabled === true; }
   if (!vision) clearImages();
 }
 async function loadHealth() {
@@ -4230,14 +5370,16 @@ async function onStatus(s) {
     return;
   }
   lostAt = 0; lostTries = 0;
-  if (s.state === 'setup') { phase = 'setup'; ready = false; wasSetupFlow = true; return; }
+  if (s.state === 'setup') { phase = 'setup'; ready = false; wasSetupFlow = true; liveStatusProgress = null; return; }
   if (s.state === 'stopping') { endNow('stopped', 'ld_stopped'); return; }
   if (s.state === 'failed') { endNow('failed'); return; }
-  checking = s.phase === 'checking';
-  downloading = s.phase === 'downloading';
-  if (s.state === 'switching') {
-    if (was !== 'switching') { switchAt = now - ((checking || downloading) && typeof s.elapsed === 'number' && s.elapsed > 0 ? s.elapsed * 1000 : 0); switchTo = ''; switchLoop = 0; health = null; }
-    if ((checking || downloading) && !switchTo && typeof s.model === 'string' && s.model in KNOWN) switchTo = s.model;
+  checking = s.phase === 'checking' || s.phase === 'verifying';
+  downloading = s.phase === 'downloading' || s.phase === 'model_download';
+  const hasProgFields = s.state === 'switching' || s.switching === true || checking || downloading || s.phase === 'linking' || s.mbps > 0 || s.speed_mbps > 0 || !!s.verify_file;
+  liveStatusProgress = hasProgFields ? normProgress(s) : null;
+  if (s.state === 'switching' || s.switching === true) {
+    if (was !== 'switching') { switchAt = now - ((checking || downloading) && typeof s.elapsed === 'number' && s.elapsed > 0 ? s.elapsed * 1000 : 0); switchTo = ''; switchLoop = 0; health = null; resetSpeedWindow(); }
+    if ((checking || downloading || s.phase === 'linking') && !switchTo && typeof s.model === 'string' && isKnownModel(s.model)) switchTo = s.model;
     phase = 'switching'; ready = false; ran = false; return;
   }
   const sLoop = Number(s.loop_passes) || 1, curLoop = Number(cfg.loop_passes) || 1;
@@ -4248,7 +5390,7 @@ async function onStatus(s) {
     if (other || was === 'switching') health = null;
     await loadConfig();
     if (up && !ctxLimit()) await loadHealth();
-    if (up) await loadVision(); else { vision = false; clearImages(); }
+    if (up) await loadVision(); else { vision = cfg.vision_enabled === true; if (!vision) clearImages(); }
     if (phase !== was) return;
   }
   if (typeof s.elapsed === 'number') { loadBase = s.elapsed; loadAt = now; }
@@ -4257,7 +5399,7 @@ async function onStatus(s) {
   if ((switchTo && typeof s.model === 'string' && s.model !== switchTo) || (switchLoop && sLoop !== switchLoop)) { $('m_note').textContent = L.md_sw_back; if (tab === 'chat') imgNote(L.md_sw_back); }
   switchAt = 0; switchTo = ''; switchLoop = 0;
   if (up) {
-    ran = true; checking = false; downloading = false;
+    ran = true; checking = false; downloading = false; liveStatusProgress = null; resetSpeedWindow();
     if ((was === 'setup' || wasSetupFlow) && tab === 'setup') { wasSetupFlow = false; showTab('chat'); }
     else if (wasSetupFlow) { wasSetupFlow = false; }
   }
@@ -4272,7 +5414,7 @@ async function tick() {
   if (quiet()) return;
   refresh();
   if (phase === 'ready' && was !== 'ready' && tab === 'chat' && (!document.activeElement || document.activeElement === document.body)) $('box').focus();
-  pollIn(waiting() ? 1000 : 1800);
+  pollIn(waiting() ? 900 : 1800);
 }
 
 // ---- Control Requests (Quit, Model Switch, LOOPthinking T=1..3 Switch, Check Update, Update)
@@ -4287,13 +5429,25 @@ async function control(path, body, say, wanted) {
     }
   }
   if (quiet() || (wanted && !wanted())) return { ok: false, dropped: true };
-  const token = cfg.control_token;
+  let token = cfg.control_token;
   if (!token) return { ok: false, later: true };
+  const postOnce = tok => fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-YASAKANI-Control': tok },
+    body: JSON.stringify(body),
+    cache: 'no-store',
+  });
   cfg.control_token = null;
   let r;
-  try {
-    r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-YASAKANI-Control': token }, body: JSON.stringify(body), cache: 'no-store' });
-  } catch (e) { return { ok: false, message: L.gone }; }
+  try { r = await postOnce(token); } catch (e) { return { ok: false, message: L.gone }; }
+  if (r.status === 403) {
+    await loadConfig();
+    if (!quiet() && (!wanted || wanted()) && cfg.control_token && cfg.control_token !== token) {
+      token = cfg.control_token;
+      cfg.control_token = null;
+      try { r = await postOnce(token); } catch (e) { return { ok: false, message: L.gone }; }
+    }
+  }
   if (r.status === 202) return { ok: true };
   let message = 'HTTP ' + r.status;
   try { const j = await r.json(); if (j.error && j.error.message) message = j.error.message + ' - ' + message; } catch (e) {}
@@ -4301,8 +5455,8 @@ async function control(path, body, say, wanted) {
   return { ok: false, message, retry: r.status === 403 && !!cfg.control_token };
 }
 function endNow(state, why) {
-  phase = state; ready = false; checking = false; downloading = false; endText = why || '';
-  if (state === 'stopped') { if (busy) busy.abort(); if (bench) bench.abort(); }
+  phase = state; ready = false; checking = false; downloading = false; liveStatusProgress = null; endText = why || '';
+  if (state === 'stopped') { if (busy) busy.abort(); if (bench) bench.abort(); if (agAbort) agAbort.abort(); }
   clearTimeout(pollTimer); clearTimeout(gpuTimer); clearTimeout(diagTimer); clearTimeout(wizTimer); clearTimeout(dshTimer); clearInterval(clockTimer);
   $('ask').hidden = true; $('upd').hidden = true; $('upd_pill').hidden = true; updOff = true;
   refresh();
@@ -4332,6 +5486,29 @@ $('m_list').addEventListener('click', async e => {
   const b = e.target instanceof Element ? e.target.closest('button[data-model]') : null;
   if (!b || b.disabled || pending || busy || bench) return;
   const name = b.dataset.model, wantDl = b.dataset.download === '1';
+  resetSpeedWindow();
+  if (phase === 'setup' || (wizData && wizData.needs_setup)) {
+    pending = true; $('m_note').textContent = ''; paintModel();
+    try {
+      const r = await fetchWithControlToken('/webchat/setup/start', {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: name, install_loop: false }),
+      });
+      const j = r ? await r.json().catch(() => ({})) : {};
+      if (!r || !r.ok) {
+        $('m_note').textContent = (j && j.error && j.error.message) || (r ? ('HTTP ' + r.status) : L.c_later);
+      } else {
+        wizSelected = name;
+        closeDrawers();
+        showTab('setup');
+        await fetchSetupState();
+        scheduleWizPoll();
+      }
+    } catch (err) { $('m_note').textContent = L.gone; }
+    pending = false;
+    refresh();
+    return;
+  }
   const reqBody = wantDl ? { model: name, download: true } : { model: name };
   pending = true; $('m_note').textContent = ''; paintModel();
   const res = await control('/webchat/switch_model', reqBody, text => { $('m_note').textContent = text; });
@@ -4340,7 +5517,7 @@ $('m_list').addEventListener('click', async e => {
   if (res.ok && !quiet()) {
     phase = 'switching'; ready = false; ran = false; checking = false; downloading = wantDl; health = null;
     switchAt = performance.now(); switchTo = name; switchLoop = 0; lostAt = 0; lostTries = 0;
-    closeDrawers(); pollIn(1000);
+    closeDrawers(); pollIn(800);
   }
   refresh();
 });
@@ -4394,22 +5571,22 @@ function paintCheck() {
 }
 $('chk_upd').addEventListener('click', async () => {
   if (checkingUpd || quiet()) return;
-  if (!cfg.control_token) await loadConfig();
-  const token = cfg.control_token;
-  if (!token) { put('chk_note', L.c_later); return; }
   checkingUpd = true; put('chk_note', ''); paintCheck();
   let note = '';
   const c = new AbortController(), timer = setTimeout(() => c.abort(), CHECK_MS);
   try {
-    const r = await fetch('/webchat/check_update', { method: 'POST', headers: { 'X-YASAKANI-Control': token }, cache: 'no-store', signal: c.signal });
-    let j = null;
-    try { j = await r.json(); } catch (e) {}
-    if (r.status === 403) { await loadConfig(); note = L.c_retry; }
-    else if (!r.ok || !j || typeof j !== 'object') note = t('chk_fail', { m: (j && j.error && j.error.message) || 'HTTP ' + r.status });
-    else if (j.state === 'newer') { await loadConfig(); }
-    else if (j.state === 'latest') note = t('chk_latest', { v: String(j.version) });
-    else if (j.state === 'busy') note = L.chk_busy;
-    else note = t('chk_fail', { m: String(j.message || '') });
+    const r = await fetchWithControlToken('/webchat/check_update', { signal: c.signal });
+    if (!r) { note = L.c_later; }
+    else {
+      let j = null;
+      try { j = await r.json(); } catch (e) {}
+      if (r.status === 403) { await loadConfig(); note = L.c_retry; }
+      else if (!r.ok || !j || typeof j !== 'object') note = t('chk_fail', { m: (j && j.error && j.error.message) || 'HTTP ' + r.status });
+      else if (j.state === 'newer') { await loadConfig(); }
+      else if (j.state === 'latest') note = t('chk_latest', { v: String(j.version) });
+      else if (j.state === 'busy') note = L.chk_busy;
+      else note = t('chk_fail', { m: String(j.message || '') });
+    }
   } catch (e) { note = t('chk_fail', { m: e.name === 'AbortError' ? 'timeout' : L.gone }); }
   finally { clearTimeout(timer); }
   checkingUpd = false;
