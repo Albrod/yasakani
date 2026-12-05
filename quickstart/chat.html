@@ -2365,9 +2365,9 @@ function inlineInto(node, text) {
             if (ce > p) { p = ce + 1; continue; }
           }
           if (safe[p] === '*' && safe[p + 1] !== '*') {
-            const cPrev = safe[p - 1];
-            const cNext = p + 1 < safe.length ? safe[p + 1] : '';
-            if (!/\s/.test(cPrev) && !MD_NEXT_BLOCK.test(cNext)) { end = p; break; }
+            const chPrev = safe[p - 1];
+            const chNext = p + 1 < safe.length ? safe[p + 1] : '';
+            if (!/\s/.test(chPrev) && !MD_NEXT_BLOCK.test(chNext)) { end = p; break; }
           }
           p++;
         }

@@ -443,12 +443,12 @@ class VramSelfStarvationAndPathsTests(unittest.TestCase):
         p_ascii, mode_a = QS.resolve_ascii_runtime_path(r"C:\yasakani\models", plat="win32")
         self.assertEqual(mode_a, "ascii")
         # Non-ASCII path with 8.3 short path available
-        jp_path = r"C:\Users\demo\デスクトップ\yasakani"
+        jp_path = r"C:\yasakani\デスクトップ\モデル"
         p_short, mode_s = QS.resolve_ascii_runtime_path(
-            jp_path, get_short=lambda _p: r"C:\Users\demo\DESKTO~1\yasakani", plat="win32"
+            jp_path, get_short=lambda _p: r"C:\yasakani\DESKTO~1\MODEL~1", plat="win32"
         )
         self.assertEqual(mode_s, "short")
-        self.assertEqual(p_short, r"C:\Users\demo\DESKTO~1\yasakani")
+        self.assertEqual(p_short, r"C:\yasakani\DESKTO~1\MODEL~1")
         # Non-ASCII path with 8.3 disabled -> ASCII staging relocation
         p_stage, mode_st = QS.resolve_ascii_runtime_path(
             jp_path, fallback_root=r"C:\yasakani_stage", get_short=lambda _p: None, plat="win32"
