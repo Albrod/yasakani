@@ -54,10 +54,10 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.6.1"
-ENGINE_ZIP = "yasakani-0.6.1-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.1/" + ENGINE_ZIP
-ENGINE_SHA256 = "71943b3b650a0a606b5c2b72269c0e56194bcbceb3d612f960ac0ceb314900f6"
+QS_VERSION = "0.6.3"
+ENGINE_ZIP = "yasakani-0.6.3-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.3/" + ENGINE_ZIP
+ENGINE_SHA256 = "96a40059012aef82f456264d597207a5a6cf945bb3d6507e16054f6af2836434"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
 # library_has_vision() answers for the server it starts; the context note counts the image part only when it is True.  It changes
@@ -83,10 +83,10 @@ LOOP_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VER
 LOOP_META_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VERSION, LOOP_META)
 
 # ---- Integrated DeepSeek Harness (zero-telemetry local agent workspace)
-HARNESS_VERSION = "0.5.2"
+HARNESS_VERSION = "0.6.3"
 HARNESS_ZIP = "yasakani-harness-%s.zip" % HARNESS_VERSION
 HARNESS_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v%s/%s" % (QS_VERSION, HARNESS_ZIP)
-HARNESS_SHA256 = "e2c9b66e142597ea50dcffe3cfc3bbd9830192b72f8abcebafd7fe6857abe340"
+HARNESS_SHA256 = "6aea4a8fb04788af0f884bd289d52ca95ce8ce24f48aac7e144227424e22a33b"
 DSH_VERSION = "0.2.1-rc.2"
 DSH_NODE_MIN = 24
 DSH_NODE_VERSION = "v24.16.0"
@@ -103,6 +103,7 @@ DSH_DISABLED_PLUGINS = (
     "ui-settings-account", "account-controller", "deepseek-account",
     "llm-deepseek", "llm-deepseek-account",
     "web-search-deepseek", "web-deepseek-api", "ui-settings-web-search",
+    "ui-plugin-manager", "plugin-manager",
 )
 DSH_SCRUB_ENV = (
     "DSH_TELEMETRY_OTLP_URL", "DSH_PRODUCT_ANALYTICS_OTLP_URL",
@@ -229,6 +230,54 @@ GEMMA4_FILES_BYTES = (12640305152, 1653302784)
 GEMMA4_KV_BYTES_PER_TOKEN = 22016
 GEMMA4_OVERHEAD_MIB = 4300
 GEMMA4_DEFAULT_CONTEXT = 65536
+
+# Qwen4-35B-A3B MoE (4 production LNORD profiles + Host-RAM PLE + DFlash2 Q8 + Vision Q8; mirrors yasakani/qwen4_gpu_plan.py).
+QWEN4_ARCH = "qwen4_moe"
+QWEN4_HF_REPO = "yasakani-dev/Qwen4-35B-A3B-YASAKANI"
+QWEN4_ADDON_FILES = {
+    "ple4": "qwen4.ple4",
+    "ple8": "qwen4.ple8",
+    "dflash2": "q4_dflash2_q8.yskn",
+    "vision": "qwen4_vision_q8.yskn",
+}
+QWEN4_CONTAINER_MAGICS = (b"YQK4", b"YQ4\x00")
+QWEN4_DFLASH2_MAGIC = b"YQD2"
+QWEN4_VISION_MAGIC = b"YQV4"
+QWEN4_PROFILES = {
+    "p1_max32": {"code": "P1", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-max-quality-32gb.yskn",
+                 "weights_gib": 17.89, "base_vram_gib": 18.53, "vram_1m_df_gib": 24.49,
+                 "target_vram_gb": 32, "min_vram_mib": 30000, "target_ctx": 1048576,
+                 "moe": "LNORD K=8", "core": "Q8_32"},
+    "p2_lnord4": {"code": "P2", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-high-quality-24gb.yskn",
+                  "weights_gib": 16.44, "base_vram_gib": 17.09, "vram_1m_df_gib": 23.05,
+                  "target_vram_gb": 24, "min_vram_mib": 23000, "target_ctx": 1048576,
+                  "moe": "LNORD K=8", "core": "LNORD K=8"},
+    "p3_lnord3": {"code": "P3", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-quality-16gb.yskn",
+                  "weights_gib": 12.64, "base_vram_gib": 13.28, "vram_1m_df_gib": None,
+                  "target_vram_gb": 16, "min_vram_mib": 15000, "target_ctx": 262144,
+                  "moe": "LNORD K=6", "core": "LNORD K=8"},
+    "p4_lnord2": {"code": "P4", "repo": QWEN4_HF_REPO, "file": "qwen4-35b-a3b-speed-light-12gb.yskn",
+                  "weights_gib": 8.72, "base_vram_gib": 9.36, "vram_1m_df_gib": None,
+                  "target_vram_gb": 12, "min_vram_mib": 11500, "target_ctx": 131072,
+                  "moe": "LNORD K=4", "core": "LNORD K=6"},
+}
+QWEN4_PROFILE_ORDER = ("p1_max32", "p2_lnord4", "p3_lnord3", "p4_lnord2")
+QWEN4_ROTG4_BYTES_PER_TOKEN = 5760
+QWEN4_BF16_BYTES_PER_TOKEN = 21120
+QWEN4_FIXED_STATE_MIB = 61.55
+QWEN4_ROTG4_SIDECAR_MIB = 11.8
+QWEN4_OVERHEAD_MIB = 1229
+QWEN4_TIGHT_12GB_OVERHEAD_MIB = 973
+QWEN4_TIGHT_12GB_MARGIN_MIB = 358
+QWEN4_PLE_FP8_GIB = 19.07
+QWEN4_PLE_Q4_GIB = 9.84
+QWEN4_PLE_MMAP_GIB = 1.50
+QWEN4_PLE_FP8_MIN_AVAIL_GIB = 22.0
+QWEN4_PLE_Q4_MIN_AVAIL_GIB = 12.0
+QWEN4_DFLASH2_GIB = 0.43
+QWEN4_VISION_Q8_DISK_GIB = 0.45
+QWEN4_VISION_Q8_GIB = 0.59
+QWEN4_CONTEXT_TIERS = (1048576, 524288, 262144, 131072, 32768)
 
 # ---- the NVIDIA driver (0.1.4).  yskn.dll carries the CUDA 13.2 runtime (linked in, there is no separate runtime DLL).  Under CUDA minor
 # version compatibility a program built with any CUDA 13.x toolkit runs on a driver of the R580 branch or newer, which reports CUDA 13.0
@@ -366,6 +415,11 @@ T = {
         "ja": "Inkling-2 Mini の文脈の長さは、起動のたびに GPU の空きメモリから決めます（いまの空きで {n} トークン。最大 32,768）。",
         "en": "The context length of Inkling-2 Mini is chosen from the free GPU memory each time it starts ({n} tokens with what is "
               "free now; at most 32,768).",
+    },
+    "ctx_gemma4": {
+        "ja": "Gemma 4 31B の文脈の長さは、起動のたびに GPU の空きメモリから決めます（いまの空きで {n} トークン。最大 65,536）。",
+        "en": "The context length of Gemma 4 31B is chosen from the free GPU memory each time it starts ({n} tokens with what is "
+              "free now; at most 65,536).",
     },
     "ctx_auto": {
         "ja": "文脈の長さは、起動のたびに GPU の空きメモリから決めます（いまの空きで {n} トークン。最大 262,144）。",
@@ -515,6 +569,14 @@ T = {
     "checks_ok": {
         "ja": "点検はすべて合格です。このパソコンは、公開されている基準と同じ出力を再現しました。",
         "en": "All checks passed. This computer reproduces the published reference output.",
+    },
+    "q4_check_skip": {
+        "ja": "この Qwen4 フォルダーには基準・チェックサムが含まれないため、yasakani {c} は飛ばして続けます。",
+        "en": "This Qwen4 folder has no checksum/reference file for `yasakani {c}`; skipping this check and continuing.",
+    },
+    "q4_checks_partial": {
+        "ja": "利用可能な点検は合格しました（基準ファイルが無いため {s} は省略）。このまま続けます。",
+        "en": "Available checks passed (skipped {s} because no checksum/reference file is in this folder). Continuing.",
     },
     "checks_other": {
         "ja": "info と verify は合格です。selfcheck の出力は RTX 5090 で作った基準と途中から違いましたが、基準の文章を読ませたときの予測は"
@@ -784,6 +846,10 @@ def engine_lib_name(plat=None):
     return "yskn.dll" if is_windows(plat) else "libyskn.so"
 
 
+def qwen4_engine_lib_name(plat=None):
+    return "yskn_qwen4.dll" if is_windows(plat) else "libyskn_qwen4.so"
+
+
 def find_linux_engine_lib(home, qs_dir=None, environ=None):
     """Locate libyskn.so on Linux: YASAKANI_DLL, engine/, repo build/, or system lib dirs."""
     env = os.environ if environ is None else environ
@@ -795,6 +861,9 @@ def find_linux_engine_lib(home, qs_dir=None, environ=None):
     base = qs_dir or os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.abspath(os.path.join(base, ".."))
     cands.extend([
+        os.path.join(repo_root, "build", "bin", "libyskn.so"),
+        os.path.join(repo_root, "build", "bin", "Release", "libyskn.so"),
+        os.path.join(repo_root, "build_hip", "bin", "libyskn.so"),
         os.path.join(repo_root, "build", "libyskn.so"),
         os.path.join(repo_root, "build", "release", "libyskn.so"),
         os.path.join(repo_root, "libyskn.so"),
@@ -805,6 +874,93 @@ def find_linux_engine_lib(home, qs_dir=None, environ=None):
         if p and os.path.isfile(p):
             return os.path.abspath(p)
     return os.path.join(home, "engine", "libyskn.so")
+
+
+def find_qwen4_engine_lib(home=None, dll=None, qs_dir=None, environ=None, plat=None):
+    """Locate yskn_qwen4.dll / libyskn_qwen4.so via YASAKANI_QWEN4_DLL, sibling of dll, engine/, or repo build dirs."""
+    env = os.environ if environ is None else environ
+    lib_name = qwen4_engine_lib_name(plat)
+    cands = []
+    q4_env = (env.get("YASAKANI_QWEN4_DLL") or "").strip()
+    if q4_env:
+        cands.append(os.path.join(q4_env, lib_name) if os.path.isdir(q4_env) else q4_env)
+    if dll:
+        dp = os.path.abspath(dll)
+        cands.append(os.path.join(dp if os.path.isdir(dp) else os.path.dirname(dp), lib_name))
+    if home:
+        cands.append(os.path.join(home, "engine", lib_name))
+        cands.append(os.path.join(home, lib_name))
+    base = qs_dir or os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(base, ".."))
+    cands.extend([
+        os.path.join(repo_root, "build", "bin", lib_name),
+        os.path.join(repo_root, "build", "bin", "Release", lib_name),
+        os.path.join(repo_root, "build", "Release", lib_name),
+        os.path.join(repo_root, "build", lib_name),
+        os.path.join(repo_root, "build_hip", "bin", lib_name),
+        os.path.join(repo_root, "build_qwen4", "bin", lib_name),
+        os.path.join(repo_root, "build_qwen4", "Release", lib_name),
+        os.path.join(repo_root, lib_name),
+    ])
+    if is_linux(plat):
+        cands.extend(["/usr/local/lib/libyskn_qwen4.so", "/usr/lib/libyskn_qwen4.so"])
+    for p in cands:
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
+    return None
+
+
+def resolve_command_dll(mdir, dll, home=None, qs_dir=None, environ=None, plat=None):
+    """DLL/SO path to pass via --dll for ``mdir`` (None omits --dll so the package resolves YASAKANI_QWEN4_DLL itself)."""
+    if not is_qwen4_model_dir(mdir):
+        return dll
+    env = os.environ if environ is None else environ
+    if (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+        return None
+    return find_qwen4_engine_lib(home=home, dll=dll, qs_dir=qs_dir, environ=env, plat=plat)
+
+
+def linux_pkg_source_info(pkg_dir):
+    """Version and content fingerprint of the local Python package source (pyproject.toml + yasakani/__init__.py)."""
+    want_ver = QS_VERSION
+    h = hashlib.sha256()
+    found = False
+    for rel in ("pyproject.toml", os.path.join("yasakani", "__init__.py")):
+        p = os.path.join(pkg_dir, rel) if pkg_dir else ""
+        if p and os.path.isfile(p):
+            try:
+                with open(p, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            found = True
+            h.update(rel.encode("utf-8") + b"\0" + data + b"\0")
+            if rel.endswith("__init__.py"):
+                m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', data.decode("utf-8", "replace"), re.M)
+                if m:
+                    want_ver = m.group(1).strip()
+    return want_ver, (h.hexdigest() if found else "")
+
+
+def linux_venv_needs_update(vpy, pkg_dir, st, run=subprocess.run):
+    """On Linux, decide whether an existing venv needs `pip install` refreshed (version, pyproject.toml hash, or tiktoken)."""
+    want_ver, fp = linux_pkg_source_info(pkg_dir)
+    if not (st.get("venv_ok") and os.path.isfile(vpy)):
+        return True, fp
+    prev_fp = st.get("linux_pkg_fp")
+    if fp and prev_fp == fp:
+        return False, fp
+    if fp and prev_fp and prev_fp != fp:
+        return True, fp
+    try:
+        r = run([vpy, "-c", "import tiktoken, yasakani; print(getattr(yasakani, '__version__', ''))"],
+                capture_output=True, text=True, timeout=15)
+        installed_ver = (r.stdout or "").strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        installed_ver = ""
+    if installed_ver != want_ver:
+        return True, fp
+    return False, fp
 
 
 def find_linux_package_dir(home, qs_dir=None):
@@ -1041,13 +1197,32 @@ def flush_keys():
     """Drops the keys that wait in the console.  Before the page's wait starts: a key typed during the steps before must not end the
     page at once.  Before the menu comes back after the page: Enter alone is the first item of the menu, so a second Enter left over
     would open the page again at once.  It is not called where this script ends, so keys typed for the next program stay."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        return
     try:
         import msvcrt
     except ImportError:
-        return
-    if sys.stdin is not None and sys.stdin.isatty():
+        msvcrt = None
+    if msvcrt is not None:
         while msvcrt.kbhit():
             msvcrt.getwch()
+        return
+    try:
+        import select
+        fd = sys.stdin.fileno()
+        try:
+            import termios
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except Exception:
+            pass
+        while True:
+            r, _, _ = select.select([fd], [], [], 0)
+            if not r:
+                break
+            if not os.read(fd, 1024):
+                break
+    except Exception:
+        pass
 
 
 def direct_start(action, model, checked, model_dir=None):
@@ -1635,6 +1810,409 @@ def estimate_ink2_context(free_mib, fast=False, vision=False):
         return INK2_DEFAULT_CONTEXT
     n = (n // INK2_CONTEXT_STEP) * INK2_CONTEXT_STEP
     return n if n >= INK2_MIN_CONTEXT else 0
+
+
+def detect_host_ram():
+    """Detect total and available physical Host RAM in MiB without external packages (Windows + Linux/POSIX)."""
+    mib = 1 << 20
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return {"total_mib": int(st.ullTotalPhys // mib), "available_mib": int(st.ullAvailPhys // mib)}
+        except Exception:
+            pass
+    if os.path.isfile("/proc/meminfo"):
+        try:
+            vals = {}
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0].endswith(":"):
+                        k = parts[0][:-1]
+                        if k in ("MemTotal", "MemAvailable", "MemFree"):
+                            vals[k] = int(parts[1])
+            if "MemTotal" in vals:
+                tot = vals["MemTotal"] // 1024
+                avail = vals.get("MemAvailable", vals.get("MemFree", vals["MemTotal"] // 2)) // 1024
+                return {"total_mib": tot, "available_mib": avail}
+        except Exception:
+            pass
+    try:
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            psz = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and psz > 0:
+                tot = int((pages * psz) // mib)
+                return {"total_mib": tot, "available_mib": int(tot * 0.72)}
+    except Exception:
+        pass
+    return None
+
+
+def plan_qwen4_ple(ram=None, available_ple_files=None):
+    """Select Layer-1 PLE N-gram Host RAM tier (.ple8 19.07 GiB / .ple4 9.84 GiB / NVMe mmap)."""
+    r = detect_host_ram() if ram is None else ram
+    tot_gib = (r["total_mib"] / 1024.0) if (isinstance(r, dict) and r.get("total_mib") is not None) else None
+    avail_gib = (r["available_mib"] / 1024.0) if (isinstance(r, dict) and r.get("available_mib") is not None) else None
+    if avail_gib is None and tot_gib is not None:
+        avail_gib = tot_gib * 0.72
+    has_ple8 = available_ple_files is None or any(str(f).endswith(".ple8") for f in available_ple_files)
+    has_ple4 = available_ple_files is None or any(str(f).endswith(".ple4") for f in available_ple_files)
+    if avail_gib is None:
+        return {"mode": "q4_pinned" if has_ple4 else "mmap",
+                "file": ".ple4" if has_ple4 else ".ple8",
+                "host_gib": QWEN4_PLE_Q4_GIB if has_ple4 else QWEN4_PLE_MMAP_GIB,
+                "pinned": bool(has_ple4)}
+    if has_ple8 and avail_gib >= QWEN4_PLE_FP8_MIN_AVAIL_GIB and (tot_gib is None or tot_gib >= 30.0):
+        return {"mode": "fp8_pinned", "file": ".ple8", "host_gib": QWEN4_PLE_FP8_GIB, "pinned": True}
+    if has_ple4 and avail_gib >= QWEN4_PLE_Q4_MIN_AVAIL_GIB:
+        return {"mode": "q4_pinned", "file": ".ple4", "host_gib": QWEN4_PLE_Q4_GIB, "pinned": True}
+    return {"mode": "mmap", "file": ".ple8" if has_ple8 else ".ple4", "host_gib": QWEN4_PLE_MMAP_GIB, "pinned": False}
+
+
+def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False, vision_q8=False, kv_mode="rotg4"):
+    """Estimate largest Qwen4 RotG4/BF16 context tier fitting ``free_mib`` (mirrors yasakani/qwen4_gpu_plan.py)."""
+    prof = QWEN4_PROFILES.get(profile_key)
+    if prof is None:
+        return 0
+    tight = total_mib is not None and total_mib < 14500
+    overhead = QWEN4_TIGHT_12GB_OVERHEAD_MIB if tight else QWEN4_OVERHEAD_MIB
+    margin = QWEN4_TIGHT_12GB_MARGIN_MIB if tight else MARGIN_MIB
+    is_rotg4 = str(kv_mode or "rotg4").strip().lower() != "bf16"
+    per_tok = QWEN4_ROTG4_BYTES_PER_TOKEN if is_rotg4 else QWEN4_BF16_BYTES_PER_TOKEN
+    sidecar = QWEN4_ROTG4_SIDECAR_MIB if is_rotg4 else 0.0
+    addon_mib = ((QWEN4_DFLASH2_GIB if dflash2 else 0.0) + (QWEN4_VISION_Q8_GIB if vision_q8 else 0.0)) * 1024.0
+    fixed = prof["weights_gib"] * 1024.0 + QWEN4_FIXED_STATE_MIB + sidecar + addon_mib + overhead + margin
+    room_mib = float(free_mib) - fixed
+    if room_mib <= 0:
+        return 0
+    raw = int((room_mib * float(1 << 20)) // per_tok)
+    if raw < MIN_CONTEXT:
+        return 0
+    for tier in QWEN4_CONTEXT_TIERS:
+        if tier <= raw:
+            return tier
+    return (raw // CONTEXT_STEP) * CONTEXT_STEP
+
+
+def recommend_qwen4_profile(total_mib, free_mib=None, dflash2=False, vision_q8=False):
+    """Auto-select best Qwen4 production profile (p1_max32 / p2_lnord4 / p3_lnord3 / p4_lnord2) for this GPU."""
+    if total_mib is None and free_mib is None:
+        return "p1_max32"
+    free = float(free_mib) if free_mib is not None else float(total_mib) * 0.94
+    ctxs = {k: estimate_qwen4_context(free, k, total_mib=total_mib, dflash2=dflash2, vision_q8=vision_q8)
+            for k in QWEN4_PROFILE_ORDER}
+    if ctxs["p1_max32"] >= 1048576:
+        return "p1_max32"
+    if ctxs["p2_lnord4"] >= 524288:
+        return "p2_lnord4"
+    if ctxs["p3_lnord3"] >= 131072:
+        return "p3_lnord3"
+    if ctxs["p4_lnord2"] >= 131072:
+        return "p4_lnord2"
+    best = max(QWEN4_PROFILE_ORDER, key=lambda k: ctxs[k])
+    return best if ctxs[best] >= MIN_CONTEXT else None
+
+
+def _read_magic4(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4)
+    except OSError:
+        return b""
+
+
+def is_qwen4_model_dir(path):
+    """True when ``path`` is a Qwen4-35B-A3B model folder (yasakani.json, config.json, or ``YQK4``/``YQ4\\0`` container)."""
+    if not path or not os.path.isdir(path):
+        return False
+    mf = os.path.join(path, "yasakani.json")
+    if os.path.isfile(mf):
+        try:
+            with open(mf, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if isinstance(meta, dict):
+                arch = str(meta.get("architecture") or meta.get("arch") or "").lower()
+                if arch == QWEN4_ARCH:
+                    return True
+                if arch:
+                    return False
+        except (OSError, ValueError):
+            pass
+    cf = os.path.join(path, "config.json")
+    if os.path.isfile(cf):
+        try:
+            with open(cf, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                mt = str(cfg.get("model_type") or "").lower()
+                tcfg = cfg.get("text_config")
+                tmt = str(tcfg.get("model_type") or "").lower() if isinstance(tcfg, dict) else ""
+                if mt in (QWEN4_ARCH, "qwen4_moe_text") or tmt in (QWEN4_ARCH, "qwen4_moe_text"):
+                    return True
+        except (OSError, ValueError):
+            pass
+    # Magic-header auto-detection for unified `.yskn` (and `.yq4`) containers carrying `YQK4` / `YQ4\0` magic.
+    # Never matches existing `YSKN` models (Qwen3.8 / Gemma 4 / Inkling-2) or sidecars (`YQD2` / `YQV4`).
+    try:
+        for fn in sorted(os.listdir(path)):
+            low = fn.lower()
+            if low.endswith(".yskn") or low.endswith(".yq4"):
+                full = os.path.join(path, fn)
+                if os.path.isfile(full) and _read_magic4(full) in QWEN4_CONTAINER_MAGICS:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _infer_qwen4_profile_key(meta, weights_path):
+    raw = str((meta or {}).get("profile") or "").strip().lower()
+    aliases = {
+        "p1": "p1_max32", "p1_max32": "p1_max32", "max32": "p1_max32",
+        "max-quality": "p1_max32", "max-quality-32gb": "p1_max32", "32gb": "p1_max32",
+        "p2": "p2_lnord4", "p2_lnord4": "p2_lnord4", "lnord4": "p2_lnord4",
+        "high-quality": "p2_lnord4", "high-quality-24gb": "p2_lnord4", "24gb": "p2_lnord4",
+        "p3": "p3_lnord3", "p3_lnord3": "p3_lnord3", "lnord3": "p3_lnord3",
+        "quality": "p3_lnord3", "quality-16gb": "p3_lnord3", "16gb": "p3_lnord3",
+        "p4": "p4_lnord2", "p4_lnord2": "p4_lnord2", "lnord2": "p4_lnord2",
+        "speed-light": "p4_lnord2", "speed-light-12gb": "p4_lnord2", "12gb": "p4_lnord2",
+    }
+    if raw in aliases:
+        return aliases[raw]
+    if weights_path and os.path.isfile(weights_path):
+        name = os.path.basename(weights_path).lower()
+        for k in QWEN4_PROFILE_ORDER:
+            if k in name:
+                return k
+        for hint, k in (
+            ("max-quality", "p1_max32"), ("max32", "p1_max32"), ("32gb", "p1_max32"),
+            ("high-quality", "p2_lnord4"), ("24gb", "p2_lnord4"),
+            ("quality", "p3_lnord3"), ("16gb", "p3_lnord3"),
+            ("speed-light", "p4_lnord2"), ("12gb", "p4_lnord2"),
+        ):
+            if hint in name:
+                return k
+        try:
+            gib = os.path.getsize(weights_path) / float(1 << 30)
+            return min(QWEN4_PROFILE_ORDER, key=lambda k: abs(QWEN4_PROFILES[k]["weights_gib"] - gib))
+        except OSError:
+            pass
+    return None
+
+
+def inspect_qwen4_folder(path):
+    """Inspect a local Qwen4-35B-A3B model folder (weights profile, .ple8/.ple4, DFlash2, Vision YQV4, tokenizer)."""
+    if not is_qwen4_model_dir(path):
+        return None
+    meta = {}
+    mf = os.path.join(path, "yasakani.json")
+    if os.path.isfile(mf):
+        try:
+            with open(mf, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict):
+                meta = d
+        except (OSError, ValueError):
+            pass
+    files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+
+    def _find_file(key, suffix, exclude=()):
+        if files.get(key):
+            cand = os.path.join(path, str(files[key]))
+            if os.path.isfile(cand):
+                return cand
+        try:
+            for fn in sorted(os.listdir(path)):
+                low = fn.lower()
+                if low.endswith(suffix) and not any(ex in low for ex in exclude):
+                    full = os.path.join(path, fn)
+                    if os.path.isfile(full):
+                        return full
+        except OSError:
+            pass
+        return None
+
+    weights = None
+    if files.get("weights"):
+        cand = os.path.join(path, str(files["weights"]))
+        if os.path.isfile(cand):
+            weights = cand
+    if weights is None:
+        try:
+            for fn in sorted(os.listdir(path)):
+                low = fn.lower()
+                if low.endswith(".yskn") or low.endswith(".yq4"):
+                    full = os.path.join(path, fn)
+                    if os.path.isfile(full) and _read_magic4(full) in QWEN4_CONTAINER_MAGICS:
+                        weights = full
+                        break
+        except OSError:
+            pass
+    if weights is None:
+        weights = _find_file("weights", ".yq4", exclude=("dflash", "draft", "mtp", "vision"))
+    ple8 = _find_file("ple8", ".ple8")
+    ple4 = _find_file("ple4", ".ple4")
+    draft = None
+    if files.get("draft"):
+        cand = os.path.join(path, str(files["draft"]))
+        if os.path.isfile(cand):
+            draft = cand
+    if draft is None:
+        try:
+            for fn in sorted(os.listdir(path)):
+                low = fn.lower()
+                if low.endswith(".yq4") or low.endswith(".yskn"):
+                    full = os.path.join(path, fn)
+                    if os.path.isfile(full) and _read_magic4(full) == QWEN4_DFLASH2_MAGIC:
+                        draft = full
+                        break
+            if draft is None:
+                for fn in sorted(os.listdir(path)):
+                    low = fn.lower()
+                    if ("dflash" in low or "draft" in low) and (low.endswith(".yq4") or low.endswith(".yskn")):
+                        full = os.path.join(path, fn)
+                        if os.path.isfile(full):
+                            draft = full
+                            break
+        except OSError:
+            pass
+    vision = None
+    if files.get("vision"):
+        cand = os.path.join(path, str(files["vision"]))
+        if os.path.isfile(cand):
+            vision = cand
+    if vision is None:
+        try:
+            for fn in sorted(os.listdir(path)):
+                low = fn.lower()
+                if low.endswith(".yskn"):
+                    full = os.path.join(path, fn)
+                    if os.path.isfile(full) and _read_magic4(full) == QWEN4_VISION_MAGIC:
+                        vision = full
+                        break
+            if vision is None:
+                for fn in sorted(os.listdir(path)):
+                    low = fn.lower()
+                    if "vision" in low and low.endswith(".yskn"):
+                        full = os.path.join(path, fn)
+                        if os.path.isfile(full):
+                            vision = full
+                            break
+        except OSError:
+            pass
+
+    prof_key = _infer_qwen4_profile_key(meta, weights)
+    w_gib = round(os.path.getsize(weights) / float(1 << 30), 2) if (weights and os.path.isfile(weights)) else None
+    avail_ple = [os.path.basename(p) for p in (ple8, ple4) if p]
+    ple_plan = plan_qwen4_ple(available_ple_files=avail_ple or None)
+    return {
+        "path": os.path.abspath(path),
+        "name": os.path.basename(os.path.abspath(path)),
+        "model_id": str(meta.get("model_id") or os.path.basename(os.path.abspath(path)) or "qwen4-35b-a3b"),
+        "profile": prof_key,
+        "weights": os.path.basename(weights) if weights else None,
+        "weights_gib": w_gib,
+        "ple8": os.path.basename(ple8) if ple8 else None,
+        "ple4": os.path.basename(ple4) if ple4 else None,
+        "ple_plan": ple_plan,
+        "draft": os.path.basename(draft) if draft else None,
+        "vision": os.path.basename(vision) if vision else None,
+        "has_tokenizer": os.path.isfile(os.path.join(path, "tiktoken.model")),
+    }
+
+
+def discover_qwen4_folders(home):
+    """Scan ``<home>/models/*`` for locally present Qwen4-35B-A3B model folders."""
+    out = []
+    if not home:
+        return out
+    models_dir = os.path.join(home, "models")
+    if not os.path.isdir(models_dir):
+        return out
+    try:
+        for fn in sorted(os.listdir(models_dir)):
+            full = os.path.join(models_dir, fn)
+            info = inspect_qwen4_folder(full)
+            if info is not None:
+                out.append(info)
+    except OSError:
+        pass
+    return out
+
+
+def build_qwen4_profiles(home=None, gpu=None, ram=None):
+    """Build the 4 production Qwen4-35B-A3B profiles (32/24/16/12 GB) with VRAM+Host RAM auto-planning & folder detection."""
+    g = dict(gpu or {})
+    total = g.get("total") if g.get("total") is not None else g.get("total_mib")
+    used = g.get("used") if g.get("used") is not None else g.get("used_mib")
+    free = max(0, int(total) - (int(used) if used is not None else 800)) if total is not None else None
+    r = detect_host_ram() if ram is None else ram
+    ple = plan_qwen4_ple(r)
+    rec = recommend_qwen4_profile(total, free)
+    detected = discover_qwen4_folders(home)
+    by_prof = {}
+    for d in detected:
+        if d.get("profile") and d["profile"] not in by_prof:
+            by_prof[d["profile"]] = d
+    out = []
+    for key in QWEN4_PROFILE_ORDER:
+        p = QWEN4_PROFILES[key]
+        if free is not None:
+            est_ctx = estimate_qwen4_context(free, key, total_mib=total)
+            addons_ctx = estimate_qwen4_context(free, key, total_mib=total, dflash2=True, vision_q8=True)
+            fits = est_ctx >= MIN_CONTEXT
+        else:
+            est_ctx = p["target_ctx"]
+            addons_ctx = p["target_ctx"]
+            fits = True
+        local = by_prof.get(key)
+        out.append({
+            "key": key,
+            "code": p["code"],
+            "repo": p["repo"],
+            "file": p["file"],
+            "addon_files": dict(QWEN4_ADDON_FILES),
+            "weights_gib": p["weights_gib"],
+            "base_vram_gib": p["base_vram_gib"],
+            "vram_1m_df_gib": p["vram_1m_df_gib"],
+            "target_vram_gb": p["target_vram_gb"],
+            "moe": p["moe"],
+            "core": p["core"],
+            "fits": fits,
+            "recommended": (key == rec),
+            "est_context": est_ctx if fits else 0,
+            "addons_context": addons_ctx if fits else 0,
+            "addons_fit": addons_ctx >= MIN_CONTEXT,
+            "ple_mode": ple["mode"],
+            "ple_file": ple["file"],
+            "ple_host_gib": ple["host_gib"],
+            "dflash2_gib": QWEN4_DFLASH2_GIB,
+            "vision_q8_disk_gib": QWEN4_VISION_Q8_DISK_GIB,
+            "vision_q8_gib": QWEN4_VISION_Q8_GIB,
+            "installed": local is not None,
+            "local_dir": local["name"] if local is not None else None,
+            "has_dflash2": bool(local and local.get("draft")),
+            "has_vision": bool(local and local.get("vision")),
+        })
+    return out
 
 
 def driver_major(text):
@@ -2256,7 +2834,7 @@ class WebSession:
     request of the page nor the Enter key in the console ever waits for the engine."""
 
     def __init__(self, model, proc=None, engine_port=None, installed=(), on_ready=None, clock=time.monotonic, available=(),
-                 loop_passes=1, loop_installed=False, setup_mode=False):
+                 loop_passes=1, loop_installed=False, setup_mode=False, model_id=None):
         self.model, self.proc, self.engine_port = model, proc, engine_port
         self.installed = tuple(installed)               # the models the page can switch between (empty: no switching)
         self.available = tuple(available)               # compatible models for this GPU, downloaded or downloadable from the page
@@ -2266,7 +2844,8 @@ class WebSession:
         self.on_ready, self._clock = on_ready, clock
         self.t0 = clock()                               # `yasakani serve` was started just before
         self.ready = False                              # /health said "ok" once
-        self.model_id = (MODELS.get(model) or {}).get("model_id", DEFAULT_MODEL_ID)   # until the engine tells its own
+        default_mid = (MODELS.get(model) or {}).get("model_id", DEFAULT_MODEL_ID)
+        self.model_id = model_id if (isinstance(model_id, str) and MODEL_ID_OK.fullmatch(model_id)) else default_mid
         self.max_context = None
         self.leaving = None                             # "stopping" or "switching": the launcher itself ends this run
         self.phase = None                               # "checking": the checks of a model switch run (open_check_server)
@@ -2433,6 +3012,8 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
         disk_free_gb = round(shutil.disk_usage(home or os.path.dirname(os.path.abspath(__file__))).free / 1e9, 1)
     except OSError:
         disk_free_gb = None
+    ram = detect_host_ram()
+    ple = plan_qwen4_ple(ram)
     return {
         "os": "linux" if is_linux() else "windows",
         "platform": sys.platform,
@@ -2447,6 +3028,15 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en"):
             "used_mib": used,
             "driver": driver,
             "verdict": verdict,
+        },
+        "ram": {
+            "total_mib": ram["total_mib"] if ram else None,
+            "available_mib": ram["available_mib"] if ram else None,
+            "total_gb": round(ram["total_mib"] / 1024.0, 1) if ram else None,
+            "available_gb": round(ram["available_mib"] / 1024.0, 1) if ram else None,
+            "ple_mode": ple["mode"],
+            "ple_file": ple["file"],
+            "ple_host_gib": ple["host_gib"],
         },
     }
 
@@ -2576,10 +3166,13 @@ class SetupManager:
         with self._lock:
             task = dict(self._task)
             task["checks"] = dict(self._task["checks"])
+        hw = build_hardware_info(g, self.cuda, self.home, self.ui.lang)
         return {
             "needs_setup": self.needs_setup(),
-            "hardware": build_hardware_info(g, self.cuda, self.home, self.ui.lang),
+            "hardware": hw,
             "models": build_setup_models(self.home, g, self.st, session=session),
+            "qwen4_profiles": build_qwen4_profiles(self.home, g, hw.get("ram")),
+            "qwen4_detected": discover_qwen4_folders(self.home),
             "loop_installed": loop_adapter_ready(self.home),
             "loop_size_mb": 251,
             "loop_max": LOOP_MAX,
@@ -2663,6 +3256,12 @@ class SetupManager:
                 if os.path.isfile(local):
                     zpath, fetched = local, False
                 else:
+                    try:
+                        free_gb = shutil.disk_usage(home).free / 1e9
+                    except OSError:
+                        free_gb = None
+                    if free_gb is not None and free_gb < 2:
+                        raise RuntimeError(self.ui.t("disk_short", n=2))
                     os.makedirs(os.path.join(home, "downloads"), exist_ok=True)
                     zpath, fetched = os.path.join(home, "downloads", ENGINE_ZIP), True
                     self._update(message="Downloading engine...")
@@ -2689,14 +3288,26 @@ class SetupManager:
         self._check_cancel()
         self._update(phase="venv", percent=15.0, bytes_done=0, bytes_total=0, speed_mbps=0.0, eta_s=None,
                      message="Preparing Python environment...")
-        if not (self.st.get("venv_ok") and os.path.isfile(vpy)):
+        linux_fp = ""
+        if is_linux():
+            need_venv, linux_fp = linux_venv_needs_update(vpy, pkg_dir, self.st)
+        else:
+            need_venv = not (self.st.get("venv_ok") and os.path.isfile(vpy))
+        if need_venv:
             if not os.path.isfile(vpy):
-                subprocess.check_call([sys.executable, "-m", "venv", vdir])
+                rc_v = self._run_proc([sys.executable, "-m", "venv", vdir])
+                if rc_v != 0:
+                    raise RuntimeError("Failed to create Python venv (exit code %d)" % rc_v)
             self._check_cancel()
-            extras = install_package(self.ui, vpy, pkg_dir, call=subprocess.call)
+            extras = install_package(self.ui, vpy, pkg_dir, call=self._run_proc)
             if extras is None:
                 raise RuntimeError("Failed to install yasakani package")
             self.st["venv_ok"] = True
+            if is_linux() and linux_fp:
+                self.st["linux_pkg_fp"] = linux_fp
+            self.save()
+        elif is_linux() and linux_fp and self.st.get("linux_pkg_fp") != linux_fp:
+            self.st["linux_pkg_fp"] = linux_fp
             self.save()
 
         env = dict(os.environ)
@@ -2718,6 +3329,13 @@ class SetupManager:
             if src:
                 copy_model_files(src, mdir)
             else:
+                need_gb = MODELS[model]["need_gb"]
+                try:
+                    free_gb = shutil.disk_usage(home).free / 1e9
+                except OSError:
+                    free_gb = None
+                if free_gb is not None and free_gb < need_gb:
+                    raise RuntimeError(self.ui.t("disk_short", n=need_gb))
                 os.makedirs(mdir, exist_ok=True)
                 cmd = download_command(vpy, model, mdir)
                 rc = self._run_download_proc(cmd, env, mdir, est_total)
@@ -2765,7 +3383,7 @@ class SetupManager:
                 args = [vpy, "-m", "yasakani", cmd, "--model-dir", mdir]
                 if cmd != "verify":
                     args += ["--dll", dll]
-                rc = subprocess.call(args, env=env)
+                rc = self._run_proc(args, env=env)
                 if rc == 3 and cmd == "selfcheck" and self.verdict != "tested":
                     self._set_check(cmd, "warn")
                 elif rc != 0:
@@ -2782,6 +3400,31 @@ class SetupManager:
         self.selected_loop = loop_passes
         self._update(phase="ready", percent=100.0, speed_mbps=0.0, eta_s=0.0, message="Setup complete!")
         self.done_event.set()
+
+    def _run_proc(self, cmd, env=None, **kw):
+        """Run a child command via Popen tracked in self._proc so cancel()/Quit terminates it cleanly."""
+        self._check_cancel()
+        proc = subprocess.Popen(cmd, env=env, **kw)
+        with self._lock:
+            if self._cancel.is_set():
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                raise SetupCancelled("cancelled by user")
+            self._proc = proc
+        try:
+            while proc.poll() is None:
+                if self._cancel.is_set():
+                    stop_process(proc, seconds=5)
+                    raise SetupCancelled("cancelled by user")
+                time.sleep(0.2)
+            self._check_cancel()
+            return proc.returncode
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
 
     def _run_download_proc(self, cmd, env, mdir, est_total):
         proc = subprocess.Popen(cmd, env=env)
@@ -2911,11 +3554,277 @@ def run_diagnostics(engine_port=None, session=None, gpu=None, conf=None, home=No
     return {"timestamp": t_now, "overall": overall, "checks": checks, "summary": "\n".join(lines)}
 
 
+def default_dsh_workspace(home, plat=None, user_home=None):
+    """Choose a Windows AppContainer-friendly ASCII workspace path when home is outside user profile."""
+    if not is_windows(plat):
+        home_abs = os.path.abspath(home)
+        return os.path.join(home_abs, "harness", "workspace")
+    import ntpath
+    home_abs = ntpath.normpath(home) if ntpath.isabs(home) else os.path.abspath(home)
+    fallback = ntpath.join(home_abs, "harness", "workspace")
+    try:
+        raw_uhome = user_home if user_home is not None else os.path.expanduser("~")
+        uhome = ntpath.normpath(raw_uhome) if ntpath.isabs(raw_uhome) else os.path.abspath(raw_uhome)
+    except Exception:  # noqa: BLE001
+        return fallback
+    h_norm = home_abs.replace("/", "\\").lower()
+    u_norm = uhome.replace("/", "\\").lower().rstrip("\\")
+    if h_norm == u_norm or h_norm.startswith(u_norm + "\\"):
+        return fallback
+    cand = ntpath.join(uhome, "yasakani_workspace")
+    try:
+        cand.encode("ascii")
+    except UnicodeEncodeError:
+        return fallback
+    return cand
+
+
+def migrate_dsh_workspace_json(dsh_home, new_workspace, old_workspace=None):
+    """Update stale or pre-migration workspace paths inside <dsh_home>/storages/workspace.json."""
+    ws_json = os.path.join(dsh_home, "storages", "workspace.json")
+    if not os.path.isfile(ws_json):
+        return False
+    try:
+        with open(ws_json, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    tables = data.get("tables")
+    workspaces = tables.get("workspaces") if isinstance(tables, dict) else None
+    if not isinstance(workspaces, dict):
+        return False
+    new_abs = os.path.abspath(new_workspace)
+    old_norm = os.path.normcase(os.path.abspath(old_workspace)).rstrip("\\/") if old_workspace else None
+    new_norm = os.path.normcase(new_abs).rstrip("\\/")
+    changed = False
+    for entry in workspaces.values():
+        if not isinstance(entry, dict):
+            continue
+        cur = entry.get("path")
+        if not isinstance(cur, str) or not cur.strip():
+            continue
+        cur_norm = os.path.normcase(os.path.abspath(cur)).rstrip("\\/")
+        if cur_norm == new_norm:
+            continue
+        if old_norm and old_norm != new_norm and (cur_norm == old_norm or cur_norm.startswith(old_norm + os.sep)):
+            entry["path"] = new_abs
+            changed = True
+        elif not os.path.isdir(cur):
+            entry["path"] = new_abs
+            changed = True
+    if not changed:
+        return False
+    tmp = ws_json + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, ws_json)
+        return True
+    except OSError:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def detect_dsh_vision(mdir, engine_port=None):
+    """True when the active model supports image input (/v1/models vision:true, Inkling-2 vision, or Qwen4 vision sidecar)."""
+    if engine_port is not None:
+        try:
+            code, mbody, _ = get_json(engine_port, "/v1/models", timeout=5)
+            data = mbody.get("data") if code == 200 and isinstance(mbody, dict) else None
+            if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("vision") is True:
+                return True
+        except (OSError, http.client.HTTPException):
+            pass
+    if mdir:
+        if os.path.isfile(os.path.join(mdir, "inkling_2_mini_vision.yskn")):
+            return True
+        if os.path.isfile(os.path.join(mdir, "qwen4_vision_q8.yskn")):
+            return True
+        q4 = inspect_qwen4_folder(mdir)
+        if q4 and q4.get("vision"):
+            return True
+    return False
+
+
+def strip_dsh_web_search_tools(body_bytes):
+    """Remove unregistered DeepSeek cloud `web_search` from OpenAI chat/completions tools while keeping `web_fetch` intact."""
+    if not body_bytes:
+        return body_bytes
+    try:
+        obj = json.loads(body_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return body_bytes
+    if not isinstance(obj, dict):
+        return body_bytes
+    tools = obj.get("tools")
+    if not isinstance(tools, list):
+        return body_bytes
+
+    def _tool_name(item):
+        if not isinstance(item, dict):
+            return ""
+        fn = item.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            return fn["name"]
+        if isinstance(item.get("name"), str):
+            return item["name"]
+        return ""
+
+    filtered = [item for item in tools if _tool_name(item).strip().lower() != "web_search"]
+    if len(filtered) == len(tools):
+        return body_bytes
+    if filtered:
+        obj["tools"] = filtered
+        tc = obj.get("tool_choice")
+        if isinstance(tc, dict):
+            fn = tc.get("function")
+            tname = (fn.get("name") if isinstance(fn, dict) else tc.get("name")) or ""
+            if isinstance(tname, str) and tname.strip().lower() == "web_search":
+                obj["tool_choice"] = "auto"
+    else:
+        obj.pop("tools", None)
+        obj.pop("tool_choice", None)
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
+    """Start a tiny loopback relay between DeepSeek Harness and `yasakani serve` that strips `web_search` from tools."""
+    port = pick_port(preferred_port or (int(engine_port) + 20), avoid=tuple(avoid) + (engine_port,))
+
+    class RelayHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 300
+        server_version = "yasakani-dsh-relay/" + QS_VERSION
+        sys_version = ""
+
+        def log_message(self, *args):
+            pass
+
+        def _read_body(self):
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                chunks, total = [], 0
+                while True:
+                    line = self.rfile.readline(65536)
+                    if not line:
+                        break
+                    sz = int(line.split(b";", 1)[0].strip() or b"0", 16)
+                    if sz == 0:
+                        while self.rfile.readline(65536) not in (b"", b"\r\n", b"\n"):
+                            pass
+                        break
+                    total += sz
+                    if total > MAX_BODY:
+                        return None
+                    chunks.append(self.rfile.read(sz))
+                    self.rfile.read(2)
+                return b"".join(chunks)
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                return None
+            if n < 0 or n > MAX_BODY:
+                return None
+            return self.rfile.read(n) if n else b""
+
+        def _forward(self, method):
+            body = None
+            if method in ("POST", "PUT", "PATCH"):
+                body = self._read_body()
+                if body is None:
+                    err = json.dumps({"error": {"message": "request body too large", "type": "invalid_request_error"}}).encode("utf-8")
+                    self.send_response(413)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if self.path.split("?", 1)[0].endswith("/chat/completions"):
+                    body = strip_dsh_web_search_tools(body)
+            conn = http.client.HTTPConnection("127.0.0.1", engine_port, timeout=900)
+            started = False
+            try:
+                hdrs = {"Accept": self.headers.get("Accept") or "*/*"}
+                if self.headers.get("Authorization"):
+                    hdrs["Authorization"] = self.headers["Authorization"]
+                if body is not None:
+                    hdrs["Content-Type"] = self.headers.get("Content-Type") or "application/json"
+                conn.request(method, self.path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                ctype = resp.getheader("Content-Type") or "application/octet-stream"
+                if ctype.lower().startswith("text/event-stream"):
+                    started = True
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    while True:
+                        chunk = resp.read1(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                else:
+                    data = resp.read()
+                    started = True
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except (OSError, http.client.HTTPException) as ex:
+                self.close_connection = True
+                if not started:
+                    try:
+                        err = json.dumps({"error": {"message": "upstream error (%s)" % type(ex).__name__, "type": "upstream"}}).encode("utf-8")
+                        self.send_response(502)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(err)
+                    except OSError:
+                        pass
+            finally:
+                conn.close()
+
+        def do_GET(self):
+            self._forward("GET")
+
+        def do_POST(self):
+            self._forward("POST")
+
+    httpd = LocalServer(("127.0.0.1", port), RelayHandler)
+    threading.Thread(target=httpd.serve_forever, args=(0.05,), daemon=True).start()
+    return httpd, httpd.server_address[1]
+
+
 def build_dsh_patch(engine_port, model_id, model_name, context, workspace, thinking="high", has_vision=False, has_ja=False):
     """Builds the DeepSeek Harness overlay YAML pointing at the local YASAKANI server with ALL telemetry,
-    feedback, session-log upload, DeepSeek account, and DeepSeek cloud LLM/search plugins disabled."""
+    feedback, session-log upload, plugin-manager npm ping, DeepSeek account, and DeepSeek cloud LLM/search plugins disabled."""
     ctx = max(8192, int(context or 32768))
     max_out = max(4096, min(DSH_MAX_OUTPUT, (ctx - min(DSH_COMPACT_HEADROOM, ctx // 2)) // 2))
+    compact_block = ""
+    if ctx <= 104025:
+        headroom = min(DSH_COMPACT_HEADROOM, max(2048 if ctx <= 8192 else 4096, ctx // 4))
+        compact_block = (
+            "- id: compaction-basic\n"
+            "  config:\n"
+            "    headroomTokens: %d\n"
+        ) % headroom
     inputs = "              - text\n              - image\n" if has_vision else "              - text\n"
     reasoning = "" if thinking == "off" else "        reasoning: %s\n" % thinking
     effort = "" if thinking == "off" else "    reasoningEffort: %s\n" % thinking
@@ -2956,14 +3865,15 @@ def build_dsh_patch(engine_port, model_id, model_name, context, workspace, think
         "    provider: yasakani\n"
         "    model: %s\n"
         "%s"
+        "%s"
         "- id: session-title-llm\n"
         "  disabled: true\n"
-        "# Complete telemetry, feedback, session-log upload, and DeepSeek cloud/account opt-out\n"
+        "# Complete telemetry, feedback, session-log upload, plugin-manager, and DeepSeek cloud/account opt-out\n"
         "%s"
         "- id: workspace-controller\n"
         "  config:\n"
         "    documentsDirectory: '%s'\n"
-    ) % (engine_port, reasoning, model_id, model_name, ctx, max_out, inputs, model_id, effort, disabled_block, ws_escaped)
+    ) % (engine_port, reasoning, model_id, model_name, ctx, max_out, inputs, model_id, effort, compact_block, disabled_block, ws_escaped)
     if has_ja:
         out += "- insert:\n    - id: yasakani-dsh-ja\n      name: yasakani-dsh-ja\n"
     return out
@@ -2983,8 +3893,13 @@ class DshManager:
         self.harness_zip = os.path.abspath(harness_zip) if harness_zip else None
         self.avoid_ports = tuple(p for p in avoid_ports if p)
         self._lock = threading.Lock()
+        self._log_lock = threading.Lock()
+        self._install_lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._gen = 0
         self._proc = None
         self._log_file = None
+        self._relay = None
         self._thread = None
         self._status = "idle"
         self._phase = "idle"
@@ -2992,7 +3907,7 @@ class DshManager:
         self._url = ""
         self._port = None
         self._thinking = "high"
-        self._workspace = os.path.join(self.home, "harness", "workspace")
+        self._workspace = default_dsh_workspace(self.home)
         self._error = ""
 
     def _dsh_candidates(self):
@@ -3088,10 +4003,64 @@ class DshManager:
                     shutil.copyfile(s, d)
         return os.path.isfile(os.path.join(dst, "package.json"))
 
-    def _set_state(self, **kw):
+    def _set_state(self, gen=None, **kw):
         with self._lock:
+            if gen is not None and (self._cancel.is_set() or self._gen != gen):
+                return False
             for k, v in kw.items():
                 setattr(self, "_" + k, v)
+            return True
+
+    def _check_cancel(self, gen=None):
+        if self._cancel.is_set():
+            raise SetupCancelled("stopped")
+        if gen is not None:
+            with self._lock:
+                if self._gen != gen:
+                    raise SetupCancelled("stopped")
+
+    @staticmethod
+    def _kill_proc(proc):
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        except OSError:
+            pass
+
+    def _close_log(self, lf=None):
+        with self._lock:
+            target = self._log_file if lf is None else lf
+            if target is self._log_file:
+                self._log_file = None
+        if target is not None:
+            with self._log_lock:
+                try:
+                    target.close()
+                except OSError:
+                    pass
+
+    def _close_relay(self, relay=None):
+        with self._lock:
+            target = self._relay if relay is None else relay
+            if target is self._relay:
+                self._relay = None
+        if target is not None:
+            try:
+                close_page_server(target)
+            except Exception:  # noqa: BLE001
+                pass
 
     def state(self):
         with self._lock:
@@ -3131,22 +4100,39 @@ class DshManager:
             "error": err,
         }
 
+    def _record_start_error(self, msg):
+        with self._lock:
+            self._error = msg
+            if self._status in ("idle", "error"):
+                self._status = "error"
+                self._phase = "error"
+                self._message = msg
+
     def start(self, thinking="high", workspace=None):
         if thinking not in ("off", "low", "medium", "high"):
-            return 400, {"error": "thinking must be off, low, medium, or high"}
+            msg = "thinking must be off, low, medium, or high"
+            self._record_start_error(msg)
+            return 400, {"error": msg}
         if self.engine_port is None:
-            return 503, {"error": "model server is not ready yet"}
-        ws = os.path.abspath(workspace) if workspace else os.path.join(self.home, "harness", "workspace")
-        if sys.platform == "win32":
+            msg = "model server is not ready yet"
+            self._record_start_error(msg)
+            return 503, {"error": msg}
+        ws = os.path.abspath(workspace) if workspace else default_dsh_workspace(self.home)
+        if is_windows():
             try:
                 ws.encode("ascii")
             except UnicodeEncodeError:
-                return 400, {"error": "workspace path must use plain ASCII characters"}
+                msg = "workspace path must use plain ASCII characters"
+                self._record_start_error(msg)
+                return 400, {"error": msg}
         with self._lock:
             if self._proc is not None and self._proc.poll() is None and self._status == "running" and self._url:
                 return 200, {"status": "running", "url": self._url, "port": self._port}
             if self._status in ("installing", "starting"):
                 return 202, {"status": self._status, "phase": self._phase, "message": self._message}
+            self._cancel.clear()
+            self._gen += 1
+            gen = self._gen
             self._status = "starting"
             self._phase = "check"
             self._message = "Checking DeepSeek Harness environment..."
@@ -3154,27 +4140,36 @@ class DshManager:
             self._url = ""
             self._thinking = thinking
             self._workspace = ws
-            self._thread = threading.Thread(target=self._run, args=(thinking, ws), daemon=True)
+            self._thread = threading.Thread(target=self._run, args=(thinking, ws, gen), daemon=True)
             self._thread.start()
         return 202, {"status": "starting", "phase": "check"}
 
-    def _fetch_verified(self, url, dst, expected_sha256, label):
+    def _fetch_verified(self, url, dst, expected_sha256, label, gen=None):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         part = dst + ".part"
         req = urllib.request.Request(url, headers={"User-Agent": UPDATE_UA})
         h = hashlib.sha256()
         done = 0
-        with urllib.request.urlopen(req, timeout=120) as resp, open(part, "wb") as out:
-            total = int(resp.headers.get("Content-Length") or 0)
-            while True:
-                buf = resp.read(262144)
-                if not buf:
-                    break
-                out.write(buf)
-                h.update(buf)
-                done += len(buf)
-                if total > 0:
-                    self._set_state(message="%s (%.1f / %.1f MB)" % (label, done / 1e6, total / 1e6))
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, open(part, "wb") as out:
+                total = int(resp.headers.get("Content-Length") or 0)
+                while True:
+                    self._check_cancel(gen)
+                    buf = resp.read(262144)
+                    if not buf:
+                        break
+                    out.write(buf)
+                    h.update(buf)
+                    done += len(buf)
+                    if total > 0:
+                        self._set_state(gen=gen, message="%s (%.1f / %.1f MB)" % (label, done / 1e6, total / 1e6))
+        except SetupCancelled:
+            try:
+                if os.path.isfile(part):
+                    os.remove(part)
+            except OSError:
+                pass
+            raise
         got = h.hexdigest()
         if expected_sha256 and got.lower() != expected_sha256.lower():
             try:
@@ -3184,7 +4179,7 @@ class DshManager:
             raise RuntimeError("SHA-256 mismatch for %s (got %s)" % (label, got[:16]))
         os.replace(part, dst)
 
-    def _ensure_harness_files(self, hdir):
+    def _ensure_harness_files(self, hdir, gen=None):
         hfiles = self._find_harness_files()
         if hfiles:
             return hfiles
@@ -3192,45 +4187,39 @@ class DshManager:
         if not zpath:
             local_cand = os.path.join(self.home, HARNESS_ZIP)
             if os.path.isfile(local_cand):
+                if HARNESS_SHA256:
+                    got = sha256_of(local_cand)
+                    if got.lower() != HARNESS_SHA256.lower():
+                        raise RuntimeError("SHA-256 mismatch for %s (got %s)" % (HARNESS_ZIP, got[:16]))
                 zpath = local_cand
             else:
                 zpath = os.path.join(hdir, HARNESS_ZIP)
-                self._set_state(status="installing", phase="harness_zip", message="Downloading %s..." % HARNESS_ZIP)
-                self._fetch_verified(HARNESS_URL, zpath, HARNESS_SHA256, HARNESS_ZIP)
-        elif HARNESS_SHA256 and os.path.isfile(zpath):
-            pass  # caller-provided local zip (e.g. offline / E2E test)
+                self._set_state(gen=gen, status="installing", phase="harness_zip", message="Downloading %s..." % HARNESS_ZIP)
+                self._fetch_verified(HARNESS_URL, zpath, HARNESS_SHA256, HARNESS_ZIP, gen=gen)
+        elif not os.path.isfile(zpath):
+            raise RuntimeError("Harness zip not found: %s" % zpath)
+        self._check_cancel(gen)
         dst_root = os.path.join(hdir, "_harness_pkg")
         os.makedirs(dst_root, exist_ok=True)
-        with zipfile.ZipFile(zpath, "r") as zf:
-            for member in zf.infolist():
-                norm = member.filename.replace("\\", "/")
-                if norm.startswith("/") or ".." in norm.split("/"):
-                    continue
-                target = os.path.join(dst_root, norm)
-                if member.is_dir():
-                    os.makedirs(target, exist_ok=True)
-                else:
-                    os.makedirs(os.path.dirname(target), exist_ok=True)
-                    with zf.open(member, "r") as src_f, open(target, "wb") as dst_f:
-                        shutil.copyfileobj(src_f, dst_f)
+        safe_extract(zpath, dst_root)
         out_hf = os.path.join(dst_root, "harness_files")
         if not os.path.isfile(os.path.join(out_hf, "dsh.package-lock.json")):
             raise RuntimeError("dsh.package-lock.json not found in %s" % zpath)
         return out_hf
 
-    def _ensure_node(self, hdir):
+    def _ensure_node(self, hdir, gen=None):
         node_bin, ver = self._find_node()
         if node_bin:
             return node_bin, ver
         if sys.platform != "win32":
             raise RuntimeError("Node.js %d+ is required on Linux. Please install Node.js %d+ first." % (DSH_NODE_MIN, DSH_NODE_MIN))
         zpath = os.path.join(hdir, DSH_NODE_ZIP)
-        self._set_state(status="installing", phase="node", message="Downloading Node.js %s..." % DSH_NODE_VERSION)
-        self._fetch_verified(DSH_NODE_URL, zpath, DSH_NODE_SHA256, "Node.js " + DSH_NODE_VERSION)
+        self._set_state(gen=gen, status="installing", phase="node", message="Downloading Node.js %s..." % DSH_NODE_VERSION)
+        self._fetch_verified(DSH_NODE_URL, zpath, DSH_NODE_SHA256, "Node.js " + DSH_NODE_VERSION, gen=gen)
+        self._check_cancel(gen)
         ndir = os.path.join(hdir, "node")
         os.makedirs(ndir, exist_ok=True)
-        with zipfile.ZipFile(zpath, "r") as zf:
-            zf.extractall(ndir)
+        safe_extract(zpath, ndir)
         try:
             os.remove(zpath)
         except OSError:
@@ -3240,52 +4229,82 @@ class DshManager:
             raise RuntimeError("Node.js %s unpacked but node.exe not found" % DSH_NODE_VERSION)
         return node_bin, ver
 
-    def _ensure_dsh(self, hdir, node_bin):
-        dsh_dir, bin_js, ver = self._find_dsh()
-        if dsh_dir and bin_js:
-            return dsh_dir, bin_js, ver, self._find_harness_files()
-        hfiles = self._ensure_harness_files(hdir)
-        dsh_dir = os.path.join(hdir, "dsh")
-        os.makedirs(dsh_dir, exist_ok=True)
-        shutil.copyfile(os.path.join(hfiles, "dsh.package.json"), os.path.join(dsh_dir, "package.json"))
-        shutil.copyfile(os.path.join(hfiles, "dsh.package-lock.json"), os.path.join(dsh_dir, "package-lock.json"))
-        npm_cmd = os.path.join(os.path.dirname(node_bin), "npm.cmd" if sys.platform == "win32" else "npm")
-        if not os.path.isfile(npm_cmd):
-            npm_cmd = shutil.which("npm.cmd" if sys.platform == "win32" else "npm") or npm_cmd
-        self._set_state(status="installing", phase="npm", message="Installing DeepSeek Harness %s (verified lockfile)..." % DSH_VERSION)
-        env = dict(os.environ)
-        env["PATH"] = os.path.dirname(node_bin) + os.pathsep + env.get("PATH", "")
-        env["DSH_TELEMETRY_DISABLED"] = "1"
-        log_path = os.path.join(hdir, "logs", "dsh_install.txt")
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        with open(log_path, "wb") as lf:
-            p = subprocess.Popen(
-                [npm_cmd, "ci", "--omit=dev", "--no-audit", "--no-fund"],
-                cwd=dsh_dir, env=env, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            )
-            t0 = time.monotonic()
-            while p.poll() is None:
-                self._set_state(message="Installing DeepSeek Harness %s... (%.0f s)" % (DSH_VERSION, time.monotonic() - t0))
-                time.sleep(1.0)
-            if p.returncode != 0:
-                raise RuntimeError("npm ci failed (rc=%d); see %s" % (p.returncode, log_path))
-        bin_js = os.path.join(dsh_dir, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
-        if not os.path.isfile(bin_js):
-            raise RuntimeError("DeepSeek Harness installed but bin.js missing")
-        return dsh_dir, bin_js, DSH_VERSION, hfiles
+    def _ensure_dsh(self, hdir, node_bin, gen=None):
+        with self._install_lock:
+            self._check_cancel(gen)
+            dsh_dir, bin_js, ver = self._find_dsh()
+            if dsh_dir and bin_js:
+                return dsh_dir, bin_js, ver, self._find_harness_files()
+            hfiles = self._ensure_harness_files(hdir, gen=gen)
+            self._check_cancel(gen)
+            dsh_dir = os.path.join(hdir, "dsh")
+            os.makedirs(dsh_dir, exist_ok=True)
+            shutil.copyfile(os.path.join(hfiles, "dsh.package.json"), os.path.join(dsh_dir, "package.json"))
+            shutil.copyfile(os.path.join(hfiles, "dsh.package-lock.json"), os.path.join(dsh_dir, "package-lock.json"))
+            npm_cmd = os.path.join(os.path.dirname(node_bin), "npm.cmd" if sys.platform == "win32" else "npm")
+            if not os.path.isfile(npm_cmd):
+                npm_cmd = shutil.which("npm.cmd" if sys.platform == "win32" else "npm") or npm_cmd
+            self._set_state(gen=gen, status="installing", phase="npm",
+                            message="Installing DeepSeek Harness %s (verified lockfile)..." % DSH_VERSION)
+            env = dict(os.environ)
+            env["PATH"] = os.path.dirname(node_bin) + os.pathsep + env.get("PATH", "")
+            env["DSH_TELEMETRY_DISABLED"] = "1"
+            npm_cache = os.path.join(hdir, "npm_cache")
+            os.makedirs(npm_cache, exist_ok=True)
+            log_path = os.path.join(hdir, "logs", "dsh_install.txt")
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "wb") as lf:
+                p = subprocess.Popen(
+                    [npm_cmd, "ci", "--omit=dev", "--no-audit", "--no-fund", "--cache", npm_cache],
+                    cwd=dsh_dir, env=env, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                )
+                with self._lock:
+                    if self._cancel.is_set() or (gen is not None and self._gen != gen):
+                        self._kill_proc(p)
+                        raise SetupCancelled("stopped during npm ci")
+                    self._proc = p
+                try:
+                    t0 = time.monotonic()
+                    while p.poll() is None:
+                        if self._cancel.is_set() or (gen is not None and self._gen != gen):
+                            self._kill_proc(p)
+                            raise SetupCancelled("stopped during npm ci")
+                        self._set_state(gen=gen,
+                                        message="Installing DeepSeek Harness %s... (%.0f s)" % (DSH_VERSION, time.monotonic() - t0))
+                        time.sleep(0.5)
+                    self._check_cancel(gen)
+                    if p.returncode != 0:
+                        raise RuntimeError("npm ci failed (rc=%d); see %s" % (p.returncode, log_path))
+                finally:
+                    with self._lock:
+                        if self._proc is p:
+                            self._proc = None
+            bin_js = os.path.join(dsh_dir, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
+            if not os.path.isfile(bin_js):
+                raise RuntimeError("DeepSeek Harness installed but bin.js missing")
+            return dsh_dir, bin_js, DSH_VERSION, hfiles
 
-    def _run(self, thinking, workspace):
+    def _run(self, thinking, workspace, gen=None):
+        relay = None
+        lf = None
+        proc = None
+        booted = False
         try:
+            self._check_cancel(gen)
             hdir = os.path.join(self.home, "harness")
             for sub in ("home", "tmp", "workspace", "logs"):
                 os.makedirs(os.path.join(hdir, sub), exist_ok=True)
             os.makedirs(workspace, exist_ok=True)
+            dsh_home = os.path.join(hdir, "home")
+            migrate_dsh_workspace_json(dsh_home, workspace, old_workspace=os.path.join(hdir, "workspace"))
 
-            node_bin, _ = self._ensure_node(hdir)
-            dsh_dir, bin_js, _, hfiles = self._ensure_dsh(hdir, node_bin)
+            node_bin, _ = self._ensure_node(hdir, gen=gen)
+            dsh_dir, bin_js, _, hfiles = self._ensure_dsh(hdir, node_bin, gen=gen)
             has_ja = self._sync_ja_plugin(hfiles, hdir)
+            self._check_cancel(gen)
 
-            self._set_state(status="starting", phase="boot", message="Starting DeepSeek Harness (telemetry fully disabled)...")
+            self._set_state(gen=gen, status="starting", phase="boot",
+                            message="Starting DeepSeek Harness (telemetry fully disabled)...")
             try:
                 _, _h, _ = get_json(self.engine_port, "/health", timeout=5)
                 health = _h if isinstance(_h, dict) else {}
@@ -3293,18 +4312,25 @@ class DshManager:
                 health = {}
             model_id = health.get("model") or (self.session.model_id if self.session is not None else DEFAULT_MODEL_ID)
             ctx = int(health.get("max_context_tokens") or (self.session.max_context if self.session is not None else 0) or 32768)
-            has_vision = bool(self.mdir and os.path.isfile(os.path.join(self.mdir, "inkling_2_mini_vision.yskn")))
+            has_vision = detect_dsh_vision(self.mdir, self.engine_port)
             loop_t = self.session.loop_passes if self.session is not None else 1
             m_label = "%s (YASAKANI%s)" % (model_id, ", Loop T=%d" % loop_t if loop_t > 1 else "")
 
+            relay, relay_port = open_dsh_relay(self.engine_port, avoid=self.avoid_ports)
+            with self._lock:
+                if self._cancel.is_set() or (gen is not None and self._gen != gen):
+                    raise SetupCancelled("stopped before boot")
+                self._relay = relay
+
             patch_path = os.path.join(hdir, "yasakani.patch.yml")
             with open(patch_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(build_dsh_patch(self.engine_port, model_id, m_label, ctx, workspace,
+                f.write(build_dsh_patch(relay_port, model_id, m_label, ctx, workspace,
                                         thinking=thinking, has_vision=has_vision, has_ja=has_ja))
 
-            dsh_port = pick_port(DSH_PORT, avoid=self.avoid_ports)
+            dsh_port = pick_port(DSH_PORT, avoid=self.avoid_ports + (relay_port,))
             denv = dict(os.environ)
-            denv["DSH_HOME"] = os.path.join(hdir, "home")
+            denv["PATH"] = os.path.dirname(node_bin) + os.pathsep + denv.get("PATH", "")
+            denv["DSH_HOME"] = dsh_home
             denv["DSH_TELEMETRY_DISABLED"] = "1"
             denv["YASAKANI_API_KEY"] = "local"
             denv["TEMP"] = denv["TMP"] = os.path.join(hdir, "tmp")
@@ -3318,66 +4344,73 @@ class DshManager:
             cmd = [node_bin, bin_js, "--profile", "web", "--patch", patch_path, "--port", str(dsh_port), "--no-open"]
             proc = subprocess.Popen(cmd, cwd=workspace, env=denv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             with self._lock:
+                if self._cancel.is_set() or (gen is not None and self._gen != gen):
+                    raise SetupCancelled("stopped during boot")
                 self._proc = proc
                 self._log_file = lf
                 self._port = dsh_port
 
             found = {}
+            log_ref = lf
+            proc_ref = proc
+
             def _pump():
                 try:
-                    for raw in iter(proc.stdout.readline, b""):
-                        lf.write(raw)
-                        lf.flush()
+                    for raw in iter(proc_ref.stdout.readline, b""):
+                        with self._log_lock:
+                            if not log_ref.closed:
+                                log_ref.write(raw)
+                                log_ref.flush()
                         m = re.search(rb"dsh web:\s*(http://\S+)", raw)
                         if m and "url" not in found:
                             found["url"] = m.group(1).decode("ascii", "replace")
                 except Exception:  # noqa: BLE001
                     pass
+                finally:
+                    self._close_log(log_ref)
+
             threading.Thread(target=_pump, daemon=True).start()
 
             t0 = time.monotonic()
             while "url" not in found and time.monotonic() - t0 < 120:
+                self._check_cancel(gen)
                 if proc.poll() is not None:
                     raise RuntimeError("DeepSeek Harness exited (rc=%d); see %s" % (proc.returncode, log_path))
                 time.sleep(0.2)
             if "url" not in found:
-                self.stop()
                 raise RuntimeError("DeepSeek Harness did not print its URL within 120 s")
-            self._set_state(status="running", phase="running", url=found["url"], port=dsh_port,
-                            message="Running on %s (telemetry & DeepSeek cloud disabled)" % found["url"])
+            self._check_cancel(gen)
+            booted = self._set_state(gen=gen, status="running", phase="running", url=found["url"], port=dsh_port,
+                                     message="Running on %s (telemetry & DeepSeek cloud disabled)" % found["url"])
+        except SetupCancelled:
+            pass
         except Exception as ex:  # noqa: BLE001
-            self._set_state(status="error", phase="error", error=str(ex), message=str(ex))
+            self._set_state(gen=gen, status="error", phase="error", error=str(ex), message=str(ex))
+        finally:
+            if not booted:
+                if proc is not None:
+                    self._kill_proc(proc)
+                    with self._lock:
+                        if self._proc is proc:
+                            self._proc = None
+                self._close_log(lf)
+                self._close_relay(relay)
 
     def stop(self):
+        self._cancel.set()
         with self._lock:
-            proc, lf = self._proc, self._log_file
-            self._proc, self._log_file = None, None
+            self._gen += 1
+            proc, lf, relay = self._proc, self._log_file, self._relay
+            self._proc, self._log_file, self._relay = None, None, None
             self._status = "idle"
             self._phase = "stopped"
             self._url = ""
             self._port = None
             self._message = ""
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                if sys.platform == "win32":
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    proc.kill()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            except OSError:
-                pass
-        if lf is not None:
-            try:
-                lf.close()
-            except OSError:
-                pass
+            self._error = ""
+        self._kill_proc(proc)
+        self._close_log(lf)
+        self._close_relay(relay)
         return self.state()
 
 
@@ -3404,7 +4437,9 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
 
     def config_bytes():
         # built for every request: the tokens, the GPU memory and what the engine reported change while the page is open
-        c = dict(conf, api_base=api_base, model_id=DEFAULT_MODEL_ID, max_context_tokens=None, models_installed=[],
+        conf_mid = conf.get("model_id")
+        initial_mid = conf_mid if (isinstance(conf_mid, str) and MODEL_ID_OK.fullmatch(conf_mid)) else DEFAULT_MODEL_ID
+        c = dict(conf, api_base=api_base, model_id=initial_mid, max_context_tokens=None, models_installed=[],
                  control_token=control.token if control is not None else None,
                  gpu=gpu.get() if gpu is not None else {"name": None, "driver": None, "total_mib": None, "used_mib": None},
                  os="linux" if is_linux() else "windows",
@@ -3419,7 +4454,10 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
         if checknow is not None:
             c["update_check_now"] = True                # the page shows its "check for updates"
         if session is not None:
-            c.update(model_id=session.model_id, max_context_tokens=session.max_context,
+            eff_mid = session.model_id
+            if not session.ready and eff_mid == DEFAULT_MODEL_ID and initial_mid != DEFAULT_MODEL_ID:
+                eff_mid = initial_mid
+            c.update(model_id=eff_mid, max_context_tokens=session.max_context,
                      models_installed=[{"name": m, "current": m == session.model} for m in session.installed],
                      loop_passes=session.loop_passes,
                      loop_installed=session.loop_installed,
@@ -3435,10 +4473,13 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
         if setup is not None:
             return json.dumps(setup.state(session=session)).encode("utf-8")
         g = gpu.get() if gpu is not None else {}
+        hw = build_hardware_info(g, None, None, conf.get("lang") or "en")
         payload = {
             "needs_setup": False,
-            "hardware": build_hardware_info(g, None, None, conf.get("lang") or "en"),
+            "hardware": hw,
             "models": build_setup_models(None, g, None, session=session),
+            "qwen4_profiles": build_qwen4_profiles(None, g, hw.get("ram")),
+            "qwen4_detected": [],
             "loop_installed": bool(session.loop_installed) if session is not None else False,
             "loop_size_mb": 251,
             "loop_max": LOOP_MAX,
@@ -3951,9 +4992,9 @@ def wait_released(path, seconds=15.0, sleep=time.sleep, clock=time.monotonic):
 def stop_process(proc, seconds=30, lib=None):
     """Stops `yasakani serve`: terminate, wait up to ``seconds``, then kill.  (python.exe of the private environment starts the real
     interpreter as its child inside a job object that ends with it, so ending the one we started leaves nothing behind.)
-    The real interpreter can take a moment longer to go, and until then Windows keeps the engine library ``lib`` locked.  With
-    ``lib`` given this waits (see wait_released) until it is free, so that whatever comes next - an update, a rollback, also a
-    launcher of a version before this one - can replace the engine folder."""
+    The real interpreter can take a moment longer to go, and until then Windows keeps the engine library ``lib`` (and sibling
+    Inkling-2 / Qwen4 DLLs in the same folder) locked.  With ``lib`` given this waits (see wait_released) until they are free, so
+    that whatever comes next - an update, a rollback, also a launcher of a version before this one - can replace the engine folder."""
     if proc.poll() is None:
         proc.terminate()
         try:
@@ -3965,7 +5006,29 @@ def stop_process(proc, seconds=30, lib=None):
             except subprocess.TimeoutExpired:
                 pass
     if lib:
-        wait_released(lib)
+        raw = [lib] if isinstance(lib, (str, os.PathLike)) else list(lib)
+        siblings = (("yskn.dll", "yskn_inkling2.dll", "yskn_qwen4.dll") if is_windows()
+                    else ("libyskn.so", "libyskn_inkling2.so", "libyskn_qwen4.so"))
+        seen, to_wait = set(), []
+        for item in raw:
+            if not item:
+                continue
+            p = os.fspath(item)
+            k = os.path.normcase(os.path.abspath(p))
+            if k not in seen:
+                seen.add(k)
+                to_wait.append(p)
+            parent = os.path.dirname(os.path.abspath(p))
+            if os.path.isdir(parent):
+                for sib in siblings:
+                    sp = os.path.join(parent, sib)
+                    if os.path.isfile(sp):
+                        sk = os.path.normcase(os.path.abspath(sp))
+                        if sk not in seen:
+                            seen.add(sk)
+                            to_wait.append(sp)
+        for p in to_wait:
+            wait_released(p)
 
 
 def wait_gpu_free(read_used, before, seconds=GPU_SETTLE_SECONDS, margin=GPU_SETTLE_MIB, sleep=time.sleep, clock=time.monotonic):
@@ -4142,19 +5205,33 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
     checknow = UpdateCheckNow(check_now, update) if check_now and control else None
     before = gpu.get(fresh=True)["used_mib"] if gpu is not None else None     # the GPU memory in use before this model is loaded
     ui.say("web_boot")
-    serve_cmd = [vpy, "-m", "yasakani", "serve", "--model-dir", mdir, "--dll", dll, "--port", str(eport)]
-    eff_loop = int(loop_passes or 1) if (model in LOOP_MODELS and loop_adapter) else 1
+    qs_dir = os.path.dirname(os.path.abspath(__file__))
+    dsh_home = os.path.abspath(a.home) if getattr(a, "home", None) else qs_dir
+    q4_info = inspect_qwen4_folder(mdir) if mdir else None
+    eff_dll = resolve_command_dll(mdir, dll, home=dsh_home, qs_dir=qs_dir, environ=env)
+    serve_cmd = [vpy, "-m", "yasakani", "serve", "--model-dir", mdir]
+    if eff_dll:
+        serve_cmd += ["--dll", eff_dll]
+    serve_cmd += ["--port", str(eport)]
+    eff_loop = int(loop_passes or 1) if (model in LOOP_MODELS and loop_adapter and q4_info is None) else 1
     if eff_loop > 1:
         serve_cmd += ["--loop", str(eff_loop), "--loop-adapter", loop_adapter]
     proc = subprocess.Popen(serve_cmd, env=env)
     name = "custom" if a.model_dir else model
+    q4_mid = q4_info["model_id"] if (q4_info is not None and MODEL_ID_OK.fullmatch(q4_info["model_id"])) else None
     session = WebSession(name, proc, eport, () if a.model_dir else installed,
                          on_ready=lambda seconds: ui.say("web_loaded", s="%.0f" % seconds),
                          available=() if a.model_dir else available,
-                         loop_passes=eff_loop, loop_installed=bool(loop_installed))
+                         loop_passes=eff_loop, loop_installed=bool(loop_installed),
+                         model_id=q4_mid)
     conf = page_settings(ui, name)
-    qs_dir = os.path.dirname(os.path.abspath(__file__))
-    dsh_home = os.path.abspath(a.home) if getattr(a, "home", None) else qs_dir
+    if q4_info is not None:
+        conf["qwen4"] = q4_info
+        if q4_mid:
+            conf["model_id"] = q4_mid
+        ram_now = detect_host_ram()
+        if ram_now:
+            conf["ram"] = ram_now
     dsh_mgr = None if a.web_test else DshManager(
         dsh_home, qs_dir, eport, name, mdir, session=session,
         harness_zip=getattr(a, "harness_zip", None), avoid_ports=(eport, wanted),
@@ -4238,7 +5315,7 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
             dsh_mgr.stop()
         if proc.poll() is None:
             session.leave("stopping")
-            stop_process(proc, lib=dll)
+            stop_process(proc, lib=[p for p in (eff_dll, dll) if p])
             if why == "switch":
                 wait_gpu_free(lambda: gpu.get(fresh=True)["used_mib"] if gpu is not None else None, before)
         try:
@@ -4253,8 +5330,9 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="YASAKANI quickstart")
-    ap.add_argument("--model", choices=sorted(MODELS), help="skip the question: quality, speed, max, light or inkling2 (Inkling-2 Mini, "
-                                                           "experimental)")
+    ap.add_argument("--model", choices=sorted(MODELS),
+                    help="skip the question: quality, speed, max, light, inkling2 (Inkling-2 Mini, experimental) or "
+                         "gemma4 (Gemma 4 31B, 3-bit, experimental)")
     ap.add_argument("--model-dir", help="use this model folder instead of downloading one")
     ap.add_argument("--engine-zip", help="use this engine zip instead of downloading it (its SHA-256 is still checked)")
     ap.add_argument("--harness-zip", help="use this DeepSeek Harness zip when starting the integrated agent screen")
@@ -4483,7 +5561,7 @@ def main(argv=None):
             if n_ctx < MIN_CONTEXT:
                 ui.say("ctx_short", u=used)
             elif n_ctx < GEMMA4_DEFAULT_CONTEXT:
-                ui.say("ctx_auto", n="{:,}".format(n_ctx))
+                ui.say("ctx_gemma4", n="{:,}".format(n_ctx))
             return
         n_ctx, head_off = estimate_context(gpu["total"] - used, model, tight=(gpu["total"] < MIN_TOTAL_MIB and model == "light"))
         if n_ctx < MIN_CONTEXT:
@@ -4493,8 +5571,9 @@ def main(argv=None):
             if head_off:
                 ui.say("ctx_head")
 
-    ui.say("picked", m=ui.t("m_" + model))
     mdir = os.path.abspath(a.model_dir) if a.model_dir else os.path.join(home, "models", model)
+    q4_picked = inspect_qwen4_folder(mdir) if a.model_dir else None
+    ui.say("picked", m=q4_picked["model_id"] if q4_picked else ui.t("m_" + model))
     try:
         mdir.encode("ascii")
     except UnicodeEncodeError:
@@ -4513,8 +5592,9 @@ def main(argv=None):
     if free < need:
         ui.say("disk_short", n=need)
         return 2
-    st["model"] = model
-    save_state(state_path, st)
+    if not a.model_dir:
+        st["model"] = model
+        save_state(state_path, st)
 
     # 3. engine
     ui.step(3, n, "s_engine")
@@ -4524,6 +5604,14 @@ def main(argv=None):
         pkg_dir = find_linux_package_dir(home, qs_dir)
         if os.path.isfile(dll):
             ui.say("engine_have")
+        elif is_qwen4_model_dir(mdir):
+            q4_so = find_qwen4_engine_lib(home, qs_dir=qs_dir)
+            if q4_so and os.path.isfile(q4_so):
+                dll = q4_so
+                ui.say("engine_have")
+            else:
+                ui.say("linux_engine_missing", p=dll)
+                return 3
         else:
             ui.say("linux_engine_missing", p=dll)
             return 3
@@ -4565,7 +5653,15 @@ def main(argv=None):
     vdir = os.path.join(home, "venv")
     vpy = venv_python(vdir)
     extras = None                       # True / False: installed now with / without ENGINE_EXTRAS (install_package)
-    if st.get("venv_ok") and os.path.isfile(vpy):
+    linux_fp = ""
+    if is_linux():
+        need_venv, linux_fp = linux_venv_needs_update(vpy, pkg_dir, st)
+    else:
+        need_venv = not (st.get("venv_ok") and os.path.isfile(vpy))
+    if not need_venv:
+        if is_linux() and linux_fp and st.get("linux_pkg_fp") != linux_fp:
+            st["linux_pkg_fp"] = linux_fp
+            save_state(state_path, st)
         ui.say("venv_have")
     else:
         if not os.path.isfile(vpy):
@@ -4575,11 +5671,17 @@ def main(argv=None):
             ui.say("pip_fail")
             return 4
         st["venv_ok"] = True
+        if is_linux() and linux_fp:
+            st["linux_pkg_fp"] = linux_fp
         save_state(state_path, st)
 
     env = dict(os.environ)
     env["YASAKANI_DLL"] = dll
     env["YASAKANI_MODEL_DIR"] = mdir
+    if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+        q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env)
+        if q4_lib:
+            env["YASAKANI_QWEN4_DLL"] = q4_lib
     if pin:
         env["CUDA_VISIBLE_DEVICES"] = pin            # more than one GPU: the engine runs on the GPU checked in step 1
 
@@ -4622,7 +5724,9 @@ def main(argv=None):
     def yk(cmd, *extra):
         args = [vpy, "-m", "yasakani", cmd, "--model-dir", mdir]
         if cmd != "verify":
-            args += ["--dll", dll]
+            eff_dll = resolve_command_dll(mdir, dll, home=home, qs_dir=qs_dir, environ=env)
+            if eff_dll:
+                args += ["--dll", eff_dll]
         args += list(extra)
         print()
         ui.say("run", c=cmd)
@@ -4636,11 +5740,17 @@ def main(argv=None):
         if checks_done():
             ui.say("checks_skipped" if a.skip_checks else "checks_done")     # #18: --skip-checks never ran them
             return 0
+        q4_dir = is_qwen4_model_dir(mdir)
         differs = False
+        skipped = []
         for cmd in ("info", "verify", "selfcheck"):
             if cmd == "selfcheck":
                 ui.say("load_note")
             rc = yk(cmd)
+            if rc == 2 and q4_dir and cmd in ("verify", "selfcheck"):
+                skipped.append(cmd)
+                ui.say("q4_check_skip", c=cmd)
+                continue
             if rc == 3 and cmd == "selfcheck" and verdict != "tested":
                 differs = True
             elif rc == 1 and cmd == "selfcheck" and verdict != "tested":   # 0.1.4: the predictions or the self-consistency failed
@@ -4650,7 +5760,12 @@ def main(argv=None):
                 ui.say("check_fail", c=cmd, rc=rc, r=REPO_URL)
                 return 6
         print()
-        ui.say("checks_other" if differs else "checks_ok")
+        if differs:
+            ui.say("checks_other")
+        if skipped:
+            ui.say("q4_checks_partial", s=", ".join(skipped))
+        elif not differs:
+            ui.say("checks_ok")
         if not a.model_dir:
             ok[model] = True
             save_state(state_path, st)
@@ -4664,6 +5779,8 @@ def main(argv=None):
                 f.write("#!/usr/bin/env bash\n# Source this in a shell, then run: yasakani chat   (or serve, bench, info ...)\n")
                 f.write('export YASAKANI_DLL="%s"\nexport YASAKANI_MODEL_DIR="%s"\nexport PATH="%s:$PATH"\n'
                         % (dll, mdir, venv_bin_dir(vdir)))
+                if is_qwen4_model_dir(mdir) and env.get("YASAKANI_QWEN4_DLL"):
+                    f.write('export YASAKANI_QWEN4_DLL="%s"\n' % env["YASAKANI_QWEN4_DLL"])
                 if pin:
                     f.write('export CUDA_VISIBLE_DEVICES="%s"\n' % pin)
                 if loop_passes > 1 and loop_path and model in LOOP_MODELS:
@@ -4677,6 +5794,8 @@ def main(argv=None):
             f.write("@echo off\nrem Run this in a command prompt, then type: yasakani chat   (or serve, bench, info ...)\n")
             f.write('set "YASAKANI_DLL=%s"\nset "YASAKANI_MODEL_DIR=%s"\nset "PATH=%s;%%PATH%%"\n'
                     % (dll, mdir, os.path.join(vdir, "Scripts")))
+            if is_qwen4_model_dir(mdir) and env.get("YASAKANI_QWEN4_DLL"):
+                f.write('set "YASAKANI_QWEN4_DLL=%s"\n' % env["YASAKANI_QWEN4_DLL"])
             if pin:
                 f.write('set "CUDA_VISIBLE_DEVICES=%s"\n' % pin)
             if loop_passes > 1 and loop_path and model in LOOP_MODELS:
@@ -4846,7 +5965,8 @@ def main(argv=None):
                 flush_keys()                            # an Enter typed twice must not open the page again from the menu
         elif cmd == "compare":
             script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lookahead_check.py")
-            if is_inkling2_dir(mdir):                   # the script measures the look-ahead of the Qwen3.8 engine
+            arch = str(read_manifest(mdir).get("architecture") or "").lower()
+            if is_inkling2_dir(mdir) or is_qwen4_model_dir(mdir) or arch == "gemma4" or (not a.model_dir and model == "gemma4"):
                 ui.say("cmp_qwen_only")
                 rc = 0
             elif not os.path.isfile(script):

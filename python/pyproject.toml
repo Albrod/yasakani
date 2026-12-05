@@ -9,7 +9,7 @@ description = "Run Qwen3.8-27B locally on one NVIDIA RTX GPU (tested on the RTX 
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-dependencies = ["numpy>=1.23", "tokenizers>=0.15", "jinja2>=3.1"]
+dependencies = ["numpy>=1.23", "tokenizers>=0.15", "jinja2>=3.1", "tiktoken>=0.7"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: Apache Software License",

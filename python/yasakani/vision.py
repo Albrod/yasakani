@@ -454,6 +454,9 @@ class VisionProcessor:
         return item
 
     def _remember(self, key, item):
+        old_same = self._memory.pop(key, None)
+        if old_same is not None:
+            self._memory_bytes -= sum(v.nbytes for v in old_same.values())
         size = sum(v.nbytes for v in item.values())
         while self._memory and self._memory_bytes + size > MEMORY_CACHE_BYTES:      # least recently used first
             _, old = self._memory.popitem(last=False)
@@ -695,6 +698,9 @@ class Ink2NativeVision:
         return item
 
     def _remember(self, key, item):
+        old_same = self._memory.pop(key, None)
+        if old_same is not None:
+            self._memory_bytes -= sum(v.nbytes for v in old_same.values())
         size = sum(v.nbytes for v in item.values())
         while self._memory and self._memory_bytes + size > MEMORY_CACHE_BYTES:
             _, old = self._memory.popitem(last=False)

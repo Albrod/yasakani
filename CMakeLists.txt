@@ -132,3 +132,80 @@ if(YSKN_WITH_INK2)
   target_compile_definitions(yskn PRIVATE YSKN_WITH_INK2=1)
   target_link_libraries(yskn PRIVATE CUDA::cublas)
 endif()
+
+# Qwen4-35B-A3B MoE engine library (`yskn_qwen4.dll` / `libyskn_qwen4.so`) + native Vision Tower (`q4_vision.cu`).
+# Off by default so standard `yskn` builds are unchanged; enable with -DYSKN_WITH_QWEN4=ON.
+option(YSKN_WITH_QWEN4 "Build the Qwen4-35B-A3B engine library (yskn_qwen4.dll / libyskn_qwen4.so)" OFF)
+option(YSKN_QWEN4_CLI "Build the standalone qwen4_cli binary when YSKN_WITH_QWEN4=ON" OFF)
+set(YSKN_Q4_CUDA_ARCHITECTURES "86;89;120a" CACHE STRING "CUDA SM architectures for yskn_qwen4 (86=RTX 30, 89=RTX 40, 120a=RTX 50 Blackwell)")
+if(YSKN_WITH_QWEN4)
+  if(YSKN_HIP)
+    message(FATAL_ERROR "YSKN_WITH_QWEN4 requires NVIDIA CUDA (YSKN_HIP=OFF).")
+  endif()
+  set(YSKN_Q4_GENCODE_FLAGS "")
+  foreach(_q4_arch IN LISTS YSKN_Q4_CUDA_ARCHITECTURES)
+    string(REGEX REPLACE "-real$" "" _q4_clean "${_q4_arch}")
+    if(_q4_clean STREQUAL "120")
+      # Blackwell mma.sync.aligned.kind::mxf4nvf4 requires architecture-accelerated sm_120a.
+      set(_q4_clean "120a")
+    endif()
+    list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_${_q4_clean},code=sm_${_q4_clean}")
+  endforeach()
+  set(YSKN_Q4_CORE_SRCS
+    src/qwen4/q4_linear_moe.cu
+    src/qwen4/q4_hc_ple.cu
+    src/qwen4/q4_gdn.cu
+    src/qwen4/q4_qsa_rotg4.cu
+    src/qwen4/q4_moe_turbo.cu
+    src/qwen4/q4_moe_lnord.cu
+    src/qwen4/q4_dense_turbo.cu
+    src/qwen4/q4_lnord_dense.cu
+    src/qwen4/q4_dflash2.cu
+    src/qwen4/q4_vision.cu
+    src/qwen4/engine_qwen4.cpp
+  )
+  add_library(q4_core OBJECT ${YSKN_Q4_CORE_SRCS})
+  set_target_properties(q4_core PROPERTIES
+    CUDA_ARCHITECTURES OFF
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(q4_core PUBLIC src/qwen4 include third_party)
+  target_compile_definitions(q4_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  if(MSVC)
+    target_compile_options(q4_core PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/O2;/bigobj;/d1trimfile:${CMAKE_SOURCE_DIR}/>
+      $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS};-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/;-O3;--use_fast_math>)
+  else()
+    target_compile_options(q4_core PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-O3>
+      $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS};-O3;--use_fast_math>)
+  endif()
+  target_link_libraries(q4_core PUBLIC CUDA::cudart)
+
+  add_library(yskn_qwen4 SHARED src/qwen4/qwen4_capi.cpp $<TARGET_OBJECTS:q4_core>)
+  target_compile_definitions(yskn_qwen4 PRIVATE YSKN_Q4_BUILD NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_include_directories(yskn_qwen4 PRIVATE src/qwen4 include third_party)
+  if(MSVC)
+    target_compile_options(yskn_qwen4 PRIVATE /utf-8 /O2 /bigobj /d1trimfile:${CMAKE_SOURCE_DIR}/)
+  else()
+    target_compile_options(yskn_qwen4 PRIVATE -O3)
+  endif()
+  set_target_properties(yskn_qwen4 PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+  )
+  target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
+
+  if(YSKN_QWEN4_CLI)
+    add_executable(qwen4_cli src/qwen4/qwen4_cli.cpp $<TARGET_OBJECTS:q4_core>)
+    target_compile_definitions(qwen4_cli PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_include_directories(qwen4_cli PRIVATE src/qwen4 include third_party)
+    if(MSVC)
+      target_compile_options(qwen4_cli PRIVATE /utf-8 /O2 /bigobj)
+    endif()
+    set_target_properties(qwen4_cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    target_link_libraries(qwen4_cli PRIVATE CUDA::cudart)
+  endif()
+endif()

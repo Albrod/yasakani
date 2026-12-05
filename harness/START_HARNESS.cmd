@@ -1,7 +1,6 @@
 @echo off
 setlocal
 title YASAKANI harness
-cd /d "%~dp0"
 set "PY="
 py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
 if not errorlevel 1 set "PY=py -3"
@@ -19,8 +18,8 @@ echo.
 pause
 exit /b 1
 :run
-%PY% "%~dp0harness_files\harness.py" %*
+%PY% -X utf8 "%~dp0harness_files\harness.py" %*
 set "RC=%ERRORLEVEL%"
 echo.
-pause
+if not "%RC%"=="0" pause
 exit /b %RC%

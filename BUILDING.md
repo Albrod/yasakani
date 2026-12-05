@@ -171,7 +171,7 @@ What is in `src/inkling2/`:
   `ink2_feed_many_img`; `ink2_capabilities()` bit 32). `build.cmd cuda` builds it in; the host build has no image tower.
 * `build.cmd`: the build. There is no CMake file for this library.
 
-The released `yskn_inkling2.dll` of 0.6.1 has SHA-256 `24f1367bf028def03d55a856f5d5e7c4ac0b680c3edd32db043fc1c6c828e6f5` (27,884,544 bytes),
+The released `yskn_inkling2.dll` of 0.6.1 (unchanged in 0.6.2) has SHA-256 `24f1367bf028def03d55a856f5d5e7c4ac0b680c3edd32db043fc1c6c828e6f5` (27,884,544 bytes),
 adding zero-copy mapped and 8-slice full-duplex async DMA GPU-side reductions for non-P2P `TP=2` host fallback (`src/inkling2/ink2_cuda.cu`)
 while keeping interface version 4, capabilities 63, and bit-exact `--fast off` compatibility.
 Earlier, the released `yskn_inkling2.dll` of 0.6.0 had SHA-256 `a33f50a793f3563d90ab989d6a6152b12ad5e302c2c4c8384b3846d6963f817f` (27,850,752 bytes),
@@ -206,6 +206,17 @@ products (the fast path then runs without them; since 0.3.4 `--fast auto` still 
 library is for Windows. Since 0.3.5 the same source also builds on Linux, from source only (see
 [Inkling-2 Mini on Linux: `libyskn_inkling2.so`](#linux-inkling-2-library) below). Then check it
 with `yasakani selfcheck` on the model folder: it compares the greedy tokens with those of the official test of the model.
+
+### Qwen4-35B-A3B engine (`yskn_qwen4.dll`, since 0.6.2)
+
+Since **0.6.2**, `CMakeLists.txt` builds the standalone Qwen4-35B-A3B MoE + on-demand Vision Tower shared library (`yskn_qwen4.dll` / `libyskn_qwen4.so`) when `-DYSKN_WITH_QWEN4=ON` is passed:
+
+```sh
+cmake -S . -B build_qwen4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DYSKN_WITH_QWEN4=ON -DYSKN_Q4_CUDA_ARCHITECTURES="86;89;120a"
+cmake --build build_qwen4 --target yskn_qwen4
+```
+
+The released `yskn_qwen4.dll` of 0.6.3 has SHA-256 `4922660d712c39d85c62e0c5e3b09dd99a4556ce3cb6c913335a77604237249b` (36,067,328 bytes), containing 30 cubins across `sm_86` (RTX 30), `sm_89` (RTX 40), and `sm_120a` (RTX 50) and exporting all 25 C99 ABI symbols (`include/yskn_qwen4_abi.h`). Tested on one RTX 5090 only; physical RTX 30 / 40 cards are not tested by the developer.
 
 ## Linux (building from source)
 

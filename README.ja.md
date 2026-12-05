@@ -4,13 +4,19 @@
 
 <a name="これは何か"></a>
 
-YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップからブラウザーだけで完結でき、チャット・会話分岐・診断テレメトリ・ファイル添付編集をネット接続なしで使えます。Cursor・Cline・Continue・Claude Code などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
+YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B** と **Qwen4-35B-A3B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップからブラウザーだけで完結でき、チャット・会話分岐・診断テレメトリ・ファイル添付編集をネット接続なしで使えます。Cursor・Cline・Continue・Claude Code などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
 
+* **v0.6.3 の主な更新**：
+  * **Qwen4-35B-A3B エンジン大幅高速化（`yskn_qwen4.dll`・デコード +17〜+47% ＆ 入力読込 約 3 倍）**：5 段階の CUDA 最適化を 3 世代ビルド（`sm_86 / sm_89 / sm_120a`）へ統合しました（既存 `0.6.2` の `.yskn` モデルは再取得不要・64/64 貪欲出力一致）。RTX 5090 1 枚単体の DFlash2 Q8 平均は 12 GB 版 **833.5 tok/s**（最大 **1,208.5 tok/s**）、16 GB 推奨版 **779.7 tok/s**（最大 **1,044.6 tok/s**）、24 GB 版 **700.4 tok/s**（最大 **887.5 tok/s**）、32 GB 最高品質版 **611.7 tok/s**（最大 **826.3 tok/s**、平均 +38.6%・最大 +46.6%）へ向上し、4K/16K 入力読込も **2.9〜3.0 倍**（`10.3K〜12.3K tok/s`）に速くなりました。
+  * **エンジン・サーバー・CLI・Quickstart・DeepSeek Harness 0.6.3 の一括バグ修正**：16 GB RAM 環境向け `--ple-mode mmap` の C ABI 実装、Qwen4 先読み（DFlash2）の通常チャット／`bench`／思考中での既定有効化、16 GB GPU の VRAM 計画と 64K 文脈ティア修正、Vision 自動解放、`TokenMaskCache` 衝突修正、Gemma 4 ツール呼び出し構文・思考／終了トークン修正、並列実行の画像キャンセル時デッドロック解消、日本語 Windows での `--loop` 起動＆32 GB VRAM 計画修正、HTTP/1.1 `chunked`・64 MiB 受信対応、CLI 位置引数と `SHA256SUMS.txt` 照合対応、Linux `build/bin/libyskn.so` 自動検出、**DeepSeek Harness 0.6.3**（Qwen4 対応・Node 未導入 PC での `npm ci` 修正・外部レジストリ通信遮断・`web_search` 除外・Windows サンドボックス対応・思考の自動展開表示）をまとめて修正しました。
+* **v0.6.2 の主な更新**：
+  * **Qwen4-35B-A3B 即日対応（`yskn_qwen4.dll`・RTX 30 / 40 / 50 マルチアーキテクチャ）**：専用の CUDA エンジン（`sm_86 / sm_89 / sm_120a`）と `.yskn` 統一拡張子（`YQK4` マジック判別・`.yq4` 後方互換）を追加しました。配布モデル（[yasakani-dev/Qwen4-35B-A3B-YASAKANI](https://huggingface.co/yasakani-dev/Qwen4-35B-A3B-YASAKANI)）は最高品質（32 GB・`17.89 GiB`）・高品質（24 GB・`16.44 GiB`）・品質〈推奨〉（16 GB・`12.64 GiB`）・軽量・最速（12 GB・`8.72 GiB`）の 4 プロファイルを用意します。第 1 層 PLE 表をホスト RAM 側へ逃がして VRAM を 0 GiB に抑え（`qwen4.ple4` `9.84 GiB` / `qwen4.ple8` `19.07 GiB` / NVMe mmap）、4-bit RotG4 KV（`5,760 B/tok`）で 24 GB 帯 1M・16 GB 帯 256K 文脈に収めます。静止画用 Vision（`qwen4_vision_q8.yskn`・ディスク `0.45 GiB` / 稼働時 `0.59 GiB`）は画像入力時だけ読み込むため待機時は 0 GB です。RTX 5090 1 枚単体の実測で `q4_dflash2_q8.yskn`（`0.43 GiB`）併用時に最大 **952 tok/s**、20 区間品質検証を通過しています（RTX 30・40 実機は開発者環境で未検証）。
+  * **ブラウザー UI の黒白モノクロ刷新（`quickstart/chat.html`）**：白黒基調の画面へ整理し、Qwen4 4 プロファイルとホスト RAM 自動計画を載せました（既存の 6 モデルはそのまま使えます）。
 * **v0.6.1 の主な更新**：
   * **AMD Radeon RDNA 3 / RDNA 4 本体 HIP ランタイム統合（`-DYSKN_HIP=ON`）**：v0.6.0 の単体カーネル基盤から進め、NVIDIA CUDA なしで ROCm Clang/HIP から完全なエンジン本体 **`libyskn.so`** をビルドできます。**RX 7900 XTX (`gfx1100`)・RX 9070 XT / Radeon AI PRO R9700 32 GB (`gfx1201`)** 等に対応します（AMD 公式 `matrix_calculator.py` 検証済み `v_wmma_f32_16x16x16_f16` / `v_dot4_i32_iu8`・`rocm-smi` 自動 VRAM 計画・`build_hip/bin/libyskn.so` 自動検出。開発者は ROCm 6.4.1 ビルド・ISA・シンボル監査済み、Radeon 実機は未検証）。
   * **物理 2× V100 / 2 枚 GPU `TP=2` 修正＆65 トークン以上の同期バグ修正（[#41](https://github.com/yasakani-dev/yasakani/pull/41)）**：`@kinoyu-ai` さんによる PR [#41](https://github.com/yasakani-dev/yasakani/pull/41)（物理 2× Tesla V100-SXM2-16GB 実機でのクロスデバイス CUDA Event・Volta RotG4 の `M=1..64` ビット完全一致・2 枚 `TP=2` の GPU 隔離／VRAM 計画・`widecheck` 判定修正）を取り込み、さらに R9700 実機報告で見つかった `src/q35_g6_volta.cuh` の `M >= 65` 同期抜け（`__syncthreads()` 1 行不足）を修正しました。
   * **異種 GPU などの `TP=2` 非 P2P ホスト経由を高速化（CPU 加算・同期をゼロ化）**：Qwen3.8-27B と Inkling-2 Mini の両系統で、非 P2P ホストフォールバック時のシングルスレッド CPU 加算と毎層 CPU 同期（1 ステップ約 390 回）を撤廃。デコードは Zero-Copy Mapped ホストメモリ、Prefill は 8 分割全二重パイプライン DMA＋GPU 側 IEEE-754 加算へ刷新しました（既定 FP32 で 0-ULP 完全一致、RTX 5090 強制ホスト比較で 32K Prefill `2,265 → 2,723 tok/s`・任意 `YSKN_TP_HOST_BF16=1` で **`3,603 tok/s`（+59%）**・`selfcheck` 全項目合格）。
-  * **Inkling-2 Mini の `tools` 500 修正＆コミュニティ整備**：`server.py` のプレフィックスキャッシュ記録時に 3 要素タプルを 2 要素展開していた不具合を修正し、非ストリーム／ストリーム双方で HTTP 200 を確認しました。あわせて `--loop 2|3` の自動文脈 VRAM 見積り、実機報告・不具合 Issue テンプレート、`CONTRIBUTING.md` 更新、[GitHub Discussions](https://github.com/yasakani-dev/yasakani/discussions) 導線を追加しています。
+  * **Inkling-2 Mini の `tools` 500 修正＆コミュニティ整備**：`server.py` のプレフィックスキャッシュ記録時に 3 要素タプルを 2 要素展開していた不具合を修正し、非ストリーム／ストリーム双方で HTTP 200 を確認しました。あわせて `--loop 2|3` の自動文脈 VRAM 見積り・実機報告／不具合 Issue テンプレート・`CONTRIBUTING.md` 更新・[GitHub Discussions](https://github.com/yasakani-dev/yasakani/discussions) 導線を追加しています。
 * **v0.6.0 の主な更新**：
   * **初回入力読込（Prefill）の大幅高速化（RTX 30・40・50 全般）**：**Qwen3.8-27B** は 16-warp ゼロ再読込 GEMM・WY Chunkwise-64 GDN・4-bit RotG4 KV 上の BF16／一時 FP8 FlashAttention-2 により、RTX 5090 実測で入力読込が **最大 1.43 倍**（64K：`18.6 秒 → 13.0 秒`、8K 純粋読込：`5,311 → 6,965 tok/s`・32/32 出力一致・通常生成の速度低下なし）になりました。**Inkling-2 Mini** も BF16 TC 最適化と RTX 50 向け NVFP4 読込で **2.04〜2.39 倍**（2K：`3,526 tok/s`、2-plane 設定時は最大 `4,930 tok/s`・`3.32 倍`）へ高速化しました（[詳細](#060-で変わったこと) · [Prefill 実測表](docs/MEASUREMENTS.ja.md#入力読込prefill速度と初回応答時間ttft)）。
   * **2 枚 GPU 並列（`TP=2`・`YSKN_DEVICES=0,1`）対応**：**Qwen3.8-27B** と **Inkling-2 Mini** の両方で、2 枚の GPU に重みと KV キャッシュをちょうど **50% ずつ分割** して 1 つのモデルを動かせます（Qwen3.8 は `int64` 厳密加算 AllReduce で `M <= 64` のロジット差 `0.00e+00`・`selfcheck` 合格、Inkling-2 も全 5 モードでトークン 100% 一致。RTX 5090 での同一 GPU／P2P／Host 経路検証済み、物理 2 枚実機は未検証）。
@@ -20,7 +26,7 @@ YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（およ�
 * **v0.4.4 の主な更新**：**Looped Qwen3.8-27B（LOOPthinkingモード `T=2 / T=3`）** を `yskn.dll` とブラウザー画面へ統合しました（[詳細](#044-で変わったこと)）。
 * **v0.4.0〜v0.4.3 の主な更新**：**Gemma 4 31B Dense** 試験対応（[0.4.3](#043-で変わったこと)）やブラウザー UI 強化（[0.4.2](#042-で変わったこと)）、12 GB 帯向け軽量モデル 8.42 GB（[0.4.1](#041-で変わったこと)）のほか、多段ブランチ先読みツリー・2〜64行ビット完全一致・パターン置換再利用（[0.4.0](#040-で変わったこと)）を備えています。
 
-**[Windows 版をダウンロード（v0.6.1）](https://github.com/yasakani-dev/yasakani/releases/download/v0.6.1/yasakani-quickstart-0.6.1.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.6.1) · [雑談・質問（Discussions）](https://github.com/yasakani-dev/yasakani/discussions) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.6.1/fast_live_uncut.mp4)
+**[Windows 版をダウンロード（v0.6.3）](https://github.com/yasakani-dev/yasakani/releases/download/v0.6.3/yasakani-quickstart-0.6.3.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.6.3) · [雑談・質問（Discussions）](https://github.com/yasakani-dev/yasakani/discussions) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.6.3/fast_live_uncut.mp4)
 
 <a name="2-つのモデル"></a>
 <a name="必要なもの"></a>
@@ -64,16 +70,16 @@ YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B**（およ�
 
 Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 以上・Visual C++ 2015–2022 ランタイム（x64）・ディスク空き容量約 20 GB を用意します。
 
-1. `yasakani-quickstart-0.6.1.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
+1. `yasakani-quickstart-0.6.2.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
 2. **`START.cmd`** をダブルクリックします（Linux は `./START.sh`）。すぐにブラウザーのセットアップ画面が開き、GPU の自動診断・6 モデルの視覚選択・ダウンロード進捗・点検バッジまでコマンド入力なしで完結します（従来のコンソールメニューを出す時は `START.cmd --menu`）。
 3. 2 回目以降は `START.cmd` を開くだけでブラウザー画面（`127.0.0.1` のみで動作）が直接立ち上がります。
 
 ### ブラウザー画面の4つのタブ（0.5.2 で全面刷新・DeepSeek Harness 統合）
 
-* **チャット（`#chat`）**：開閉式サイドバー（全文検索・ピン留め・名前変更・フォルダ／タグ・JSON/JSONL/Markdown 入出力）、編集・再生成時の**会話ブランチ分岐（`< 1/2 >`）**、外部 CDN ゼロのコードハイライト、Dark/Light/High-Contrast テーマ切替、JSON Schema 設定 UI、コード・テキスト・静止画添付に対応しています。Qwen3.8 系モデルでは **LOOPthinkingモード（`T=1` 標準 64L / `T=2` 80L / `T=3` 96L）** を上部バーから 1 クリックで切り替えられ、初回のみ MIT アダプター（約 251 MB）を自動取得・検証します。
-* **診断・計測（`#diag`）**：ライブ VRAM メーター＆推移スパークライン、先読み受容率リング、平均 τ、キャッシュヒット率、ワンクリック環境診断、通常生成＆編集コピー（JSONL 書き換え）スピード測定、ライブ `/metrics` ビューアを備えています。
+* **チャット（`#chat`）**：開閉式サイドバー（全文検索・ピン留め・名前変更・フォルダ／タグ・JSON/JSONL/Markdown 入出力）と編集・再生成時の**会話ブランチ分岐（`< 1/2 >`）**を備えます。外部 CDN ゼロのコードハイライト・Dark/Light/High-Contrast テーマ切替・JSON Schema 設定 UI・コード／テキスト／静止画添付にも対応しています。Qwen3.8 系モデルでは **LOOPthinkingモード（`T=1` 標準 64L / `T=2` 80L / `T=3` 96L）** を上部バーから 1 クリックで切り替えられ、初回のみ MIT アダプター（約 251 MB）を自動取得・検証します。
+* **診断・計測（`#diag`）**：ライブ VRAM メーター＆推移スパークライン・先読み受容率リング・平均 τ・キャッシュヒット率を表示します。ワンクリック環境診断・通常生成＆編集コピー（JSONL 書き換え）スピード測定・ライブ `/metrics` ビューアも備えています。
 * **エージェント & API（`#agent`）**：稼働中のローカルサーバーをそのまま使う **DeepSeek Harness 1 クリック起動**（追加 VRAM ゼロ、テレメトリ・フィードバック・ログ送信・アカウント連携など 18 個の外部送信プラグインを起動時に完全停止）、ツール呼び出しプレイグラウンド、Cursor / Cline / Roo Code・VS Code Continue・Claude Code・Python・`curl` 設定スニペットをまとめて使えます。
-* **セットアップ（`#setup`）＆モデルドロワー**：GPU・ドライバー・空き容量診断、ダウンロード済みモデルの切り替え、対応する未取得モデルの **「取得して切り替える」**、更新確認をブラウザー内で完結できます。
+* **セットアップ（`#setup`）＆モデルドロワー**：GPU・ドライバー・空き容量診断とダウンロード済みモデルの切り替えを行えます。対応する未取得モデルの **「取得して切り替える」** や更新確認もブラウザー内で完結できます。
 
 ターミナルのチャットでは `/effort medium` で思考量を抑え、`/think off` で思考を切れます。[手動インストール](python/README.md#install) · [API の詳細](python/README.md#the-server)
 
@@ -103,7 +109,7 @@ Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 �
 
 **0.5.2 で変わったこと**（脱・黒画面の完全ブラウザー GUI、ゼロテレメトリ DeepSeek Harness 統合、構造化出力、Linux 起動対応）
 
-* **完全ブラウザー GUI＆ゼロテレメトリ DeepSeek Harness 統合（`quickstart/chat.html`・`quickstart/quickstart.py`）**：初回起動から黒いコンソールでの手入力をなくし、ブラウザーのセットアップウィザード（`#setup`）で GPU／ドライバー／空き容量診断、VRAM 適合バッジ付き 6 モデル視覚選択、中断再開つきのリアルタイムダウンロード進捗、点検バッジまで完結できます。チャット画面も全面強化し、左サイドバー（全文検索・ピン留め・リネーム・フォルダ／タグ・JSON/JSONL/Markdown 入出力）、**会話ブランチ分岐（`< 1/2 >`）**、外部 CDN ゼロのコードハイライト、Dark / Light / High-Contrast 手動テーマ切替、プロンプトプリセット、JSON Schema 設定 UI、**診断・ライブテレメトリ（`#diag`）**、**エージェント＆API（`#agent`）** を統合しました。さらにエージェントタブから **DeepSeek Harness** を 1 クリック起動でき、OTel テレメトリ・利用状況解析・評価ボタン・セッションログ送信・アカウント連携・DeepSeek クラウド検索／API を含む **18 プラグインの無効化＋環境変数レベルのテレメトリ無効化** により外部送信を完全に遮断します（稼働中サーバー共有で追加 VRAM ゼロ、YASAKANI 終了時に自動停止）。Qwen3.8 の反復推論は **LOOPthinkingモード（`T=1〜3`）** へ表記を統一しました。`START_FILES` 互換を維持しているため v0.5.0 からのブラウザー 1 クリック自動更新もそのまま動きます。
+* **完全ブラウザー GUI＆ゼロテレメトリ DeepSeek Harness 統合（`quickstart/chat.html`・`quickstart/quickstart.py`）**：初回起動から黒いコンソールでの手入力をなくしました。ブラウザーのセットアップウィザード（`#setup`）で GPU／ドライバー／空き容量診断・VRAM 適合バッジ付き 6 モデル視覚選択・中断再開つきのリアルタイムダウンロード進捗・点検バッジまで完結できます。チャット画面も左サイドバー（全文検索・ピン留め・リネーム・フォルダ／タグ・JSON/JSONL/Markdown 入出力）と**会話ブランチ分岐（`< 1/2 >`）**へ刷新しました。外部 CDN ゼロのコードハイライト・Dark / Light / High-Contrast 手動テーマ切替・プロンプトプリセット・JSON Schema 設定 UI・**診断・ライブテレメトリ（`#diag`）**・**エージェント＆API（`#agent`）**も統合しています。さらにエージェントタブから **DeepSeek Harness** を 1 クリック起動でき、OTel テレメトリ・利用状況解析・評価ボタン・セッションログ送信・アカウント連携・DeepSeek クラウド検索／API を含む **18 プラグインの無効化＋環境変数レベルのテレメトリ無効化** により外部送信を完全に遮断します（稼働中サーバー共有で追加 VRAM ゼロ、YASAKANI 終了時に自動停止）。Qwen3.8 の反復推論は **LOOPthinkingモード（`T=1〜3`）** へ表記を統一しました。`START_FILES` 互換を維持しているため v0.5.0 からのブラウザー 1 クリック自動更新もそのまま動きます。
 * **構造化出力（`response_format`）＆ `tool_choice: "required"` の厳密強制**：Qwen3.8・Gemma 4 の両方で `response_format`（`json_object` / `json_schema`）と必須ツール呼び出しをトークンレベルで強制します（通常チャット時は従来通りオーバーヘッドゼロ）。あわせてストップ文字列の厳密早期打ち切り（`completion_tokens` 整合）に対応しました。
 * **Linux 起動スクリプト・16 GB 安全マージン・Prometheus `/metrics`・CI**：リポジトリルートに `./START.sh` を追加し `quickstart.py` を Linux 対応化、Linux 16 GB GPU 向けの安全マージン（`LINUX_EXTRA_MARGIN_MIB = 512`・[#37](https://github.com/yasakani-dev/yasakani/issues/37)）、`GET /metrics`（Prometheus 形式）と会話プレフィックスキャッシュ統計、GitHub Actions CI（`tools/ci/github-actions-ci.yml`）、および [Prefill / TTFT 実測表](docs/MEASUREMENTS.ja.md#入力読込prefill速度と初回応答時間ttft) を追加しました（`yskn.dll` は v0.5.0 と同一です）。
 
@@ -326,7 +332,7 @@ YASAKANI が配布している全モデルの量子化方式・ファイル仕�
 * **Arete-27B**（作成：[@audreyt](https://github.com/audreyt)）：Nous Research の [NousResearch/Arete-27B](https://huggingface.co/NousResearch/Arete-27B) を品質モデル設定で変換した構成です（[audreyt/Arete-27B-YASAKANI-quality](https://huggingface.co/audreyt/Arete-27B-YASAKANI-quality/tree/659effbdf9dc103fcc053e3da7858bcff7f14cc9)、リビジョン `659effb`、KL `0.0116` / Top-1 `95.64%`）。
 * **Arete-27B-pi**（作成：[@audreyt](https://github.com/audreyt)）：Arete-27B に harness-hub の pi 用コーディングアダプターを合成して変換した構成です（[audreyt/Arete-27B-pi-YASAKANI-quality](https://huggingface.com/audreyt/Arete-27B-pi-YASAKANI-quality/tree/7a0670eaa25753ed82aa1e31f1d943d6ff582be0)、リビジョン `7a0670e`、[#23](https://github.com/yasakani-dev/yasakani/pull/23)、KL `0.01127` / Top-1 `95.57%`）。
 
-<a name="仕組みかんたんに"></a>
+<a name="仕組み簡単に"></a>
 <a name="ドキュメントと開発参加"></a>
 
 ## リポジトリの構成とドキュメント

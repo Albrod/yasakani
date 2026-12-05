@@ -137,6 +137,7 @@ class Ticket:
         self.newcomer = False                            # picked as a new request (it may take a place kept for a next turn)
         self.resumed = False                             # picked as the next turn that claimed its stream
         self.ahead = False                               # ... before an older new request (the kept-wait clock runs while it is read)
+        self.acquired = False                            # "visual" stage entered visual_input and acquired _excl
         self._sched = sched
         self._cancel = threading.Event()
 
@@ -607,11 +608,14 @@ class Scheduler:
         return running
 
     def _drop_cancelled_waiting(self) -> None:
-        for t in [w for w in self._waiting if w.cancelled and w.stage.kind == "gen"]:
+        for t in [w for w in self._waiting if w.cancelled and w.stage.kind in ("gen", "visual")]:
             self._waiting.remove(t)
-            n = len(t.stage.prompt)
-            self._send(t, ("done", GenResult(ids=[], finish="cancelled", prompt_tokens=n, cached_tokens=0, snap_mode=0, passes=0,
-                                             prefill_ms=0.0, gen_ms=0.0, stats=dict(queue_ms=1000.0 * (time.perf_counter() - t.t_submit)))))
+            if t.stage.kind == "visual":
+                self._send(t, ("error", YasakaniError("request cancelled")))
+            else:
+                n = len(t.stage.prompt)
+                self._send(t, ("done", GenResult(ids=[], finish="cancelled", prompt_tokens=n, cached_tokens=0, snap_mode=0, passes=0,
+                                                 prefill_ms=0.0, gen_ms=0.0, stats=dict(queue_ms=1000.0 * (time.perf_counter() - t.t_submit)))))
 
     def _pick(self) -> Optional[Ticket]:
         """The stage to admit now (under the lock), or None.  First the later stages of running requests and the next turns that
@@ -1107,6 +1111,9 @@ class Scheduler:
 
     # ---- image input ---------------------------------------------------------------------------------------------------------
     def _visual_begin(self, t: Ticket) -> None:
+        with self._cond:
+            if t.cancelled:
+                return self._send(t, ("error", YasakaniError("request cancelled")))
         view = None
         if t.newcomer:                                       # it may have waited for kept places: where the carrier's stream goes
             with self._cond:
@@ -1118,12 +1125,28 @@ class Scheduler:
             cm.__enter__()
         except (ValueError, YasakaniError) as ex:            # the request's arrays, or a library without image input
             return self._send(t, ("error", ex))
-        self._vis_cm, self._excl = cm, t.stage.affinity
+        with self._cond:
+            if t.cancelled:
+                self._carrier = None
+                try:
+                    cm.__exit__(None, None, None)
+                except Exception:                            # noqa: BLE001
+                    pass
+                self._cond.notify_all()
+                return self._send(t, ("error", YasakaniError("request cancelled")))
+            self._vis_cm, self._excl = cm, t.stage.affinity
+            t.acquired = True
+            self._cond.notify_all()
         self._log("visual", t.id)
         self._send(t, ("done", None))
 
     def _visual_end(self, t: Ticket) -> None:
-        cm, self._vis_cm, self._excl, self._carrier = self._vis_cm, None, None, None
+        with self._cond:
+            if self._excl is not t.stage.affinity:
+                cm = None
+            else:
+                cm, self._vis_cm, self._excl, self._carrier = self._vis_cm, None, None, None
+                self._cond.notify_all()
         if cm is not None:
             cm.__exit__(None, None, None)                    # clears the image input (a reset of the carrier)
         self._log("visual_end", t.id)
@@ -1192,6 +1215,14 @@ class ScheduledEngine:
     @property
     def max_ctx(self) -> int:
         return self.engine.max_ctx
+
+    @property
+    def pack(self):
+        return self.engine.pack
+
+    @property
+    def suppressed_ids(self):
+        return getattr(self.engine, "suppressed_ids", frozenset())
 
     @property
     def supports_visual(self) -> bool:
@@ -1316,17 +1347,31 @@ class ScheduledEngine:
         return r
 
     @contextmanager
-    def visual_input(self, features, slots, positions, delta):
+    def visual_input(self, features, slots, positions=None, delta=0, n_prompt=None):
         """Image input for the stages inside the block: the request has the carrier to itself until the block ends (the other requests
         wait).  The arrays are checked by :meth:`Engine.visual_input`."""
         if not self.supports_visual:
             raise YasakaniError("the engine library has no yskn_set_visual export")
-        self._wait(self._submit(Stage([], 0, None, None, self, dict(features=features, slots=slots, positions=positions, delta=delta),
-                                      "visual")))
+        vis = dict(features=features, slots=slots, positions=positions, delta=delta)
+        if n_prompt is not None:
+            vis["n_prompt"] = n_prompt
+        t = self._submit(Stage([], 0, None, None, self, vis, "visual"))
         try:
+            self._wait(t)
             yield
         finally:
-            self._wait(self._submit(Stage([], 0, None, None, self, None, "visual_end")))
+            need_end = False
+            with self._sched._cond:
+                if t.acquired or self._sched._excl is self:
+                    need_end = True
+                elif not t.closed:
+                    t._cancel.set()
+                    self._sched._cond.notify_all()
+            if need_end:
+                try:
+                    self._wait(self._submit(Stage([], 0, None, None, self, None, "visual_end")))
+                except YasakaniError:
+                    pass
 
 
 # ---- the start-up check of serve --parallel ------------------------------------------------------------------------------------------

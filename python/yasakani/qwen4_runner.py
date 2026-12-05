@@ -1,0 +1,1822 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 the YASAKANI authors
+"""YASAKANI server/CLI Runner for Qwen4-35B-A3B.
+
+Plugs directly into ``yasakani/server.py`` (``ApiState.runner``) and CLI chat/bench
+paths without requiring any structural changes to ``server.py``:
+
+* Non-streaming and SSE streaming (``emit("reasoning" | "content" | "tool_call", ...)``)
+* Strict 2-tuple ``PreparedQwen4(prompt_ids, in_reasoning)`` return from
+  ``prepare()`` / ``prepare_checked()`` — completely avoids v0.6.1's 3-tuple
+  unpack bug while still recording ``prepared[0]`` in ``PrefixCacheIndex``
+* Native Qwen4 ``encoding_qwen4.py`` anti-injection chat formatting
+* Token-ID-level ``<think>...</think>`` reasoning separation + ``thinking_budget``
+* OpenAI ``tools`` + ``tool_choice`` (``auto``, ``none``, ``required``, named
+  function) with Qwen4 native XML tool-call constrained fallback
+* OpenAI ``response_format`` (``json_object``, ``json_schema``) constrained decoding
+* Engine live prefix-cache continuation (GDN + PLE + QSA state reuse)
+* Exact ``stop`` string holdback and ``completion_tokens`` stop pruning
+* Speculative ``step_draft`` integration (DFlash2 / Native MTP) with telemetry
+"""
+from __future__ import annotations
+
+import base64
+from collections import OrderedDict
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from urllib.parse import unquote, urlsplit
+import warnings
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+try:
+    from .qwen4_native import (
+        DRAFT_MODE_NAMES,
+        VISION_OUT_DIM,
+        VISION_PATCH_SIZE,
+        VISION_SPATIAL_MERGE,
+        VISION_STRIDE_PX,
+        Qwen4Engine,
+        Qwen4Error,
+    )
+    from .qwen4_tokenizer import (
+        EOS_IDS,
+        IMAGE_PAD_ID,
+        QWEN4_EFFORT_ALIASES,
+        THINK_CLOSE_ID,
+        THINK_OPEN_ID,
+        TOOL_CALL_CLOSE_ID,
+        TOOL_CALL_OPEN_ID,
+        VIDEO_PAD_ID,
+        VISION_END_ID,
+        VISION_START_ID,
+        Qwen4ChatEncoder,
+        Qwen4ChatFormatter,
+        Qwen4OutputStream,
+        Qwen4Tokenizer,
+        _schema_type,
+    )
+except ImportError:
+    from qwen4_native import (  # type: ignore[no-redef]
+        DRAFT_MODE_NAMES,
+        VISION_OUT_DIM,
+        VISION_PATCH_SIZE,
+        VISION_SPATIAL_MERGE,
+        VISION_STRIDE_PX,
+        Qwen4Engine,
+        Qwen4Error,
+    )
+    from qwen4_tokenizer import (  # type: ignore[no-redef]
+        EOS_IDS,
+        IMAGE_PAD_ID,
+        QWEN4_EFFORT_ALIASES,
+        THINK_CLOSE_ID,
+        THINK_OPEN_ID,
+        TOOL_CALL_CLOSE_ID,
+        TOOL_CALL_OPEN_ID,
+        VIDEO_PAD_ID,
+        VISION_END_ID,
+        VISION_START_ID,
+        Qwen4ChatEncoder,
+        Qwen4ChatFormatter,
+        Qwen4OutputStream,
+        Qwen4Tokenizer,
+        _schema_type,
+    )
+
+# Default greedy decoding (temperature=0.0) enables full DFlash2 speculative speed out of the box;
+# callers can pass temperature > 0 whenever stochastic sampling is desired.
+QWEN4_DEFAULT_TEMPERATURE = 0.0
+QWEN4_DEFAULT_TOP_P = 0.95
+QWEN4_DEFAULT_TOP_K = 20
+QWEN4_SAMPLING_DEFAULTS: Dict[str, float] = {
+    "temperature": QWEN4_DEFAULT_TEMPERATURE,
+    "top_p": QWEN4_DEFAULT_TOP_P,
+    "top_k": QWEN4_DEFAULT_TOP_K,
+}
+CONTEXT_MARGIN = 64
+
+
+# ---- Standalone / YASAKANI shared request & usage types -------------------------------------------------------------
+class RequestError(ValueError):
+    """Invalid request error (HTTP 400)."""
+
+
+class ContextLengthError(RequestError):
+    """Context overflow error (HTTP 400, ``code="context_length_exceeded"``)."""
+
+    code = "context_length_exceeded"
+
+
+@dataclass
+class ChatParams:
+    messages: List[dict]
+    max_tokens: int = 32768
+    temperature: float = QWEN4_DEFAULT_TEMPERATURE
+    top_p: float = QWEN4_DEFAULT_TOP_P
+    top_k: int = QWEN4_DEFAULT_TOP_K
+    min_p: float = 0.0
+    seed: Optional[int] = None
+    stop: List[str] = field(default_factory=list)
+    ignore_eos: bool = False
+    loop_guard: bool = True
+    thinking_budget: int = 0
+    template_kwargs: Dict[str, Any] = field(default_factory=dict)
+    tools: Optional[List[dict]] = None
+    tool_choice: Optional[str] = None
+    response_format: Optional[dict] = None
+
+
+@dataclass
+class Usage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    cached_tokens: int = 0
+    finish: str = "stop"
+    passes: int = 0
+    prefill_ms: float = 0.0
+    gen_ms: float = 0.0
+    prompt_ms: float = 0.0
+    draft_n: int = 0
+    draft_n_accepted: int = 0
+    snap_mode: int = 0
+    loop_guard: Optional[dict] = None
+    tool_calls: int = 0
+    queue_ms: Optional[float] = None
+    parallel_avg: Optional[float] = None
+    ms_passes: int = 0
+    spec: Optional[dict] = None
+    vision: Optional[dict] = None
+
+
+class StopFilter:
+    """Holds back text that might start a stop string; cuts cleanly at the first match."""
+
+    def __init__(self, stops: Sequence[str]):
+        self.stops = [s for s in stops if s]
+        self.buf = ""
+        self.hit = False
+
+    def push(self, text: str) -> str:
+        if not self.stops or self.hit:
+            return "" if self.hit else text
+        self.buf += text
+        cuts = [self.buf.find(s) for s in self.stops if s in self.buf]
+        if cuts:
+            out = self.buf[: min(cuts)]
+            self.buf, self.hit = "", True
+            return out
+        keep = 0
+        for s in self.stops:
+            for k in range(min(len(s) - 1, len(self.buf)), 0, -1):
+                if self.buf.endswith(s[:k]):
+                    keep = max(keep, k)
+                    break
+        cut = len(self.buf) - keep
+        out, self.buf = self.buf[:cut], self.buf[cut:]
+        return out
+
+    def flush(self) -> str:
+        out, self.buf = ("" if self.hit else self.buf), ""
+        return out
+
+
+def _make_request_error(msg: str) -> Exception:
+    mod = sys.modules.get("yasakani.chat")
+    cls = getattr(mod, "RequestError", RequestError) if mod is not None else RequestError
+    return cls(msg)
+
+
+def _make_context_length_error(n_tokens: int, max_ctx: int) -> Exception:
+    mod = sys.modules.get("yasakani.chat")
+    fn = getattr(mod, "context_length_error", None) if mod is not None else None
+    if callable(fn):
+        return fn(n_tokens, max_ctx)
+    return ContextLengthError(
+        f"the input is too long: {n_tokens} tokens exceeds the model's maximum context length "
+        f"of {max_ctx} tokens (input, thinking and answer together)"
+    )
+
+
+def _make_usage(**kw: Any) -> Any:
+    mod = sys.modules.get("yasakani.chat")
+    cls = getattr(mod, "Usage", Usage) if mod is not None else Usage
+    return cls(**kw)
+
+
+def configure_server_config(cfg: Any) -> Any:
+    """Apply Qwen4 defaults onto a ``yasakani.server.ServerConfig`` instance."""
+    cfg.effort_aliases = dict(QWEN4_EFFORT_ALIASES)
+    cfg.keep_tool_ids = True
+    cfg.sampling_defaults = dict(QWEN4_SAMPLING_DEFAULTS)
+    cfg.vision_parts = True
+    cfg.vision_problem = (
+        "pass --vision-file <path-to-q4_vision.yskn> or place a YQV4 vision sidecar in the model folder"
+    )
+    return cfg
+
+
+# ---- Qwen4 Native Multimodal / Vision Preprocessing & 3D MRoPE Helpers ----------------------------------------------
+QWEN4_IMAGE_PART_TYPES = ("image_url", "input_image", "image")
+QWEN4_VIDEO_PART_TYPES = ("video", "video_url", "input_video")
+QWEN4_VISION_DEFAULT_MAX_TOKENS = 1024
+QWEN4_VISION_MAX_TOKENS = 4096
+QWEN4_VISION_MAX_IMAGES = 16
+QWEN4_VISION_MAX_BYTES = 24 * 1024 * 1024
+QWEN4_VISION_MAX_PIXELS = 40_000_000
+QWEN4_VISION_MAX_ASPECT = 200
+QWEN4_VISION_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_STILL_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
+_RAW_B64_IMAGE_PREFIXES = (
+    "iVBORw0KGgo",  # PNG
+    "/9j/",         # JPEG
+    "R0lGOD",       # GIF
+    "UklGR",        # WEBP
+    "Qk",           # BMP
+    "SUkq",         # TIFF (LE)
+    "TU0A",         # TIFF (BE)
+)
+
+
+def qwen4_smart_resize(
+    height: int,
+    width: int,
+    *,
+    factor: int = VISION_STRIDE_PX,
+    min_tokens: int = 1,
+    max_tokens: int = QWEN4_VISION_DEFAULT_MAX_TOKENS,
+) -> Tuple[int, int]:
+    """Resize ``(height, width)`` to multiples of ``factor`` (32 px) preserving aspect ratio within ``max_tokens``."""
+    h, w, fac = int(height), int(width), int(factor)
+    if h <= 0 or w <= 0 or fac <= 0:
+        raise ValueError(f"image dimensions and factor must be positive, got ({h}, {w}), factor={fac}")
+    if max(h, w) > QWEN4_VISION_MAX_ASPECT * min(h, w):
+        raise ValueError(f"image aspect ratio exceeds {QWEN4_VISION_MAX_ASPECT}:1")
+
+    min_tok = max(1, int(min_tokens))
+    max_tok = max(min_tok, int(max_tokens))
+    min_pixels = min_tok * fac * fac
+    max_pixels = max_tok * fac * fac
+
+    h_bar = max(fac, round(h / fac) * fac)
+    w_bar = max(fac, round(w / fac) * fac)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((h * w) / max_pixels)
+        h_bar = max(fac, math.floor(h / beta / fac) * fac)
+        w_bar = max(fac, math.floor(w / beta / fac) * fac)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (h * w))
+        h_bar = max(fac, math.ceil(h * beta / fac) * fac)
+        w_bar = max(fac, math.ceil(w * beta / fac) * fac)
+
+    while (h_bar // fac) * (w_bar // fac) > max_tok:
+        if h_bar >= w_bar and h_bar > fac:
+            h_bar -= fac
+        elif w_bar > fac:
+            w_bar -= fac
+        else:
+            break
+    return int(h_bar), int(w_bar)
+
+
+def qwen4_image_grid_thw(height_px: int, width_px: int, n_frames: int = 1) -> Tuple[int, int, int]:
+    """Compute Qwen4 Vision ``(grid_t, grid_h, grid_w)`` for RGB frames with H, W multiples of 32."""
+    nf, h, w = int(n_frames), int(height_px), int(width_px)
+    if nf <= 0 or h <= 0 or w <= 0 or (h % VISION_STRIDE_PX) != 0 or (w % VISION_STRIDE_PX) != 0:
+        raise ValueError(
+            f"Qwen4 Vision requires positive n_frames and H, W multiples of {VISION_STRIDE_PX}, got ({nf}, {h}, {w})"
+        )
+    return ((nf + 1) // 2, h // VISION_PATCH_SIZE, w // VISION_PATCH_SIZE)
+
+
+def qwen4_vision_token_count(grid_thw: Tuple[int, int, int]) -> int:
+    """Merged vision token count ``(t * h * w) // 4`` matching ``q4_vision.hpp``."""
+    gt, gh, gw = (int(x) for x in grid_thw)
+    if gt <= 0 or gh <= 0 or gw <= 0 or (gh % VISION_SPATIAL_MERGE) != 0 or (gw % VISION_SPATIAL_MERGE) != 0:
+        raise ValueError(f"invalid grid_thw={grid_thw}")
+    return (gt * gh * gw) // (VISION_SPATIAL_MERGE * VISION_SPATIAL_MERGE)
+
+
+def compute_qwen4_mrope_positions(
+    input_ids: Sequence[int],
+    image_grids_thw: Sequence[Tuple[int, int, int]] = (),
+    video_grids_thw: Sequence[Tuple[int, int, int]] = (),
+    *,
+    spatial_merge_size: int = VISION_SPATIAL_MERGE,
+    image_token_id: int = IMAGE_PAD_ID,
+    video_token_id: int = VIDEO_PAD_ID,
+) -> Tuple[np.ndarray, int]:
+    """Exact Python mirror of ``q4_vision.hpp::compute_mrope_position_ids`` -> ``(pos_3_T, mrope_delta)``."""
+    ids = [int(x) for x in input_ids]
+    t_len = len(ids)
+    split_videos: List[Tuple[int, int, int]] = []
+    for gt, gh, gw in video_grids_thw:
+        for _ in range(int(gt)):
+            split_videos.append((1, int(gh), int(gw)))
+    imgs = [tuple(int(v) for v in g) for g in image_grids_thw]
+
+    pos_t: List[int] = []
+    pos_h: List[int] = []
+    pos_w: List[int] = []
+    img_cursor = 0
+    vid_cursor = 0
+    cur_pos = 0
+    max_pos = -1
+
+    def _tok_type(tid: int) -> int:
+        if tid == image_token_id:
+            return 1
+        if tid == video_token_id:
+            return 2
+        return 0
+
+    i = 0
+    while i < t_len:
+        mod = _tok_type(ids[i])
+        j = i + 1
+        while j < t_len and _tok_type(ids[j]) == mod:
+            j += 1
+        run_len = j - i
+        if mod == 0:
+            for k in range(run_len):
+                p = cur_pos + k
+                pos_t.append(p)
+                pos_h.append(p)
+                pos_w.append(p)
+                if p > max_pos:
+                    max_pos = p
+            cur_pos += run_len
+        else:
+            if mod == 1:
+                if img_cursor >= len(imgs):
+                    raise ValueError("more image token runs than image_grids_thw")
+                gt, gh, gw = imgs[img_cursor]
+                img_cursor += 1
+            else:
+                if vid_cursor >= len(split_videos):
+                    raise ValueError("more video token runs than video_grids_thw")
+                gt, gh, gw = split_videos[vid_cursor]
+                vid_cursor += 1
+            lh = gh // spatial_merge_size
+            lw = gw // spatial_merge_size
+            if gt * lh * lw != run_len:
+                raise ValueError(f"vision token run length {run_len} != grid_thw ({gt},{gh},{gw}) merged count {gt * lh * lw}")
+            for ti in range(gt):
+                for hi in range(lh):
+                    for wi in range(lw):
+                        pt, ph, pw = cur_pos + ti, cur_pos + hi, cur_pos + wi
+                        pos_t.append(pt)
+                        pos_h.append(ph)
+                        pos_w.append(pw)
+                        m = max(pt, ph, pw)
+                        if m > max_pos:
+                            max_pos = m
+            cur_pos += max(gh, gw) // spatial_merge_size
+        i = j
+
+    delta = (max_pos + 1 - t_len) if t_len > 0 else 0
+    pos = np.asarray([pos_t, pos_h, pos_w], dtype=np.int32)
+    return pos, int(delta)
+
+
+def _decode_pil_from_bytes(raw: bytes) -> Any:
+    if len(raw) > QWEN4_VISION_MAX_BYTES:
+        raise ValueError("image exceeds 24 MiB")
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as ex:
+        raise ImportError(
+            "Qwen4 image input needs Pillow: pip install Pillow (into the Python that runs yasakani)"
+        ) from ex
+    Image.init()
+    formats = tuple(f for f in _STILL_FORMATS if f in Image.OPEN)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            image = Image.open(io.BytesIO(raw), formats=formats)
+        with image:
+            if image.width * image.height > QWEN4_VISION_MAX_PIXELS:
+                raise ValueError("image exceeds 40 million pixels")
+            if max(image.size) > QWEN4_VISION_MAX_ASPECT * min(image.size):
+                raise ValueError(f"image aspect ratio exceeds {QWEN4_VISION_MAX_ASPECT}:1")
+            if getattr(image, "n_frames", 1) != 1:
+                raise ValueError("only still images are supported")
+            image.load()
+            return ImageOps.exif_transpose(image).convert("RGB")
+    except ValueError:
+        raise
+    except Image.DecompressionBombError:
+        raise ValueError("image exceeds 40 million pixels") from None
+    except Image.UnidentifiedImageError:
+        raise ValueError(f"unsupported image format (supported: {', '.join(_STILL_FORMATS)})") from None
+    except Exception as ex:
+        raise ValueError(f"the image cannot be decoded ({str(ex)[:120] or type(ex).__name__})") from None
+
+
+def _looks_like_raw_base64_image(text: str) -> bool:
+    s = text.strip()
+    if len(s) < 16 or s.startswith(("data:", "http://", "https://", "file://")):
+        return False
+    return any(s.startswith(pfx) for pfx in _RAW_B64_IMAGE_PREFIXES)
+
+
+def decode_qwen4_image_source(
+    source: Any,
+    *,
+    allow_local_files: bool | str | os.PathLike[str] = False,
+    max_image_tokens: int = QWEN4_VISION_DEFAULT_MAX_TOKENS,
+) -> "Qwen4PreparedImage":
+    """Decode a data URI, raw base64 image, allowed local path, PIL Image, or RGB ndarray into ``Qwen4PreparedImage``."""
+    if isinstance(source, Qwen4PreparedImage):
+        return source
+
+    if isinstance(source, np.ndarray):
+        arr = np.asarray(source, dtype=np.uint8)
+        if arr.ndim == 4 and arr.shape[0] == 1:
+            arr = arr[0]
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"RGB image array must have shape [H, W, 3], got {arr.shape}")
+        h_in, w_in = int(arr.shape[0]), int(arr.shape[1])
+        h_bar, w_bar = qwen4_smart_resize(h_in, w_in, max_tokens=max_image_tokens)
+        if (h_bar, w_bar) != (h_in, w_in):
+            from PIL import Image
+
+            resamp = getattr(getattr(Image, "Resampling", Image), "BICUBIC")
+            pil_img = Image.fromarray(arr, mode="RGB").resize((w_bar, h_bar), resample=resamp)
+            arr = np.asarray(pil_img, dtype=np.uint8)
+        rgb4 = np.ascontiguousarray(arr[None, ...], dtype=np.uint8)
+        grid = qwen4_image_grid_thw(h_bar, w_bar, 1)
+        n_tok = qwen4_vision_token_count(grid)
+        digest = hashlib.sha256(rgb4.tobytes() + f"|{grid}".encode("ascii")).hexdigest()
+        return Qwen4PreparedImage(rgb_u8=rgb4, grid_thw=grid, n_tokens=n_tok, digest=digest)
+
+    pil_img: Any = None
+    if hasattr(source, "convert") and hasattr(source, "size") and hasattr(source, "resize"):
+        pil_img = source.convert("RGB")
+    elif isinstance(source, (bytes, bytearray)):
+        pil_img = _decode_pil_from_bytes(bytes(source))
+    elif isinstance(source, str):
+        s = source.strip()
+        if not s:
+            raise ValueError("empty image source")
+        if _looks_like_raw_base64_image(s):
+            if len(s) > 4 * ((QWEN4_VISION_MAX_BYTES + 2) // 3):
+                raise ValueError("image exceeds 24 MiB")
+            try:
+                raw = base64.b64decode(s, validate=True)
+            except Exception as ex:
+                raise ValueError(f"invalid base64 image data: {ex}") from None
+            pil_img = _decode_pil_from_bytes(raw)
+        else:
+            # Prefer YASAKANI's shared hardened image reader when available (handles data URIs + safe local paths).
+            vmod = sys.modules.get("yasakani.vision")
+            if vmod is None:
+                try:
+                    from . import vision as vmod  # type: ignore[no-redef]
+                except Exception:
+                    vmod = None
+            if vmod is not None and hasattr(vmod, "read_image"):
+                pil_img = vmod.read_image(s, allow_local_files=allow_local_files)
+            elif s.startswith("data:"):
+                header, sep, data = s.partition(",")
+                if not sep or not header.startswith("data:image/") or not header.endswith(";base64"):
+                    raise ValueError("images must use a base64 data:image URI")
+                if len(data) > 4 * ((QWEN4_VISION_MAX_BYTES + 2) // 3):
+                    raise ValueError("image exceeds 24 MiB")
+                raw = base64.b64decode(data, validate=True)
+                pil_img = _decode_pil_from_bytes(raw)
+            else:
+                url = urlsplit(s)
+                drive = len(url.scheme) == 1 and s[1:2] == ":"
+                if url.scheme and url.scheme != "file" and not drive:
+                    raise ValueError("remote image URLs are not supported; send a data:image/...;base64 URI")
+                if not allow_local_files:
+                    raise ValueError("only data:image URIs are enabled; local files require --vision-allow-local-files")
+                path_str = unquote(url.path) if url.scheme == "file" else s
+                if url.scheme == "file" and len(path_str) > 2 and path_str[0] == "/" and path_str[2] == ":":
+                    path_str = path_str[1:]
+                if path_str.replace("\\", "/").startswith("//"):
+                    raise ValueError("network shares and device paths are not supported")
+                path = Path(path_str).resolve()
+                root = None if allow_local_files is True else Path(allow_local_files).resolve()
+                if root is not None and not path.is_relative_to(root):
+                    raise ValueError("local image files must be inside the folder given with --vision-allow-local-files")
+                raw = path.read_bytes()
+                pil_img = _decode_pil_from_bytes(raw)
+    else:
+        raise ValueError(f"unsupported image source type: {type(source).__name__}")
+
+    w_in, h_in = pil_img.size
+    h_bar, w_bar = qwen4_smart_resize(h_in, w_in, max_tokens=max_image_tokens)
+    if (w_in, h_in) != (w_bar, h_bar):
+        from PIL import Image
+
+        resamp = getattr(getattr(Image, "Resampling", Image), "BICUBIC")
+        pil_img = pil_img.resize((w_bar, h_bar), resample=resamp)
+    rgb3 = np.asarray(pil_img, dtype=np.uint8)
+    rgb4 = np.ascontiguousarray(rgb3[None, ...], dtype=np.uint8)
+    grid = qwen4_image_grid_thw(h_bar, w_bar, 1)
+    n_tok = qwen4_vision_token_count(grid)
+    digest = hashlib.sha256(rgb4.tobytes() + f"|{grid}".encode("ascii")).hexdigest()
+    return Qwen4PreparedImage(rgb_u8=rgb4, grid_thw=grid, n_tokens=n_tok, digest=digest)
+
+
+@dataclass
+class Qwen4PreparedImage:
+    """Preprocessed still image ready for ``yskn_q4_encode_rgb_u8`` and 3D MRoPE."""
+
+    rgb_u8: np.ndarray  # [1, H, W, 3] contiguous uint8, H & W multiples of 32
+    grid_thw: Tuple[int, int, int]  # (1, H // 16, W // 16)
+    n_tokens: int  # (H // 32) * (W // 32)
+    digest: str  # SHA-256 hex digest
+
+
+class Qwen4VisionConfig:
+    """Lazy on-demand Vision Tower configuration attached to ``Qwen4Runner.vision``.
+
+    Creating this object does NOT import Pillow and does NOT call ``engine.load_vision()``;
+    text-only sessions consume 0 bytes of Vision VRAM.
+    """
+
+    def __init__(
+        self,
+        vision_path: str | os.PathLike[str],
+        *,
+        allow_local_files: bool | str | os.PathLike[str] = False,
+        max_image_tokens: int = QWEN4_VISION_DEFAULT_MAX_TOKENS,
+        max_request_image_tokens: Optional[int] = None,
+        auto_unload: bool = False,
+        cache_bytes: int = QWEN4_VISION_CACHE_MAX_BYTES,
+    ):
+        self.vision_path = str(Path(os.path.abspath(os.fspath(vision_path))))
+        if allow_local_files not in (False, None, True):
+            allow_local_files = str(Path(os.path.abspath(os.fspath(allow_local_files))))
+        self.allow_local_files: bool | str = allow_local_files or False
+        self.max_image_tokens = max(1, min(int(max_image_tokens), QWEN4_VISION_MAX_TOKENS))
+        default_req_cap = min(8 * self.max_image_tokens, QWEN4_VISION_MAX_IMAGES * QWEN4_VISION_MAX_TOKENS)
+        self.max_request_image_tokens = (
+            default_req_cap if max_request_image_tokens is None else max(self.max_image_tokens, int(max_request_image_tokens))
+        )
+        self.auto_unload = bool(auto_unload)
+        self._cache_limit = max(0, int(cache_bytes))
+        self._cache: "OrderedDict[str, np.ndarray]" = OrderedDict()
+        self._cache_bytes = 0
+        self._cache_lock = threading.Lock()
+
+    def prepare_images(self, sources: Sequence[Any]) -> List[Qwen4PreparedImage]:
+        if len(sources) > QWEN4_VISION_MAX_IMAGES:
+            raise _make_request_error(f"at most {QWEN4_VISION_MAX_IMAGES} images are supported per request")
+        out: List[Qwen4PreparedImage] = []
+        total_toks = 0
+        for src in sources:
+            try:
+                img = decode_qwen4_image_source(
+                    src,
+                    allow_local_files=self.allow_local_files,
+                    max_image_tokens=self.max_image_tokens,
+                )
+            except (ValueError, ImportError, OSError) as ex:
+                raise _make_request_error(f"image input: {ex}") from ex
+            total_toks += img.n_tokens
+            if total_toks > self.max_request_image_tokens:
+                raise _make_request_error(
+                    f"image input: total image tokens ({total_toks}) exceed per-request limit ({self.max_request_image_tokens})"
+                )
+            out.append(img)
+        return out
+
+    def encode_with_cache(self, engine: Qwen4Engine, img: Qwen4PreparedImage) -> np.ndarray:
+        key = f"{self.vision_path}|{img.digest}"
+        if self._cache_limit > 0:
+            with self._cache_lock:
+                hit = self._cache.get(key)
+                if hit is not None:
+                    self._cache.move_to_end(key)
+                    return hit
+        if not engine.vision_loaded:
+            engine.load_vision(self.vision_path)
+        embeds = engine.encode_rgb_u8(img.rgb_u8)
+        if embeds.shape != (img.n_tokens, VISION_OUT_DIM):
+            raise Qwen4Error(
+                f"Vision encoder returned shape {embeds.shape}, expected ({img.n_tokens}, {VISION_OUT_DIM})"
+            )
+        if self._cache_limit > 0 and embeds.nbytes <= self._cache_limit:
+            with self._cache_lock:
+                prev = self._cache.get(key)
+                if prev is not None:
+                    self._cache_bytes -= prev.nbytes
+                self._cache[key] = embeds
+                self._cache.move_to_end(key)
+                self._cache_bytes += embeds.nbytes
+                while self._cache_bytes > self._cache_limit and self._cache:
+                    _, old = self._cache.popitem(last=False)
+                    self._cache_bytes -= old.nbytes
+        return embeds
+
+    def clear_cache(self) -> None:
+        with self._cache_lock:
+            self._cache.clear()
+            self._cache_bytes = 0
+
+    def close(self) -> None:
+        self.clear_cache()
+
+
+def _extract_image_part_source(part: dict) -> Any:
+    ptype = part.get("type")
+    if ptype == "image_url":
+        val = part.get("image_url")
+        if isinstance(val, dict):
+            val = val.get("url")
+    elif ptype == "input_image":
+        val = part.get("image_url", part.get("image"))
+        if isinstance(val, dict):
+            val = val.get("url")
+    else:
+        val = part.get("image", part.get("image_url"))
+        if isinstance(val, dict):
+            val = val.get("url")
+    if val is None or (isinstance(val, str) and not val.strip()):
+        raise _make_request_error("an image part needs a non-empty url, base64 payload, or image")
+    return val
+
+
+def extract_qwen4_images(messages: Sequence[dict]) -> Tuple[List[dict], List[Any]]:
+    """Extract image parts from OpenAI/Qwen4 messages -> ``(normalized_messages, image_sources)``.
+
+    Text-only messages pass straight through without touching image sources.
+    """
+    sources: List[Any] = []
+    out: List[dict] = []
+    for i, msg in enumerate(messages):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            out.append(msg)
+            continue
+        has_media = any(
+            isinstance(p, dict) and p.get("type") in (QWEN4_IMAGE_PART_TYPES + QWEN4_VIDEO_PART_TYPES)
+            for p in content
+        )
+        if not has_media:
+            out.append(msg)
+            continue
+        role = msg.get("role")
+        parts: List[Any] = []
+        for p in content:
+            if isinstance(p, dict) and p.get("type") in QWEN4_VIDEO_PART_TYPES:
+                raise _make_request_error(f"messages[{i}]: video is not supported (only still images)")
+            if isinstance(p, dict) and p.get("type") in QWEN4_IMAGE_PART_TYPES:
+                if role not in ("user", "tool"):
+                    raise _make_request_error(f"messages[{i}]: images are supported only in user and tool messages")
+                img_idx = len(sources)
+                sources.append(_extract_image_part_source(p))
+                parts.append({"type": "image", "_q4_img_idx": img_idx})
+            else:
+                parts.append(p)
+        out.append(dict(msg, content=parts))
+    return (out if sources else list(messages)), sources
+
+
+# ---- Strict 2-tuple Prepared Prompt (eliminates 3-tuple unpack regressions) -----------------------------------------
+class PreparedQwen4(tuple):
+    """Strict 2-tuple ``(prompt_ids, in_reasoning)`` carrying request metadata as attributes.
+
+    Guarantees BOTH:
+      * ``prompt, in_reasoning = prepared`` (length is ALWAYS 2!)
+      * ``prepared[0]`` -> contiguous ``np.ndarray[int32]`` for ``server.py``'s ``PrefixCacheIndex``
+    """
+
+    def __new__(
+        cls,
+        prompt_ids: np.ndarray,
+        in_reasoning: bool,
+        *,
+        reasoning_effort: Optional[str] = None,
+        tools: Optional[List[dict]] = None,
+        tool_choice: Optional[str] = None,
+        response_format: Optional[dict] = None,
+        segments: Optional[list] = None,
+        images: Sequence[Qwen4PreparedImage] = (),
+    ) -> "PreparedQwen4":
+        arr = np.ascontiguousarray(np.asarray(prompt_ids, dtype=np.int32).ravel())
+        self = super().__new__(cls, (arr, bool(in_reasoning)))
+        self.reasoning_effort = reasoning_effort
+        self.tools = tools
+        self.tool_choice = tool_choice
+        self.response_format = response_format
+        self.segments = segments
+        self.images: Tuple[Qwen4PreparedImage, ...] = tuple(images)
+        return self
+
+
+# ---- Sampling Helper ------------------------------------------------------------------------------------------------
+def sample_logits(
+    logits: np.ndarray,
+    *,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    min_p: float = 0.0,
+    allowed_ids: Optional[Sequence[int] | np.ndarray] = None,
+    rng: Optional[np.random.Generator] = None,
+) -> int:
+    """Deterministic greedy or temperature / top-k / min-p / top-p sampling (with optional mask)."""
+    lg = np.asarray(logits, dtype=np.float64)
+    if allowed_ids is not None:
+        cand = np.asarray(allowed_ids, dtype=np.int32)
+        cand = cand[(cand >= 0) & (cand < lg.shape[0])]
+        if cand.size == 0:
+            raise ValueError("sample_logits received no valid allowed token IDs")
+        if cand.size == 1:
+            return int(cand[0])
+        scores = lg[cand]
+    else:
+        if temperature <= 0.0:
+            return int(np.argmax(lg))
+        cand = None
+        scores = lg
+
+    finite = np.isfinite(scores)
+    if not np.any(finite):
+        scores = np.zeros_like(scores)
+    elif not np.all(finite):
+        floor = float(np.min(scores[finite])) - 1e6
+        scores = np.where(finite, scores, floor)
+
+    if temperature <= 0.0:
+        best = int(np.argmax(scores))
+        return int(cand[best]) if cand is not None else best
+
+    scaled = scores / float(temperature)
+    k = int(top_k or 0)
+    if 0 < k < scaled.size:
+        idx = np.argpartition(scaled, -k)[-k:]
+        scaled = scaled[idx]
+        cand = cand[idx] if cand is not None else idx.astype(np.int32)
+    elif cand is None:
+        cand = np.arange(scaled.size, dtype=np.int32)
+
+    scaled = scaled - float(np.max(scaled))
+    probs = np.exp(scaled)
+    psum = float(probs.sum())
+    if not np.isfinite(psum) or psum <= 0.0:
+        return int(cand[int(np.argmax(scaled))])
+    probs = probs / psum
+
+    mp = float(min_p or 0.0)
+    if mp > 0.0:
+        keep = probs >= (mp * float(np.max(probs)))
+        if np.any(keep):
+            cand = cand[keep]
+            probs = probs[keep]
+            probs = probs / float(probs.sum())
+
+    tp = float(top_p) if top_p is not None else 1.0
+    if 0.0 < tp < 1.0 and cand.size > 1:
+        order = np.argsort(-probs, kind="mergesort")
+        cand = cand[order]
+        probs = probs[order]
+        csum = np.cumsum(probs)
+        cutoff = max(1, min(int(np.searchsorted(csum, tp, side="left")) + 1, cand.size))
+        cand = cand[:cutoff]
+        probs = probs[:cutoff]
+        probs = probs / float(probs.sum())
+
+    if rng is None:
+        rng = np.random.default_rng()
+    return int(rng.choice(cand, p=probs))
+
+
+# ---- Qwen4 Native XML Tool-Call Constrained FSM ---------------------------------------------------------------------
+def _get_yasakani_grammar() -> Any:
+    mod = sys.modules.get("yasakani.grammar")
+    if mod is not None:
+        return mod
+    try:
+        import yasakani.grammar as gmod  # type: ignore[import-not-found]
+
+        return gmod
+    except Exception:
+        return None
+
+
+class _StandaloneTokenMaskCache:
+    """Minimal fallback ``TokenMaskCache`` when ``yasakani.grammar`` is not on ``sys.path``."""
+
+    def __init__(self, tok: Qwen4Tokenizer, special_ids: Iterable[int]):
+        self.vocab_size = tok.vocab_size
+        special = frozenset(int(i) for i in special_ids)
+        self.texts = tok.decode_batch([[i] for i in range(self.vocab_size)], skip_special_tokens=False)
+        self.by_first_char: Dict[str, List[Tuple[int, str]]] = {}
+        safe_str: List[int] = []
+        str_special: List[Tuple[int, str]] = []
+        for tid, s in enumerate(self.texts):
+            if tid in special or not s or "\ufffd" in s:
+                continue
+            self.by_first_char.setdefault(s[0], []).append((tid, s))
+            if '"' not in s and "\\" not in s:
+                if all(ord(c) >= 0x20 for c in s):
+                    safe_str.append(tid)
+            else:
+                q = s.find('"')
+                b = s.find("\\")
+                idx = b if q < 0 else (q if b < 0 else min(q, b))
+                if all(ord(c) >= 0x20 for c in s[:idx]):
+                    str_special.append((tid, s))
+        self.safe_str_char_ids = np.asarray(safe_str, dtype=np.int32)
+        self.str_special = str_special
+
+    def token_text(self, token_id: int) -> str:
+        tid = int(token_id)
+        return self.texts[tid] if 0 <= tid < len(self.texts) else ""
+
+    def allowed_token_ids(
+        self,
+        gram: Any,
+        state: Any,
+        *,
+        eos_ids: Sequence[int] = (),
+        ignore_eos: bool = False,
+        extra_ids: Sequence[int] = (),
+    ) -> np.ndarray:
+        specific, any_safe_str, _ = gram.state_first_chars(state)
+        parts: List[np.ndarray] = []
+        picked: List[int] = []
+        seen: Set[int] = set()
+        if any_safe_str:
+            if self.safe_str_char_ids.size:
+                parts.append(self.safe_str_char_ids)
+            for tid, text in self.str_special:
+                if gram.advance(state, text) is not None:
+                    picked.append(tid)
+                    seen.add(tid)
+        for ch in specific:
+            if any_safe_str and ch in ('"', "\\"):
+                continue
+            for tid, text in self.by_first_char.get(ch, ()):
+                if tid in seen:
+                    continue
+                if gram.advance(state, text) is not None:
+                    picked.append(tid)
+                    seen.add(tid)
+        if not ignore_eos and eos_ids and gram.is_accepting(state):
+            for eid in eos_ids:
+                ie = int(eid)
+                if 0 <= ie < self.vocab_size and ie not in seen:
+                    picked.append(ie)
+                    seen.add(ie)
+        for xid in extra_ids:
+            ix = int(xid)
+            if 0 <= ix < self.vocab_size and ix not in seen:
+                picked.append(ix)
+                seen.add(ix)
+        if picked:
+            parts.append(np.asarray(picked, dtype=np.int32))
+        if not parts:
+            return np.zeros(0, dtype=np.int32)
+        if len(parts) == 1:
+            return parts[0]
+        return np.unique(np.concatenate(parts))
+
+
+class Qwen4XmlToolGrammar:
+    """Character-level FSM enforcing Qwen4's native XML tool call interior.
+
+    Generates strictly valid payloads between ``<tool_call>`` (248058) and
+    ``</tool_call>`` (248059)::
+
+        \\n<function=NAME>\\n
+        <parameter=KEY>\\n
+        VALUE\\n
+        </parameter>\\n
+        </function>\\n
+
+    Respects JSON-Schema ``required`` properties and delegates non-string typed
+    parameters (``integer``, ``number``, ``boolean``, ``array``, ``object``,
+    ``null``) to ``yasakani.grammar.SchemaGrammar`` when available.
+    """
+
+    def __init__(self, tools: Sequence[dict], *, gmod: Any = None):
+        if not tools:
+            raise ValueError("Qwen4XmlToolGrammar requires at least one tool")
+        self._gmod = gmod
+        self._funcs: List[Tuple[str, Tuple[Tuple[str, Optional[str], Any], ...], FrozenSet[str]]] = []
+        for t in tools:
+            fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+            if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+                continue
+            name = fn["name"]
+            params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+            props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+            req = frozenset(k for k in (params.get("required") or []) if isinstance(k, str))
+            prop_specs: List[Tuple[str, Optional[str], Any]] = []
+            for k, pschema in props.items():
+                kind = _schema_type(pschema)
+                sub_gram = None
+                if gmod is not None and kind in ("integer", "number", "boolean", "array", "object", "null"):
+                    try:
+                        sub_gram = gmod.SchemaGrammar(pschema, trailing_ws=0)
+                    except Exception:
+                        sub_gram = None
+                prop_specs.append((str(k), kind, sub_gram))
+            # Ensure any required key missing from properties is still representable
+            known_keys = {k for k, _, _ in prop_specs}
+            for rk in sorted(req - known_keys):
+                prop_specs.append((rk, "string", None))
+            self._funcs.append((name, tuple(prop_specs), req))
+        if not self._funcs:
+            raise ValueError("Qwen4XmlToolGrammar found no valid function definitions")
+        self._initial: FrozenSet[tuple] = frozenset(self._enter_lit("\n<function=", ("PICK_NAME",)))
+
+    def initial_state(self) -> FrozenSet[tuple]:
+        return self._initial
+
+    def _enter_lit(self, text: str, nxt: tuple) -> List[tuple]:
+        if not text:
+            return self._enter_cont(nxt)
+        return [(("LIT", text, 0), nxt)]
+
+    def _enter_cont(self, cont: tuple) -> List[tuple]:
+        tag = cont[0]
+        if tag == "DONE":
+            return [(("DONE",), ())]
+        if tag == "PICK_NAME":
+            out: List[tuple] = []
+            for idx, (name, _, _) in enumerate(self._funcs):
+                out.extend(self._enter_lit(name + ">\n", ("PARAMS", idx, frozenset())))
+            return out
+        if tag == "PARAMS":
+            _, idx, seen = cont
+            _, prop_specs, req = self._funcs[idx]
+            out = []
+            if req.issubset(seen):
+                out.extend(self._enter_lit("</function>\n", ("DONE",)))
+            for p_idx, (key, _, _) in enumerate(prop_specs):
+                if key not in seen:
+                    out.extend(self._enter_lit(f"<parameter={key}>\n", ("VAL_START", idx, p_idx, seen | {key})))
+            return out
+        if tag == "VAL_START":
+            _, idx, p_idx, nxt_seen = cont
+            _, kind, sub_gram = self._funcs[idx][1][p_idx]
+            if sub_gram is not None:
+                return [(("SUB", idx, p_idx, sub_gram.initial_state()), ("PARAMS", idx, nxt_seen))]
+            # Single-line printable string value (supports 1+ chars -> \n</parameter>\n)
+            return [(("RAW_VAL", 0), ("PARAMS", idx, nxt_seen))]
+        return []
+
+    def _step_thread(self, th: tuple, ch: str) -> List[tuple]:
+        frame, cont = th
+        ft = frame[0]
+        if ft == "DONE":
+            return []
+        if ft == "LIT":
+            _, text, pos = frame
+            if ch != text[pos]:
+                return []
+            if pos + 1 == len(text):
+                return self._enter_cont(cont)
+            return [(("LIT", text, pos + 1), cont)]
+        if ft == "RAW_VAL":
+            n_chars = frame[1]
+            out: List[tuple] = []
+            if ord(ch) >= 0x20:
+                out.append((("RAW_VAL", min(n_chars + 1, 2)), cont))
+            elif ch == "\n" and n_chars >= 1:
+                out.extend(self._enter_lit("</parameter>\n", cont))
+            return out
+        if ft == "SUB":
+            _, idx, p_idx, sub_st = frame
+            sub_gram = self._funcs[idx][1][p_idx][2]
+            out = []
+            nxt_sub = sub_gram.advance_char(sub_st, ch)
+            if nxt_sub is not None:
+                out.append((("SUB", idx, p_idx, nxt_sub), cont))
+            if ch == "\n" and sub_gram.is_accepting(sub_st):
+                out.extend(self._enter_lit("</parameter>\n", cont))
+            return out
+        return []
+
+    def advance_char(self, state: FrozenSet[tuple], ch: str) -> Optional[FrozenSet[tuple]]:
+        if not state:
+            return None
+        nxt: Set[tuple] = set()
+        for th in state:
+            for res in self._step_thread(th, ch):
+                nxt.add(res)
+        return frozenset(nxt) if nxt else None
+
+    def advance(self, state: FrozenSet[tuple], text: str) -> Optional[FrozenSet[tuple]]:
+        cur: Optional[FrozenSet[tuple]] = state
+        for ch in text:
+            if cur is None:
+                return None
+            cur = self.advance_char(cur, ch)
+        return cur
+
+    def is_accepting(self, state: Optional[FrozenSet[tuple]]) -> bool:
+        return bool(state) and any(th[0][0] == "DONE" for th in state)
+
+    def state_first_chars(self, state: FrozenSet[tuple]) -> Tuple[FrozenSet[str], bool, bool]:
+        chars: Set[str] = set()
+        any_safe_str = False
+        # Always report any_cap=True when any_safe_str is True so TokenMaskCache uses
+        # generic advance() filtering instead of SchemaGrammar's STR_BODY tuple fast-path.
+        any_cap = False
+        for frame, _ in state:
+            ft = frame[0]
+            if ft == "LIT":
+                chars.add(frame[1][frame[2]])
+            elif ft == "RAW_VAL":
+                any_safe_str = True
+                any_cap = True
+                chars.add('"')
+                chars.add("\\")
+                if frame[1] >= 1:
+                    chars.add("\n")
+            elif ft == "SUB":
+                _, idx, p_idx, sub_st = frame
+                sub_gram = self._funcs[idx][1][p_idx][2]
+                sc, s_str, _ = sub_gram.state_first_chars(sub_st)
+                chars.update(sc)
+                if s_str:
+                    any_safe_str = True
+                    any_cap = True
+                if sub_gram.is_accepting(sub_st):
+                    chars.add("\n")
+        return frozenset(chars), any_safe_str, any_cap
+
+
+# ---- Qwen4Runner (drop-in replacement for server.py / cli.py) -------------------------------------------------------
+class Qwen4Runner:
+    """OpenAI-compatible chat runner for Qwen4-35B-A3B.
+
+    Exposes the exact interface consumed by ``yasakani/server.py`` and CLI tools:
+      * ``runner.engine.max_ctx``
+      * ``runner.vision`` (``None`` in text-only Phase 2A/2B)
+      * ``runner.prepare(params)`` -> ``PreparedQwen4`` (strict 2-tuple)
+      * ``runner.prepare_checked(params)`` -> ``PreparedQwen4`` (checks context limit)
+      * ``runner.run(params, emit, prepared=None, eng=None)`` -> ``Usage``
+      * ``runner.warmup(say=None)``
+      * ``runner.close()``
+    """
+
+    def __init__(
+        self,
+        engine: Qwen4Engine,
+        formatter: Qwen4ChatFormatter | Qwen4Tokenizer,
+        *,
+        seed0: int = 1,
+        vision: Any = None,
+        vision_path: Optional[str | os.PathLike[str]] = None,
+        vision_allow_local_files: bool | str | os.PathLike[str] = False,
+        vision_max_image_tokens: Optional[int] = None,
+        vision_max_request_image_tokens: Optional[int] = None,
+        vision_auto_unload: bool = False,
+        model_id: str = "qwen4-35b-a3b",
+    ):
+        self.engine = engine
+        self.fmt = formatter if isinstance(formatter, Qwen4ChatFormatter) else Qwen4ChatFormatter(formatter)
+        self.tok = self.fmt.tok
+        if vision is None and vision_path is not None:
+            self.vision: Any = Qwen4VisionConfig(
+                vision_path,
+                allow_local_files=vision_allow_local_files,
+                max_image_tokens=(
+                    QWEN4_VISION_DEFAULT_MAX_TOKENS
+                    if vision_max_image_tokens is None
+                    else int(vision_max_image_tokens)
+                ),
+                max_request_image_tokens=vision_max_request_image_tokens,
+                auto_unload=vision_auto_unload,
+            )
+        else:
+            self.vision = vision
+        self.model_id = model_id
+        self._seed = int(seed0)
+        self._seed_lock = threading.Lock()
+        self._mask_cache: Any = None
+        self._mask_cache_lock = threading.Lock()
+        self.eos_ids = EOS_IDS
+
+    def next_seed(self) -> int:
+        with self._seed_lock:
+            s = self._seed
+            self._seed += 1
+            return s
+
+    @staticmethod
+    def configure_server_config(cfg: Any) -> Any:
+        """Apply Qwen4 defaults onto a ``yasakani.server.ServerConfig`` instance."""
+        return configure_server_config(cfg)
+
+    def _get_mask_cache(self) -> Any:
+        with self._mask_cache_lock:
+            if self._mask_cache is None:
+                gmod = _get_yasakani_grammar()
+                special = self.tok.all_special_ids_set
+                if gmod is not None:
+                    self._mask_cache = gmod.get_token_mask_cache(
+                        self.tok, vocab_size=self.tok.vocab_size, special_ids=special
+                    )
+                else:
+                    self._mask_cache = _StandaloneTokenMaskCache(self.tok, special_ids=special)
+            return self._mask_cache
+
+    def warmup(self, say: Optional[Callable[[str], None]] = None) -> None:
+        ids, _ = self.fmt.prompt([{"role": "user", "content": "warm-up"}], enable_thinking=False)
+        nxt, _ = self.engine.read_prompt(ids)
+        for _ in range(4):
+            nxt = self.engine.step(nxt)
+        self.engine.reset()
+        if say is not None:
+            say(f"Qwen4-35B-A3B warm-up ok (KV={self.engine.kv_bytes_per_tok} B/tok, PLE={self.engine.ple_mode_name})")
+
+    def prepare(self, p: Any) -> PreparedQwen4:
+        """Render & tokenize messages using official Qwen4 anti-injection segment encoding.
+
+        Returns a strict 2-tuple ``PreparedQwen4(prompt_ids, in_reasoning)``.
+        Text-only requests never import Pillow or touch the Vision Tower.
+        """
+        kw = dict(getattr(p, "template_kwargs", None) or {})
+        enable_thinking = kw.pop("enable_thinking", None)
+        raw_effort = kw.pop("reasoning_effort", None)
+        preserve_thinking = kw.pop("preserve_thinking", True)
+        if kw:
+            unknown = ", ".join(sorted(kw))
+            raise _make_request_error(f"unsupported Qwen4 chat_template_kwargs: {unknown}")
+
+        norm_messages, image_sources = extract_qwen4_images(p.messages)
+        prepared_images: List[Qwen4PreparedImage] = []
+        if image_sources:
+            if self.vision is None:
+                raise _make_request_error(
+                    "image input is not available: pass --vision-file <path-to-q4_vision.yskn> "
+                    "or place a YQV4 vision sidecar in the model folder"
+                )
+            prepared_images = self.vision.prepare_images(image_sources)
+
+        try:
+            eff_norm = self.fmt.normalize_effort(raw_effort)
+            eff = Qwen4ChatEncoder.normalize_thinking_controls(enable_thinking, eff_norm)
+            segs = self.fmt.encoder.encode(
+                norm_messages,
+                tools=p.tools,
+                add_generation_prompt=True,
+                enable_thinking=enable_thinking,
+                reasoning_effort=eff_norm,
+                preserve_thinking=preserve_thinking,
+            )
+            ordered_images: List[Qwen4PreparedImage] = []
+            if not prepared_images:
+                prompt_ids = np.asarray(self.fmt.encoder.to_tokens(segs), dtype=np.int32)
+            else:
+                ids_list: List[int] = []
+                seq_idx = 0
+                for s in segs:
+                    if not s.text:
+                        continue
+                    if s.allow_special and s.tag.endswith("/image"):
+                        pick = getattr(s, "image_idx", None)
+                        if pick is None:
+                            pick = seq_idx
+                        if pick < 0 or pick >= len(prepared_images):
+                            raise ValueError("more image segments than prepared images")
+                        img = prepared_images[pick]
+                        seq_idx += 1
+                        ordered_images.append(img)
+                        ids_list.append(VISION_START_ID)
+                        ids_list.extend([IMAGE_PAD_ID] * img.n_tokens)
+                        ids_list.append(VISION_END_ID)
+                    else:
+                        ids_list.extend(self.tok.tokenize_segment(s.text, allow_special=s.allow_special))
+                if len(ordered_images) != len(prepared_images):
+                    raise ValueError(
+                        f"prepared image count ({len(prepared_images)}) does not match encoded image segments ({len(ordered_images)})"
+                    )
+                prompt_ids = np.asarray(ids_list, dtype=np.int32)
+        except ValueError as ex:
+            raise _make_request_error(str(ex)) from ex
+
+        in_reasoning = eff != "off"
+        return PreparedQwen4(
+            prompt_ids,
+            in_reasoning,
+            reasoning_effort=eff,
+            tools=list(p.tools) if p.tools else None,
+            tool_choice=getattr(p, "tool_choice", None),
+            response_format=getattr(p, "response_format", None),
+            segments=segs,
+            images=ordered_images,
+        )
+
+    def prepare_checked(self, p: Any) -> PreparedQwen4:
+        """``prepare()`` plus context-limit check raising ``ContextLengthError`` on overflow."""
+        prepared = self.prepare(p)
+        prompt_ids, _ = prepared  # Strict 2-tuple unpack verified here too!
+        if len(prompt_ids) >= self.engine.max_ctx - CONTEXT_MARGIN:
+            raise _make_context_length_error(len(prompt_ids), self.engine.max_ctx)
+        return prepared
+
+    def unload_vision(self) -> None:
+        """Explicitly release on-demand Vision Tower GPU VRAM."""
+        if self.engine is not None and self.engine.vision_loaded:
+            self.engine.unload_vision()
+        if self.vision is not None and hasattr(self.vision, "clear_cache"):
+            self.vision.clear_cache()
+
+    def close(self) -> None:
+        if self.vision is not None and hasattr(self.vision, "close"):
+            self.vision.close()
+
+    def _prefill_prompt(
+        self,
+        eng: Qwen4Engine,
+        prompt: np.ndarray,
+        mm_images: Sequence[Qwen4PreparedImage],
+        usage: Any,
+    ) -> Tuple[int, int]:
+        """Prefill text-only or multimodal prompt; loads Vision Tower lazily ONLY when ``mm_images`` is non-empty."""
+        if not mm_images:
+            return eng.read_prompt(prompt)
+        if self.vision is None:
+            raise _make_request_error("multimodal prompt requires Vision Tower configuration")
+        if not eng.supports_vision:
+            raise _make_request_error("loaded yskn_qwen4 library does not support Vision Tower APIs")
+
+        grids = [img.grid_thw for img in mm_images]
+        mm_sig = tuple((img.digest, img.grid_thw) for img in mm_images)
+        total_vis_toks = sum(img.n_tokens for img in mm_images)
+
+        # If the live engine already holds this exact multimodal prefix (e.g. stage 2 after </think> or follow-up turn),
+        # avoid re-encoding images entirely!
+        if eng._fed_mm_sig == mm_sig:
+            embeds_dummy = np.empty((0, VISION_OUT_DIM), dtype=np.uint16)
+            ids_list = [int(x) for x in prompt.tolist()]
+            fed = eng._fed_ids
+            lcp = 0
+            lim = min(len(fed), len(ids_list))
+            while lcp < lim and fed[lcp] == ids_list[lcp]:
+                lcp += 1
+            if (
+                not getattr(eng, "_had_cancel", False)
+                and lcp == len(fed) == len(ids_list)
+                and eng._last_pred is not None
+            ) or (
+                lcp == len(fed)
+                and len(ids_list) > len(fed)
+                and lcp > 0
+                and all(t not in (IMAGE_PAD_ID, VIDEO_PAD_ID) for t in ids_list[lcp:])
+            ):
+                usage.vision = {"images": len(mm_images), "image_tokens": int(total_vis_toks)}
+                return eng.read_prompt_multimodal(
+                    prompt, embeds_dummy, image_grids_thw=grids, mm_sig=mm_sig
+                )
+
+        try:
+            embeds_list = [self.vision.encode_with_cache(eng, img) for img in mm_images]
+            vis_embeds = (
+                embeds_list[0]
+                if len(embeds_list) == 1
+                else np.ascontiguousarray(np.concatenate(embeds_list, axis=0))
+            )
+        finally:
+            if getattr(self.vision, "auto_unload", False) and eng.vision_loaded:
+                try:
+                    eng.unload_vision()
+                except Exception:
+                    pass
+        usage.vision = {"images": len(mm_images), "image_tokens": int(vis_embeds.shape[0])}
+        return eng.read_prompt_multimodal(prompt, vis_embeds, image_grids_thw=grids, mm_sig=mm_sig)
+
+    def _pick_next_token(
+        self,
+        eng: Qwen4Engine,
+        greedy_tok: int,
+        *,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        rng: np.random.Generator,
+    ) -> int:
+        if temperature <= 0.0:
+            return int(greedy_tok)
+        logits = eng.get_logits(copy=False)
+        return sample_logits(
+            logits,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            rng=rng,
+        )
+
+    def _run_constrained_json(
+        self,
+        p: Any,
+        emit: Callable[[str, Any], None],
+        prefix: np.ndarray,
+        in_reasoning: bool,
+        eng: Qwen4Engine,
+        seed: int,
+        usage: Any,
+        stopf: StopFilter,
+        rf: dict,
+        mm_images: Sequence[Qwen4PreparedImage] = (),
+    ) -> Any:
+        """Two-stage constrained JSON / JSON-Schema decoding: fast thinking -> grammar-masked JSON."""
+        max_new = max(1, int(p.max_tokens))
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+        stops = frozenset() if p.ignore_eos else frozenset(self.eos_ids)
+        n_think_consumed = 0
+
+        if in_reasoning:
+            prefix, n_think_consumed, closed, think_finish = self._run_thinking_stage(
+                p, emit, prefix, eng, rng, stops, usage, max_new, mm_images=mm_images
+            )
+            if not closed:
+                usage.completion_tokens = n_think_consumed
+                usage.finish = think_finish
+                return usage
+
+        rem = min(max_new - n_think_consumed, eng.max_ctx - 1 - len(prefix))
+        if rem <= 0:
+            usage.completion_tokens = n_think_consumed
+            usage.finish = "length"
+            return usage
+
+        gmod = _get_yasakani_grammar()
+        if gmod is None:
+            raise _make_request_error("response_format constrained decoding requires yasakani.grammar")
+        gram = gmod.response_format_grammar(rf)
+        cache = self._get_mask_cache()
+        gstate = gram.initial_state()
+
+        t0 = time.perf_counter()
+        _, cached = self._prefill_prompt(eng, prefix, mm_images, usage)
+        logits = eng.get_logits(copy=True)
+        pre_ms = (time.perf_counter() - t0) * 1000.0
+        usage.prefill_ms += pre_ms
+        if usage.prompt_ms == 0.0:
+            usage.prompt_ms = pre_ms
+            usage.cached_tokens = cached
+            usage.snap_mode = 1 if cached > 0 else 0
+
+        stream = Qwen4OutputStream(self.tok, False, tools=None, hidden_ids=self.eos_ids)
+        gen_count = 0
+        finish = "length"
+        t_gen0 = time.perf_counter()
+
+        for step in range(rem):
+            allowed = cache.allowed_token_ids(gram, gstate, eos_ids=self.eos_ids, ignore_eos=p.ignore_eos)
+            if allowed.size == 0:
+                finish = "stop" if gram.is_accepting(gstate) else "length"
+                break
+            tok = sample_logits(
+                logits,
+                temperature=p.temperature,
+                top_p=p.top_p,
+                top_k=p.top_k,
+                min_p=p.min_p,
+                allowed_ids=allowed,
+                rng=rng,
+            )
+            gen_count += 1
+            for kind, item in stream.feed_token(tok):
+                if kind == "content":
+                    out_txt = stopf.push(item)
+                    if out_txt:
+                        emit("content", out_txt)
+            if not p.ignore_eos and tok in stops:
+                finish = "stop"
+                break
+            if stopf.hit:
+                finish = "stop"
+                break
+            nxt = gram.advance(gstate, cache.token_text(tok))
+            if nxt is None:
+                finish = "stop"
+                break
+            gstate = nxt
+            if step + 1 < rem:
+                if eng._cancelled:
+                    finish = "stop"
+                    break
+                if len(eng.fed_ids) >= eng.max_ctx - 1:
+                    finish = "length"
+                    break
+                eng.step(tok)
+                logits = eng.get_logits(copy=True)
+                usage.passes += 1
+
+        for kind, item in stream.flush():
+            if kind == "content":
+                out_txt = stopf.push(item)
+                if out_txt:
+                    emit("content", out_txt)
+        tail = stopf.flush()
+        if tail:
+            emit("content", tail)
+        usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
+        usage.completion_tokens = n_think_consumed + gen_count
+        usage.finish = "stop" if (finish == "stop" or stopf.hit) else "length"
+        return usage
+
+    def _run_thinking_stage(
+        self,
+        p: Any,
+        emit: Callable[[str, Any], None],
+        prompt: np.ndarray,
+        eng: Qwen4Engine,
+        rng: np.random.Generator,
+        stops: FrozenSet[int],
+        usage: Any,
+        limit: int,
+        mm_images: Sequence[Qwen4PreparedImage] = (),
+    ) -> Tuple[np.ndarray, int, bool, str]:
+        """Run thinking until ``</think>`` (248069), ``thinking_budget``, ``limit``, or ``max_ctx - 1``."""
+        budget = max(0, int(getattr(p, "thinking_budget", 0) or 0))
+        ctx_room = max(0, eng.max_ctx - 1 - len(prompt))
+        eff_limit = min(max(0, int(limit)), ctx_room)
+        think_limit = min(eff_limit, budget) if (budget > 0 and not p.ignore_eos) else eff_limit
+        if think_limit <= 0:
+            return prompt, 0, False, "length"
+
+        t0 = time.perf_counter()
+        greedy_first, cached = self._prefill_prompt(eng, prompt, mm_images, usage)
+        pre_ms = (time.perf_counter() - t0) * 1000.0
+        usage.prefill_ms += pre_ms
+        if usage.prompt_ms == 0.0:
+            usage.prompt_ms = pre_ms
+            usage.cached_tokens = cached
+            usage.snap_mode = 1 if cached > 0 else 0
+
+        stream = Qwen4OutputStream(self.tok, True, tools=None, hidden_ids=self.eos_ids)
+        gen_ids: List[int] = []
+        tok = self._pick_next_token(
+            eng, greedy_first, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
+        )
+        t_gen0 = time.perf_counter()
+        closed = False
+        hit_stop = False
+        cancelled = False
+
+        for step in range(think_limit):
+            gen_ids.append(tok)
+            for kind, item in stream.feed_token(tok):
+                if kind == "reasoning":
+                    emit("reasoning", item)
+            if tok == self.fmt.think_end:
+                closed = True
+                break
+            if not p.ignore_eos and tok in stops:
+                hit_stop = True
+                break
+            if eng._cancelled:
+                cancelled = True
+                break
+            if step + 1 < think_limit:
+                if len(eng.fed_ids) >= eng.max_ctx - 1:
+                    break
+                nxt_greedy = eng.step(tok)
+                usage.passes += 1
+                tok = self._pick_next_token(
+                    eng, nxt_greedy, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
+                )
+
+        for kind, item in stream.flush():
+            if kind == "reasoning":
+                emit("reasoning", item)
+        usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
+        usage.reasoning_tokens += stream.reasoning_tokens
+
+        if closed:
+            nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
+            return nxt_prefix, len(gen_ids), True, "stop"
+
+        # If thinking budget cut us off before </think> (and neither EOS nor cancel occurred),
+        # force-close with </think> (248069) provided limit and max_ctx allow it.
+        if (
+            budget > 0
+            and not p.ignore_eos
+            and not hit_stop
+            and not cancelled
+            and not eng._cancelled
+            and len(gen_ids) >= budget
+            and len(gen_ids) + 1 <= limit
+            and len(prompt) + len(gen_ids) + 1 <= eng.max_ctx - 1
+        ):
+            gen_ids.append(self.fmt.think_end)
+            nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
+            return nxt_prefix, len(gen_ids), True, "stop"
+
+        nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
+        finish = "stop" if (hit_stop or cancelled or eng._cancelled) else "length"
+        return nxt_prefix, len(gen_ids), False, finish
+
+    def _enforce_required_tool_call(
+        self,
+        p: Any,
+        emit: Callable[[str, Any], None],
+        prefix_after_think: np.ndarray,
+        eng: Qwen4Engine,
+        rng: np.random.Generator,
+        usage: Any,
+        rem: int,
+        mm_images: Sequence[Qwen4PreparedImage] = (),
+    ) -> Tuple[int, bool]:
+        """Force a valid native Qwen4 ``<tool_call>...</tool_call>`` via constrained XML FSM."""
+        if rem < 4 or not p.tools:
+            return 0, False
+        gmod = _get_yasakani_grammar()
+        gram = Qwen4XmlToolGrammar(p.tools, gmod=gmod)
+        cache = self._get_mask_cache()
+        gstate = gram.initial_state()
+
+        # Open native <tool_call> control token (248058)
+        open_id = self.fmt.tool_call_open
+        close_id = self.fmt.tool_call_close
+        forced_prefix = np.concatenate([prefix_after_think, np.asarray([open_id], dtype=np.int32)]).astype(np.int32)
+
+        t0 = time.perf_counter()
+        self._prefill_prompt(eng, forced_prefix, mm_images, usage)
+        logits = eng.get_logits(copy=True)
+        usage.prefill_ms += (time.perf_counter() - t0) * 1000.0
+
+        stream = Qwen4OutputStream(self.tok, False, tools=p.tools, hidden_ids=self.eos_ids)
+        stream.feed_token(open_id)
+        gen_count = 1
+        t_gen0 = time.perf_counter()
+        made_call = False
+
+        for step in range(rem - 1):
+            if eng._cancelled:
+                break
+            allowed = cache.allowed_token_ids(gram, gstate, eos_ids=(close_id,), ignore_eos=False)
+            if allowed.size == 0:
+                break
+            tok = sample_logits(
+                logits,
+                temperature=p.temperature,
+                top_p=p.top_p,
+                top_k=p.top_k,
+                min_p=p.min_p,
+                allowed_ids=allowed,
+                rng=rng,
+            )
+            gen_count += 1
+            for kind, item in stream.feed_token(tok):
+                if kind == "tool_call":
+                    usage.tool_calls += 1
+                    made_call = True
+                    emit("tool_call", item)
+            if tok == close_id:
+                break
+            nxt = gram.advance(gstate, cache.token_text(tok))
+            if nxt is None:
+                break
+            gstate = nxt
+            if step + 1 < rem - 1:
+                if eng._cancelled or len(eng.fed_ids) >= eng.max_ctx - 1:
+                    break
+                eng.step(tok)
+                logits = eng.get_logits(copy=True)
+                usage.passes += 1
+
+        for kind, item in stream.flush():
+            if kind == "tool_call":
+                usage.tool_calls += 1
+                made_call = True
+                emit("tool_call", item)
+        usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
+        return gen_count, made_call
+
+    def run(
+        self,
+        p: Any,
+        emit: Callable[[str, Any], None],
+        prepared: Optional[PreparedQwen4] = None,
+        eng: Optional[Qwen4Engine] = None,
+    ) -> Any:
+        """Run one chat completion request end-to-end and return ``Usage``."""
+        engine = self.engine if eng is None else eng
+        engine.clear_cancel()
+        prep = prepared if prepared is not None else self.prepare_checked(p)
+        prompt, in_reasoning = prep[0], bool(prep[1])
+        mm_images: Tuple[Qwen4PreparedImage, ...] = tuple(getattr(prep, "images", ()) or ())
+
+        max_new = max(1, int(p.max_tokens))
+        seed = p.seed if p.seed is not None else self.next_seed()
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+        stops = frozenset() if p.ignore_eos else frozenset(self.eos_ids)
+        stopf = StopFilter(getattr(p, "stop", None) or ())
+        usage = _make_usage(prompt_tokens=len(prompt))
+
+        engine.set_sampling(
+            temperature=float(p.temperature),
+            top_p=float(p.top_p),
+            top_k=int(p.top_k or 0),
+            min_p=float(getattr(p, "min_p", 0.0) or 0.0),
+            seed=int(seed),
+        )
+
+        # ---- Branch 1: Constrained JSON / JSON Schema response_format ----
+        rf = getattr(p, "response_format", None)
+        if isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema"):
+            return self._run_constrained_json(
+                p, emit, prompt, in_reasoning, engine, seed, usage, stopf, rf, mm_images=mm_images
+            )
+
+        # ---- Branch 2: Standard / Speculative Generation (+ thinking_budget + tools + stop pruning) ----
+        want_tool_req = (getattr(p, "tool_choice", None) == "required") and bool(p.tools)
+        buffered_answer: List[Tuple[str, Any]] = []
+        seen_tool_call = False
+
+        def emit_or_buf(kind: str, item: Any) -> None:
+            nonlocal seen_tool_call
+            if not want_tool_req:
+                emit(kind, item)
+                return
+            if kind == "tool_call":
+                seen_tool_call = True
+                if buffered_answer:
+                    for bk, bi in buffered_answer:
+                        emit(bk, bi)
+                    buffered_answer.clear()
+                emit(kind, item)
+            elif kind == "content" and not seen_tool_call:
+                buffered_answer.append((kind, item))
+            else:
+                emit(kind, item)
+
+        def deliver(events: Sequence[Tuple[str, Any]]) -> None:
+            for kind, item in events:
+                if kind == "tool_call":
+                    usage.tool_calls += 1
+                    emit_or_buf("tool_call", item)
+                elif kind == "content":
+                    out_txt = stopf.push(item)
+                    if out_txt:
+                        emit_or_buf("content", out_txt)
+                elif item:
+                    emit_or_buf(kind, item)
+
+        budget = max(0, int(getattr(p, "thinking_budget", 0) or 0)) if (in_reasoning and not p.ignore_eos) else 0
+        budget_closed = False
+
+        t0 = time.perf_counter()
+        greedy_first, cached = self._prefill_prompt(engine, prompt, mm_images, usage)
+        t1 = time.perf_counter()
+        usage.prefill_ms = usage.prompt_ms = (t1 - t0) * 1000.0
+        usage.cached_tokens = cached
+        usage.snap_mode = 1 if cached > 0 else 0
+
+        stream = Qwen4OutputStream(self.tok, in_reasoning, tools=p.tools, hidden_ids=self.eos_ids)
+        gen_ids: List[int] = []
+        finish = "length"
+
+        use_spec = bool(engine.supports_draft and p.temperature <= 0.0)
+        draft_passes = 0
+        draft_proposed = 0
+        draft_accepted = 0
+
+        cur_tok = self._pick_next_token(
+            engine, greedy_first, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
+        )
+        t_gen0 = time.perf_counter()
+
+        def consume_one(tid: int) -> bool:
+            """Process one emitted token; returns True if generation must stop now."""
+            nonlocal finish, budget_closed
+            gen_ids.append(tid)
+            deliver(stream.feed_token(tid))
+            if stopf.hit:
+                finish = "stop"
+                return True
+            if not p.ignore_eos and tid in stops:
+                finish = "stop"
+                return True
+            if len(gen_ids) >= max_new:
+                finish = "length"
+                return True
+            if engine._cancelled:
+                finish = "stop"
+                return True
+            return False
+
+        # Emit first token predicted by prefill
+        done = consume_one(cur_tok)
+
+        while not done and len(gen_ids) < max_new:
+            if engine._cancelled:
+                finish = "stop"
+                break
+            if len(engine.fed_ids) >= engine.max_ctx - 1:
+                finish = "length"
+                break
+
+            # Enforce thinking_budget: inject </think> (248069) into the live stream and continue answer!
+            if budget > 0 and stream.in_reasoning and stream.reasoning_tokens >= budget and not budget_closed:
+                budget_closed = True
+                engine.step(cur_tok)
+                usage.passes += 1
+                cur_tok = self.fmt.think_end
+                if consume_one(cur_tok):
+                    break
+                continue
+
+            if use_spec and (
+                budget == 0
+                or not stream.in_reasoning
+                or (stream.reasoning_tokens + engine.draft_block_size) < budget
+            ):
+                rem_budget = max_new - len(gen_ids)
+                max_d = min(engine.draft_block_size, rem_budget)
+                emitted, n_d, n_a, stopped_flag = engine.step_draft(
+                    cur_tok, max_draft=max_d, stop_ids=() if p.ignore_eos else tuple(stops)
+                )
+                draft_passes += 1
+                usage.passes += 1
+                draft_proposed += n_d
+                draft_accepted += n_a
+                if not emitted:
+                    finish = "stop" if (not p.ignore_eos and stopped_flag) else "length"
+                    break
+                for t_out in emitted:
+                    cur_tok = t_out
+                    if consume_one(t_out):
+                        done = True
+                        break
+                if not p.ignore_eos and stopped_flag and not done:
+                    finish = "stop"
+                    done = True
+            else:
+                nxt_greedy = engine.step(cur_tok)
+                usage.passes += 1
+                cur_tok = self._pick_next_token(
+                    engine, nxt_greedy, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
+                )
+                if consume_one(cur_tok):
+                    break
+
+        deliver(stream.flush())
+        tail = stopf.flush()
+        if tail:
+            emit_or_buf("content", tail)
+
+        usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
+        usage.reasoning_tokens = stream.reasoning_tokens
+        usage.draft_n = draft_proposed
+        usage.draft_n_accepted = draft_accepted
+        if draft_passes > 0:
+            usage.spec = {
+                "draft_mode": DRAFT_MODE_NAMES.get(engine.draft_mode, "draft"),
+                "draft_passes": draft_passes,
+                "tokens_per_pass": round(len(gen_ids) / max(1, usage.passes), 3),
+            }
+
+        # Fallback enforcement for tool_choice="required" when model did not emit a tool call
+        if want_tool_req and usage.tool_calls == 0 and not stopf.hit and not engine._cancelled:
+            if in_reasoning and stream.think_end_at is not None:
+                think_kept = gen_ids[: stream.think_end_at + 1]
+                fb_prefix = np.concatenate([prompt, np.asarray(think_kept, dtype=np.int32)]).astype(np.int32)
+                base_n = len(think_kept)
+            elif in_reasoning:
+                # Thinking never emitted </think>: close it cleanly so <tool_call> is never injected inside <think>.
+                think_body = [t for t in gen_ids if t not in self.eos_ids]
+                think_kept = think_body + [self.fmt.think_end]
+                fb_prefix = np.concatenate([prompt, np.asarray(think_kept, dtype=np.int32)]).astype(np.int32)
+                base_n = len(think_kept)
+            else:
+                fb_prefix = prompt
+                base_n = 0
+            rem = min(max_new - base_n, engine.max_ctx - 1 - len(fb_prefix))
+            extra_n, made_call = self._enforce_required_tool_call(
+                p, emit, fb_prefix, engine, rng, usage, rem, mm_images=mm_images
+            )
+            if made_call:
+                buffered_answer.clear()
+                usage.completion_tokens = max(base_n + extra_n, usage.reasoning_tokens)
+                usage.finish = "tool_calls"
+                return usage
+
+        if buffered_answer:
+            for bk, bi in buffered_answer:
+                emit(bk, bi)
+            buffered_answer.clear()
+
+        usage.completion_tokens = len(gen_ids)
+        usage.finish = "stop" if (finish == "stop" or stopf.hit) else "length"
+        if usage.tool_calls > 0 and usage.finish == "stop":
+            usage.finish = "tool_calls"
+        return usage

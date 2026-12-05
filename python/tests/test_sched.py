@@ -1366,5 +1366,110 @@ class ChatOverSchedulerTests(unittest.TestCase):
         self.assertEqual((gu.finish, wu.finish), ("stop", "stop"))
 
 
+class VisualCancellationTests(unittest.TestCase):
+    """C-7: cancelling or interrupting a 'visual' stage must never leak Scheduler._excl or deadlock later requests."""
+
+    def _fake_engine(self, *, enter_hook=None):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        state = {"entered": 0, "exited": 0}
+
+        class FakeMsEngine:
+            max_ctx = 4096
+            supports_visual = True
+            pack = SimpleNamespace(eos_ids=(1,))
+            suppressed_ids = frozenset()
+
+            def ms_open(self, n_slots, drafter=True):
+                return SimpleNamespace(rows=16, drafter=False, max_ctx=4096)
+
+            def ms_close(self):
+                pass
+
+            def ms_flush(self):
+                pass
+
+            def cancel(self):
+                pass
+
+            @contextmanager
+            def visual_input(self, **kw):
+                state["entered"] += 1
+                if enter_hook is not None:
+                    enter_hook()
+                try:
+                    yield
+                finally:
+                    state["exited"] += 1
+
+        return FakeMsEngine(), state
+
+    def test_cancelled_waiting_visual_stage_is_dropped_without_acquiring_excl(self):
+        eng, st = self._fake_engine()
+        sched = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(sched.close)
+        # Hold _excl so the next visual ticket stays queued in _waiting.
+        holder = object()
+        with sched._cond:
+            sched._excl = holder
+        t = sched.submit(Stage([], 0, None, None, object(), dict(features=1, slots=1, positions=None, delta=0), "visual"))
+        t.cancel()
+        with sched._cond:
+            sched._excl = None
+            sched._cond.notify_all()
+        kind, val = t.q.get(timeout=5)
+        self.assertEqual(kind, "error")
+        self.assertIn("cancelled", str(val))
+        self.assertIsNone(sched._excl)
+        self.assertEqual(st, {"entered": 0, "exited": 0})
+
+    def test_visual_cancelled_during_enter_releases_cm_and_never_sets_excl(self):
+        t_ref = []
+
+        def cancel_mid_enter():
+            t_ref[0].cancel()
+
+        eng, st = self._fake_engine(enter_hook=cancel_mid_enter)
+        sched = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(sched.close)
+        t = sched.submit(Stage([], 0, None, None, object(), dict(features=1, slots=1, positions=None, delta=0), "visual"))
+        t_ref.append(t)
+        kind, val = t.q.get(timeout=5)
+        self.assertEqual(kind, "error")
+        self.assertIn("cancelled", str(val))
+        self.assertIsNone(sched._excl)
+        self.assertEqual(st, {"entered": 1, "exited": 1})
+
+    def test_visual_input_interrupted_after_acquire_still_submits_visual_end(self):
+        eng, st = self._fake_engine()
+        sched = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(sched.close)
+        se1 = ScheduledEngine(sched)
+        orig_wait = se1._wait
+        raised = [False]
+
+        def interrupt_after_acquire(t, *a, **kw):
+            res = orig_wait(t, *a, **kw)
+            if t.stage.kind == "visual" and not raised[0]:
+                raised[0] = True
+                raise KeyboardInterrupt("simulated interrupt right after acquire")
+            return res
+
+        se1._wait = interrupt_after_acquire
+        with self.assertRaises(KeyboardInterrupt):
+            with se1.visual_input(1, 1, None, 0):
+                pass
+        se1.close()
+        self.assertIsNone(sched._excl)
+        self.assertEqual(st, {"entered": 1, "exited": 1})
+        # Subsequent visual request succeeds immediately (no deadlock!)
+        with ScheduledEngine(sched) as se2:
+            with se2.visual_input(1, 1, None, 0):
+                self.assertIs(sched._excl, se2)
+        self.assertIsNone(sched._excl)
+        self.assertEqual(st, {"entered": 2, "exited": 2})
+
+
 if __name__ == "__main__":
     unittest.main()

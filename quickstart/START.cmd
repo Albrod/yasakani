@@ -1,7 +1,6 @@
 @echo off
 setlocal
 title YASAKANI
-cd /d "%~dp0"
 set "PY="
 py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
 if not errorlevel 1 set "PY=py -3"

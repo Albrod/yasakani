@@ -1,8 +1,10 @@
-# 公開版の更新記録（0.6.1 まで）
+# 公開版の更新記録（0.6.2 まで）
 
 [README に戻る](../README.ja.md) · [GitHub のリリース](https://github.com/yasakani-dev/yasakani/releases)
 
-README の冒頭にあった更新記録をここに移しました。変更の内容と寄稿者への参照は元のままです。0.3.2〜0.6.1 の項は、それぞれのリリースのページを短くした物です。
+README の冒頭にあった更新記録をここに移しました。変更の内容と寄稿者への参照は元のままです。0.3.2〜0.6.2 の項は、それぞれのリリースのページを短くした物です。
+
+**バージョン 0.6.2（2026 年 12 月 4 日）。** **Qwen4-35B-A3B** 即日対応とブラウザー UI の黒白モノクロ刷新（`quickstart/chat.html`）を加えた更新です。新たに RTX 30 / 40 / 50 マルチアーキテクチャの `yskn_qwen4.dll`（29,751,808 B・SHA-256 `13d68412e464554a296c05613ebd264bc52d77bd79168a07b384f2400285b9e5`・`sm_86 / sm_89 / sm_120a`）を同梱します（`yskn.dll` と `yskn_inkling2.dll` は 0.6.1 と同一、既存モデルの再取得は不要です）。[yasakani-dev/Qwen4-35B-A3B-YASAKANI](https://huggingface.co/yasakani-dev/Qwen4-35B-A3B-YASAKANI) の統一 `.yskn` 4 プロファイル（32 GB `17.89 GiB`・24 GB `16.44 GiB`・16 GB `12.64 GiB`・12 GB `8.72 GiB`・`YQK4` マジック判別・`.yq4` 後方互換）とホスト RAM 第 1 層 PLE 退避（`qwen4.ple4` `9.84 GiB` / `qwen4.ple8` `19.07 GiB` / NVMe mmap・VRAM 0 GiB）に対応します。あわせて 4-bit RotG4 KV（`5,760 B/tok`・24 GB 帯 1M / 16 GB 帯 256K / 12 GB 帯 128K 文脈）・オンデマンド Vision（`qwen4_vision_q8.yskn`・ディスク `0.45 GiB` / 稼働時 `0.59 GiB`・待機時 0 GB）・DFlash2 Q8 先読み（`q4_dflash2_q8.yskn` `0.43 GiB`）を備えます。RTX 5090 1 枚単体の実測で最大 `952 tok/s` と 20 区間品質検証を通過しています（RTX 30・40 実機は開発者環境で未検証）。エンジン：[リリースのページ](https://github.com/yasakani-dev/yasakani/releases/tag/v0.6.2)。
 
 **バージョン 0.6.1（2026 年 12 月 4 日）。** コミュニティ実機検証と寄稿 PR を反映した機能強化・修正版です。AMD Radeon RDNA 3 / RDNA 4 のエンジン本体 HIP 統合（`-DYSKN_HIP=ON`・`build_hip/bin/libyskn.so`・`rocm-smi` 自動 VRAM 計画）、`@kinoyu-ai` さんの PR [#41](https://github.com/yasakani-dev/yasakani/pull/41)（物理 2× V100-SXM2-16GB でのクロスデバイス CUDA Event・Volta RotG4 幅不変性・2 枚 `TP=2` VRAM 計画・`widecheck` 修正）の取り込み、`src/q35_g6_volta.cuh` の `M >= 65` 同期抜け修正、Qwen3.8-27B・Inkling-2 Mini 両系統での非 P2P `TP=2` ホスト経由高速化（CPU 加算・同期をゼロ化し、Zero-Copy Mapped＋8 分割全二重 DMA＋GPU 加算、任意 `YSKN_TP_HOST_BF16=1` を追加）、Inkling-2 Mini の OpenAI `tools` HTTP 500 修正、`--loop 2|3` の自動文脈 VRAM 見積り追加、および Issue テンプレート・`CONTRIBUTING.md` 更新・Discussions 導線追加を行いました。`yskn.dll`（101,825,536 B）と `yskn_inkling2.dll`（27,884,544 B）を `sm_86 / sm_89 / sm_120` 向けに再ビルドしていますが、既存モデルの再取得は不要です。RTX 5090 1 枚（Windows 11・WSL2）および ROCm 6.4.1 5-arch HIP・CUDA 12.8 `sm_70`・CUDA 13.1 `sm_120` ビルドで検証済みです（AMD 実機・異種 2 枚実機は開発者環境で未検証）。エンジン：[リリースのページ](https://github.com/yasakani-dev/yasakani/releases/tag/v0.6.1)。
 

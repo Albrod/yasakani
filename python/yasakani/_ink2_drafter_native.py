@@ -785,7 +785,11 @@ def spec_step(self, anchor, pick=None, want_logits=False):
         pos = self.position()
         if pos < 1 or pos + depth + 1 > self.lib_max_positions():
             depth = 0
-        depth = min(depth, self.max_step_rows - 1)
+        rb = getattr(self, "rollback", None)
+        max_depth = self.max_step_rows - 1
+        if rb is not None:
+            max_depth = min(max_depth, max(0, int(rb)))
+        depth = min(depth, max_depth)
     if getattr(self, "_sstats", None) is None:
         self.spec_stats(reset=True)
     st = self._sstats

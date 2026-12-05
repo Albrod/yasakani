@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: Apache-2.0
+// YASAKANI Qwen4-35B-A3B Blackwell Native FP4 (sm_120a F2FP.E2M1) & __dp4a Q8_32 Device Primitives
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+namespace yskn_q4 {
+
+__device__ __forceinline__ float q4_warp_sum(float v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+
+__device__ __forceinline__ float q4_warp_max(float v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  return v;
+}
+
+// Cache-streaming PTX loads (L1::no_allocate + L2::256B prefetch for 1-use weights on Blackwell!)
+__device__ __forceinline__ uint4 q4_ldl2pf_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint4 r;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+  return r;
+#else
+  return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ int4 q4_ldl2pf_i4(const int4* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  int4 r;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.v4.s32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+  return r;
+#else
+  return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 q4_ldcs_u4(const uint4* p) {
+  return q4_ldl2pf_u4(p);
+}
+
+__device__ __forceinline__ int4 q4_ldcs_i4(const int4* p) {
+  return q4_ldl2pf_i4(p);
+}
+
+__device__ __forceinline__ uint2 q4_ldcs_u2(const uint2* p) {
+  uint2 r;
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+  return r;
+}
+
+__device__ __forceinline__ uint32_t q4_ldl2pf_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t r;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.u32 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+#else
+  return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ float q4_ldl2pf_f32(const float* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  float r;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.f32 %0, [%1];" : "=f"(r) : "l"(p));
+  return r;
+#else
+  float r;
+  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(p));
+  return r;
+#endif
+}
+
+__device__ __forceinline__ void q4_stcs_f32(float* p, float v) {
+  asm volatile("st.global.cs.f32 [%0], %1;" : : "l"(p), "f"(v));
+}
+
+__device__ __forceinline__ uint16_t q4_ldcs_u16(const uint16_t* p) {
+  return __ldg(p);  // scales are tiny & reused across rows/cache-lines -> __ldg is faster (matches q4_moe_turbo!)
+}
+
+__device__ __forceinline__ uint8_t q4_ldcs_u8(const uint8_t* p) {
+  return __ldg(p);
+}
+
+// Coherent L1+L2 cache-all loads for mutable activation buffers read AFTER q4_pdl_wait().
+// CRITICAL on Blackwell PDL: `__ldg` (`ld.global.nc`) uses the non-coherent read-only cache which
+// can return STALE data from a previous layer when scratch buffers are reused across PDL-overlapped kernels!
+// `ld.global.ca` caches in coherent L1 at full broadcast speed AND stays 100% coherent across `griddepcontrol.wait`!
+__device__ __forceinline__ uint4 q4_ldca_u4(const uint4* p) {
+  uint4 r;
+  asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ float4 q4_ldca_f4(const float4* p) {
+  float4 r;
+  asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
+               : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ float q4_ldca_f32(const float* p) {
+  float r;
+  asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(r) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ uint32_t q4_ldca_u32(const uint32_t* p) {
+  uint32_t r;
+  asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ int32_t q4_ldca_i32(const int32_t* p) {
+  int32_t r;
+  asm volatile("ld.global.ca.s32 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ uint64_t q4_ldca_u64(const uint64_t* p) {
+  uint64_t r;
+  asm volatile("ld.global.ca.u64 %0, [%1];" : "=l"(r) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ int4 q4_ldca_i4(const int4* p) {
+  int4 r;
+  asm volatile("ld.global.ca.v4.s32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+  return r;
+}
+
+// L2-coherent (L1-bypass) loads for mutable buffers prefetched BEFORE q4_pdl_wait()!
+__device__ __forceinline__ float q4_ldcg_f32(const float* p) {
+  float r;
+  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ uint32_t q4_ldcg_u32(const uint32_t* p) {
+  uint32_t r;
+  asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ int32_t q4_ldcg_i32(const int32_t* p) {
+  int32_t r;
+  asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(r) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ float4 q4_ldcg_f4(const float4* p) {
+  float4 r;
+  asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+               : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+  return r;
+}
+
+// Blackwell / Hopper Programmatic Dependent Launch (PDL) primitives
+// CRITICAL: `::: "memory"` clobber is MANDATORY so NVCC/LLVM never hoists loads above wait or sinks stores below trigger!
+__device__ __forceinline__ void q4_pdl_trigger() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void q4_pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+// PDL domain bits for runtime verification/bisect:
+//   bit0(1)=HC, bit1(2)=GDN, bit2(4)=QSA, bit3(8)=Linear/Router/Head, bit4(16)=MoE_W13_W2, bit5(32)=Argmax
+extern int g_q4_pdl_mask;
+inline int q4_pdl_mask() {
+  if (g_q4_pdl_mask < 0) {
+    const char* no = std::getenv("Q4_NO_PDL");
+    if (no && no[0] == '1') {
+      g_q4_pdl_mask = 0;
+    } else {
+      const char* m = std::getenv("Q4_PDL_MASK");
+      if (m) {
+        g_q4_pdl_mask = std::atoi(m);
+      } else {
+        int dev = 0, cc_major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cc_major < 9) {
+          g_q4_pdl_mask = 0;
+        } else {
+          g_q4_pdl_mask = 63;
+        }
+      }
+    }
+  }
+  return g_q4_pdl_mask;
+}
+
+inline bool q4_pdl_enabled(int domain_bit) {
+  const int mask = q4_pdl_mask();
+  return mask != 0 && (domain_bit == 0 || (mask & domain_bit) != 0);
+}
+
+template <int DomainBit = 0, typename KernelFn, typename... Args>
+inline void q4_launch_pdl(dim3 grid, dim3 block, size_t smem, cudaStream_t s, KernelFn fn, Args... args) {
+  if (!q4_pdl_enabled(DomainBit)) {
+    fn<<<grid, block, smem, s>>>(args...);
+    return;
+  }
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = s;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  cudaLaunchKernelEx(&cfg, fn, args...);
+}
+
+// CUDA-Graph-safe sense-reversing GPU-scope barrier (zero host reset across infinite graph replays!).
+// Requires gridDim.x == n_ctas <= max_resident_ctas (e.g. <= num_sms).
+// Each barrier site uses a dedicated pair (bar_cnt, bar_gen) spaced >= 128B apart.
+__device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_gen, int n_ctas) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int32_t cur_gen;
+    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(cur_gen) : "l"(bar_gen));
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    const int32_t arrived = atomicAdd(bar_cnt, 1) + 1;
+    if (arrived == n_ctas) {
+      *bar_cnt = 0;
+      asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(bar_gen), "r"(cur_gen + 1) : "memory");
+    } else {
+      int32_t g;
+      do {
+        asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(g) : "l"(bar_gen));
+      } while (g == cur_gen);
+    }
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ float q4_e4m3_f32(uint8_t b) {
+  const uint16_t h = uint16_t(((uint32_t(b) & 0x80u) << 8) | ((uint32_t(b) & 0x7Fu) << 7));
+  return __half2float(__ushort_as_half(h)) * 256.0f;
+}
+
+// Decode 2 consecutive E4M3FN scale bytes into float2 (Blackwell F2FP or portable bit-shift)
+__device__ __forceinline__ float2 q4_e4m3x2_f2(uint16_t s16) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  uint32_t h2u;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2u) : "h"(s16));
+  __half2 h2;
+  memcpy(&h2, &h2u, 4);
+  return __half22float2(h2);
+#else
+  return make_float2(q4_e4m3_f32(uint8_t(s16 & 0xFFu)), q4_e4m3_f32(uint8_t(s16 >> 8)));
+#endif
+}
+
+__device__ __forceinline__ float q4_e2m1_sw(uint32_t nib) {
+  const uint32_t n = nib & 7u;
+  const uint32_t bits = (n < 2u) ? (n ? 0x3f000000u : 0u) : ((n << 22) + 0x3f000000u);
+  return __uint_as_float(bits | ((nib & 8u) << 28));
+}
+
+// Dot product of 16 NVFP4 weights (uint2 = 8 bytes) with 16 FP16 activations (8 x __half2 = 2 x uint4)
+// On RTX 5090 (sm_120a): compiles to 8x F2FP.F16.E2M1.UNPACK_B + 8x HFMA2 (zero shifts/masks!)
+__device__ __forceinline__ float q4_fp4_dot16_h2(uint2 w64, const __half2* x8) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  uint32_t h0, h1, h2, h3, h4, h5, h6, h7;
+  asm("{ .reg .b8 b0, b1, b2, b3;         \n"
+      "  mov.b32 {b0, b1, b2, b3}, %4;    \n"
+      "  cvt.rn.f16x2.e2m1x2 %0, b0;      \n"
+      "  cvt.rn.f16x2.e2m1x2 %1, b1;      \n"
+      "  cvt.rn.f16x2.e2m1x2 %2, b2;      \n"
+      "  cvt.rn.f16x2.e2m1x2 %3, b3;     }\n"
+      : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3) : "r"(w64.x));
+  asm("{ .reg .b8 b0, b1, b2, b3;         \n"
+      "  mov.b32 {b0, b1, b2, b3}, %4;    \n"
+      "  cvt.rn.f16x2.e2m1x2 %0, b0;      \n"
+      "  cvt.rn.f16x2.e2m1x2 %1, b1;      \n"
+      "  cvt.rn.f16x2.e2m1x2 %2, b2;      \n"
+      "  cvt.rn.f16x2.e2m1x2 %3, b3;     }\n"
+      : "=r"(h4), "=r"(h5), "=r"(h6), "=r"(h7) : "r"(w64.y));
+
+  __half2 w0, w1, w2, w3, w4, w5, w6, w7;
+  memcpy(&w0, &h0, 4); memcpy(&w1, &h1, 4); memcpy(&w2, &h2, 4); memcpy(&w3, &h3, 4);
+  memcpy(&w4, &h4, 4); memcpy(&w5, &h5, 4); memcpy(&w6, &h6, 4); memcpy(&w7, &h7, 4);
+
+  __half2 a0 = __hmul2(w0, x8[0]);
+  __half2 a1 = __hmul2(w1, x8[1]);
+  a0 = __hfma2(w2, x8[2], a0);
+  a1 = __hfma2(w3, x8[3], a1);
+  a0 = __hfma2(w4, x8[4], a0);
+  a1 = __hfma2(w5, x8[5], a1);
+  a0 = __hfma2(w6, x8[6], a0);
+  a1 = __hfma2(w7, x8[7], a1);
+  __half2 s = __hadd2(a0, a1);
+  return __half2float(s.x) + __half2float(s.y);
+#else
+  float acc = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 xf = __half22float2(x8[i]);
+    const uint32_t byte = (w64.x >> (i * 8)) & 0xFFu;
+    acc += q4_e2m1_sw(byte) * xf.x + q4_e2m1_sw(byte >> 4) * xf.y;
+  }
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 xf = __half22float2(x8[4 + i]);
+    const uint32_t byte = (w64.y >> (i * 8)) & 0xFFu;
+    acc += q4_e2m1_sw(byte) * xf.x + q4_e2m1_sw(byte >> 4) * xf.y;
+  }
+  return acc;
+#endif
+}
+
+// Register-direct version taking 2x uint4 (16 FP16 activations) -> guarantees 0 local stack/spills!
+__device__ __forceinline__ float q4_fp4_dot16_h2_u4(uint32_t w0_u, uint32_t w1_u, uint4 xa, uint4 xb) {
+  __half2 xr[8];
+  memcpy(&xr[0], &xa, 16);
+  memcpy(&xr[4], &xb, 16);
+  return q4_fp4_dot16_h2(make_uint2(w0_u, w1_u), xr);
+}
+
+__device__ __forceinline__ float q4_halfwarp_sum(float v) {
+  #pragma unroll
+  for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+
+// Dot product of 32 NVFP4 weights (uint4 = 16 B) + 2 E4M3 scales (uint16_t) with 32 FP16 activations
+__device__ __forceinline__ float q4_fp4_dot32_h2(uint4 w128, uint16_t s16, const __half2* x16) {
+  const float2 sc = q4_e4m3x2_f2(s16);
+  const float d0 = q4_fp4_dot16_h2(make_uint2(w128.x, w128.y), x16);
+  const float d1 = q4_fp4_dot16_h2(make_uint2(w128.z, w128.w), x16 + 8);
+  return d0 * sc.x + d1 * sc.y;
+}
+
+// Same as above, loading 32 FP16 activations via 4x uint4 (64B) coherent L1 (ca) after griddepcontrol.wait!
+__device__ __forceinline__ float q4_fp4_dot32_h2_ldg(uint4 w128, uint16_t s16, const __half2* __restrict__ x16_g) {
+  const uint4* x4 = reinterpret_cast<const uint4*>(x16_g);
+  const uint4 v0 = q4_ldca_u4(x4 + 0);
+  const uint4 v1 = q4_ldca_u4(x4 + 1);
+  const uint4 v2 = q4_ldca_u4(x4 + 2);
+  const uint4 v3 = q4_ldca_u4(x4 + 3);
+  const float2 sc = q4_e4m3x2_f2(s16);
+  return fmaf(q4_fp4_dot16_h2_u4(w128.x, w128.y, v0, v1), sc.x,
+              q4_fp4_dot16_h2_u4(w128.z, w128.w, v2, v3) * sc.y);
+}
+
+// Cooperative 256-thread load of float X[K] -> SMEM __half2 s_xh[K/2] (100% coalesced float4 loads)
+__device__ __forceinline__ void q4_load_x_h2_smem(const float* __restrict__ X, __half2* __restrict__ s_xh, int K) {
+  const float4* x4 = reinterpret_cast<const float4*>(X);
+  uint2* d2 = reinterpret_cast<uint2*>(s_xh);
+  const int n4 = K >> 2;
+  for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+    const float4 v = x4[i];
+    const __half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+    const __half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    memcpy(&out.x, &h0, 4);
+    memcpy(&out.y, &h1, 4);
+    d2[i] = out;
+  }
+}
+
+// Cooperative 256-thread (8-warp) on-the-fly Q8_32 activation quantizer into SMEM:
+//   s_qx[K/4] (int32_t packed 4x int8), s_xsc[K/32] (float per-block scale)
+__device__ __forceinline__ void q4_quant_x_q8_smem(
+    const float* X, int32_t* __restrict__ s_qx, float* __restrict__ s_xsc, int K) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int nwarps = blockDim.x >> 5;
+  const int blks = K >> 5;
+  for (int b = warp; b < blks; b += nwarps) {
+    const float v = q4_ldca_f32(X + b * 32 + lane);
+    const float am = q4_warp_max(fabsf(v));
+    const float sc = am * (1.0f / 127.0f);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const int qi = max(-127, min(127, __float2int_rn(v * inv)));
+    const uint32_t q0 = uint32_t(qi) & 0xFFu;
+    const uint32_t q1 = __shfl_down_sync(0xffffffffu, q0, 1);
+    const uint32_t q2 = __shfl_down_sync(0xffffffffu, q0, 2);
+    const uint32_t q3 = __shfl_down_sync(0xffffffffu, q0, 3);
+    if ((lane & 3) == 0) {
+      s_qx[b * 8 + (lane >> 2)] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    }
+    if (lane == 0) s_xsc[b] = sc;
+  }
+}
+
+// __dp4a dot product of 32 int8 weights (2x int4) with 32 packed int8 activations in SMEM
+__device__ __forceinline__ int q4_dp4a_32(int4 w0, int4 w1, int4 x0, int4 x1) {
+  int d = 0;
+  d = __dp4a(w0.x, x0.x, d);
+  d = __dp4a(w0.y, x0.y, d);
+  d = __dp4a(w0.z, x0.z, d);
+  d = __dp4a(w0.w, x0.w, d);
+  d = __dp4a(w1.x, x1.x, d);
+  d = __dp4a(w1.y, x1.y, d);
+  d = __dp4a(w1.z, x1.z, d);
+  d = __dp4a(w1.w, x1.w, d);
+  return d;
+}
+
+}  // namespace yskn_q4

@@ -160,7 +160,18 @@ def _wide_part(eng, res) -> Dict[str, object]:
 
 def run_report(args) -> int:
     from . import editbench
-    from .cli import _open_stack
+    from . import inkling2 as ink
+    from .cli import _model_dir, _open_stack
+    from .runtime import is_gemma4_folder, is_hf_inkling2_folder, is_qwen4_folder
+    if getattr(args, "rounds", 1) < 1:
+        raise YasakaniError("--rounds must be 1 or more")
+    mdir = _model_dir(args)
+    if ink.is_inkling2(mdir) or is_hf_inkling2_folder(mdir):
+        raise YasakaniError("yasakani report is for Qwen3.8-27B model folders only (not Inkling-2)")
+    if is_qwen4_folder(mdir):
+        raise YasakaniError("yasakani report is for Qwen3.8-27B model folders only (not Qwen4)")
+    if is_gemma4_folder(mdir):
+        raise YasakaniError("yasakani report is for Qwen3.8-27B model folders only (not Gemma 4)")
     tasks = [] if args.no_bench else editbench.load_tasks()
     t0 = time.time()
     _say("yasakani report: the model loads, the wide copy passes are checked on this GPU, then%s the self-check (about 1.5 minutes "

@@ -1,4 +1,4 @@
-YASAKANI quickstart 0.6.0
+YASAKANI quickstart 0.6.3
 =========================
 
 日本語
@@ -44,10 +44,13 @@ START.cmd / START.sh がすること
     ・「診断・計測（#diag）」：ライブ VRAM メーター＆推移スパークライン、先読み受容率リング、平均 τ、キャッシュヒット率、
       ワンクリック環境診断（GitHub Issue 用レポートコピー付き）、通常生成＆編集コピーのスピード測定、リクエスト履歴表、
       ライブ /metrics ビューアを備えています。
-    ・「エージェント & API（#agent）」：DeepSeek Harness 1 クリック起動（テレメトリ・DeepSeek クラウド連携の 18 プラグイン無効化＋
+    ・「エージェント & API（#agent）」：DeepSeek Harness 1 クリック起動（テレメトリ・プラグイン管理・DeepSeek クラウド連携の 20 プラグイン無効化＋
       追加 VRAM ゼロ）、ツール呼び出しプレイグラウンド（内蔵モックツール・カスタム JSON ツール・tool_choice・1 クリックでモック結果を返して続行）、
       Python SDK・curl・Claude Code・Continue / Cursor / Open WebUI 向けの設定スニペットをそのままコピーできます。
-    ・「セットアップ（#setup）」＆モデルドロワー：ハードウェア確認や全 6 モデルの導入・切り替え・更新確認を行えます。
+    ・「セットアップ（#setup）」＆モデルドロワー：ハードウェア確認や全 6 モデルの導入・切り替え・更新確認、および Qwen4-35B-A3B の 4 プロファイル計画を行えます。
+    ・Qwen4-35B-A3B（LNORD MoE・32/24/16/12 GB 向け 4 プロファイル）：Layer-1 PLE（.ple8 / .ple4）をホスト RAM へ逃がし、
+      単体 GPU 1 枚で最大 1M RotG4 文脈・DFlash2 先読み・Vision Q8（画像入力）に対応します。変換済みフォルダーは
+      START.cmd --model-dir <フォルダー>（Linux では ./START.sh --model-dir <フォルダー>）で起動でき、models/ 配下にあれば #setup で自動検出します。
     終わる時は画面の「終了」ボタンを押すか、起動ウィンドウで Enter を押します。START.cmd が正常に終わると黒い画面は自動で閉じ、エラー時のみキー待ちになります。
   - 入れた物は全てこのフォルダーの中に置きます。パソコン全体には何も入れません。やめる時はこのフォルダーを消すだけです。
   - Windows の配布ファイルにはコード署名がありません。警告が出たら発行元と入手先を確認したうえで実行してください。
@@ -105,10 +108,13 @@ Good to know
     - Diagnostics (#diag): live VRAM meter & timeline sparkline, speculative acceptance ring, average tau, prompt cache hit ratio,
       1-click diagnostics runner with copyable Markdown report, in-browser prose & edit-copy speed benchmark, request timing history,
       and live /metrics inspector.
-    - Agent & API (#agent): 1-click zero-telemetry DeepSeek Harness launcher (18 telemetry & DeepSeek-cloud plugins disabled, zero extra VRAM),
+    - Agent & API (#agent): 1-click zero-telemetry DeepSeek Harness launcher (20 telemetry, plugin-manager & DeepSeek-cloud plugins disabled, zero extra VRAM),
       interactive Tool-Use Playground (built-in mock tools, custom JSON tools, tool_choice, 1-click mock tool continuation),
       and copyable snippets for Python OpenAI SDK, curl, Claude Code, and Continue / Cursor / Open WebUI.
-    - Setup (#setup) & Model drawer: inspect hardware, switch installed models, download & switch new models, and check for updates.
+    - Setup (#setup) & Model drawer: inspect hardware, switch installed models, download & switch new models, check for updates, and view Qwen4-35B-A3B profile plans.
+    - Qwen4-35B-A3B (LNORD MoE, 4 profiles for 32/24/16/12 GB GPUs): offloads Layer-1 PLE (.ple8 / .ple4) to Host RAM so one GPU
+      supports up to 1M RotG4 context plus optional DFlash2 speculative decoding and Vision Q8 image input. Launch any local converted
+      folder via START.cmd --model-dir <folder> (or ./START.sh --model-dir <folder>); folders placed under models/ are auto-detected in #setup.
     To stop, click Quit in the page or press Enter in the launcher window. When START.cmd ends cleanly the window closes automatically.
   - Everything stays inside this folder; nothing is installed system-wide. Delete the folder to remove it.
   - Windows release files are not code-signed. Verify the publisher and source before running if SmartScreen prompts.

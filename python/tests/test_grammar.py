@@ -38,11 +38,14 @@ class MockTokenizer:
             "</tool_call>",   # 10
             "<|call>",        # 11
             "<call|>",        # 12
+            "<|tool_call>",   # 13
+            "<tool_call|>",   # 14
+            '<|"|>',          # 15
         ]
         # Printable ASCII + JSON whitespace + a raw control char (invalid everywhere in JSON)
         chars = ["\x01", "\n", "\t", " "] + [chr(c) for c in range(0x21, 0x7F)]
         multi = [
-            "Hello", " world", "STOP", "END", " extra", " junk", "ok", "Step",
+            "Hello", " world", "STOP", "END", " extra", " junk", "ok", "Step", "thought\n",
             '{"name": "', '", "arguments": {', '"city": "', '"days": ', '}\n</tool_call>',
             "get_weather", "write_file", "Osaka", "Tokyo", "sunny", "cloudy", "rainy",
             "true", "false", "null", "call:", "\n\n", "  ", '", "', '": ', "}\n",
@@ -72,7 +75,8 @@ class MockTokenizer:
         out: List[int] = []
         i = 0
         # Prefer special tags as single tokens when present
-        tags = ("<tool_call>", "</tool_call>", "<|call>", "<call|>", "</think>", "<think>", "<channel|>", "<|channel>")
+        tags = ("<tool_call>", "</tool_call>", "<|tool_call>", "<tool_call|>", '<|"|>',
+                "<|call>", "<call|>", "</think>", "<think>", "<channel|>", "<|channel>", "<turn|>", "thought\n")
         while i < len(text):
             matched = False
             for tg in tags:
@@ -359,23 +363,89 @@ class JsonAndSchemaGrammarTests(unittest.TestCase):
         self.assertTrue(gq_forced.accepts('<tool_call>\n{"name": "get_weather", "arguments": {"city": "Tokyo"}}\n</tool_call>'))
         self.assertFalse(gq_forced.accepts('<tool_call>\n{"name": "write_file", "arguments": {"path": "a", "content": "b"}}\n</tool_call>'))
 
-        # Gemma 4 required and forced function
+        # Gemma 4 required and forced function (real Gemma 4 <|tool_call>call:fn{key:<|"|>val<|"|>}<tool_call|> syntax)
         gg = grammar.tool_choice_grammar(TOOLS, "required", is_gemma4=True)
-        self.assertTrue(gg.accepts('<|call>call:get_weather{"city":"Osaka","days":2}<call|>'))
-        self.assertTrue(gg.accepts('<|call>call:write_file{"path":"f.py","content":"x","overwrite":true}<call|>'))
+        self.assertTrue(gg.accepts('<|tool_call>call:get_weather{city:<|"|>Osaka<|"|>,days:2}<tool_call|>'))
+        self.assertTrue(gg.accepts('<|tool_call>call:write_file{path:<|"|>f.py<|"|>,content:<|"|>x<|"|>,overwrite:true}<tool_call|>'))
+        self.assertTrue(gg.accepts('<|tool_call>call:write_file{path:<|"|>f.py<|"|>,content:<|"|>line1\n"q"<|"|>}<tool_call|>'))
         self.assertFalse(gg.accepts("plain text"))
-        self.assertFalse(gg.accepts('<|call>call:unknown{}<call|>'))
-        self.assertFalse(gg.accepts('<|call>call:get_weather{"days":2}<call|>'))
+        self.assertFalse(gg.accepts('<|tool_call>call:unknown{}<tool_call|>'))
+        self.assertFalse(gg.accepts('<|tool_call>call:get_weather{days:2}<tool_call|>'))
+        self.assertFalse(gg.accepts('<|tool_call>call:write_file{path:<|"|>a<tool_call|>b<|"|>,content:<|"|>c<|"|>}<tool_call|>'))
 
         gg_forced = grammar.tool_choice_grammar(TOOLS, {"type": "function", "function": {"name": "write_file"}}, is_gemma4=True)
-        self.assertTrue(gg_forced.accepts('<|call>call:write_file{"path":"p","content":"c"}<call|>'))
-        self.assertFalse(gg_forced.accepts('<|call>call:get_weather{"city":"Osaka"}<call|>'))
+        self.assertTrue(gg_forced.accepts('<|tool_call>call:write_file{path:<|"|>p<|"|>,content:<|"|>c<|"|>}<tool_call|>'))
+        self.assertFalse(gg_forced.accepts('<|tool_call>call:get_weather{city:<|"|>Osaka<|"|>}<tool_call|>'))
 
-        # Gemma 4 ToolCallFilter parses <|call>call:<name>{...}<call|> cleanly
+        # Gemma 4 ToolCallFilter parses both real <|tool_call>...<tool_call|> and legacy <|call>...<call|> cleanly
         tf = ToolCallFilter(TOOLS, is_gemma4=True)
-        evs = tf.push('<|call>call:get_weather{"city": "Osaka", "days": 3}<call|>') + tf.flush()
+        evs = tf.push('<|tool_call>call:get_weather{city:<|"|>Osaka<|"|>,days:3}<tool_call|>') + tf.flush()
         self.assertEqual(evs, [("tool_call", {"name": "get_weather", "arguments": {"city": "Osaka", "days": 3}})])
         self.assertEqual(tf.calls, 1)
+
+        tf_legacy = ToolCallFilter(TOOLS, is_gemma4=True)
+        evs_l = tf_legacy.push('<|call>call:get_weather{"city": "Osaka", "days": 3}<call|>') + tf_legacy.flush()
+        self.assertEqual(evs_l, [("tool_call", {"name": "get_weather", "arguments": {"city": "Osaka", "days": 3}})])
+        self.assertEqual(tf_legacy.calls, 1)
+
+    def test_weakref_state_cache_no_id_reuse_collision(self):
+        import gc
+        tok = MockTokenizer()
+        cache = grammar.TokenMaskCache(tok, special_ids=(0, 1, 2, 3, 4))
+        eos = (tok.str_to_id["<|im_end|>"],)
+        # Create and discard many temporary grammars with distinct schemas to exercise memory address reuse.
+        for i in range(60):
+            want = "A" if (i % 2 == 0) else "B"
+            g = grammar.SchemaGrammar({"type": "object", "properties": {"v": {"const": want}},
+                                       "required": ["v"], "additionalProperties": False})
+            st = g.advance(g.initial_state(), '{"v":"')
+            ids = cache.allowed_token_ids(g, st, eos_ids=eos)
+            texts = {tok.decode([int(tid)]) for tid in ids}
+            self.assertIn(want, texts)
+            self.assertNotIn("B" if want == "A" else "A", texts)
+            del g
+            if i % 10 == 0:
+                gc.collect()
+        gc.collect()
+        self.assertEqual(len(cache._state_cache), 0)
+
+    def test_non_ascii_object_keys_raw_and_escaped(self):
+        schema = {
+            "type": "object",
+            "properties": {"都市": {"type": "string"}, "数": {"type": "integer"}},
+            "required": ["都市"],
+            "additionalProperties": False,
+        }
+        g = grammar.SchemaGrammar(schema)
+        self.assertTrue(g.accepts('{"都市": "東京", "数": 2}'))
+        self.assertTrue(g.accepts('{"\\u90fd\\u5e02": "\\u6771\\u4eac", "\\u6570": 2}'))
+        self.assertTrue(g.accepts('{"\\u90fd\\u5e02": "東京"}'))
+        self.assertFalse(g.accepts('{"other": "x"}'))
+
+    def test_gemma4_token_mask_cache_matches_bruteforce(self):
+        tok = MockTokenizer(extra_tokens=['<|"|>,', '<|"', 'a<|"|>', 'x<tool_call|>', '"|>,', 't_val', 'city:'])
+        special = {0, 1, 2, 3, 4, 5, 6, 7, 8}
+        cache = grammar.TokenMaskCache(tok, special_ids=special)
+        eos = (tok.str_to_id["<turn|>"],)
+        gg = grammar.tool_choice_grammar(TOOLS, "required", is_gemma4=True)
+        # Include literal "<", "<|", "<t" inside a Gemma 4 string to test conflict-char handling
+        sample = '<|tool_call>call:write_file{path:<|"|>a<|b<t_val<|"|>,content:<|"|>hi<|"|>,overwrite:true}<tool_call|>'
+        st = gg.initial_state()
+        for ch in sample:
+            fast = set(int(x) for x in cache.allowed_token_ids(gg, st, eos_ids=eos))
+            brute = set()
+            for tid in range(tok.get_vocab_size()):
+                if tid in special:
+                    continue
+                s = tok.decode([tid])
+                if s and "\ufffd" not in s and gg.advance(st, s) is not None:
+                    brute.add(tid)
+            if gg.is_accepting(st):
+                brute.update(eos)
+            self.assertEqual(fast, brute, f"mismatch before char {ch!r}")
+            st = gg.advance_char(st, ch)
+            self.assertIsNotNone(st)
+        self.assertTrue(gg.is_accepting(st))
 
     def test_token_mask_cache_matches_bruteforce_and_sample_masked(self):
         tok = MockTokenizer(extra_tokens=['a"', 'b\\n"', 'hello"\n}', '  "city": "'])
@@ -554,9 +624,9 @@ class ConstrainedRunnerAndStopPruningTests(unittest.TestCase):
         self.assertEqual(calls_q, [{"name": "get_weather", "arguments": {"city": "Osaka", "days": 3}}])
         self.assertEqual((uq.finish, uq.tool_calls), ("tool_calls", 1))
 
-        # Gemma 4 required tool call
+        # Gemma 4 required tool call (canonical <|tool_call>call:fn{key:<|"|>val<|"|>}<tool_call|> syntax)
         fmt_g = MockFormatter(tok, is_gemma4=True)
-        target_g = '<|call>call:write_file{"path": "a.txt", "content": "ok"}<call|>'
+        target_g = '<|tool_call>call:write_file{path:<|"|>a.txt<|"|>,content:<|"|>ok<|"|>}<tool_call|>'
         eng_g = MockEngine(tok, is_gemma4=True, preferred_target=target_g, adversarial_logits=True)
         runner_g = ChatRunner(eng_g, fmt_g, seed0=1)
         ev_g = []
@@ -709,6 +779,84 @@ class ConstrainedRunnerAndStopPruningTests(unittest.TestCase):
         self.assertEqual(u3.reasoning_tokens, 2)
         self.assertEqual(u3.completion_tokens, 6)
         self.assertEqual(u3.finish, "stop")
+
+    def test_gemma4_constrained_strips_thought_header(self):
+        """Gemma 4 _run_constrained entering <|channel> must strip 'thought\\n' from reasoning_content."""
+        tok = MockTokenizer()
+        fmt = MockFormatter(tok, is_gemma4=True)
+        # First prefill favors <|channel>, speculative thinking outputs thought\nStep 1.<channel|>, then second prefill outputs {"ok":true}
+        spec_think = tok.encode_chars("thought\nStep1<channel|>")
+        eng = MockEngine(tok, is_gemma4=True, spec_script=spec_think, preferred_target='{"ok":true}', adversarial_logits=False)
+        orig_prefill = eng.prefill_logits
+
+        def prefill_with_think(ids, *, reset=True):
+            lg = orig_prefill(ids, reset=reset)
+            if eng.prefill_calls == 1:
+                lg[:] = 0.0
+                lg[tok.str_to_id["<|channel>"]] = 100.0
+            return lg
+
+        eng.prefill_logits = prefill_with_think
+        runner = ChatRunner(eng, fmt, seed0=1)
+        ev = []
+        u = runner.run(
+            ChatParams(messages=[{"role": "user", "content": "json"}], temperature=0.0,
+                       template_kwargs={"enable_thinking": True},
+                       response_format={"type": "json_object"}),
+            lambda k, v: ev.append((k, v)),
+        )
+        reason = "".join(v for k, v in ev if k == "reasoning")
+        content = "".join(v for k, v in ev if k == "content")
+        self.assertEqual(reason, "Step1")
+        self.assertNotIn("thought", reason)
+        self.assertEqual(json.loads(content), {"ok": True})
+        self.assertEqual(u.finish, "stop")
+
+    def test_constrained_applies_suppressed_tokens(self):
+        """Engine.suppressed_ids must be masked out during constrained decoding too."""
+        tok = MockTokenizer()
+        fmt = MockFormatter(tok, is_gemma4=False)
+        schema = {"type": "object", "properties": {"mode": {"enum": ["sunny", "rainy"]}},
+                  "required": ["mode"], "additionalProperties": False}
+        eng = MockEngine(tok, preferred_target='{"mode":"sunny"}', adversarial_logits=False)
+        # Suppress both "sunny" and "s" so the grammar MUST pick "rainy" instead.
+        eng.suppressed_ids = frozenset({tok.str_to_id["sunny"], tok.str_to_id["s"]})
+        runner = ChatRunner(eng, fmt, seed0=1)
+        ev = []
+        u = runner.run(
+            ChatParams(messages=[{"role": "user", "content": "pick"}], temperature=0.0,
+                       template_kwargs={"enable_thinking": False},
+                       response_format={"type": "json_schema", "json_schema": {"name": "m", "schema": schema}}),
+            lambda k, v: ev.append((k, v)),
+        )
+        doc = json.loads("".join(v for k, v in ev if k == "content"))
+        self.assertEqual(doc["mode"], "rainy")
+        self.assertEqual(u.finish, "stop")
+
+    def test_gemma4_tool_choice_required_fallback_no_double_think_and_exact_tokens(self):
+        """Gemma 4 enable_thinking=True stage 1 thinks and skips tool call -> fallback must not re-think and must honor max_tokens."""
+        tok = MockTokenizer()
+        fmt = MockFormatter(tok, is_gemma4=True)
+        # Stage 1 emits <|channel>thought\nStep1<channel|>No tool<turn|>
+        stage1 = tok.encode_chars("<|channel>thought\nStep1<channel|>No tool<turn|>")
+        target_call = '<|tool_call>call:get_weather{city:<|"|>Osaka<|"|>}<tool_call|>'
+        eng = MockEngine(tok, is_gemma4=True, spec_script=stage1, preferred_target=target_call, adversarial_logits=True)
+        runner = ChatRunner(eng, fmt, seed0=1)
+        ev = []
+        u = runner.run(
+            ChatParams(messages=[{"role": "user", "content": "weather"}], max_tokens=128, temperature=0.0,
+                       template_kwargs={"enable_thinking": True}, tools=TOOLS, tool_choice="required"),
+            lambda k, v: ev.append((k, v)),
+        )
+        reason = "".join(v for k, v in ev if k == "reasoning")
+        calls = [v for k, v in ev if k == "tool_call"]
+        self.assertEqual(reason, "Step1")  # emitted ONCE (no double-thinking!)
+        self.assertEqual(calls, [{"name": "get_weather", "arguments": {"city": "Osaka"}}])
+        self.assertEqual(u.finish, "tool_calls")
+        # completion_tokens includes stage 1 thinking prefix (up to <channel|>) + constrained tool call tokens
+        think_prefix_len = stage1.index(tok.str_to_id["<channel|>"]) + 1
+        self.assertGreater(u.completion_tokens, think_prefix_len)
+        self.assertLessEqual(u.completion_tokens, 128)
 
 
 if __name__ == "__main__":

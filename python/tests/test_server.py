@@ -12,7 +12,7 @@ from tests import support
 from yasakani import cli
 from yasakani.chat import ChatRunner, Usage
 from yasakani.runtime import EOS_IDS
-from yasakani.server import ApiState, PrefixCacheIndex, ServerConfig, bind, timings_json
+from yasakani.server import MAX_BODY, ApiState, PrefixCacheIndex, ServerConfig, bind, parse_chat_request, timings_json
 from yasakani.textio import ChatFormatter
 
 EOS = EOS_IDS[0]
@@ -187,7 +187,7 @@ class ServerTests(unittest.TestCase):
             self.assertIn(text, d["error"]["message"])
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         self.addCleanup(c.close)
-        c.request("POST", "/v1/chat/completions", body=b"", headers={"Content-Length": str(64 * 1024 * 1024), "Host": "127.0.0.1:%d" % self.port})
+        c.request("POST", "/v1/chat/completions", body=b"", headers={"Content-Length": str(MAX_BODY + 1), "Host": "127.0.0.1:%d" % self.port})
         self.assertEqual(c.getresponse().status, 413)                # refused from the header alone (the body is never read)
         c.close()
 
@@ -490,6 +490,225 @@ class MetricsAndPrefixCacheTests(unittest.TestCase):
         self.assertIn("get_weather", text)
         self.assertIn("data: [DONE]", text)
         self.assertEqual(state.prefix_cache.snapshot()["prefix_cache_hits_total"], 1)
+
+
+class ServerHttpFramingAndValidationTests(unittest.TestCase):
+    """v0.6.3 regressions (H-6, H-7, C-3): MAX_BODY=64 MiB, chunked POST, drain before 401, input validation, reset on error."""
+
+    def _start_server(self, *, api_key=None, fail_on_run=False):
+        class _TrackEngine:
+            max_ctx = 4096
+
+            def __init__(self):
+                self.resets = 0
+
+            def reset(self):
+                self.resets += 1
+
+        class _TrackRunner:
+            def __init__(self):
+                self.engine = _TrackEngine()
+                self.vision = None
+                self.last_params = None
+
+            def prepare_checked(self, params):
+                self.last_params = params
+                return [1, 2, 3], False
+
+            def run(self, params, emit, prepared=None, eng=None):
+                self.last_params = params
+                if fail_on_run:
+                    raise RuntimeError("boom mid-generation")
+                emit("content", "ok")
+                return Usage(prompt_tokens=3, completion_tokens=2, finish="stop")
+
+        cfg = ServerConfig(port=0, api_key=api_key, default_max_tokens=32768)
+        state = ApiState(cfg)
+        state.version = "0.6.3"
+        runner = _TrackRunner()
+        state.runner = runner
+        httpd = bind(state)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.02), daemon=True)
+        th.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), th.join(timeout=3)))
+        return state, runner, port
+
+    def _raw_exchange(self, sock: socket.socket, payload: bytes) -> bytes:
+        sock.sendall(payload)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            part = sock.recv(4096)
+            if not part:
+                break
+            buf += part
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        cl = 0
+        for line in head.split(b"\r\n")[1:]:
+            if line.lower().startswith(b"content-length:"):
+                cl = int(line.split(b":", 1)[1].strip())
+        while len(rest) < cl:
+            part = sock.recv(4096)
+            if not part:
+                break
+            rest += part
+        return head + b"\r\n\r\n" + rest
+
+    def test_max_body_64_mib_and_parse_validation(self):
+        self.assertEqual(MAX_BODY, 64 * 1024 * 1024)
+        cfg = ServerConfig(port=0, default_max_tokens=32768)
+
+        # max_completion_tokens: null falls back to max_tokens; thinking_budget: null falls back to chat_template_kwargs
+        p = parse_chat_request(
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_completion_tokens": None,
+                "max_tokens": 77,
+                "thinking_budget": None,
+                "chat_template_kwargs": {"thinking_budget": 123},
+            },
+            cfg,
+        )
+        self.assertEqual(p.max_tokens, 77)
+        self.assertEqual(p.thinking_budget, 123)
+        self.assertNotIn("thinking_budget", p.template_kwargs)
+
+        # NaN / Inf / bool rejected in _num -> RequestError (HTTP 400)
+        from yasakani.chat import RequestError
+        for bad_body in (
+            {"messages": [{"role": "user", "content": "hi"}], "temperature": float("nan")},
+            {"messages": [{"role": "user", "content": "hi"}], "temperature": float("inf")},
+            {"messages": [{"role": "user", "content": "hi"}], "top_p": float("-inf")},
+            {"messages": [{"role": "user", "content": "hi"}], "temperature": True},
+            {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": ["not", "a", "dict"]},
+            {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": "nope"},
+            {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": ["high"]},
+            {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": {"level": "high"}},
+            {"messages": [{"role": "user", "content": "hi"}], "stream_options": ["include_usage"]},
+            {"messages": [{"role": "user", "content": "hi"}], "stream_options": True},
+        ):
+            with self.assertRaises(RequestError, msg=f"should reject {bad_body!r}"):
+                parse_chat_request(bad_body, cfg)
+
+    def test_chunked_post_keepalive_malformed_and_oversize(self):
+        _, _, port = self._start_server()
+        body = json.dumps({"messages": [{"role": "user", "content": "chunked"}]}).encode("utf-8")
+        p1, p2 = body[:11], body[11:]
+        req1 = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n"
+        ).encode("ascii") + (
+            f"{len(p1):x}\r\n".encode("ascii") + p1 + b"\r\n"
+            + f"{len(p2):x}\r\n".encode("ascii") + p2 + b"\r\n"
+            + b"0\r\n\r\n"
+        )
+        req2 = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii") + body
+
+        # Keep-alive: chunked request followed by Content-Length request on the SAME socket
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            r1 = self._raw_exchange(s, req1)
+            self.assertTrue(r1.startswith(b"HTTP/1.1 200"), r1[:200])
+            r2 = self._raw_exchange(s, req2)
+            self.assertTrue(r2.startswith(b"HTTP/1.1 200"), r2[:200])
+
+        # Oversize chunked body (> MAX_BODY) -> 413 + Connection: close
+        oversize = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n"
+            f"{MAX_BODY + 1:x}\r\n"
+        ).encode("ascii")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            r_big = self._raw_exchange(s, oversize)
+            self.assertTrue(r_big.startswith(b"HTTP/1.1 413"), r_big[:200])
+            self.assertIn(b"Connection: close", r_big)
+
+        # Malformed chunked size -> 400 + Connection: close
+        bad_chunk = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n"
+            f"ZZZZ\r\n"
+        ).encode("ascii")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            r_bad = self._raw_exchange(s, bad_chunk)
+            self.assertTrue(r_bad.startswith(b"HTTP/1.1 400"), r_bad[:200])
+            self.assertIn(b"Connection: close", r_bad)
+
+    def test_unauthorized_drains_before_401_and_invalid_utf8_returns_400(self):
+        _, _, port = self._start_server(api_key="mykey")
+        body = json.dumps({"messages": [{"role": "user", "content": "hello"}]}).encode("utf-8")
+
+        # Keep-alive: unauthorized POST with body is drained before 401, so next request on same socket gets 200!
+        unauth = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii") + body
+        authed = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer mykey\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii") + body
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            r1 = self._raw_exchange(s, unauth)
+            self.assertTrue(r1.startswith(b"HTTP/1.1 401"), r1[:200])
+            r2 = self._raw_exchange(s, authed)
+            self.assertTrue(r2.startswith(b"HTTP/1.1 200"), r2[:200])
+
+        # Unauthorized chunked POST sets Connection: close so framing is never corrupted
+        unauth_chunked = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ).encode("ascii")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            rc = self._raw_exchange(s, unauth_chunked)
+            self.assertTrue(rc.startswith(b"HTTP/1.1 401"), rc[:200])
+            self.assertIn(b"Connection: close", rc)
+
+        # Invalid UTF-8 bytes -> HTTP 400 (never 500 UnicodeDecodeError)
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(c.close)
+        c.request(
+            "POST",
+            "/v1/chat/completions",
+            body=b"\xff\xfe\xfd",
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Authorization": "Bearer mykey",
+                "Content-Type": "application/json",
+            },
+        )
+        r_utf = c.getresponse()
+        self.assertEqual(r_utf.status, 400)
+        r_utf.read()
+
+    def test_mid_generation_error_resets_single_request_engine(self):
+        _, runner, port = self._start_server(fail_on_run=True)
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(c.close)
+        body = json.dumps({"messages": [{"role": "user", "content": "boom"}]}).encode("utf-8")
+        c.request(
+            "POST",
+            "/v1/chat/completions",
+            body=body,
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+        )
+        r = c.getresponse()
+        self.assertEqual(r.status, 500)
+        r.read()
+        self.assertEqual(runner.engine.resets, 1)
 
 
 if __name__ == "__main__":

@@ -106,25 +106,32 @@ def manual_steps(rel: dict) -> List[str]:
             "2. build the engine and pip install --upgrade ./python again, as in BUILDING.md"]
 
 
-def cmd_update(args, api: str = API, prefix: Optional[str] = None, run: Callable[[Sequence[str]], int] = subprocess.call,
+def _launch_win_new_window(cmd: Sequence[str]) -> int:
+    """Launch ``cmd`` directly in a new console window on Windows without ``cmd.exe /c start`` quote stripping."""
+    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    subprocess.Popen(list(cmd), creationflags=flags)
+    return 0
+
+
+def cmd_update(args, api: str = API, prefix: Optional[str] = None, run: Optional[Callable[[Sequence[str]], int]] = None,
                out=None) -> int:
     """0: up to date, updated, or the steps were printed; 1: the check failed or the launcher reported an error."""
     out = out or sys.stdout
     qs = None if args.check else quickstart_install(prefix)
     if qs is not None:
+        cmd = [qs["python"], qs["launcher"], "--action", "update", "--home", qs["home"]] + (["--yes"] if args.yes else [])
         start = Path(qs["launcher"]).with_name("START.cmd")
         if sys.platform == "win32" and start.is_file():
-            # a new window runs START.cmd --action update, and this command ends at once: while it ran, Windows would keep
-            # this environment's python.exe and yasakani.exe in use, and the update reinstalls the package of this environment
-            cmd = ["cmd.exe", "/c", "start", "YASAKANI update", str(start), "--action", "update", "--home", qs["home"]]
-            cmd += ["--yes"] if args.yes else []
+            # Launch the system Python directly in a new console window (not via `cmd.exe /c start`, whose outer-quote
+            # stripping breaks whenever paths contain spaces), and end at once so this venv's files are not in use.
             print("This folder was set up by the quickstart.  Its launcher does the update in a new window:", file=out)
-            print("  %s --action update" % start, file=out, flush=True)
-            return 1 if run(cmd) else 0
-        cmd = [qs["python"], qs["launcher"], "--action", "update", "--home", qs["home"]] + (["--yes"] if args.yes else [])
+            print("  %s %s --action update" % (qs["python"], qs["launcher"]), file=out, flush=True)
+            launcher = _launch_win_new_window if run is None else run
+            return 1 if launcher(cmd) else 0
         print("This folder was set up by the quickstart.  Its launcher does the update:", file=out)
         print("  %s %s --action update" % (qs["python"], qs["launcher"]), file=out, flush=True)
-        return 1 if run(cmd) else 0
+        runner = subprocess.call if run is None else run
+        return 1 if runner(cmd) else 0
     print("Asking github.com for the latest release (one request; nothing about this computer is sent)", file=out, flush=True)
     try:
         rel = latest(api)

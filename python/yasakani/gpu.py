@@ -324,11 +324,45 @@ def has_uuid(g: Optional[GpuInfo]) -> bool:
     return g is not None and bool(g.uuid) and g.uuid.upper().startswith("GPU-")
 
 
+def _is_rocm_gpus(gpus: Sequence[GpuInfo]) -> bool:
+    return bool(gpus) and all(g.driver == "ROCm" for g in gpus)
+
+
+def _rocm_visible(gpus: Sequence[GpuInfo], env: Mapping[str, str]) -> List[GpuInfo]:
+    """Resolve ROCm/HIP visible GPUs honoring ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES, including non-contiguous card indices."""
+    vis = list(gpus)
+    for var in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+        if var not in env:
+            continue
+        entries = [e.strip() for e in (env.get(var) or "").split(",") if e.strip()]
+        nxt: List[GpuInfo] = []
+        for e in entries:
+            if e.isdigit():
+                idx = int(e)
+                if 0 <= idx < len(vis):
+                    nxt.append(vis[idx])
+                else:
+                    m = [g for g in vis if g.index == idx]
+                    if len(m) == 1:
+                        nxt.append(m[0])
+            elif e.upper().startswith("GPU-"):
+                m = [g for g in vis if g.uuid and g.uuid.lower().startswith(e.lower())]
+                if len(m) == 1:
+                    nxt.append(m[0])
+        vis = nxt
+    return vis
+
+
 def numbering(environ: Optional[Mapping[str, str]] = None, gpus: Optional[Sequence[GpuInfo]] = None) -> str:
     """How ``--device`` relates to nvidia-smi's GPU numbers (one line for ``yasakani info`` on a PC with several GPUs).  With ``gpus``
     (nvidia-smi's list) it also says whether the commands that load the model let the engine see only that GPU (0.1.6): not for a GPU
     whose UUID nvidia-smi did not give."""
     env = os.environ if environ is None else environ
+    if gpus and _is_rocm_gpus(gpus):
+        for var in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+            if var in env:
+                return "--device counts only the GPUs in %s=%s, in that order" % (var, env.get(var))
+        return "--device N selects the N-th ROCm GPU above (0-based)"
     if "CUDA_VISIBLE_DEVICES" in env:
         return "--device counts only the GPUs in CUDA_VISIBLE_DEVICES=%s, in that order" % env.get("CUDA_VISIBLE_DEVICES")
     if not _pci_order(env):
@@ -406,13 +440,17 @@ def visible_only(det: Detected, environ: Optional[Mapping[str, str]] = None) -> 
 
 
 def select(gpus: Sequence[GpuInfo], device: int = 0, environ: Optional[Mapping[str, str]] = None) -> List[GpuInfo]:
-    """The GPU(s) that CUDA device ``device`` can be.  nvidia-smi numbers GPUs in PCI order; CUDA does too only with
+    """The GPU(s) that CUDA/HIP device ``device`` can be.  nvidia-smi numbers GPUs in PCI order; CUDA does too only with
     ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` (its default puts the fastest first; since 0.1.5 the package sets PCI_BUS_ID when it is not set,
-    :func:`yasakani._native.pci_bus_order`), and ``CUDA_VISIBLE_DEVICES`` renumbers them."""
+    :func:`yasakani._native.pci_bus_order`), and ``CUDA_VISIBLE_DEVICES`` renumbers them.  On AMD ROCm, ``ROCR_VISIBLE_DEVICES``
+    and ``HIP_VISIBLE_DEVICES`` select GPUs in ordinal order (supporting non-contiguous rocm-smi card numbers)."""
     env = os.environ if environ is None else environ
     gpus = list(gpus)
     if not gpus or device < 0:
         return []
+    if _is_rocm_gpus(gpus):
+        vis = _rocm_visible(gpus, env)
+        return [vis[device]] if 0 <= device < len(vis) else []
     pci_order = _pci_order(env)
     if "CUDA_VISIBLE_DEVICES" in env:
         entries = [e.strip() for e in (env.get("CUDA_VISIBLE_DEVICES") or "").split(",") if e.strip()]
@@ -434,11 +472,14 @@ def select(gpus: Sequence[GpuInfo], device: int = 0, environ: Optional[Mapping[s
 
 def detect(device: int = 0, environ: Optional[Mapping[str, str]] = None, gpus: Optional[Sequence[GpuInfo]] = None,
            run: Callable = subprocess.run) -> Detected:
-    """Ask nvidia-smi once (unless ``gpus`` is given) and match CUDA device ``device``.  Never raises."""
+    """Ask nvidia-smi once (unless ``gpus`` is given) and match CUDA/HIP device ``device``.  Never raises."""
     if gpus is None:
         gpus = query(environ, run=run) or []
     env = os.environ if environ is None else environ
-    numbered = bool(gpus) and "CUDA_VISIBLE_DEVICES" not in env and (len(gpus) == 1 or _pci_order(env))
+    if _is_rocm_gpus(gpus):
+        numbered = ("ROCR_VISIBLE_DEVICES" not in env) and ("HIP_VISIBLE_DEVICES" not in env)
+    else:
+        numbered = bool(gpus) and "CUDA_VISIBLE_DEVICES" not in env and (len(gpus) == 1 or _pci_order(env))
     return Detected(gpus=list(gpus), candidates=select(gpus, device, environ), device=device, numbered=numbered)
 
 
@@ -447,7 +488,9 @@ def describe(g: GpuInfo) -> str:
     if g.tested:
         return "RTX 5090: the card YASAKANI is tested and tuned on"
     if g.arch == "old":
-        return "compute capability %s: below 7.0, the engine has no code for it" % g.cc_text
+        if g.compute_cap is not None and g.compute_cap < (7, 0):
+            return "compute capability %s: below 7.0, the engine has no code for it" % g.cc_text
+        return "compute capability %s: the engine has no code for it (it is built for 7.0 Volta, 8.6, 8.9 and 12.x)" % g.cc_text
     if g.arch == "no-code":
         return "compute capability %s: the engine has no code for it (it is built for 7.0 Volta, 8.6, 8.9 and 12.x)" % g.cc_text
     if g.total_mib is not None and g.total_mib < COMPACT_MIN_TOTAL_MIB:
@@ -490,6 +533,7 @@ class ContextPlan:
                                           # the files, the overhead and MARGIN_MIB (None = not known; plan_given_context also leaves it
                                           # None on a card of FULL_CONTEXT_MIN_TOTAL_MIB or more)
     tight: bool = False                   # True when TIGHT_CARD_ENV was chosen (12 GB-class card with compact weights)
+    extra_margin_mib: int = 0             # platform safety margin applied when planning (e.g. Linux 16 GB cards)
 
 
 def _is_tight_12gb(g, weights_bytes: int) -> bool:
@@ -775,13 +819,14 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
             plan.notes.append("note: this PC has %d GPUs and their memory could not be read; the context stays %d tokens"
                               % (len(det.candidates), pack.max_ctx))
         return plan
-    if not extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB:
+    lp = max(1, int(loop_passes))
+    if not extended and lp <= 1 and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB:
         return plan
     plan.free_mib = g.free_mib
     plat_margin = platform_margin_mib(os_name, g.total_mib)
-    lp = max(1, int(loop_passes))
+    plan.extra_margin_mib = plat_margin
     loop_extra = LOOP_ADAPTER_MIB if lp > 1 else 0
-    extra = (BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
+    extra = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
     n, head_off = choose(g.free_mib - reserve_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
                          extra_margin_mib=plat_margin, tp=tp, loop_passes=lp)
     if reserve_mib:                              # not at the cost of more than half of the context: then the plan of the other
@@ -801,7 +846,7 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
             "the model does not fit in the free GPU memory (%d of %d MiB free; it needs about %d MiB with a context of %d tokens).  "
             "%sClose other programs that use the GPU%s, or give --max-ctx to try anyway."
             % (g.free_mib, g.total_mib, int((sizes[0] // tp + sizes[1]) / MIB + overhead_mib(sizes[0], tight=plan.tight) + MARGIN_MIB
-                                            + plat_margin + loop_extra + MIN_CONTEXT * kv_b / MIB),
+                                            + plat_margin + extra + MIN_CONTEXT * kv_b / MIB),
                MIN_CONTEXT, _which_gpu(det, sizes, limit, os_name=os_name),
                "" if sizes[0] / MIB <= QUALITY_WEIGHTS_MIB else ", or use the fastest model"))
     if head_off:
@@ -848,13 +893,14 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
     g = tp_worst(det, tp_pair, env) if tp_pair is not None else det.worst()
     sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
     _small_card_env(plan, g, sizes[0], tp=tp)
-    if g is None or g.total_mib is None or g.free_mib is None or (not extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB):
+    lp = max(1, int(loop_passes))
+    if g is None or g.total_mib is None or g.free_mib is None or (not extended and lp <= 1 and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB):
         return plan
     plan.free_mib = g.free_mib
     plat_margin = platform_margin_mib(os_name, g.total_mib)
-    lp = max(1, int(loop_passes))
+    plan.extra_margin_mib = plat_margin
     loop_extra = LOOP_ADAPTER_MIB if lp > 1 else 0
-    extra = (BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
+    extra = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
     _reserve_note(plan, reserve_mib, False)
     over = overhead_mib(sizes[0], tight=plan.tight)
     kv_b = kv_bytes_per_token(plan.tight, loop_passes=lp) // tp
@@ -870,8 +916,8 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
         plan.notes.append("note: the output head of the draft model (%s, %.1f GiB) is not loaded: it does not fit beside %d tokens of "
                           "context in the free GPU memory (%d of %d MiB free); each pass takes %s longer (measured on the RTX 5090)"
                           % (pack.draft_head.name, sizes[2] / (1 << 30), plan.max_ctx, g.free_mib, g.total_mib, HEAD_SLOWER))
-        if extended and fit_tokens(g.free_mib - reserve_mib - extra, w_rank + sizes[1], over, tight=plan.tight,
-                                   extra_margin_mib=plat_margin, kv_bytes=kv_b) < plan.max_ctx:
+        if (extended or lp > 1) and fit_tokens(g.free_mib - reserve_mib - extra, w_rank + sizes[1], over, tight=plan.tight,
+                                               extra_margin_mib=plat_margin, kv_bytes=kv_b) < plan.max_ctx:
             plan.notes.append("warning: %d tokens of context may not fit in the free GPU memory (%d of %d MiB free); trying anyway.  "
                               "%s  Lower --max-ctx if needed."
                               % (plan.max_ctx, g.free_mib, g.total_mib, _overflow_sentence(os_name)))
@@ -880,21 +926,22 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
 
 # ---- several requests at once (serve --parallel N; experimental) ------------------------------------------------------------------
 def parallel_fit(free_mib: float, files_bytes: int, overhead: int, n: int, kv_bytes: int = KV5_BYTES_PER_TOKEN,
-                 slot_bytes: int = SLOT_MIB * MIB) -> int:
+                 slot_bytes: int = SLOT_MIB * MIB, *, extra_margin_mib: int = 0) -> int:
     """How many tokens of context fit for the carrier and ``n`` stream slots, all with the same context:
     (n + 1) x context x kv_bytes + n x slot_bytes + files + overhead + margin <= free (0 when nothing fits)."""
-    room = free_mib - files_bytes / MIB - overhead - MARGIN_MIB - n * slot_bytes / MIB
+    room = free_mib - files_bytes / MIB - overhead - MARGIN_MIB - int(extra_margin_mib) - n * slot_bytes / MIB
     return max(0, int(room * MIB // ((n + 1) * kv_bytes)))
 
 
 def choose_parallel(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int, n: int,
-                    kv_bytes: int = KV5_BYTES_PER_TOKEN, slot_bytes: int = SLOT_MIB * MIB, tight: bool = False) -> Tuple[int, bool]:
+                    kv_bytes: int = KV5_BYTES_PER_TOKEN, slot_bytes: int = SLOT_MIB * MIB, tight: bool = False,
+                    *, extra_margin_mib: int = 0) -> Tuple[int, bool]:
     """:func:`choose` for ``n`` stream slots: (context, head_off).  The same steps and the same rule for the draft model's output head
     (left out under HEAD_OFF_BELOW when that gives more room)."""
     over = overhead_mib(weights_bytes, tight=tight)
 
     def ctx(files):
-        k = parallel_fit(free_mib, files, over, n, kv_bytes, slot_bytes)
+        k = parallel_fit(free_mib, files, over, n, kv_bytes, slot_bytes, extra_margin_mib=extra_margin_mib)
         return model_max if k >= model_max else (k // CONTEXT_STEP) * CONTEXT_STEP
 
     with_head = ctx(weights_bytes + draft_bytes + head_bytes)
@@ -906,7 +953,8 @@ def choose_parallel(free_mib: float, weights_bytes: int, draft_bytes: int, head_
     return with_head, False
 
 
-def plan_parallel(pack, det: Detected, n: int, reserve_mib: int = 0, max_ctx_limit: Optional[int] = None) -> ContextPlan:
+def plan_parallel(pack, det: Detected, n: int, reserve_mib: int = 0, max_ctx_limit: Optional[int] = None,
+                  os_name: Optional[str] = None) -> ContextPlan:
     """The context for ``n`` requests at once (serve --parallel n): the carrier and every stream slot take the same context, the
     longest that fits the free GPU memory, a multiple of CONTEXT_STEP and at most ``max_ctx_limit`` (default: the model's own); on
     every card (the RTX 5090 included, where the model's own context does not fit n + 1 times).  The draft model's output head is left
@@ -925,11 +973,15 @@ def plan_parallel(pack, det: Detected, n: int, reserve_mib: int = 0, max_ctx_lim
                           "one request at a time (give --max-ctx to choose the context yourself)" % n)
         return plan
     plan.free_mib = g.free_mib
+    plat_margin = platform_margin_mib(os_name, g.total_mib)
+    plan.extra_margin_mib = plat_margin
     extra = BIG_CARD_LOAD_EXTRA_MIB if (extended and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0
     free = g.free_mib - reserve_mib - extra
-    ctx, head_off = choose_parallel(free, sizes[0], sizes[1], sizes[2], limit, n, tight=plan.tight)
+    ctx, head_off = choose_parallel(free, sizes[0], sizes[1], sizes[2], limit, n, tight=plan.tight,
+                                    extra_margin_mib=plat_margin)
     if reserve_mib:                              # not at the cost of more than half of the context (as plan_context)
-        plain = choose_parallel(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit, n, tight=plan.tight)
+        plain = choose_parallel(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit, n, tight=plan.tight,
+                                extra_margin_mib=plat_margin)
         if ctx < MIN_CONTEXT or 2 * ctx < plain[0]:
             ctx, head_off = plain
             if ctx >= MIN_CONTEXT:
@@ -937,7 +989,8 @@ def plan_parallel(pack, det: Detected, n: int, reserve_mib: int = 0, max_ctx_lim
             free, reserve_mib = g.free_mib - extra, 0
     if ctx < MIN_CONTEXT:
         fits = [m for m in range(n - 1, 1, -1)
-                if choose_parallel(free, sizes[0], sizes[1], sizes[2], limit, m, tight=plan.tight)[0] >= MIN_CONTEXT]
+                if choose_parallel(free, sizes[0], sizes[1], sizes[2], limit, m, tight=plan.tight,
+                                   extra_margin_mib=plat_margin)[0] >= MIN_CONTEXT]
         raise YasakaniError(
             "--parallel %d does not fit in the free GPU memory (%d of %d MiB free): every request needs a context of at least %d tokens "
             "of its own.  %s" % (n, g.free_mib, g.total_mib, MIN_CONTEXT, ("--parallel %d fits." % fits[0]) if fits
@@ -957,7 +1010,8 @@ def plan_parallel(pack, det: Detected, n: int, reserve_mib: int = 0, max_ctx_lim
     return plan
 
 
-def plan_given_parallel(pack, det: Detected, max_ctx: int, n: int, reserve_mib: int = 0) -> ContextPlan:
+def plan_given_parallel(pack, det: Detected, max_ctx: int, n: int, reserve_mib: int = 0,
+                        os_name: Optional[str] = None) -> ContextPlan:
     """The plan for ``n`` requests at once with a context given by --max-ctx: the context stays as given (as for one request, it is
     tried even where the rule says it does not fit, with a warning); the draft model's output head is left out when the contexts fit
     only without it.  Unchanged when nvidia-smi gave no answer.  As plan_given_context, it sets ``room_mib``: the free memory left beside
@@ -970,17 +1024,19 @@ def plan_given_parallel(pack, det: Detected, max_ctx: int, n: int, reserve_mib: 
     if g is None or g.total_mib is None or g.free_mib is None:
         return plan
     plan.free_mib = g.free_mib
+    plat_margin = platform_margin_mib(os_name, g.total_mib)
+    plan.extra_margin_mib = plat_margin
     over = overhead_mib(sizes[0], tight=plan.tight)
     _reserve_note(plan, reserve_mib, False)
     free = g.free_mib - reserve_mib
 
     def room(files_bytes: int) -> int:
-        return int(g.free_mib - files_bytes / MIB - over - MARGIN_MIB - n * SLOT_MIB - (n + 1) * plan.max_ctx * KV5_BYTES_PER_TOKEN / MIB)
+        return int(g.free_mib - files_bytes / MIB - over - MARGIN_MIB - plat_margin - n * SLOT_MIB - (n + 1) * plan.max_ctx * KV5_BYTES_PER_TOKEN / MIB)
 
     plan.room_mib = room(sum(sizes))
-    if parallel_fit(free, sum(sizes), over, n) >= plan.max_ctx:
+    if parallel_fit(free, sum(sizes), over, n, extra_margin_mib=plat_margin) >= plan.max_ctx:
         return plan
-    if parallel_fit(free, sizes[0] + sizes[1], over, n) >= plan.max_ctx:
+    if parallel_fit(free, sizes[0] + sizes[1], over, n, extra_margin_mib=plat_margin) >= plan.max_ctx:
         plan.room_mib = room(sizes[0] + sizes[1])
         plan.env["YSKN_BDR_SHEAD"] = "0"
         plan.notes.append("note: the output head of the draft model (%s, %.1f GiB) is not loaded: it does not fit beside %d requests "
@@ -990,15 +1046,16 @@ def plan_given_parallel(pack, det: Detected, max_ctx: int, n: int, reserve_mib: 
         return plan
     plan.notes.append("warning: %d requests with %d tokens of context each do not fit in the free GPU memory (%d of %d MiB free); "
                       "trying anyway.  %s  Lower --max-ctx or --parallel."
-                      % (n, plan.max_ctx, g.free_mib, g.total_mib, _overflow_sentence()))
+                      % (n, plan.max_ctx, g.free_mib, g.total_mib, _overflow_sentence(os_name)))
     return plan
 
 
-def parallel_need_mib(files_bytes: int, weights_bytes: int, ctx: int, n: int, kv_bytes: int, slot_bytes: int) -> float:
+def parallel_need_mib(files_bytes: int, weights_bytes: int, ctx: int, n: int, kv_bytes: int, slot_bytes: int,
+                      *, tight: bool = False, extra_margin_mib: int = 0) -> float:
     """GPU memory for the model, the carrier's context and ``n`` stream slots by the engine's own numbers (yskn_ms_info: the KV bytes
     of one position of one sequence in its KV format, the bytes of one slot besides its KV): (n + 1) x ctx x kv_bytes + the carrier's
     position table + n x (slot_bytes + SLOT_ALLOC_MIB) + the files, the overhead and the margin."""
-    return (files_bytes / MIB + overhead_mib(weights_bytes) + MARGIN_MIB
+    return (files_bytes / MIB + overhead_mib(weights_bytes, tight=tight) + MARGIN_MIB + int(extra_margin_mib)
             + (ctx * (kv_bytes + POSITION_TABLE_BYTES) + n * (ctx * kv_bytes + slot_bytes + SLOT_ALLOC_MIB * MIB)) / MIB)
 
 
@@ -1016,14 +1073,18 @@ def check_parallel(pack, plan: Optional[ContextPlan], info, n: int) -> Tuple[int
         return n, None
     w = pack.weights.stat().st_size
     files = w + pack.draft.stat().st_size + (pack.draft_head.stat().st_size if info.draft_head else 0)
+    tight = bool(getattr(plan, "tight", False))
+    extra_margin = int(getattr(plan, "extra_margin_mib", 0))
     m = n
     room = plan.free_mib - plan.reserve_mib      # --prefill new on a card under FULL_CONTEXT_MIN_TOTAL_MIB keeps its reserve
     kept = " (besides %d MiB kept for the new prompt reading)" % plan.reserve_mib if plan.reserve_mib else ""
-    while m >= 2 and parallel_need_mib(files, w, info.max_ctx, m, info.kv_bytes_per_position, info.slot_bytes) > room:
+    while m >= 2 and parallel_need_mib(files, w, info.max_ctx, m, info.kv_bytes_per_position, info.slot_bytes,
+                                       tight=tight, extra_margin_mib=extra_margin) > room:
         m -= 1
     if m == n:
         return n, None
-    need = parallel_need_mib(files, w, info.max_ctx, n, info.kv_bytes_per_position, info.slot_bytes)
+    need = parallel_need_mib(files, w, info.max_ctx, n, info.kv_bytes_per_position, info.slot_bytes,
+                             tight=tight, extra_margin_mib=extra_margin)
     if m >= 2:
         return m, ("note: by the engine's own numbers %d requests with %d tokens of context each need about %d MiB and %d MiB are free%s; "
                    "serving %d at a time" % (n, info.max_ctx, need, room, kept, m))

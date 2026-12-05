@@ -6,11 +6,12 @@ from __future__ import annotations
 import ctypes as C
 from contextlib import contextmanager
 import locale
+import os
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -245,10 +246,15 @@ class Engine:
         self.wide_result = None                   # what the check decided (widecheck.WideResult), after warmup()
         self._wide_backoffs = 0                   # back-offs and wide passes of the copy loop in this process (widecheck.recheck_due)
         self._wide_passes_seen = 0
-        self.utf8_paths = _narrow_paths_as_utf8([p for p in (pack.weights, pack.draft, pack.draft_head, pack.kv_profile) if p is not None])
+        loop_adapter_path = self.profile.env.get("YSKN_LOOP_ADAPTER") or os.environ.get("YSKN_LOOP_ADAPTER")
+        self.utf8_paths = _narrow_paths_as_utf8([p for p in (pack.weights, pack.draft, pack.draft_head, pack.kv_profile, loop_adapter_path) if p])
         self.removed_env = self.profile.apply()
         if self.utf8_paths:
-            _put_narrow_env_utf8({k: v for k, v in self.profile.env.items() if k == "YSKN_BDR_SHEAD"})
+            narrow_env = {k: v for k, v in self.profile.env.items() if k in ("YSKN_BDR_SHEAD", "YSKN_LOOP_ADAPTER") and v}
+            if "YSKN_LOOP_ADAPTER" not in narrow_env and loop_adapter_path:
+                narrow_env["YSKN_LOOP_ADAPTER"] = loop_adapter_path
+            if narrow_env:
+                _put_narrow_env_utf8(narrow_env)
         self.lib = lib or NativeLib(dll)
         self._f = self.lib.fn
         self._lock = threading.RLock()
@@ -284,6 +290,7 @@ class Engine:
         self._slot_sampling: List[Optional[Sampling]] = []  # the sampling each slot made so far holds (None = not known)
         self._msb: Optional[_MsBuffers] = None
         self.suppressed_count = 0
+        self.suppressed_ids: FrozenSet[int] = frozenset()
 
     # ---- plumbing --------------------------------------------------------------------------------------------------------------
     def _check(self, rc: int) -> None:
@@ -384,12 +391,14 @@ class Engine:
                 if fn is not None:
                     self._check(fn(self._e, None, 0))
                 self.suppressed_count = 0
+                self.suppressed_ids = frozenset()
                 return 0
             if fn is None:
                 raise YasakaniError("this engine library does not support output token suppression (yskn_set_suppress)")
             arr = np.ascontiguousarray(token_ids, dtype=np.int32)
             self._check(fn(self._e, arr.ctypes.data, int(arr.size)))
             self.suppressed_count = int(arr.size)
+            self.suppressed_ids = frozenset(int(x) for x in arr.tolist())
             return self.suppressed_count
 
     @contextmanager
