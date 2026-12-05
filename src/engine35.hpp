@@ -571,6 +571,7 @@ private:
   int opt_rp_defer_ = 0; cudaGraphExec_t rp_graph_ = nullptr; bool rp_deferred_ = false;   
   void rp_launch() { if (rp_deferred_) { cudaStreamWaitEvent(st2_, ev_v_, 0); cudaGraphLaunch(rp_graph_, st2_); cudaEventRecord(ev_rp_, st2_); rp_deferred_ = false; } }
   void replay_fence() { if (rp_pending_) { rp_launch(); cudaStreamWaitEvent(st_, ev_rp_, 0); rp_pending_ = false; } }
+  void replay_body(int rows, bool keep);
   float *h_ = nullptr, *alpha_ = nullptr, *z_ = nullptr, *gq_ = nullptr, *gk_ = nullptr, *gv_ = nullptr, *gbeta_ = nullptr, *gg_ = nullptr, *core_ = nullptr;
   float *wy_w_ = nullptr, *wy_u_ = nullptr, *wy_a_ = nullptr;
   uint8_t *fa2_sc_k_ = nullptr, *fa2_sc_vt_ = nullptr;

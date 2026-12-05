@@ -85,25 +85,44 @@ int dt_sm_count() {
   return cached;
 }
 
+bool dt_can_coreside(const void* fn, int threads, int req_ctas, int sm_reserve = 4) {
+  const int sms = dt_sm_count();
+  const int avail_sms = sms - sm_reserve;
+  if (avail_sms <= 0 || req_ctas <= 0) return false;
+  int occ = 0;
+  if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fn, threads, 0) != cudaSuccess || occ <= 0) {
+    return false;
+  }
+  return (occ * avail_sms) >= req_ctas;
+}
+
 // ============================================================================
 // Blackwell sm_120a PTX Primitives
-//   - dt_ldl2pf_*: streaming 1-use weights (no L1 pollute, 256B L2 prefetch)
+//   - dt_ldl2pf_*: streaming 1-use weights (no L1 pollute, 256B L2 prefetch on sm_90+)
 //   - dt_ldca_*:   coherent L1+L2 cached loads (safe after griddepcontrol.wait!)
 //   - dt_ldcg_*:   L1-bypass L2 coherent loads (for manual GPU L2 barriers)
 // ============================================================================
 
 __device__ __forceinline__ uint4 dt_ldl2pf_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint4 r;
   asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
   return r;
+#else
+  return __ldg(p);
+#endif
 }
 
 __device__ __forceinline__ int4 dt_ldl2pf_i4(const int4* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   int4 r;
   asm volatile("ld.global.L1::no_allocate.L2::256B.v4.s32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
   return r;
+#else
+  return __ldg(p);
+#endif
 }
 
 __device__ __forceinline__ uint4 dt_ldca_u4(const uint4* p) {
@@ -1389,6 +1408,58 @@ k_dt_gemv_lnord_tp(
 // COMPONENT 1B: Ultra-Fast 64-CTA HC_combine_norm +
 //               1-Kernel In-Register Fused [2048,4096] GEMV + HC_combine_norm!
 // ============================================================================
+
+// Zero-barrier fallback for GPUs with fewer SMs where 64-CTA spin-barrier cannot safely co-reside.
+// Grid: dim3(T), Block: 128 (4 warps = 4 streams, 64 cols/lane = 2048 cols/stream).
+__global__ void __launch_bounds__(128)
+k_dt_hc_combine_norm_nobar(
+    float* __restrict__ H, const float* __restrict__ y, const float* __restrict__ inj4,
+    const float* __restrict__ next_w1p,
+    float* __restrict__ Hn_next, __half* __restrict__ Hn_h_next,
+    int32_t* __restrict__ Hn_qx_next, float* __restrict__ Hn_xsc_next,
+    float eps) {
+  const int t    = static_cast<int>(blockIdx.x);
+  const int s    = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const float alpha = dt_ldca_f32(inj4 + static_cast<size_t>(t) * 4 + s);
+  const size_t h_base = (static_cast<size_t>(t) * 4 + s) * 2048;
+  const float* y_row  = y + static_cast<size_t>(t) * 2048;
+
+  float ss = 0.0f;
+  for (int blk = 0; blk < 64; ++blk) {
+    const int c = blk * 32 + lane;
+    const float hv = fmaf(alpha, dt_ldca_f32(y_row + c), dt_ldca_f32(H + h_base + c));
+    H[h_base + c] = hv;
+    ss += hv * hv;
+  }
+  if (!next_w1p) return;
+
+  const float tot = dt_warp_sum(ss);
+  const float r = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+  const float* w_row = next_w1p + static_cast<size_t>(s) * 2048;
+  for (int blk = 0; blk < 64; ++blk) {
+    const int c = blk * 32 + lane;
+    const float hn = H[h_base + c] * r * __ldg(w_row + c);
+    Hn_next[h_base + c] = hn;
+    if (Hn_h_next) Hn_h_next[h_base + c] = __float2half_rn(hn);
+    if (Hn_qx_next && Hn_xsc_next) {
+      const float am = dt_warp_max(fabsf(hn));
+      const float sc = am * (1.0f / 127.0f);
+      const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+      const int qi = max(-127, min(127, __float2int_rn(hn * inv)));
+      const uint32_t q0 = static_cast<uint32_t>(qi) & 0xFFu;
+      const uint32_t q1 = __shfl_down_sync(0xffffffffu, q0, 1);
+      const uint32_t q2 = __shfl_down_sync(0xffffffffu, q0, 2);
+      const uint32_t q3 = __shfl_down_sync(0xffffffffu, q0, 3);
+      const size_t qbase = (static_cast<size_t>(t) * 4 + s) * 512 + blk * 8;
+      if ((lane & 3) == 0) {
+        Hn_qx_next[qbase + (lane >> 2)] =
+            static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+      }
+      if (lane == 0) Hn_xsc_next[(static_cast<size_t>(t) * 4 + s) * 64 + blk] = sc;
+    }
+  }
+}
 
 template <bool UsePDL>
 __global__ void __launch_bounds__(128, 8)
@@ -4371,6 +4442,14 @@ cudaError_t q4_dense_gemv_lnord(
 cudaError_t q4_hc_combine_norm_turbo(
     Q4DenseTurboWorkspace& ws, const float* y, const Q4HcCombineNormDesc& hc,
     int T, bool use_pdl, cudaStream_t stream) {
+  const void* fn = use_pdl
+      ? reinterpret_cast<const void*>(k_dt_hc_combine_norm_64<true>)
+      : reinterpret_cast<const void*>(k_dt_hc_combine_norm_64<false>);
+  if (!dt_can_coreside(fn, 128, 64, 4)) {
+    k_dt_hc_combine_norm_nobar<<<dim3(T), dim3(128), 0, stream>>>(
+        hc.H, y, hc.inj4, hc.next_w1p, hc.Hn_next, hc.Hn_h_next, hc.Hn_qx_next, hc.Hn_xsc_next, hc.eps);
+    return cudaGetLastError();
+  }
   uint32_t* bar = ws.d_bar + 0 * Q4DenseTurboWorkspace::kBarStride;
   return use_pdl
       ? dt_launch(k_dt_hc_combine_norm_64<true>,  dim3(64), dim3(128), 0, true,  stream,
@@ -4386,8 +4465,12 @@ cudaError_t q4_dense_out_hc_nvfp4(
     const __half* x_h, const Q4HcCombineNormDesc& hc,
     int T, bool use_pdl, cudaStream_t stream) {
   if (w.N != 2048) return cudaErrorInvalidValue;
-  if (T == 1) {
-    const int ctas = dt_sm_count();  // 170 CTAs (1 CTA/SM x 384 thr = 12 warps/SM, 2x less barrier contention!)
+  const int sms = dt_sm_count();
+  const int ctas = sms - 6;
+  const void* fn_m1 = use_pdl
+      ? reinterpret_cast<const void*>(k_dt_out_hc_nvfp4_m1<true>)
+      : reinterpret_cast<const void*>(k_dt_out_hc_nvfp4_m1<false>);
+  if (T == 1 && sms >= 144 && ctas >= 128 && dt_can_coreside(fn_m1, 384, ctas, 4)) {
     uint32_t* bar = ws.d_bar + 0 * Q4DenseTurboWorkspace::kBarStride;
     cudaError_t e = use_pdl
         ? dt_launch(k_dt_out_hc_nvfp4_m1<true>,  dim3(ctas), dim3(384), 0, true,  stream,
@@ -4412,8 +4495,12 @@ cudaError_t q4_dense_out_hc_q8(
     const int32_t* qx, const float* xsc, const Q4HcCombineNormDesc& hc,
     int T, bool use_pdl, cudaStream_t stream) {
   if (w.N != 2048) return cudaErrorInvalidValue;
-  if (T == 1) {
-    const int ctas = dt_sm_count();  // 170 CTAs x 384 thr
+  const int sms = dt_sm_count();
+  const int ctas = sms - 6;
+  const void* fn_m1 = use_pdl
+      ? reinterpret_cast<const void*>(k_dt_out_hc_q8_m1<true>)
+      : reinterpret_cast<const void*>(k_dt_out_hc_q8_m1<false>);
+  if (T == 1 && sms >= 144 && ctas >= 128 && dt_can_coreside(fn_m1, 384, ctas, 4)) {
     uint32_t* bar = ws.d_bar + 0 * Q4DenseTurboWorkspace::kBarStride;
     cudaError_t e = use_pdl
         ? dt_launch(k_dt_out_hc_q8_m1<true>,  dim3(ctas), dim3(384), 0, true,  stream,
@@ -4442,7 +4529,13 @@ cudaError_t q4_dense_out_hc_lnord(
     cudaError_t e = q4_dense_lnord_rot_in(x_f32, w.sg_in, ws.d_lno_qx, ws.d_lno_alpha, T, w.K, use_pdl, stream);
     if (e != cudaSuccess) return e;
   }
-  if (T == 1) {
+  const int sms = dt_sm_count();
+  const void* fn_ln = (w.K_bits == 6)
+      ? (use_pdl ? reinterpret_cast<const void*>(k_dt_out_hc_lnord_m1<6, true>)
+                 : reinterpret_cast<const void*>(k_dt_out_hc_lnord_m1<6, false>))
+      : (use_pdl ? reinterpret_cast<const void*>(k_dt_out_hc_lnord_m1<8, true>)
+                 : reinterpret_cast<const void*>(k_dt_out_hc_lnord_m1<8, false>));
+  if (T == 1 && sms >= 144 && dt_can_coreside(fn_ln, 256, 128, 4)) {
     uint32_t* bar = ws.d_bar + 0 * Q4DenseTurboWorkspace::kBarStride;
     auto run = [&](auto k_tag) -> cudaError_t {
       constexpr int KB = decltype(k_tag)::value;
@@ -4478,13 +4571,17 @@ cudaError_t q4_hc_pre_nvfp4(
     float* x_out, __half* x_h_out, float* inj_out,
     int T, bool single_kernel_m1, bool use_pdl, cudaStream_t stream) {
   const int sms = dt_sm_count();
-  if (T == 1 && single_kernel_m1) {
+  const int ctas_m1 = sms - 6;
+  const void* fn_m1 = use_pdl
+      ? reinterpret_cast<const void*>(k_dt_hc_pre_fused_nvfp4_m1<true>)
+      : reinterpret_cast<const void*>(k_dt_hc_pre_fused_nvfp4_m1<false>);
+  if (T == 1 && single_kernel_m1 && sms >= 144 && ctas_m1 >= 128 && dt_can_coreside(fn_m1, 512, ctas_m1, 4)) {
     uint32_t* bar = ws.d_bar + 1 * Q4DenseTurboWorkspace::kBarStride;
     return use_pdl
-        ? dt_launch(k_dt_hc_pre_fused_nvfp4_m1<true>,  dim3(sms), dim3(512), 0, true,  stream,
+        ? dt_launch(k_dt_hc_pre_fused_nvfp4_m1<true>,  dim3(ctas_m1), dim3(512), 0, true,  stream,
                     w_down.w, w_down.ws, w_down.w_out, w_inj_bf16, w_up.w, w_up.ws, w_up.w_out,
                     Hn, Hn_h, x_out, x_h_out, inj_out, bar, bar + 1, ws.d_lo_part_slots)
-        : dt_launch(k_dt_hc_pre_fused_nvfp4_m1<false>, dim3(sms), dim3(512), 0, false, stream,
+        : dt_launch(k_dt_hc_pre_fused_nvfp4_m1<false>, dim3(ctas_m1), dim3(512), 0, false, stream,
                     w_down.w, w_down.ws, w_down.w_out, w_inj_bf16, w_up.w, w_up.ws, w_up.w_out,
                     Hn, Hn_h, x_out, x_h_out, inj_out, bar, bar + 1, ws.d_lo_part_slots);
   }
@@ -4504,11 +4601,14 @@ cudaError_t q4_hc_pre_nvfp4(
         : dt_launch(k_dt_hc_up_mix_2k<0, 1, false>, dim3(512), dim3(128), 0, false, stream,
                     w_up.w, w_up.ws, w_up.w_out, ws.d_hc_lo, ws.d_hc_lo_h, nullptr, nullptr, Hn, x_out, x_h_out, 1);
   }
-  // M=2..8 NVFP4 HC: 1-Kernel 144/128-CTA Bank-Conflict-Free High-Occ Fused TC on >=144 SMs (RTX 5090),
+  // M=2..8 NVFP4 HC: 1-Kernel 144/128-CTA Bank-Conflict-Free High-Occ Fused TC on >=150 SMs (RTX 5090),
   //                  16 barrier-free parallel W_inj CTAs overlap Phase 1+2 with ZERO barrier stall!
-  //                  Non-Barrier 2-Kernel PDL TC on smaller GPUs (RTX 3090/4090)!
+  //                  Non-Barrier 2-Kernel PDL TC on smaller GPUs (RTX 3090/4090/5070 Ti)!
   const int n_ctas = (w_inj_bf16 != nullptr) ? 144 : 128;
-  if (sms >= n_ctas) {
+  const void* fn_m8 = use_pdl
+      ? reinterpret_cast<const void*>(k_dt_hc_pre_fused_tc_m8<0, true>)
+      : reinterpret_cast<const void*>(k_dt_hc_pre_fused_tc_m8<0, false>);
+  if (sms >= n_ctas + 6 && dt_can_coreside(fn_m8, 256, n_ctas, 4)) {
     uint32_t* bar = ws.d_bar + 2 * Q4DenseTurboWorkspace::kBarStride;
     return use_pdl
         ? dt_launch(k_dt_hc_pre_fused_tc_m8<0, true>,  dim3(n_ctas), dim3(256), 0, true,  stream,
@@ -4547,13 +4647,17 @@ cudaError_t q4_hc_pre_q8(
     float* x_out, __half* x_h_out, float* inj_out,
     int T, bool single_kernel_m1, bool use_pdl, cudaStream_t stream) {
   const int sms = dt_sm_count();
-  if (T == 1 && single_kernel_m1) {
+  const int ctas_m1 = sms - 6;
+  const void* fn_m1 = use_pdl
+      ? reinterpret_cast<const void*>(k_dt_hc_pre_fused_q8_m1<true>)
+      : reinterpret_cast<const void*>(k_dt_hc_pre_fused_q8_m1<false>);
+  if (T == 1 && single_kernel_m1 && sms >= 144 && ctas_m1 >= 128 && dt_can_coreside(fn_m1, 512, ctas_m1, 4)) {
     uint32_t* bar = ws.d_bar + 1 * Q4DenseTurboWorkspace::kBarStride;
     return use_pdl
-        ? dt_launch(k_dt_hc_pre_fused_q8_m1<true>,  dim3(sms), dim3(512), 0, true,  stream,
+        ? dt_launch(k_dt_hc_pre_fused_q8_m1<true>,  dim3(ctas_m1), dim3(512), 0, true,  stream,
                     w_down.wq, w_down.ws, w_inj_bf16, w_up.wq, w_up.ws,
                     Hn, Hn_qx, Hn_xsc, x_out, x_h_out, inj_out, bar, bar + 1, ws.d_lo_part_slots)
-        : dt_launch(k_dt_hc_pre_fused_q8_m1<false>, dim3(sms), dim3(512), 0, false, stream,
+        : dt_launch(k_dt_hc_pre_fused_q8_m1<false>, dim3(ctas_m1), dim3(512), 0, false, stream,
                     w_down.wq, w_down.ws, w_inj_bf16, w_up.wq, w_up.ws,
                     Hn, Hn_qx, Hn_xsc, x_out, x_h_out, inj_out, bar, bar + 1, ws.d_lo_part_slots);
   }
@@ -4603,13 +4707,17 @@ cudaError_t q4_hc_pre_mxfp8(
     float* x_out, __half* x_h_out, float* inj_out,
     int T, bool single_kernel_m1, bool use_pdl, cudaStream_t stream) {
   const int sms = dt_sm_count();
-  if (T == 1 && single_kernel_m1) {
+  const int ctas_m1 = sms - 6;
+  const void* fn_m1 = use_pdl
+      ? reinterpret_cast<const void*>(k_dt_hc_pre_fused_mxfp8_m1<true>)
+      : reinterpret_cast<const void*>(k_dt_hc_pre_fused_mxfp8_m1<false>);
+  if (T == 1 && single_kernel_m1 && sms >= 144 && ctas_m1 >= 128 && dt_can_coreside(fn_m1, 512, ctas_m1, 4)) {
     uint32_t* bar = ws.d_bar + 1 * Q4DenseTurboWorkspace::kBarStride;
     return use_pdl
-        ? dt_launch(k_dt_hc_pre_fused_mxfp8_m1<true>,  dim3(sms), dim3(512), 0, true,  stream,
+        ? dt_launch(k_dt_hc_pre_fused_mxfp8_m1<true>,  dim3(ctas_m1), dim3(512), 0, true,  stream,
                     w_down.w, w_down.ws_ue8m0, w_down.w_out, w_inj_bf16, w_up.w, w_up.ws_ue8m0, w_up.w_out,
                     Hn, Hn_h, x_out, x_h_out, inj_out, bar, bar + 1, ws.d_lo_part_slots)
-        : dt_launch(k_dt_hc_pre_fused_mxfp8_m1<false>, dim3(sms), dim3(512), 0, false, stream,
+        : dt_launch(k_dt_hc_pre_fused_mxfp8_m1<false>, dim3(ctas_m1), dim3(512), 0, false, stream,
                     w_down.w, w_down.ws_ue8m0, w_down.w_out, w_inj_bf16, w_up.w, w_up.ws_ue8m0, w_up.w_out,
                     Hn, Hn_h, x_out, x_h_out, inj_out, bar, bar + 1, ws.d_lo_part_slots);
   }

@@ -2711,28 +2711,29 @@ void Engine35::pass_body(int M, bool commit, int upto, int head_mode, bool topk,
   lo_now_ = false;
   xsmc_ = false; wk_now_ = false; in2_ = false;
 }
+void Engine35::replay_body(int rows, bool keep) {
+  g_pdl_rows = rows;
+  auto replay_one = [&](Q35Layer& Y) {
+    if (Y.full) return;
+    if (keep) {
+      Q35StateArgs SA{Y.tq, Y.tk, Y.tv, Y.tbeta, Y.tg, Y.S, rows, rows, core_, Y.pmix, Y.hist}; SA.tp = tp_size_;
+      launch_q35_state(SA, st_); return; }
+    Q35ConvArgs CA{Y.pmix, Y.conv, Y.hist, Y.pab, Y.A_log, Y.dt_bias, rows, rows, gq_, gk_, gv_, gbeta_, gg_}; CA.tp = tp_size_;
+    launch_q35_conv(CA, st_);
+    Q35StateArgs SA{gq_, gk_, gv_, gbeta_, gg_, Y.S, rows, rows, core_, Y.pmix, Y.hist}; SA.tp = tp_size_;
+    launch_q35_state(SA, st_);
+  };
+  for (Q35Layer& Y : L_) replay_one(Y);
+  for (auto& passL : loop_L_) for (Q35Layer& E : passL) replay_one(E);
+  if (loop_.on && rows > 0) {
+    launch_loop_think_commit(loop_.d_row_think_mask, rows - 1, loop_.d_think_state, st_);
+  }
+}
 void Engine35::replay_commit(int rows) {
   const bool keep = last_keep_ != 0;                                    // the conv outputs of the last pass are in Y.tq.. (rows <= 16)
   if (keep && rows > HM_) throw std::runtime_error("replay_commit: kept conv outputs cover 16 rows");
   if (rows > Mmax_) throw std::runtime_error("replay_commit: rows out of range");
-  auto body = [&] {
-    g_pdl_rows = rows;
-    auto replay_one = [&](Q35Layer& Y) {
-      if (Y.full) return;
-      if (keep) {
-        Q35StateArgs SA{Y.tq, Y.tk, Y.tv, Y.tbeta, Y.tg, Y.S, rows, rows, core_, Y.pmix, Y.hist}; SA.tp = tp_size_;
-        launch_q35_state(SA, st_); return; }
-      Q35ConvArgs CA{Y.pmix, Y.conv, Y.hist, Y.pab, Y.A_log, Y.dt_bias, rows, rows, gq_, gk_, gv_, gbeta_, gg_}; CA.tp = tp_size_;
-      launch_q35_conv(CA, st_);
-      Q35StateArgs SA{gq_, gk_, gv_, gbeta_, gg_, Y.S, rows, rows, core_, Y.pmix, Y.hist}; SA.tp = tp_size_;
-      launch_q35_state(SA, st_);
-    };
-    for (Q35Layer& Y : L_) replay_one(Y);
-    for (auto& passL : loop_L_) for (Q35Layer& E : passL) replay_one(E);
-    if (loop_.on && rows > 0) {
-      launch_loop_think_commit(loop_.d_row_think_mask, rows - 1, loop_.d_think_state, st_);
-    }
-  };
+  auto body = [&] { replay_body(rows, keep); };
   if (peer_) {
     replay_fence(); body();
     { DevGuard g(peer_->dev_id_); peer_->last_keep_ = last_keep_; peer_->replay_commit(rows); }
@@ -4855,10 +4856,7 @@ void Engine35::prepare_wide(int max_rows) {
     for (int rows = 1; rows <= std::min(max_rows, (int)kVerifyMax); ++rows) {
       if (rgraph_.count(rows)) continue;
       cudaGraph_t g; cudaGraphExec_t ge; cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal);
-      g_pdl_rows = rows;
-      for (Q35Layer& Y : L_) { if (Y.full) continue;
-        launch_q35_conv(Q35ConvArgs{Y.pmix, Y.conv, Y.hist, Y.pab, Y.A_log, Y.dt_bias, rows, rows, gq_, gk_, gv_, gbeta_, gg_}, st_);
-        launch_q35_state(Q35StateArgs{gq_, gk_, gv_, gbeta_, gg_, Y.S, rows, rows, core_, Y.pmix, Y.hist}, st_); }
+      replay_body(rows, /*keep=*/false);
       cudaStreamEndCapture(st_, &g);
       if (cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) throw std::runtime_error("prepare_wide: replay graph instantiate failed");
       cudaGraphDestroy(g); rgraph_.emplace(rows, ge);
@@ -4954,6 +4952,15 @@ int Engine35::state_hash(uint64_t* out, int max_out) {
     put(hk); put(hv); if (kv8_) { put(hks); put(hvs); }
   }
   if (mtp_.on && mtp_.hist) put(dev(H0, mtp_.hist, (size_t)pos_ * H_ * 2));
+  for (auto& passL : loop_L_) {
+    for (Q35Layer& E : passL) {
+      if (!E.full) {
+        put(dev(H0, E.S, (size_t)ngv_ * Q35_GD * Q35_GD * 4));
+        put(dev(H0, E.hist, (size_t)3 * conv_dim_ * 2));
+      }
+    }
+  }
+  if (loop_.on && loop_.d_think_state) put(dev(H0, loop_.d_think_state, sizeof(int32_t)));
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) throw std::runtime_error(std::string("state_hash: ") + cudaGetErrorString(e));
   return n;

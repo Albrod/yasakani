@@ -72,10 +72,14 @@ __device__ __forceinline__ uint4 ldcs_u4(const uint4* p) {
 }
 
 __device__ __forceinline__ uint4 ldl2pf_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint4 r;
   asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
   return r;
+#else
+  return __ldg(p);
+#endif
 }
 
 template <int LoadMode>  // 0 = ldcs, 1 = L1::no_allocate + L2::256B, 2 = __ldg

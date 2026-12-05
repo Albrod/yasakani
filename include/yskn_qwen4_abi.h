@@ -68,7 +68,7 @@ typedef enum yskn_q4_ple_mode {
   YSKN_Q4_PLE_Q4_PINNED  = 2,  /*  9.83 GiB Q4_0 per-128-dim row Pinned Host RAM (16-32 GB RAM) */
   YSKN_Q4_PLE_MMAP       = 3,  /* NVMe sparse file mmap via OS page cache (~1-2 GiB resident RAM) */
   YSKN_Q4_PLE_VRAM       = 4   /* Future: GPU-resident PLE on >= 64 GB VRAM systems */
-} yskn_q4_ple_mode;
+} yskn_q4_ple_mode_t;
 
 /* Speculative decoding drafter backend. */
 typedef enum yskn_q4_draft_mode {

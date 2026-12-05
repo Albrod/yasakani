@@ -1472,6 +1472,7 @@ __global__ void __launch_bounds__(256, 2) k_moe_route_256_shgate_pdl(
   mx = s_val[0];
   #pragma unroll
   for (int w = 1; w < 8; ++w) mx = fmaxf(mx, s_val[w]);
+  __syncthreads();  // Prevent faster warps from overwriting s_val[] with sm before slower warps finish reading mx!
 
   const float ex = (tid < E) ? expf(lg - mx) : 0.0f;
   float sm = q4_warp_sum(ex);
@@ -1480,6 +1481,7 @@ __global__ void __launch_bounds__(256, 2) k_moe_route_256_shgate_pdl(
   float tot = 0.0f;
   #pragma unroll
   for (int w = 0; w < 8; ++w) tot += s_val[w];
+  __syncthreads();  // Prevent faster warps from overwriting s_val[] with top-k bv before slower warps finish reading tot!
   float p = ex / tot;
 
   float wsum = 0.0f;

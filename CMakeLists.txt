@@ -168,6 +168,10 @@ if(YSKN_WITH_QWEN4)
     endif()
     list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_${_q4_clean},code=sm_${_q4_clean}")
   endforeach()
+  # Embed compute_89 PTX for forward JIT compatibility on Hopper (sm_90) and Spark (sm_121).
+  if("89" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES OR "89-real" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES)
+    list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_89,code=compute_89")
+  endif()
   set(YSKN_Q4_CORE_SRCS
     src/qwen4/q4_linear_moe.cu
     src/qwen4/q4_hc_ple.cu

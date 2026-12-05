@@ -427,15 +427,11 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       std::fflush(stdout);
       cudaError_t ce = cudaHostAlloc(&h_ple_pinned_, tbytes, cudaHostAllocMapped);
       if (ce != cudaSuccess) {
-        if (ple_mode_req == 0 && ce == cudaErrorMemoryAllocation) {
-          (void)cudaGetLastError();
-          std::printf("[EngineQwen4] Pinned PLE allocation (%.2f GiB) exceeded Host RAM; falling back to NVMe mmap mode...\n",
-                      double(tbytes) / (1024.0 * 1024.0 * 1024.0));
-          std::fflush(stdout);
-          want_mmap = true;
-        } else {
-          ck(ce, "cudaHostAllocMapped PLE");
-        }
+        (void)cudaGetLastError();
+        std::printf("[EngineQwen4] Pinned PLE allocation (%.2f GiB) failed (%s); falling back to NVMe mmap mode...\n",
+                    double(tbytes) / (1024.0 * 1024.0 * 1024.0), cudaGetErrorString(ce));
+        std::fflush(stdout);
+        want_mmap = true;
       } else {
         host_ple_bytes_ = tbytes;
         std::memcpy(h_ple_pinned_, ple_mmap_.base + 512, tbytes);
@@ -1710,6 +1706,7 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
     ck(cudaMemcpyAsync(d_pos0_, &pos_, sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill pos0");
     if (ple_is_mmap_) stage_ple_mmap_async(ids.data() + off, T);
     forward_tokens(T, is_last, is_last ? out_chk : nullptr);
+    ck(cudaGetLastError(), "prefill forward_tokens");
     if (dflash_) {
       if (pos_ + T <= dfl_keep_start) {
         // Circular DFlash2 KV ring (kWin=2048): later chunks in this prefill completely overwrite these slots!
@@ -1890,6 +1887,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
     ck(cudaGraphLaunch(decode_graph_, st_), "graphLaunch");
   } else {
     forward_tokens(1, true, nullptr, need_gcap);
+    ck(cudaGetLastError(), "decode_one forward_tokens");
   }
   if (dflash_ && update_draft) {
     dflash_->commit_kv(1, pos_, use_graph);
@@ -1963,6 +1961,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
       ck(cudaGraphLaunch(verify_graph_, st_), "ver mmap graphLaunch");
     } else {
       forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
+      ck(cudaGetLastError(), "verify mmap forward_tokens");
     }
   } else if (use_graph) {
     if (!verify_graph_ || vgraph_sparse_ != sparse_now || (sparse_now && need_gcap > vgraph_gcap_) ||
@@ -1983,6 +1982,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   } else {
     dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), /*use_graph=*/false);
     forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
+    ck(cudaGetLastError(), "verify forward_tokens");
   }
 
   // Single 64-byte pinned D2H readback of BOTH [frontier, drafted[0..6]] (d_ids_[0..7]) AND ver_toks[0..7] (d_ids_[8..15])!
