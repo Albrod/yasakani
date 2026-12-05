@@ -252,7 +252,9 @@ float* EngineQwen4::upload_f16_as_tau(const Yqk4Container& c, const std::string&
   const size_t count = e.bytes / sizeof(uint16_t);
   uint16_t* tmp = nullptr;
   ck(cudaMalloc(&tmp, std::max<size_t>(e.bytes, 256)), "tmp f16 sc");
-  ck(cudaMemcpy(tmp, c.ptr(sc_name), e.bytes, cudaMemcpyHostToDevice), sc_name.c_str());
+  // Copy on the same stream as the kernel that reads it: a cudaMemcpy from pageable (mmapped) memory may return
+  // before the DMA completes, and st_ is non-blocking, so it is not ordered after the legacy-stream copy.
+  ck(cudaMemcpyAsync(tmp, c.ptr(sc_name), e.bytes, cudaMemcpyHostToDevice, st_), sc_name.c_str());
   float* d_tau = static_cast<float*>(alloc_gpu(count * sizeof(float)));
   launch_q4_f16_to_tau(tmp, gamma_K, d_tau, count, st_);
   ck(cudaStreamSynchronize(st_), "f16_to_tau sync");
