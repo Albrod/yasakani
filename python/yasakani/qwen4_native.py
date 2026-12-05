@@ -995,6 +995,28 @@ class Qwen4Engine:
                 self._last_pred = None
             return emitted, int(info.n_drafted), int(info.n_accepted), bool(info.stopped)
 
+    def truncate(self, pos: int) -> bool:
+        """Roll engine KV/GDN state back to ``pos`` tokens (or reset if native truncate is unavailable).
+
+        Returns True when the prefix up to ``pos`` was preserved in place, False when the engine fell back to a full reset.
+        """
+        target = max(0, int(pos))
+        with self._lock:
+            self._need_open()
+            if target >= len(self._fed_ids):
+                return True
+            if target == 0:
+                self.reset()
+                return True
+            if "yskn_q4_truncate" in self._f:
+                rc = int(self._f["yskn_q4_truncate"](self._handle, target))
+                if rc == STATUS_OK:
+                    self._fed_ids = self._fed_ids[:target]
+                    self._last_pred = None
+                    return True
+            self.reset()
+            return False
+
     def get_logits(self, *, copy: bool = True) -> np.ndarray:
         """Retrieve FP32 logits ``[vocab_size]`` for the most recent prefill/step."""
         with self._lock:

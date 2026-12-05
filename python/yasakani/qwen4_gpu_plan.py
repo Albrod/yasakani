@@ -9,10 +9,10 @@ with Layer 0).  Therefore an accurate startup plan must consider **both**:
 
 1. **GPU VRAM (12 GB / 16 GB / 24 GB / 32 GB)** ->
    - Weight profile selection:
-     * ``P1`` (``18.55 GiB``): NVFP4 MoE + K=8/MXFP8 Dense + K=8/Q8_32 Embed/Head
-     * ``P2`` (``16.45 GiB``): LNORD K=8 MoE + K=8/HC MXFP8 Dense + K=8 Embed/Head
-     * ``P3`` (``12.64 GiB``): LNORD K=6 MoE + K=8/HC MXFP8 Dense + K=6/K=8 Embed/Head
-     * ``P4`` (`` 8.68 GiB``): LNORD K=4 MoE + K=6/HC MXFP8 Dense + K=6/K=8 Embed/Head
+     * ``P1`` (``17.89 GiB``): LNORD K=8 MoE + Q8_32 Dense/HC/Embed/Head
+     * ``P2`` (``16.44 GiB``): LNORD K=8 MoE + K=8 Dense + HC NVFP4 + K=8 Embed/Head
+     * ``P3`` (``12.64 GiB``): LNORD K=6 MoE + K=8 Dense + HC NVFP4 + K=6/K=8 Embed/Head
+     * ``P4`` (`` 8.72 GiB``): LNORD K=4 MoE + K=6 Dense + HC NVFP4 + K=6/K=8 Embed/Head
    - RotG4 + FP8 Indexer context sizing across standard tiers
      ``(1M, 512K, 256K, 128K, 32K)`` using exact Qwen4 cache math:
      * ``5,440 B/tok`` RotG4 KV (10 QSA layers x 2 KV heads x 2 x 136 B)
@@ -846,6 +846,7 @@ def plan_qwen4(
     ple_mode: int | str = "auto",
     drafter: str = "off",
     vision: bool | str = False,
+    vision_auto_unload: bool = False,
     prefer: str = "balanced",
     min_ctx: int = MIN_CONTEXT,
     os_name: Optional[str] = None,
@@ -872,10 +873,15 @@ def plan_qwen4(
     ple_mode:
         ``"auto"`` (default), ``"fp8_pinned"``, ``"q4_pinned"``, or ``"mmap"``.
     drafter:
-        ``"off"`` | ``"dflash2"`` (BF16 +0.74 GiB) | ``"dflash2_mxfp8"`` (+0.39 GiB)
-        | ``"dflash2_k8"`` (+0.20 GiB) | ``"mtp"`` (+0.54 GiB).
+        ``"off"`` | ``"dflash2"`` (BF16 +0.74 GiB) | ``"dflash2_q8"`` (+0.43 GiB)
+        | ``"dflash2_mxfp8"`` (+0.39 GiB) | ``"dflash2_k8"`` (+0.20 GiB) | ``"mtp"`` (+0.54 GiB).
     vision:
-        Whether to keep the MXFP8 Vision Tower (+0.44 GiB) resident in VRAM.
+        Vision Tower sidecar format (``"q8"`` +0.59 GiB, ``"mxfp8"`` +0.44 GiB,
+        ``"bf16"`` +0.83 GiB, or ``False`` / ``"off"``).
+    vision_auto_unload:
+        When True, the Vision Tower loads on demand for image requests and
+        unloads immediately afterwards (0 GiB resident VRAM reserved against
+        steady-state context budgeting, while ``plan.vision`` remains True).
     prefer:
         ``"balanced"`` (default) | ``"quality"`` | ``"context"``.
     """
@@ -923,6 +929,13 @@ def plan_qwen4(
         available_ple_files=available_ple_files,
     )
 
+    vision_on = (
+        vision
+        if isinstance(vision, bool)
+        else str(vision or "off").strip().lower() not in ("off", "none", "false", "0", "")
+    )
+    resident_vision: bool | str = "off" if (vision_on and vision_auto_unload) else vision
+
     notes: List[str] = list(ple_plan.notes)
     if vram_free_mib is None:
         # Unknown GPU: pick conservative P1/requested profile with 32K default
@@ -937,7 +950,7 @@ def plan_qwen4(
             vram_total_mib,
             kv_mode=kv_code,
             drafter=drafter,
-            vision=vision,
+            vision=resident_vision,
             os_name=os_name,
             prefer=prefer,
             requested_profile=profile,
@@ -949,13 +962,8 @@ def plan_qwen4(
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
 
     c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code)
-    a_mib = addon_vram_mib(drafter=drafter, vision=vision)
+    a_mib = addon_vram_mib(drafter=drafter, vision=resident_vision)
     alloc_mib = w_mib + c_mib + a_mib + overhead_mib
-    vision_on = (
-        vision
-        if isinstance(vision, bool)
-        else str(vision or "off").strip().lower() not in ("off", "none", "false", "0", "")
-    )
 
     return Qwen4AutoPlan(
         profile=prof,

@@ -420,6 +420,19 @@ def tp_worst(det: Detected, pair: Tuple[int, int], environ: Optional[Mapping[str
     return Detected(gpus=det.gpus, candidates=cands, device=det.device, numbered=det.numbered).worst()
 
 
+def tp_ranks(det: Detected, pair: Tuple[int, int], environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[GpuInfo, GpuInfo]]:
+    """0.6.4 (issue #44): resolve ``(rank0, rank1)`` GPU info for distinct TP=2 devices when both are unambiguous."""
+    env = os.environ if environ is None else environ
+    c0 = select(det.gpus, pair[0], env)
+    c1 = select(det.gpus, pair[1], env)
+    if len(c0) != 1 or len(c1) != 1:
+        return None
+    g0, g1 = c0[0], c1[0]
+    if g0.total_mib is None or g0.free_mib is None or g1.total_mib is None or g1.free_mib is None:
+        return None
+    return g0, g1
+
+
 def visible_only(det: Detected, environ: Optional[Mapping[str, str]] = None) -> Optional[GpuInfo]:
     """0.1.6 (issue #20): the GPU to make the only one CUDA sees, or None to leave CUDA's view of the GPUs as it is.
 
@@ -741,6 +754,35 @@ def choose(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: in
     return with_head, False
 
 
+def choose_tp2(free0_mib: float, free1_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int,
+               tight: bool = False, *, extra_margin0_mib: int = 0, extra_margin1_mib: int = 0,
+               loop_passes: int = 1) -> Tuple[int, bool]:
+    """0.6.4 (issue #44): per-rank TP=2 context & shead budget for symmetric or asymmetric 2-GPU pairs.
+
+    Rank 0 holds half weights + drafter + optional draft head (``shead``) + half KV; rank 1 holds half weights +
+    half KV without the drafter or ``shead``.  The context is capped by the tighter rank, while ``shead`` is only
+    dropped when rank 0 itself gains context room by leaving it out."""
+    over = overhead_mib(weights_bytes, tight=tight)
+    w_rank = weights_bytes // 2
+    kv_b = kv_bytes_per_token(tight, loop_passes=loop_passes) // 2
+
+    def _cap(n: int) -> int:
+        return model_max if n >= model_max else (n // CONTEXT_STEP) * CONTEXT_STEP
+
+    r1_ctx = _cap(fit_tokens(free1_mib, w_rank, over, tight=tight, extra_margin_mib=extra_margin1_mib, kv_bytes=kv_b))
+    r0_with = _cap(fit_tokens(free0_mib, w_rank + draft_bytes + head_bytes, over, tight=tight,
+                              extra_margin_mib=extra_margin0_mib, kv_bytes=kv_b))
+    r0_without = _cap(fit_tokens(free0_mib, w_rank + draft_bytes, over, tight=tight,
+                                 extra_margin_mib=extra_margin0_mib, kv_bytes=kv_b))
+    with_head = min(r0_with, r1_ctx)
+    if with_head >= min(HEAD_OFF_BELOW, model_max):
+        return with_head, False
+    without = min(r0_without, r1_ctx)
+    if without > with_head:
+        return without, True
+    return with_head, False
+
+
 def _which_gpu(det: Detected, sizes: Sequence[int], model_max: int, *, os_name: Optional[str] = None) -> str:
     """For the message when the model does not fit, on a PC with several GPUs: which GPU that was, and another one with room
     ("" on a PC with one GPU, so that its message stays as before)."""
@@ -808,6 +850,7 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
     plan = ContextPlan()
     limit = pack.max_ctx if max_ctx_limit is None else int(max_ctx_limit)
     extended = limit > pack.max_ctx
+    ranks = tp_ranks(det, tp_pair, env) if tp_pair is not None else None
     g = tp_worst(det, tp_pair, env) if tp_pair is not None else det.worst()
     sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
     _small_card_env(plan, g, sizes[0], tp=tp)
@@ -827,21 +870,54 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
     plan.extra_margin_mib = plat_margin
     loop_extra = LOOP_ADAPTER_MIB if lp > 1 else 0
     extra = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
-    n, head_off = choose(g.free_mib - reserve_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
-                         extra_margin_mib=plat_margin, tp=tp, loop_passes=lp)
-    if reserve_mib:                              # not at the cost of more than half of the context: then the plan of the other
-        plain = choose(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
-                       extra_margin_mib=plat_margin, tp=tp, loop_passes=lp)                     # readings, and the engine decides
-        if n < MIN_CONTEXT or 2 * n < plain[0]:
-            n, head_off = plain
-            if n >= MIN_CONTEXT:
-                plan.notes.append(NO_ROOM_NOTE % reserve_mib)
-            reserve_mib = 0
+    if ranks is not None:
+        g0, g1 = ranks
+        pm0 = platform_margin_mib(os_name, g0.total_mib)
+        pm1 = platform_margin_mib(os_name, g1.total_mib)
+        ex0 = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g0.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
+        ex1 = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g1.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
+        n, head_off = choose_tp2(g0.free_mib - reserve_mib - ex0, g1.free_mib - reserve_mib - ex1,
+                                 sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
+                                 extra_margin0_mib=pm0, extra_margin1_mib=pm1, loop_passes=lp)
+        if reserve_mib:
+            plain = choose_tp2(g0.free_mib - ex0, g1.free_mib - ex1,
+                               sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
+                               extra_margin0_mib=pm0, extra_margin1_mib=pm1, loop_passes=lp)
+            if n < MIN_CONTEXT or 2 * n < plain[0]:
+                n, head_off = plain
+                if n >= MIN_CONTEXT:
+                    plan.notes.append(NO_ROOM_NOTE % reserve_mib)
+                reserve_mib = 0
+    else:
+        n, head_off = choose(g.free_mib - reserve_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
+                             extra_margin_mib=plat_margin, tp=tp, loop_passes=lp)
+        if reserve_mib:                              # not at the cost of more than half of the context: then the plan of the other
+            plain = choose(g.free_mib - extra, sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
+                           extra_margin_mib=plat_margin, tp=tp, loop_passes=lp)                     # readings, and the engine decides
+            if n < MIN_CONTEXT or 2 * n < plain[0]:
+                n, head_off = plain
+                if n >= MIN_CONTEXT:
+                    plan.notes.append(NO_ROOM_NOTE % reserve_mib)
+                reserve_mib = 0
     if len(det.candidates) > 1:
         plan.notes.append("note: this PC has %d GPUs and CUDA's device %d cannot be matched with nvidia-smi's list, so the context is "
                           "chosen for the smallest of them (set CUDA_DEVICE_ORDER=PCI_BUS_ID to match them)" % (len(det.candidates), det.device))
     if n < MIN_CONTEXT:
         kv_b = kv_bytes_per_token(plan.tight, loop_passes=lp) // tp
+        if ranks is not None:
+            g0, g1 = ranks
+            over = overhead_mib(sizes[0], tight=plan.tight)
+            need0 = int((sizes[0] // 2 + sizes[1]) / MIB + over + MARGIN_MIB + platform_margin_mib(os_name, g0.total_mib) + ex0 + MIN_CONTEXT * kv_b / MIB)
+            need1 = int((sizes[0] // 2) / MIB + over + MARGIN_MIB + platform_margin_mib(os_name, g1.total_mib) + ex1 + MIN_CONTEXT * kv_b / MIB)
+            if g0.free_mib - need0 <= g1.free_mib - need1:
+                lim_g, lim_need = g0, need0
+            else:
+                lim_g, lim_need = g1, need1
+            raise YasakaniError(
+                "the model does not fit in the free GPU memory (%d of %d MiB free; it needs about %d MiB with a context of %d tokens).  "
+                "%sClose other programs that use the GPU%s, or give --max-ctx to try anyway."
+                % (lim_g.free_mib, lim_g.total_mib, lim_need, MIN_CONTEXT, _which_gpu(det, sizes, limit, os_name=os_name),
+                   "" if sizes[0] / MIB <= QUALITY_WEIGHTS_MIB else ", or use the fastest model"))
         raise YasakaniError(
             "the model does not fit in the free GPU memory (%d of %d MiB free; it needs about %d MiB with a context of %d tokens).  "
             "%sClose other programs that use the GPU%s, or give --max-ctx to try anyway."
@@ -890,6 +966,7 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
     if getattr(pack, "is_hf_inkling2", False) or getattr(pack, "is_gemma4", False):
         return plan
     extended = plan.max_ctx > pack.max_ctx
+    ranks = tp_ranks(det, tp_pair, env) if tp_pair is not None else None
     g = tp_worst(det, tp_pair, env) if tp_pair is not None else det.worst()
     sizes = [p.stat().st_size for p in (pack.weights, pack.draft, pack.draft_head)]
     _small_card_env(plan, g, sizes[0], tp=tp)
@@ -905,19 +982,41 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
     over = overhead_mib(sizes[0], tight=plan.tight)
     kv_b = kv_bytes_per_token(plan.tight, loop_passes=lp) // tp
     w_rank = sizes[0] // tp
-    head = fit_tokens(g.free_mib - reserve_mib - extra, w_rank + sizes[1] + sizes[2], over, tight=plan.tight,
-                      extra_margin_mib=plat_margin, kv_bytes=kv_b) >= plan.max_ctx
-    files = (w_rank + sizes[1] + sizes[2]) if head else (w_rank + sizes[1])
-    plan.room_mib = int((g.free_mib - extra - files / MIB - over - MARGIN_MIB - plat_margin) - plan.max_ctx * kv_b / MIB)
+    if ranks is not None:
+        g0, g1 = ranks
+        pm0 = platform_margin_mib(os_name, g0.total_mib)
+        pm1 = platform_margin_mib(os_name, g1.total_mib)
+        ex0 = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g0.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
+        ex1 = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g1.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
+        head = fit_tokens(g0.free_mib - reserve_mib - ex0, w_rank + sizes[1] + sizes[2], over, tight=plan.tight,
+                          extra_margin_mib=pm0, kv_bytes=kv_b) >= plan.max_ctx
+        files0 = (w_rank + sizes[1] + sizes[2]) if head else (w_rank + sizes[1])
+        room0 = int((g0.free_mib - ex0 - files0 / MIB - over - MARGIN_MIB - pm0) - plan.max_ctx * kv_b / MIB)
+        room1 = int((g1.free_mib - ex1 - w_rank / MIB - over - MARGIN_MIB - pm1) - plan.max_ctx * kv_b / MIB)
+        plan.room_mib = min(room0, room1)
+        head_g = g0
+        fits_no_head = (
+            fit_tokens(g0.free_mib - reserve_mib - ex0, w_rank + sizes[1], over, tight=plan.tight,
+                       extra_margin_mib=pm0, kv_bytes=kv_b) >= plan.max_ctx
+            and fit_tokens(g1.free_mib - reserve_mib - ex1, w_rank, over, tight=plan.tight,
+                           extra_margin_mib=pm1, kv_bytes=kv_b) >= plan.max_ctx
+        )
+    else:
+        head = fit_tokens(g.free_mib - reserve_mib - extra, w_rank + sizes[1] + sizes[2], over, tight=plan.tight,
+                          extra_margin_mib=plat_margin, kv_bytes=kv_b) >= plan.max_ctx
+        files = (w_rank + sizes[1] + sizes[2]) if head else (w_rank + sizes[1])
+        plan.room_mib = int((g.free_mib - extra - files / MIB - over - MARGIN_MIB - plat_margin) - plan.max_ctx * kv_b / MIB)
+        head_g = g
+        fits_no_head = fit_tokens(g.free_mib - reserve_mib - extra, w_rank + sizes[1], over, tight=plan.tight,
+                                  extra_margin_mib=plat_margin, kv_bytes=kv_b) >= plan.max_ctx
     if not head:
         plan.env["YSKN_BDR_SHEAD"] = "0"
         if tp == 2 and "YSKN_TP_HEAD_SHARD" not in env:
             plan.env["YSKN_TP_HEAD_SHARD"] = "0"
         plan.notes.append("note: the output head of the draft model (%s, %.1f GiB) is not loaded: it does not fit beside %d tokens of "
                           "context in the free GPU memory (%d of %d MiB free); each pass takes %s longer (measured on the RTX 5090)"
-                          % (pack.draft_head.name, sizes[2] / (1 << 30), plan.max_ctx, g.free_mib, g.total_mib, HEAD_SLOWER))
-        if (extended or lp > 1) and fit_tokens(g.free_mib - reserve_mib - extra, w_rank + sizes[1], over, tight=plan.tight,
-                                               extra_margin_mib=plat_margin, kv_bytes=kv_b) < plan.max_ctx:
+                          % (pack.draft_head.name, sizes[2] / (1 << 30), plan.max_ctx, head_g.free_mib, head_g.total_mib, HEAD_SLOWER))
+        if (extended or lp > 1) and not fits_no_head:
             plan.notes.append("warning: %d tokens of context may not fit in the free GPU memory (%d of %d MiB free); trying anyway.  "
                               "%s  Lower --max-ctx if needed."
                               % (plan.max_ctx, g.free_mib, g.total_mib, _overflow_sentence(os_name)))

@@ -130,16 +130,22 @@ def _gpu_memory_warning(device: Optional[int] = 0, os_name: Optional[str] = None
 
 
 def _visible_gpu(det, device: int, environ=None, cuda_started: Optional[bool] = None) -> int:
-    """0.1.6 (issue #20): on a PC with several GPUs, make the GPU of ``--device`` the only one the engine sees
+    """0.1.6 (issue #20) + 0.6.4 (issue #44): on a PC with several GPUs, make the GPU of ``--device`` the only one the engine sees
     (``CUDA_VISIBLE_DEVICES`` = its UUID, :func:`yasakani.gpu.visible_only`) and say so in one line.  Returns the device number to open
     the engine with: 0 then, else ``device`` unchanged (one GPU, ``CUDA_VISIBLE_DEVICES`` set by the user, GPU not known).  When
-    nvidia-smi gave no UUID for that GPU, nothing is changed and the line says that the engine also sees the other GPUs.  CUDA reads
-    the variable once, when it starts, so nothing is changed once an engine library has been loaded in this process."""
+    ``YSKN_DEVICES`` / ``YSKN_TP=2`` requests 2-GPU TP across distinct GPUs, keeps both GPUs visible and returns rank 0 from
+    ``YSKN_DEVICES`` instead of isolating a single GPU or assuming device 0.  When nvidia-smi gave no UUID for that GPU, nothing is
+    changed and the line says that the engine also sees the other GPUs.  CUDA reads the variable once, when it starts, so nothing is
+    changed once an engine library has been loaded in this process."""
     env = os.environ if environ is None else environ
+    tp_pair = gpus.tp_multi_gpu(env)
+    if tp_pair is not None:
+        return tp_pair[0]
     g = gpus.visible_only(det, env)
     if g is None:
         k = det.gpu
-        if k is not None and len(det.gpus) > 1 and det.numbered and not gpus.has_uuid(k):
+        if (k is not None and len(det.gpus) > 1 and det.numbered
+                and "CUDA_VISIBLE_DEVICES" not in env and not gpus.has_uuid(k)):
             _say("gpu: GPU %d of nvidia-smi (%s); nvidia-smi gave no UUID for it, so the engine also sees the other GPUs" % (k.index, k.name))
         return device
     if (library_loaded() if cuda_started is None else cuda_started):
@@ -147,6 +153,17 @@ def _visible_gpu(det, device: int, environ=None, cuda_started: Optional[bool] = 
     env["CUDA_VISIBLE_DEVICES"] = g.uuid
     _say("gpu: GPU %d of nvidia-smi (%s); the engine sees only this GPU (CUDA_VISIBLE_DEVICES is set to its UUID)" % (g.index, g.name))
     return 0
+
+
+def _draft_mode_of(args) -> Optional[str]:
+    """Resolve ``--draft auto|on|off`` and ``--no-draft`` cleanly across bench/chat/serve/selfcheck."""
+    cli_draft = getattr(args, "draft", None)
+    no_draft = bool(getattr(args, "no_draft", False))
+    if no_draft:
+        if cli_draft in ("auto", "on"):
+            raise YasakaniError("cannot combine --no-draft with --draft %s" % cli_draft)
+        return "off"
+    return cli_draft
 
 
 def _add_model_dir_args(sp: argparse.ArgumentParser) -> None:
@@ -183,6 +200,8 @@ def _add_engine_args(sp: argparse.ArgumentParser) -> None:
                    help="the model's drafter proposes a few tokens that the model checks in one pass; the output does not change.  "
                         "auto (default): used only while it makes generation faster; on: always; off: not loaded.  "
                         "Default: $YASAKANI_DRAFT or auto")
+    g.add_argument("--no-draft", action="store_true", default=False,
+                   help="disable the speculative drafter (equivalent to --draft off)")
     g.add_argument("--dflash-dir", default=None, metavar="DIR",
                    help="folder with an external DFlash2 draft model (config.json + model.safetensors) for HF Inkling-2 Mini "
                         "(default: $YASAKANI_DFLASH_DIR or $YSKN_INK2_DFLASH_DIR)")
@@ -469,7 +488,9 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         allow_special=bool(getattr(args, "allow_suppress_special", False)),
     ) if suppress_paths else ()
     args.suppress_hash = suppress_fingerprint(suppress_ids)
-    det = gpus.detect(args.device)               # nvidia-smi only; CUDA is not started here
+    tp_pair = gpus.tp_multi_gpu()
+    det_device = tp_pair[0] if (tp_pair is not None and args.device == 0) else args.device
+    det = gpus.detect(det_device)                # nvidia-smi only; CUDA is not started here
     args.gpu_detected = det
     note = gpus.untested_note(det)
     if note:
@@ -545,7 +566,10 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
     dflash_arg = getattr(args, "dflash_dir", None)
     dflash_env = (os.environ.get("YASAKANI_DFLASH_DIR") or os.environ.get("YSKN_INK2_DFLASH_DIR") or "").strip()
     dflash_dir = dflash_arg if dflash_arg is not None else (dflash_env or None)
-    draft_arg = getattr(args, "draft", None) or ((os.environ.get("YASAKANI_DRAFT") or "").strip().lower() or None)
+    cli_draft = _draft_mode_of(args)
+    if cli_draft == "off" and dflash_arg is not None:
+        raise YasakaniError("cannot combine --draft off / --no-draft with --dflash-dir")
+    draft_arg = cli_draft or ((os.environ.get("YASAKANI_DRAFT") or "").strip().lower() or None)
     if dflash_arg is not None and not pack.is_hf_inkling2:
         raise YasakaniError("--dflash-dir is for HF Inkling-2 Mini model folders only")
     if pack.is_hf_inkling2:
@@ -1548,6 +1572,22 @@ def _qwen4_folder_meta(root: Path) -> dict:
         raise YasakaniError("cannot read %s: %s" % (mf, ex)) from ex
 
 
+def _resolve_q4_file(root: Path, raw: object) -> Optional[Path]:
+    """Resolve a Qwen4 sidecar path from ``yasakani.json`` (including relative paths like ``../../qwen4_shared/...``)."""
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    p = Path(s)
+    cand = p if p.is_absolute() else (root / p)
+    try:
+        cand = cand.resolve()
+    except OSError:
+        pass
+    return cand if cand.is_file() else None
+
+
 def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
     from .qwen4_native import (
         QWEN4_CONTAINER_MAGICS,
@@ -1561,12 +1601,8 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
         p for p in root.iterdir() if p.is_file() and p.suffix.lower() in (".yskn", ".yq4")
     ) if root.is_dir() else []
 
-    weights = None
+    weights = _resolve_q4_file(root, files.get("weights"))
     weight_cands: List[Path] = []
-    if files.get("weights"):
-        cand = root / str(files["weights"])
-        if cand.is_file():
-            weights = cand
     if weights is None:
         # Pass 1: binary magic header match (`YQK4` / `YQ4\0`) across both `.yskn` and `.yq4`.
         weight_cands = [p for p in containers if read_file_magic(p, 4) in QWEN4_CONTAINER_MAGICS]
@@ -1588,24 +1624,22 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
 
     ple_by_suffix: dict = {}
     for key, suf in (("ple8", ".ple8"), ("ple4", ".ple4")):
-        if files.get(key):
-            cand = root / str(files[key])
-            if cand.is_file():
-                ple_by_suffix[suf] = cand
-    if files.get("ple"):
-        cand = root / str(files["ple"])
-        if cand.is_file():
-            ple_by_suffix.setdefault(cand.suffix.lower() or ".ple8", cand)
+        cand = _resolve_q4_file(root, files.get(key))
+        if cand is not None:
+            ple_by_suffix[suf] = cand
+    cand_ple = _resolve_q4_file(root, files.get("ple"))
+    if cand_ple is not None:
+        ple_by_suffix.setdefault(cand_ple.suffix.lower() or ".ple8", cand_ple)
     for suf in (".ple8", ".ple4"):
         if suf not in ple_by_suffix:
             found = sorted(root.glob("*" + suf))
             if found:
                 ple_by_suffix[suf] = found[0]
 
-    cli_draft = getattr(args, "draft", None)
+    cli_draft = _draft_mode_of(args)
     cli_dflash2 = getattr(args, "dflash2", None)
     if cli_draft == "off" and cli_dflash2:
-        raise YasakaniError("cannot combine --draft off with --dflash2")
+        raise YasakaniError("cannot combine --draft off / --no-draft with --dflash2")
     draft_path: Optional[Path] = None
     if cli_draft != "off":
         explicit_draft = cli_dflash2 or (os.environ.get("YASAKANI_Q4_DFLASH2") or "").strip() or None
@@ -1614,15 +1648,16 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
             if not draft_path.is_file():
                 raise YasakaniError("DFlash2 drafter file not found: %s" % draft_path)
         else:
-            if files.get("draft"):
-                cand = root / str(files["draft"])
-                if cand.is_file():
-                    draft_path = cand
+            cand_draft = _resolve_q4_file(root, files.get("draft"))
+            if cand_draft is not None:
+                draft_path = cand_draft
             if draft_path is None:
                 for p in containers:
                     if is_qwen4_dflash2_file(p):
                         draft_path = p
                         break
+        if cli_draft == "on" and draft_path is None:
+            raise YasakaniError("Qwen4 --draft on requires a DFlash2 drafter file (--dflash2 or in the model folder)")
 
     cli_vision = getattr(args, "vision", None)
     cli_vision_file = getattr(args, "vision_file", None)
@@ -1636,15 +1671,16 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
             if not vision_path.is_file():
                 raise YasakaniError("Qwen4 vision sidecar not found: %s" % vision_path)
         else:
-            if files.get("vision"):
-                cand = root / str(files["vision"])
-                if cand.is_file():
-                    vision_path = cand
+            cand_vision = _resolve_q4_file(root, files.get("vision"))
+            if cand_vision is not None:
+                vision_path = cand_vision
             if vision_path is None:
                 for p in containers:
                     if is_qwen4_vision_file(p):
                         vision_path = p
                         break
+
+    tok_path = _resolve_q4_file(root, files.get("tokenizer"))
 
     return {
         "root": root,
@@ -1657,6 +1693,7 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
         "ple_by_suffix": ple_by_suffix,
         "draft": draft_path,
         "vision": vision_path,
+        "tokenizer": tok_path,
     }
 
 
@@ -1715,6 +1752,7 @@ def _qwen4_plan(info: dict, args, det=None):
         ple_mode=ple_mode,
         drafter=_qwen4_drafter_key(info["draft"]),
         vision=_qwen4_vision_key(info["vision"]),
+        vision_auto_unload=True,
         available_ple_files=avail_ple,
     )
     if req_ctx is None and info["max_ctx"] > 0 and plan.max_ctx > info["max_ctx"]:
@@ -1749,7 +1787,10 @@ def _qwen4_open_stack(args, *, warm: bool = True):
             raise YasakaniError("Qwen4 --ple-mode %s requires a %s file in %s" % (ple_mode, plan.ple.file_suffix, root))
         ple_path = next(iter(info["ple_by_suffix"].values()))
 
-    fmt = Qwen4ChatFormatter(root)
+    tok_root = root
+    if not (root / "tiktoken.model").is_file() and info.get("tokenizer") is not None:
+        tok_root = info["tokenizer"].parent
+    fmt = Qwen4ChatFormatter(tok_root)
     device = _visible_gpu(det, getattr(args, "device", 0) or 0)
     _say(plan.summary())
     for line in plan.notes:
@@ -1854,7 +1895,10 @@ def _qwen4_cmd_info(args) -> int:
         if info["vision"] is not None:
             print("  %-10s %-30s %s" % ("vision", info["vision"].name, _human(info["vision"].stat().st_size)))
         print("  checksums  %s" % ("%d files listed in yasakani.json" % len(info["sha256"]) if info["sha256"] else "none listed"))
-        fmt = Qwen4ChatFormatter(root)
+        tok_root = root
+        if not (root / "tiktoken.model").is_file() and info.get("tokenizer") is not None:
+            tok_root = info["tokenizer"].parent
+        fmt = Qwen4ChatFormatter(tok_root)
         ids, _ = fmt.prompt([{"role": "user", "content": "hello"}])
         print("  tokenizer  ok (tiktoken vocab %d, sample prompt %d ids)" % (fmt.vocab_size, len(ids)))
         try:
@@ -1888,8 +1932,22 @@ def _parse_sha256sums(path: Path) -> dict:
 def _qwen4_cmd_verify(args) -> int:
     root = Path(args.qwen4_model_dir)
     meta = _qwen4_folder_meta(root)
+    files_map = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    by_basename: dict = {}
+    for raw_rel in files_map.values():
+        resolved = _resolve_q4_file(root, raw_rel)
+        if resolved is not None:
+            by_basename.setdefault(resolved.name, resolved)
+
+    def _locate(name: str) -> Path:
+        p = _resolve_q4_file(root, name)
+        if p is not None:
+            return p
+        if name in by_basename:
+            return by_basename[name]
+        return root / name
+
     sums = dict(meta.get("sha256") or {})
-    from_sums_file = False
     if not sums:
         sums_path = root / "SHA256SUMS.txt"
         if sums_path.is_file():
@@ -1897,8 +1955,7 @@ def _qwen4_cmd_verify(args) -> int:
             if not all_sums:
                 print("SHA256SUMS.txt in %s contains no valid SHA-256 entries." % root)
                 return 2
-            sums = {n: h for n, h in all_sums.items() if (root / n).is_file()}
-            from_sums_file = True
+            sums = {n: h for n, h in all_sums.items() if _locate(n).is_file()}
             if not sums:
                 print("none of the %d file(s) listed in SHA256SUMS.txt exist in %s." % (len(all_sums), root))
                 return 1
@@ -1908,11 +1965,11 @@ def _qwen4_cmd_verify(args) -> int:
         else:
             print("no checksums are listed for this folder (yasakani.json without \"sha256\" and no SHA256SUMS.txt found).")
             return 2
-    total = sum((root / n).stat().st_size for n in sums if (root / n).is_file())
+    total = sum(_locate(n).stat().st_size for n in sums if _locate(n).is_file())
     print("checking %d files (reads about %s) ..." % (len(sums), _human(total)))
     bad = []
     for name, want in sorted(sums.items()):
-        p = root / name
+        p = _locate(name)
         if not p.is_file():
             print("  %-34s MISSING" % name, flush=True)
             bad.append(name)
@@ -2197,6 +2254,7 @@ def _qwen4_cmd_bench(args) -> int:
             profile=plan.profile.code,
             kv_mode=plan.kv_mode_name,
             ple_mode=plan.ple_mode_name,
+            draft=plan.drafter,
             gpu=_gpu_lines(),
             tokens_per_test=n_tokens,
             runs=rows,
@@ -2368,7 +2426,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_loop_args(sp)
     sp.add_argument("--system", help="system prompt")
     sp.add_argument("--max-tokens", type=int, default=32768)
-    sp.add_argument("--temperature", type=float, default=None, help="default: the model's (1.0 for Qwen3.8 and Inkling-2)")
+    sp.add_argument("--temperature", type=float, default=None, help="default: the model's (1.0 for Qwen3.8 and Inkling-2, 0.0 for Qwen4)")
     sp.add_argument("--top-p", type=float, default=None, help="default: the model's (0.95 for Qwen3.8, 1.0 for Inkling-2)")
     sp.add_argument("--top-k", type=int, default=None, help="default: the model's (20 for Qwen3.8, off for Inkling-2)")
     sp.add_argument("--ask", default=None, metavar="QUESTION",

@@ -11,7 +11,7 @@ It starts two programs and stops them together:
 
 The folder of the quickstart (engine, Python environment, model) is used as it is; run START.cmd of the quickstart once before
 this.  That folder is looked for where START_HARNESS.cmd is, in the folder above it and in the folders next to it (or name it
-with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.6.3 recommended).
+with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.6.4 recommended).
 Nothing of the quickstart is changed.
 DeepSeek Harness is installed on first use from the npm registry (exactly the packages of dsh.package-lock.json, each checked
 against its checksum).  If the PC has no Node.js 24 or newer, Node.js is fetched from nodejs.org into the harness folder.
@@ -41,7 +41,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-HARNESS_VERSION = "0.6.3"
+HARNESS_VERSION = "0.6.4"
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_VERSION = "0.2.1-rc.2"                       # the version all tests were run with
 DSH_SOURCE = "https://github.com/deepseek-ai/deepseek-harness"
@@ -86,6 +86,7 @@ MODEL_IDS = {
 COMPACT_HEADROOM = 65536                         # DeepSeek Harness default headroom; scaled down automatically when ctx <= 104025
 COMPACT_HEADROOM_CTX_LIMIT = 104025              # smallest context where DSH default headroomTokens=65536 leaves positive pressure margin
 MAX_RELAY_BODY = 64 * 1024 * 1024                # 64 MiB cap on relay POST bodies
+MAX_BODY = MAX_RELAY_BODY                        # alias matching server.MAX_BODY (64 MiB)
 FORWARDED_RESPONSE_HEADERS = (
     "Retry-After",
     "Cache-Control",
@@ -611,13 +612,24 @@ def calc_compact_headroom(ctx, max_output):
     return max(1, min(COMPACT_HEADROOM, ctx // 4, safe_cap))
 
 
+_SAFE_YAML_ID_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+
+
+def yaml_safe_scalar(name):
+    """Safely format a YAML scalar (tool/model id or name), falling back to ``json.dumps`` for any special chars."""
+    s = str(name)
+    if s and _SAFE_YAML_ID_RE.match(s) and s.lower() not in ("true", "false", "null", "yes", "no", "on", "off", "~"):
+        return s
+    return json.dumps(s, ensure_ascii=False)
+
+
 def _format_compaction_config_lines(indent, default_headroom, policies):
     lines = ["%sconfig:\n" % indent, "%s  headroomTokens: %d\n" % (indent, default_headroom)]
     if policies:
         lines.append("%s  modelPolicies:\n" % indent)
         for mid, hr in policies:
             lines.append("%s    - provider: yasakani\n" % indent)
-            lines.append("%s      model: %s\n" % (indent, mid))
+            lines.append("%s      model: %s\n" % (indent, yaml_safe_scalar(mid)))
             lines.append("%s      headroomTokens: %d\n" % (indent, hr))
     return "".join(lines)
 
@@ -993,16 +1005,18 @@ def npm_command(node):
     node_dir = os.path.dirname(os.path.abspath(node))
     for cli in (
         os.path.join(node_dir, "node_modules", "npm", "bin", "npm-cli.js"),
+        os.path.join(node_dir, "lib", "node_modules", "npm", "bin", "npm-cli.js"),
         os.path.join(os.path.dirname(node_dir), "lib", "node_modules", "npm", "bin", "npm-cli.js"),
     ):
         if os.path.isfile(cli):
             return [node, cli]
-    npm = shutil.which("npm")
+    npm = (shutil.which("npm.cmd") or shutil.which("npm")) if sys.platform == "win32" else shutil.which("npm")
     if not npm:
         return None
     npm_dir = os.path.dirname(os.path.abspath(npm))
     for cli in (
         os.path.join(npm_dir, "node_modules", "npm", "bin", "npm-cli.js"),
+        os.path.join(npm_dir, "lib", "node_modules", "npm", "bin", "npm-cli.js"),
         os.path.join(os.path.dirname(npm_dir), "lib", "node_modules", "npm", "bin", "npm-cli.js"),
     ):
         if os.path.isfile(cli):
@@ -1989,10 +2003,10 @@ def main(argv=None):
         with open(patch, "w", encoding="utf-8", newline="\n") as f:
             f.write(PATCH.format(
                 engine_port=engine_port,
-                model_id=model_id,
+                model_id=yaml_safe_scalar(model_id),
                 models="".join(
                     MODEL_ENTRY.format(
-                        id=i,
+                        id=yaml_safe_scalar(i),
                         name=name.replace("'", "''"),
                         context=ctx_m,
                         max_output=mo_m,

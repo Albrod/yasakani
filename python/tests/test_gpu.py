@@ -745,8 +745,8 @@ class QuickstartTests(unittest.TestCase):
             raise unittest.SkipTest("quickstart/quickstart.py not found (set YASAKANI_QUICKSTART)")
 
     def test_version(self):
-        self.assertEqual(self.qs.QS_VERSION, "0.6.3")
-        self.assertIn("/v0.6.3/", self.qs.ENGINE_URL)
+        self.assertEqual(self.qs.QS_VERSION, "0.6.4")
+        self.assertIn("/v0.6.4/", self.qs.ENGINE_URL)
 
     def test_decision_table(self):
         for name, cc, total, qs, quality in CARDS:
@@ -783,8 +783,9 @@ class QuickstartTests(unittest.TestCase):
             self.assertEqual(self.qs.estimate_context(free, "max"), want, free)
         self.assertEqual(G.overhead_mib(MAXQ[0]), 2380)
         self.assertEqual(self.qs.MODELS["max"]["repo"], "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality")
-        self.assertEqual(set(self.qs.MODELS) - {"inkling2", "gemma4"}, set(self.qs.MODEL_BYTES))       # the Qwen3.8 rule's models
-        self.assertEqual(set(self.qs.MODELS) - {"inkling2", "gemma4"}, set(self.qs.OVERHEAD_MIB))
+        q4_models = set(self.qs.QWEN4_MODEL_TO_PROFILE)
+        self.assertEqual(set(self.qs.MODELS) - {"inkling2", "gemma4"} - q4_models, set(self.qs.MODEL_BYTES))       # the Qwen3.8 rule's models
+        self.assertEqual(set(self.qs.MODELS) - {"inkling2", "gemma4"} - q4_models, set(self.qs.OVERHEAD_MIB))
         for m in self.qs.MODELS:
             self.assertIn("m_" + m, self.qs.T)
 

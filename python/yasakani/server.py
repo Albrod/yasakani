@@ -358,11 +358,22 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
     if raw_kw is not None and not isinstance(raw_kw, dict):
         raise RequestError("chat_template_kwargs must be an object")
     kw = dict(raw_kw) if raw_kw is not None else {}
+    kw_thinking = kw.pop("thinking", None)
+    if isinstance(kw_thinking, dict) and kw_thinking.get("type") in ("enabled", "disabled"):
+        t_bool = kw_thinking["type"] == "enabled"
+        if kw.get("enable_thinking") is None:
+            kw["enable_thinking"] = t_bool
+        elif isinstance(kw.get("enable_thinking"), bool) and kw["enable_thinking"] != t_bool:
+            raise RequestError("conflicting enable_thinking and thinking settings")
+    elif kw_thinking is not None:
+        kw["thinking"] = kw_thinking
     thinking = body.get("thinking")                       # {"type": "enabled" | "disabled"}, as some clients send it
     if isinstance(thinking, dict) and thinking.get("type") in ("enabled", "disabled"):
-        kw.setdefault("enable_thinking", thinking["type"] == "enabled")
+        if kw.get("enable_thinking") is None:
+            kw["enable_thinking"] = thinking["type"] == "enabled"
     if isinstance(body.get("enable_thinking"), bool):
-        kw.setdefault("enable_thinking", body["enable_thinking"])
+        if kw.get("enable_thinking") is None:
+            kw["enable_thinking"] = body["enable_thinking"]
     eff = body.get("reasoning_effort")
     aliases = getattr(cfg, "effort_aliases", None) or REASONING_EFFORT_ALIASES
     if eff is not None:
@@ -718,6 +729,8 @@ def make_handler(state: ApiState):
             try:
                 try:
                     body = json.loads(raw_body or b"{}")
+                    if not cfg.sampling_defaults and getattr(runner, "sampling_defaults", None):
+                        cfg.sampling_defaults = dict(runner.sampling_defaults)
                     params = parse_chat_request(body, cfg, images=getattr(runner, "vision", None) is not None)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     return self._error(400, "the request body is not valid JSON")
@@ -819,7 +832,13 @@ def make_handler(state: ApiState):
                         else:
                             chunk(delta={"reasoning_content" if kind == "reasoning" else "content": item})
 
-                    u = runner.run(params, emit, prepared) if eng is None else runner.run(params, emit, prepared, eng=eng)
+                    if eng is None:
+                        if getattr(runner, "supports_cancel_cb", False):
+                            u = runner.run(params, emit, prepared, cancel_cb=self._client_gone)
+                        else:
+                            u = runner.run(params, emit, prepared)
+                    else:
+                        u = runner.run(params, emit, prepared, eng=eng)
                     generated(u)
                     if prepared is not None:
                         state.prefix_cache.record(prepared[0])
@@ -842,7 +861,13 @@ def make_handler(state: ApiState):
 
                     def collect(kind, item):
                         parts[kind].append(item)
-                    u = runner.run(params, collect, prepared) if eng is None else runner.run(params, collect, prepared, eng=eng)
+                    if eng is None:
+                        if getattr(runner, "supports_cancel_cb", False):
+                            u = runner.run(params, collect, prepared, cancel_cb=self._client_gone)
+                        else:
+                            u = runner.run(params, collect, prepared)
+                    else:
+                        u = runner.run(params, collect, prepared, eng=eng)
                     generated(u)
                     if prepared is not None:
                         state.prefix_cache.record(prepared[0])
