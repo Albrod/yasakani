@@ -16,7 +16,14 @@ Linux では CUDA Toolkit 13、GCC、CMake を入れ、下の「Linux (building 
 | Build tools | CMake (3.24 or newer is required) and Ninja |
 | Target | one DLL with machine code for compute capability 8.6 (`sm_86`, RTX 30 series), 8.9 (`sm_89`, RTX 40 series) and 12.0 (`sm_120`, RTX 50 series), plus PTX for `compute_120`. Tested on the RTX 5090 only |
 
-The `yskn.dll` on the release page is the build of 0.6.1 (SHA-256 `7126d37cc2d635cb50ff4cab0da1d194138c26ac758770461c9224f0f57c78f5`,
+The `yskn.dll` on the release page is the build of 0.6.4 (SHA-256 `bdbcea9bd073538beaf64957c963d2b17fa8f48053108edd27c50887d56d2bf1`,
+102,908,928 bytes), compiled cleanly from the 0.6.4 source for all three consumer GPU generations (`86-real;89-real;120`) with the tool versions of
+the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It fixes `Engine35::prepare_wide` and `state_hash()` loop-layer parity
+([#45](https://github.com/yasakani-dev/yasakani/issues/45)), adds `serve --parallel --conv-cache-mib` ([#46](https://github.com/yasakani-dev/yasakani/pull/46)),
+and merges community Linux source-build enhancements ([#35](https://github.com/yasakani-dev/yasakani/pull/35) opt-in Inkling-2 DFlash2 drafting,
+[#42](https://github.com/yasakani-dev/yasakani/pull/42) NVIDIA RTX Spark / DGX Spark `sm_121`, and [#43](https://github.com/yasakani-dev/yasakani/pull/43)
+ROCm 7 / RDNA 4 HIP).
+Earlier, the `yskn.dll` of 0.6.1 to 0.6.3 (SHA-256 `7126d37cc2d635cb50ff4cab0da1d194138c26ac758770461c9224f0f57c78f5`,
 101,825,536 bytes), compiled cleanly from the 0.6.1 source for all three consumer GPU generations (`86-real;89-real;120`) with the tool versions of
 the table above (MSVC 19.44.35226, CUDA 13.2.78, CMake + Ninja). It merges PR #41 (physical 2× V100 `TP=2` event ownership, Volta `M=1..64` width
 invariance, and 2-GPU VRAM planning), fixes the Volta/AMD `M >= 65` block synchronization bug (`src/q35_g6_volta.cuh`), upgrades non-P2P `TP=2`
@@ -172,7 +179,7 @@ What is in `src/inkling2/`:
   `ink2_feed_many_img`; `ink2_capabilities()` bit 32). `build.cmd cuda` builds it in; the host build has no image tower.
 * `build.cmd`: the build. There is no CMake file for this library.
 
-The released `yskn_inkling2.dll` of 0.6.1 (unchanged in 0.6.2) has SHA-256 `24f1367bf028def03d55a856f5d5e7c4ac0b680c3edd32db043fc1c6c828e6f5` (27,884,544 bytes),
+The released `yskn_inkling2.dll` of 0.6.1 (unchanged in 0.6.2 to 0.6.4) has SHA-256 `24f1367bf028def03d55a856f5d5e7c4ac0b680c3edd32db043fc1c6c828e6f5` (27,884,544 bytes),
 adding zero-copy mapped and 8-slice full-duplex async DMA GPU-side reductions for non-P2P `TP=2` host fallback (`src/inkling2/ink2_cuda.cu`)
 while keeping interface version 4, capabilities 63, and bit-exact `--fast off` compatibility.
 Earlier, the released `yskn_inkling2.dll` of 0.6.0 had SHA-256 `a33f50a793f3563d90ab989d6a6152b12ad5e302c2c4c8384b3846d6963f817f` (27,850,752 bytes),
@@ -217,7 +224,8 @@ cmake -S . -B build_qwen4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DYSKN_WITH_QWEN4=
 cmake --build build_qwen4 --target yskn_qwen4
 ```
 
-The released `yskn_qwen4.dll` of 0.6.3 has SHA-256 `4922660d712c39d85c62e0c5e3b09dd99a4556ce3cb6c913335a77604237249b` (36,067,328 bytes), containing 30 cubins across `sm_86` (RTX 30), `sm_89` (RTX 40), and `sm_120a` (RTX 50) and exporting all 25 C99 ABI symbols (`include/yskn_qwen4_abi.h`). Tested on one RTX 5090 only; physical RTX 30 / 40 cards are not tested by the developer.
+The released `yskn_qwen4.dll` of 0.6.4 has SHA-256 `48f2aa5e8fbc24e202bb9b8f348f3d76e2f52ec335e6a0c8f60267b8afe90887` (38,870,016 bytes), containing 30 cubins across `sm_86` (RTX 30), `sm_89` (RTX 40), and `sm_120a` (RTX 50) plus 10 `compute_89` PTX entries for forward JIT compatibility, and exporting all 25 C99 ABI symbols (`include/yskn_qwen4_abi.h`). It fixes the `k_moe_route_256_shgate_pdl` shared-memory synchronization race, guards `sm_90+` PTX cache hints, adds SM headroom checks and zero-barrier fallbacks for spin-barrier kernels, adds universal `PLE_MMAP` fallback on `cudaHostAllocMapped` failure, and resolves the Linux GCC `yskn_q4_ple_mode_t` typedef collision ([#48](https://github.com/yasakani-dev/yasakani/issues/48)). Physical RTX 30 / 40 cards are not tested by the developer.
+Earlier, the released `yskn_qwen4.dll` of 0.6.3 had SHA-256 `4922660d712c39d85c62e0c5e3b09dd99a4556ce3cb6c913335a77604237249b` (36,067,328 bytes), containing 30 cubins across `sm_86` (RTX 30), `sm_89` (RTX 40), and `sm_120a` (RTX 50) and exporting all 25 C99 ABI symbols (`include/yskn_qwen4_abi.h`). Tested on one RTX 5090 only; physical RTX 30 / 40 cards are not tested by the developer.
 
 ## Linux (building from source)
 
