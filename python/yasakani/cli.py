@@ -505,11 +505,10 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
                 raise YasakaniError("--dflash-dir must be a folder containing config.json and model.safetensors: %s" % dflash_dir)
             extra_env["YSKN_INK2_DFLASH_DIR"] = str(dp)
             extra_env["YSKN_INK2_DFLASH"] = "1"
-            depth = getattr(args, "draft_depth", None)
+            from .inkling2 import draft_depth_of
+            depth = draft_depth_of(getattr(args, "draft_depth", None))
             if depth is not None:
-                if not 1 <= int(depth) <= 7:
-                    raise YasakaniError("--draft-depth must be between 1 and 7 (got %s)" % depth)
-                extra_env["YSKN_INK2_DFLASH_K"] = str(int(depth))
+                extra_env["YSKN_INK2_DFLASH_K"] = str(depth)
     if yarn2:
         if max_ctx is not None and max_ctx > gpus.YARN2_MAX_CTX:
             raise YasakaniError("--yarn2 supports at most %d context tokens (got %d)" % (gpus.YARN2_MAX_CTX, max_ctx))

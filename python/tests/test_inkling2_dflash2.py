@@ -6,6 +6,7 @@ import os
 import pathlib
 import random
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -59,6 +60,27 @@ class TestInkling2DFlash2Cli(unittest.TestCase):
             args = cli.build_parser().parse_args([cmd, "--dflash-dir", "/tmp/some-dflash", "--draft-depth", "7"])
             self.assertEqual(args.dflash_dir, "/tmp/some-dflash")
             self.assertEqual(args.draft_depth, 7)
+
+    def test_converted_folder_refuses_only_explicit_dflash_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "yasakani.json").write_text('{"architecture":"inkling2"}')
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("YASAKANI_", "YSKN_"))}
+            env["PYTHONPATH"] = str(pathlib.Path(cli.__file__).resolve().parents[1])
+            env["YASAKANI_DFLASH_DIR"] = str(root / "draft")
+            env["YSKN_INK2_DFLASH_DIR"] = str(root / "native-draft")
+            for cmd in ("serve", "chat", "bench", "selfcheck"):
+                for value in (str(root / "draft"), "", None):
+                    with self.subTest(cmd=cmd, value=value):
+                        extra = [] if value is None else ["--dflash-dir", value]
+                        result = subprocess.run(
+                            [sys.executable, "-m", "yasakani", cmd, "--model-dir", str(root)] + extra,
+                            capture_output=True, text=True, timeout=30, env=env, check=False,
+                        )
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        error = ("yasakani.json has no weights entry" if value is None else
+                                 "--dflash-dir is for HF Inkling-2 Mini model folders only")
+                        self.assertIn(error, result.stderr)
 
     def test_missing_dflash_dir_rejected_before_load(self):
         with tempfile.TemporaryDirectory() as td:
@@ -145,6 +167,58 @@ class TestInkling2DFlash2Cli(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(YasakaniError, "yskn_set_suppress"):
                     cli._open_stack(args, warm=False)
+
+
+class TestInkling2DFlash2Depth(unittest.TestCase):
+    def test_depth_resolution_at_native_open(self) -> None:
+        # Valid cases reach the real Engine's native boundary; invalid cases never open it.
+        cases = (
+            ([], {}, None, False),
+            ([], {"YSKN_INK2_DFLASH_K": "6"}, "6", False),
+            ([], {"YASAKANI_DRAFT_DEPTH": " 5 ", "YSKN_INK2_DFLASH_K": "6"}, "5", False),
+            (["--draft-depth", "2"], {"YASAKANI_DRAFT_DEPTH": "5", "YSKN_INK2_DFLASH_K": "6"}, "2", False),
+            (["--draft-depth", "7"], {"YASAKANI_DRAFT_DEPTH": "bad"}, "7", False),
+            (["--draft-depth", "1"], {}, "1", False),
+            ([], {"YASAKANI_DRAFT_DEPTH": "", "YSKN_INK2_DFLASH_K": "6"}, "6", False),
+            ([], {"YASAKANI_DRAFT_DEPTH": "bad"}, None, True),
+            ([], {"YASAKANI_DRAFT_DEPTH": "0"}, None, True),
+            ([], {"YASAKANI_DRAFT_DEPTH": "8"}, None, True),
+            (["--draft-depth", "0"], {"YASAKANI_DRAFT_DEPTH": "5"}, None, True),
+            (["--draft-depth", "8"], {"YASAKANI_DRAFT_DEPTH": "5"}, None, True),
+            (["--draft", "off"], {"YASAKANI_DRAFT_DEPTH": "bad", "YSKN_INK2_DFLASH_K": "6"}, "6", False),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "config.json").write_text(
+                '{"model_type":"inkling2_loop","text_config":{"model_type":"inkling2_loop_text"}}'
+            )
+            for name in ("tokenizer.json", "tokenizer_config.json", "model.safetensors"):
+                (root / name).write_text("{}")
+            argv = ["chat", "--model-dir", str(root)]
+            for extra, env, want, rejected in cases:
+                lib = mock.MagicMock()
+                lib.build_info.return_value = "ink2=1"
+                lib.fn["yskn_open"].return_value = 0
+                lib.last_error.return_value = "native open reached"
+                with self.subTest(extra=extra, env=env), \
+                     mock.patch("yasakani.cli.NativeLib", return_value=lib), \
+                     mock.patch("yasakani.textio.ChatFormatter"), \
+                     mock.patch.dict(os.environ, dict(env, YASAKANI_NVIDIA_SMI="none",
+                                                     YSKN_INK2_DFLASH_DIR=str(root)), clear=True):
+                    args = cli.build_parser().parse_args(argv + extra)
+                    error = "from 1 to 7" if rejected else "native open reached"
+                    with self.assertRaisesRegex(YasakaniError, error):
+                        cli._open_stack(args, warm=False)
+                    if rejected:
+                        lib.fn["yskn_open"].assert_not_called()
+                    else:
+                        self.assertEqual(os.environ.get("YSKN_INK2_DFLASH_K"), want)
+                        self.assertEqual(os.environ["YSKN_INK2_DFLASH"], "0" if args.draft == "off" else "1")
+
+    def test_malformed_depth_flag_rejected_by_parser(self) -> None:
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as cm:
+            cli.build_parser().parse_args(["chat", "--draft-depth", "bad"])
+        self.assertEqual(cm.exception.code, 2)
 
 
 class TestInkling2DFlash2Checkpoint(unittest.TestCase):

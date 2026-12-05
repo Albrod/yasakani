@@ -49,6 +49,8 @@ def _gb(n: float) -> str:
 
 def refuse_unsupported(args, images: bool = False) -> None:
     """A YasakaniError for an option an Inkling-2 folder does not take.  ``images``: the command takes images (chat)."""
+    if getattr(args, "dflash_dir", None) is not None:
+        raise YasakaniError("--dflash-dir is for HF Inkling-2 Mini model folders only")
     for key, why in UNSUPPORTED.items():
         if key == "image" and images:
             continue
