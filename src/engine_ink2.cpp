@@ -975,7 +975,8 @@ EngineInk2::EngineInk2(const std::string& path, int max_ctx, int device, int /*f
       }
     }
     if (use_q8_head_) dflash_q8_head_ = true;
-    cert_argmax_enabled_ = !use_q8_head_ && ((H & 255) == 0);
+    // Raw-logit pruning can discard the lower-ID winner of a float softcap tie.
+    cert_argmax_enabled_ = cfg_.logit_softcap <= 0.0f && !use_q8_head_ && ((H & 255) == 0);
     if (const char* ec = std::getenv("YSKN_INK2_CERT_ARGMAX")) {
       if (std::strcmp(ec, "0") == 0) cert_argmax_enabled_ = false;
     }
