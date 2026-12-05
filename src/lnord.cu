@@ -6,6 +6,7 @@
 #include <algorithm>
 #include "kernels.hpp"
 #include "gpu_caps.hpp"
+#include "devmem.hpp"
 #include "volta_compat.cuh"
 #include <cuda_bf16.h>
 #include <mma.h>
@@ -195,7 +196,7 @@ template <int K, int MT, bool XSM, int LOOK, int NR = 1, bool FIN = false, int U
 __global__ void __launch_bounds__((NR > 1 ? NR : (UWX ? UWX : lno_uw<MT>())) * 32, (NR > 1 ? (lno_nr_minb<MT, NR>()) : (MBX ? MBX : (lno_minb<K, MT, XSM, LOOK>())))) lnord_kernel(GemvLaunch P) {   
   static_assert(NR == 1 || XSM, "NR > 1: XSUM only");
   static_assert(!FIN || (XSM && NR == 1 && MT == 8), "FIN: XSUM, M = 1");
-  static_assert(!LO || (MT == 8 && NR == 1 && !FIN), "LO: M <= 8");
+  static_assert(!LO || (MT == 8 && !FIN), "LO: M <= 8");
   constexpr int UW = NR > 1 ? NR : (UWX ? UWX : lno_uw<MT>());
   constexpr int NU = K / 2, T = 12 - K, TS = 3 * K - 12;
   constexpr unsigned PM = (1u << (2 * K)) - 1u, TM = (1u << T) - 1u;
@@ -451,10 +452,10 @@ static int lno_prew_env() { static const int v = [] { const char* e = std::geten
 static int lno_look_env() { static const int v = [] { const char* e = std::getenv("YSKN_LNO_LOOK"); return e ? std::atoi(e) : 0; }(); return v; }   
 static int lno_pre_env() { static const int v = [] { const char* e = std::getenv("YSKN_LNO_PRE"); return e ? std::atoi(e) : 3; }(); return v; }   
 static int lno_nr_env() { static const int v = [] { const char* e = std::getenv("YSKN_LNO_XSMR"); return e ? std::atoi(e) : 1; }(); return v; }   
-template <int K, int MT, int NR> static void launch_lno_nr(const GemvLaunch& P0, cudaStream_t st) {   
+template <int K, int MT, int NR, bool LO = false> static void launch_lno_nr(const GemvLaunch& P0, cudaStream_t st) {   
   GemvLaunch P = P0; P.prew = 1; int ctas = 0;
   for (int s = 0; s < P.n_seg; ++s) { P.seg[s].cta_begin = ctas; ctas += P.seg[s].t.N / 16; }
-  launch_k(lnord_kernel<K, MT, true, 1, NR>, dim3(ctas, (P.max_workers + NR - 1) / NR), dim3(NR * 32), 0, st, P);
+  launch_k(lnord_kernel<K, MT, true, 1, NR, false, 0, 0, LO>, dim3(ctas, (P.max_workers + NR - 1) / NR), dim3(NR * 32), 0, st, P);
 }
 template <int K, int MT, int UWX = 0, int MBX = 0, bool LO = false> static void launch_lno(const GemvLaunch& P0, cudaStream_t st) {
   constexpr int uw = UWX ? UWX : lno_uw<MT>();
@@ -481,10 +482,20 @@ template <int K, int MT, int UWX = 0, int MBX = 0, bool LO = false> static void 
 // width invariance: M <= 16 always uses the 16-row shape (M must not change the arithmetic)
 static int lno_mt16_env() { static const int v = [] { const char* e = std::getenv("YSKN_LNO_MT16");
   return e && e[0] ? std::atoi(e) : 0; }(); return v; }
+// 1..8-row exact-sum passes (with or without LO): put NR K-workers of a tile in one block and sum them in shared memory before
+// the atomics.  0 = off (the cfg shapes below).  Default 4 on the RTX Spark / DGX Spark (GB10, 48 SMs), where the atomics of the
+// 4..8-row verify passes cost 1-2 ms a pass; YSKN_LNO_NR8 = 0 / 2 / 4 / 8 overrides.  The integer sums do not depend on it.
+static int lno_nr8() { static const int v = [] { const char* e = std::getenv("YSKN_LNO_NR8");
+  return e && e[0] ? std::atoi(e) : (gb10_integrated_gpu() ? 4 : 0); }(); return v; }
 static int lno_cfg_env() { static const int v = [] { const char* e = std::getenv("YSKN_LNO_CFG"); return e && e[0] ? std::atoi(e) : -1; }(); return v; }
 static int lno_cfg_of(int M) { static const int tab[9] = {0, 1, 2, 1, 2, 2, 2, 2, 2}; const int f = lno_cfg_env(); return f >= 0 ? f : (M <= 8 ? tab[M] : 0); }
 template <int K> static void launch_lno_m(const GemvLaunch& P, cudaStream_t st) {
   const int cfg = P.lno_cfg >= 0 ? P.lno_cfg : lno_cfg_of(P.M);
+  if (P.M <= 8 && P.xsum && !P.xsm_part && !P.f_mode && P.lno_cfg < 0 && lno_nr8() > 1) {
+    const int nr = lno_nr8();
+    if (P.lo) { if (nr >= 8) launch_lno_nr<K, 8, 8, true>(P, st); else if (nr >= 4) launch_lno_nr<K, 8, 4, true>(P, st); else launch_lno_nr<K, 8, 2, true>(P, st); }
+    else      { if (nr >= 8) launch_lno_nr<K, 8, 8>(P, st); else if (nr >= 4) launch_lno_nr<K, 8, 4>(P, st); else launch_lno_nr<K, 8, 2>(P, st); }
+    return; }
   if (P.M <= 8 && P.lo) {                                              
     if (!P.xsum || P.f_mode) throw std::runtime_error("launch_lnord: LO needs a XSUM launch without FIN");
     if (cfg == 1) launch_lno<K, 8, 2, 11, true>(P, st); else if (cfg == 2) launch_lno<K, 8, 4, 8, true>(P, st); else launch_lno<K, 8, 0, 0, true>(P, st);

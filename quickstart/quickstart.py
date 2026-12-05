@@ -861,7 +861,7 @@ def find_linux_engine_lib(home, qs_dir=None, environ=None):
     base = qs_dir or os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.abspath(os.path.join(base, ".."))
     cands.extend([
-        os.path.join(repo_root, "build", "bin", "libyskn.so"),
+        os.path.join(repo_root, "build", "bin", "libyskn.so"),   # where CMake writes it (CMakeLists.txt: build/bin)
         os.path.join(repo_root, "build", "bin", "Release", "libyskn.so"),
         os.path.join(repo_root, "build_hip", "bin", "libyskn.so"),
         os.path.join(repo_root, "build", "libyskn.so"),

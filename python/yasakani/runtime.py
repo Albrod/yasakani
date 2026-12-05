@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -314,12 +316,27 @@ class ModelPack:
             else:
                 h = hashlib.sha256()
                 with open(p, "rb") as f:
+                    done = 0
                     for b in iter(lambda: f.read(1 << 24), b""):
                         h.update(b)
+                        _drop_page_cache(f, done, len(b))
+                        done += len(b)
                 res[name] = h.hexdigest() == want
             if progress:
                 progress(name, res[name])
         return res
+
+
+def _drop_page_cache(f, offset: int, length: int) -> None:
+    """On Arm64 Linux (the RTX Spark / DGX Spark, also under WSL2), drop a part of a model file that has been read from the page
+    cache.  There host memory is short beside the GPU's share, and under WSL2 the page cache of a 12-16 GB model is memory that
+    Windows does not get back (the engine does the same when it loads the weights: devmem.cpp).  A no-op elsewhere."""
+    if not (sys.platform.startswith("linux") and platform.machine() in ("aarch64", "arm64")) or not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        os.posix_fadvise(f.fileno(), offset, length, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
 
 
 # ---- Inkling-2 folders without yasakani.json (the engine of #28) ---------------------------------------------------------------------
