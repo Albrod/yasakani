@@ -463,7 +463,10 @@ cmake --build build -j
 yasakani chat  --model-dir ~/models/Inkling-2-Mini --dll build/bin/libyskn.so
 yasakani chat  --model-dir ~/models/Inkling-2-Mini --dll build/bin/libyskn.so --image picture.png
 yasakani serve --model-dir ~/models/Inkling-2-Mini --dll build/bin/libyskn.so
+yasakani serve --model-dir ~/models/Inkling-2-Mini --dll build/bin/libyskn.so --dflash-dir ~/models/Inkling-2-Mini-DFlash2
 ```
+
+* **External DFlash2 drafter (`--dflash-dir`).** The Linux engine also supports an external Inco AI DFlash2 draft folder (`config.json` + `model.safetensors`, downloaded separately via `incoai/Inkling-2-Mini-DFlash2`), overriding the built-in MTP head and tree drafter with block-diffusion drafting (`--draft-depth 1..7` / `YSKN_INK2_DFLASH_K`, GPU greedy and sampled candidate selection with CUDA Graph capture `YSKN_INK2_GRAPH`). Setting `-DYSKN_WITH_INK2=OFF` leaves the standard Qwen3.8 build untouched.
 
 <a name="linux-inkling-2-library"></a>
 

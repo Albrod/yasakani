@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from yasakani.chat import clean_messages
+from yasakani.chat import ChatParams, ChatRunner, ContextLengthError, clean_messages
 from yasakani.runtime import ModelPack
 from yasakani.textio import ChatFormatter, Inkling2OutputStream
 
@@ -87,6 +87,94 @@ class Inkling2TextIoTest(unittest.TestCase):
         self.assertEqual(content, " 台灣")
         self.assertEqual(calls, [{"name": "get_weather", "arguments": {"city": "Taipei"}}])
         self.assertGreater(stream.reasoning_tokens, 0)
+
+    def test_truncated_tool_call_and_header_do_not_leak_as_content(self) -> None:
+        mdir = _model_dir()
+        if mdir is None:
+            self.skipTest("set %s to a folder of the Inkling-2 Mini download" % INK2_DIR_ENV)
+        pack = ModelPack.load(mdir, hf_inkling2=True)
+        fmt = ChatFormatter(mdir)
+
+        def run_stream(raw_text: str, *, tools: bool = True):
+            stream = Inkling2OutputStream(fmt, hidden_ids=pack.eos_ids, tools=tools)
+            toks = fmt.encode(raw_text)
+            events = []
+            for i in range(len(toks)):
+                events.extend(stream.feed(toks[: i + 1], final=(i + 1 == len(toks))))
+            return events
+
+        # Exact truncated tool call reproducer at final=True emits neither tool_call nor content
+        repro = (
+            "<|message_model|>read<|content_invoke_tool_json|>"
+            "{\"name\":\"read\",\"args\":{\"limit\":130,\"offset\":370,\"path\":\"notes/areas/briefs/1204-新加坡開幕/00-主稿/1204-紙即Kami"
+        )
+        ev = run_stream(repro, tools=True)
+        self.assertEqual([v for k, v in ev if k == "tool_call"], [])
+        self.assertEqual("".join(v for k, v in ev if k == "content"), "")
+
+        # Complete valid tool JSON at final=True (no <|end_message|>) still emits tool_call
+        complete = "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}"
+        ev = run_stream(complete, tools=True)
+        self.assertEqual([v for k, v in ev if k == "tool_call"], [{"name": "read", "arguments": {"path": "a.txt"}}])
+        self.assertEqual("".join(v for k, v in ev if k == "content"), "")
+
+        # Truncated header <|message_model|>read at final=True emits zero content
+        ev = run_stream("<|message_model|>read", tools=True)
+        self.assertEqual("".join(v for k, v in ev if k == "content"), "")
+
+        # Closed malformed tool block: suppressed when tools=True, preserved when tools=False
+        closed_bad = "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{<|end_message|>"
+        ev_tools = run_stream(closed_bad, tools=True)
+        self.assertEqual("".join(v for k, v in ev_tools if k == "content"), "")
+        self.assertEqual([v for k, v in ev_tools if k == "tool_call"], [])
+        ev_notools = run_stream(closed_bad, tools=False)
+        self.assertEqual("".join(v for k, v in ev_notools if k == "content"), "{\"name\":\"read\",\"args\":{")
+
+        # Preceding text block is preserved while trailing truncated tool JSON is dropped
+        mixed = (
+            "<|message_model|><|content_text|>Checking now.<|end_message|>"
+            + repro
+        )
+        ev = run_stream(mixed, tools=True)
+        self.assertEqual("".join(v for k, v in ev if k == "content"), "Checking now.")
+        self.assertEqual([v for k, v in ev if k == "tool_call"], [])
+
+    def test_prepare_checked_rejects_dead_zone_near_max_ctx(self) -> None:
+        class _FakeEngine:
+            def __init__(self, max_ctx: int):
+                self.max_ctx = max_ctx
+
+        class _FakeFmt:
+            hf_inkling2 = True
+
+        def make_runner(max_ctx: int, prompt_len: int) -> ChatRunner:
+            r = ChatRunner(_FakeEngine(max_ctx), _FakeFmt(), seed0=1)
+            r.prepare = lambda p: (np.zeros(prompt_len, dtype=np.int32), False)
+            return r
+
+        dummy_tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # With tools=True and max_tokens=16384 at prompt_len=199402 (room=534 < 2048): raises ContextLengthError
+        with self.assertRaises(ContextLengthError) as cm:
+            make_runner(200000, 199402).prepare_checked(ChatParams(messages=msgs, max_tokens=16384, tools=dummy_tools))
+        self.assertEqual(cm.exception.code, "context_length_exceeded")
+
+        # Without tools and max_tokens=16384: fails at 199402 (room=534 < 1024), succeeds at 198000 (room=1936 >= 1024)
+        with self.assertRaises(ContextLengthError):
+            make_runner(200000, 199402).prepare_checked(ChatParams(messages=msgs, max_tokens=16384))
+        prompt, _ = make_runner(200000, 198000).prepare_checked(ChatParams(messages=msgs, max_tokens=16384))
+        self.assertEqual(len(prompt), 198000)
+
+        # With tools=True and small explicit max_tokens=16 at 199402: succeeds (room=534 >= 16)
+        prompt, _ = make_runner(200000, 199402).prepare_checked(
+            ChatParams(messages=msgs, max_tokens=16, tools=dummy_tools)
+        )
+        self.assertEqual(len(prompt), 199402)
+
+        # Small max_ctx=256 (usable=192, usable//4=48) at prompt_len=100: succeeds (room=92 >= 48)
+        prompt, _ = make_runner(256, 100).prepare_checked(ChatParams(messages=msgs, max_tokens=16384))
+        self.assertEqual(len(prompt), 100)
 
     def test_inkling2_output_stream_header_tool_name_fallback(self) -> None:
         """Inkling2OutputStream falls back to the block header name when the JSON body omits 'name'."""

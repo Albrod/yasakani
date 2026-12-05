@@ -21,6 +21,8 @@ from .textio import ChatFormatter, Inkling2OutputStream, OutputStream, ToolCallF
 # defaults of the model (generation_config.json of Qwen3.8)
 DEFAULT_TEMPERATURE, DEFAULT_TOP_P, DEFAULT_TOP_K = 1.0, 0.95, 20
 REASONING_EFFORT_ALIASES = {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}
+MIN_OUTPUT_ROOM = 1024
+MIN_TOOL_OUTPUT_ROOM = 2048
 
 
 class RequestError(ValueError):
@@ -415,7 +417,12 @@ class ChatRunner:
         shortens the conversation and tries again."""
         prepared = self.prepare(p)
         prompt, in_reasoning = prepared
-        if len(prompt) >= self.engine.max_ctx - CONTEXT_MARGIN:
+        usable = self.engine.max_ctx - CONTEXT_MARGIN
+        room = usable - len(prompt)
+        want = max(1, int(p.max_tokens))
+        floor = MIN_TOOL_OUTPUT_ROOM if p.tools else MIN_OUTPUT_ROOM
+        min_room = min(want, floor, max(1, usable // 4))
+        if room < min_room:
             raise context_length_error(len(prompt), self.engine.max_ctx)
         return prepared
 
@@ -514,7 +521,7 @@ class ChatRunner:
         g4_can_think = (is_gemma4 and not in_reasoning and bool(p.template_kwargs.get("enable_thinking"))
                         and getattr(self.fmt, "think_start", -1) >= 0)
         if is_ink2:
-            stream = Inkling2OutputStream(self.fmt, hidden_ids=eos_ids)
+            stream = Inkling2OutputStream(self.fmt, hidden_ids=eos_ids, tools=bool(p.tools))
             budget = 0
             watch = None
         else:

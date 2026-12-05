@@ -183,6 +183,12 @@ them yourself and pass `--loop-adapter PATH` (or place them in `<model-dir>/loop
 
 ## Published work this builds on (no code taken from it unless listed above)
 
+* Inco AI. Inkling-2-Mini-DFlash2 (<https://huggingface.co/incoai/Inkling-2-Mini-DFlash2>, Apache License 2.0; background:
+  <https://inco.ai/blog/dflash2/>). The optional DFlash2 code in the Linux engine (`src/engine_ink2.*` and `src/ink2_kernels.*`)
+  computes what the model card's configuration and published `sglang_inkling_dflash2.py` specification compute (block diffusion,
+  dynamic convolution, and candidate chain selection); it was written for YASAKANI. Neither the checkpoint nor any Python reference
+  code is part of the repository or the engine binary; you download `incoai/Inkling-2-Mini-DFlash2` separately and pass it via
+  `--dflash-dir`.
 * Jian Chen, Yesheng Liang, Zhijian Liu. *DFlash: Block Diffusion for Flash Speculative Decoding.* arXiv:2602.06036, February 2026.
   The helper model above is a drafter of this kind.
 * Jason Titus (`jasontitus/loopedqwen`, MIT License) and *LoopCD-Hidden* (arXiv:2610.02185). The native CUDA implementation in

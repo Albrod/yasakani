@@ -158,6 +158,27 @@ void launch_suppress_mask_rows(float* logits, int R, int V, const uint8_t* mask_
 void launch_argmax_one(const float* logits, int V, int32_t* d_tok, float* blk_v, int32_t* blk_i, cudaStream_t s);
 void launch_argmax_rows(const float* logits, int R, int V, int32_t* d_toks, float* blk_v, int32_t* blk_i, cudaStream_t s);
 
+void launch_quantize_q8_32_bounds(const __nv_bfloat16* w, int8_t* q, __half* sc,
+                                   float* row_err, float* row_norm, int N, int K, cudaStream_t s);
+
+void launch_linear_q8_32_dp4a(const float* x, int8_t* xq_tmp, float* xsc_tmp,
+                              const int8_t* w_q, const __half* w_sc, float* y,
+                              int M, int N, int K, float softcap, const uint8_t* suppress, cudaStream_t s);
+
+void launch_linear_unembed(cublasHandle_t cublas, const float* x, const void* w, bool w_f32,
+                           __nv_bfloat16* x_bf16_scratch, float* y, int M, int N, int K,
+                           float softcap, const uint8_t* suppress, cudaStream_t s);
+
+void launch_cert_argmax_bf16(const float* x, const __nv_bfloat16* w_bf16,
+                             const int8_t* w_q, const __half* w_sc,
+                             const float* w_err, const float* w_norm,
+                             const uint8_t* suppress, float* ub_scratch,
+                             int8_t* xq_tmp, float* xsc_tmp,
+                             float* x_norm_tmp, float* x_err_tmp,
+                             int32_t* cert_max_lb, int32_t* cert_cnt, int32_t* cert_ovf,
+                             int32_t* cert_cands, int32_t* d_toks,
+                             int R, int V, int K, float softcap, cudaStream_t s);
+
 // MTP drafter kernels
 void launch_mtp_fuse_norm(const float* t0, const float* t1, const float* t2, const float* t3, int row_off,
                           float w0, float w1, float w2, float w3,
@@ -286,5 +307,57 @@ void launch_tree_compact_taps(float* tap_buf0, float* tap_buf1, float* tap_buf2,
 // True when this build has the tree commit (launch_tree_commit_sconv and launch_tree_compact_taps).  While it is false
 // the engine builds no repeat tree and verifies no tree, so that nothing is committed through a missing commit.
 bool tree_commit_ready();
+
+// Opt-in DFlash2 external block-diffusion drafter kernels
+struct Ink2SampleParams {
+  uint64_t seed;
+  int64_t step_pos;
+  float temp;
+  float _pad;
+};
+
+void launch_dflash_concat_taps(const float* t0, const float* t1, const float* t2, const float* t3,
+                               int row_off, float* out_cat, int m, int H, cudaStream_t s);
+
+void launch_dflash_prep_tokens(const int32_t* d_anchor_tok, int32_t* d_blk_toks,
+                               int B, int32_t mask_token_id, cudaStream_t s);
+
+void launch_dflash_dyn_conv(const float* in, const float* dyn, const __nv_bfloat16* base_kernel,
+                            const float* residual, float* out, int B, int H, int group_size,
+                            bool finish, cudaStream_t s);
+
+void launch_dflash_attn(const float* q, const void* kc, const void* vc, const float* k_blk, const float* v_blk,
+                        float* out, int B, int P, const int32_t* d_pos_ptr, int kv_cap, int Hq, int Hkv, int D,
+                        int swa, bool kv_bf16, cudaStream_t s);
+
+void launch_dflash_top16(const float* logits, int rows, int V, float* tmp_vals, int32_t* tmp_ids,
+                         float* out_vals, int32_t* out_ids, cudaStream_t s);
+
+void launch_dflash_select_chain_greedy(const int32_t* d_anchor_tok, const int32_t* cand_ids, const float* cand_unary,
+                                       const float* sel_h, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
+                                       int32_t* d_out_toks, int Kd, int K_sel, int R,
+                                       float softcap, bool after_correction, cudaStream_t s);
+
+void launch_dflash_select_chain_sampled(const int32_t* d_anchor_tok, const int32_t* cand_ids, const float* cand_unary,
+                                        const float* sel_h, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
+                                        const Ink2SampleParams* d_params, int32_t* d_out_toks, float* d_out_probs,
+                                        int Kd, int K_sel, int R,
+                                        float softcap, bool after_correction, cudaStream_t s);
+
+void launch_verify_row_stats(const float* verify_logits, const int32_t* d_draft_toks, int R, int Kd, int V,
+                             const Ink2SampleParams* d_params, float* d_row_max, double* d_row_sum,
+                             double* d_row_draft_p, cudaStream_t s);
+
+void launch_sample_residual_row(const float* row, int V, float temp, float row_max_in, double row_sum_in,
+                                const int32_t* cand_ids, const float* cand_probs, int K_sel,
+                                double u, int32_t* d_out_tok, cudaStream_t s);
+
+void launch_dflash_verify_accept_sample(
+    const float* verify_logits, const int32_t* d_draft_toks,
+    const int32_t* df_cand_ids, const float* df_sparse_probs,
+    int R, int Kd, int K_sel, int V, const Ink2SampleParams* d_params,
+    float* d_row_max, double* d_row_sum, float* d_tile_max, double* d_tile_sum,
+    float* d_blk_v, int32_t* d_blk_i, int32_t* d_blk_last, double* d_res_u,
+    int32_t* d_accept_out, cudaStream_t s);
 
 }  // namespace yskn::ink2
