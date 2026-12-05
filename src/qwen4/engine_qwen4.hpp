@@ -895,6 +895,7 @@ inline Q4SpecAcceptResult q4_speculative_verify_slot(
 #include "q4_steer.hpp"
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
+#include "q4_state_blob.hpp"
 #include <atomic>
 #include <cuda_runtime.h>
 #include <map>
@@ -1038,6 +1039,11 @@ struct LayerChecksum {
   float head4[4] = {};
 };
 
+// state_restore refuses the blob (damaged, another load, other settings): nothing of the live state was written.
+struct Q4StateRefused : std::runtime_error { using std::runtime_error::runtime_error; };
+// save / restore asked where it cannot run (position 0, multimodal state, buffer too small).
+struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct SpecRoundResult {
   int n_tokens = 0;    // Total emitted tokens written to out_tokens (1..8)
   int n_drafted = 0;   // Draft tokens proposed (7 for DFlash2, 0 if disabled)
@@ -1097,6 +1103,15 @@ class EngineQwen4 {
                            float* top1_val_out);
   const HybridLookupStats& hybrid_lookup_stats() const { return hybrid_.stats(); }
   void print_hybrid_lookup_stats() const { hybrid_.print_stats(stdout); }
+
+  // Saved conversation state (q4_state_blob.hpp).  state_bytes: bytes of the blob at the current position.  state_save:
+  // writes it to `host` (pinned recommended) and keeps the live state.  state_restore: checks the whole blob first
+  // (Q4StateRefused, live state untouched); a CUDA failure while writing resets the engine and throws.
+  Q4StateConfig state_config() const;
+  uint64_t state_bytes() const;
+  uint64_t state_save(void* host, uint64_t cap);
+  void state_restore(const void* host, uint64_t n);
+  uint64_t instance_id() const { return instance_id_; }
 
   void request_cancel() noexcept { cancel_token_.request(); }
   void clear_cancel() noexcept { cancel_token_.clear(); }
@@ -1196,6 +1211,8 @@ class EngineQwen4 {
   void ensure_commit_graph();
   void destroy_graph();
   void stage_ple_mmap_async(const int32_t* ids, int T);
+  void materialize_logits();
+  template <class F> void state_segments(F&& f) const;
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
@@ -1227,6 +1244,7 @@ class EngineQwen4 {
   size_t vram_alloc_ = 0;
   size_t host_ple_bytes_ = 0;
   yskn::core::CancelToken cancel_token_{};
+  uint64_t instance_id_ = 0;  // random per load: a saved state only serves the load that wrote it
 
   cudaStream_t st_ = nullptr;
   cudaStream_t st_ple_ = nullptr;
