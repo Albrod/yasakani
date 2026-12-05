@@ -382,6 +382,7 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
   __shared__ uint32_t s_prefix;
   __shared__ int s_rem;
   __shared__ uint32_t s_wpos;
+  __shared__ int s_wcnt[8];
 
   const int t = blockIdx.x;
   const int tid = threadIdx.x;
@@ -427,35 +428,50 @@ __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
       __syncthreads();
     }
 
+    // Write the selection in deterministic order. Slots used to be taken with atomicAdd, so their order -- and, when more
+    // groups tie at `thresh` than slots remain, WHICH tied groups were kept -- depended on thread timing. Index scores are
+    // sums of ReLUs, so when fewer than 512 groups score above zero the threshold is 0 and hundreds of zero-score groups
+    // tie: identical prompts selected different keys from run to run. Pass 0 keeps every group above the threshold, pass
+    // 1 fills the remaining slots with the lowest-index tied groups. Each 256-group tile is compacted with a warp ballot
+    // and an inter-warp prefix, so the output is the same on every run and every GPU.
     const uint32_t thresh = s_prefix;
-    for (int g = tid; g < complete_g; g += 256) {
-      const float sv = q4_ldca_f32(sc + g);
-      const uint32_t u = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
-      if (u > thresh) {
-        const uint32_t slot = atomicAdd(&s_wpos, 1u);
-        if (slot < 512u) {
-          out[4 * slot + 0] = 4 * g + 0;
-          out[4 * slot + 1] = 4 * g + 1;
-          out[4 * slot + 2] = 4 * g + 2;
-          out[4 * slot + 3] = 4 * g + 3;
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (int base = 0; base < complete_g; base += 256) {
+        const int g = base + tid;
+        bool sel = false;
+        if (g < complete_g) {
+          const float sv = q4_ldca_f32(sc + g);
+          const uint32_t u = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
+          sel = (pass == 0) ? (u > thresh) : (u == thresh);
         }
-      }
-    }
-    __syncthreads();
-    for (int g = tid; g < complete_g; g += 256) {
-      const float sv = q4_ldca_f32(sc + g);
-      const uint32_t u = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
-      if (u == thresh) {
-        const uint32_t slot = atomicAdd(&s_wpos, 1u);
-        if (slot < 512u) {
-          out[4 * slot + 0] = 4 * g + 0;
-          out[4 * slot + 1] = 4 * g + 1;
-          out[4 * slot + 2] = 4 * g + 2;
-          out[4 * slot + 3] = 4 * g + 3;
+        const unsigned bal = __ballot_sync(0xffffffffu, sel);
+        if (lane == 0) s_wcnt[warp] = __popc(bal);
+        __syncthreads();
+        int pre = 0, tot = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          const int c = s_wcnt[w];
+          if (w < warp) pre += c;
+          tot += c;
         }
+        const uint32_t base_slot = s_wpos;
+        if (sel) {
+          const uint32_t slot = base_slot + uint32_t(pre + __popc(bal & ((1u << lane) - 1u)));
+          if (slot < 512u) {
+            out[4 * slot + 0] = 4 * g + 0;
+            out[4 * slot + 1] = 4 * g + 1;
+            out[4 * slot + 2] = 4 * g + 2;
+            out[4 * slot + 3] = 4 * g + 3;
+          }
+        }
+        __syncthreads();
+        if (tid == 0) s_wpos = base_slot + uint32_t(tot);
+        __syncthreads();
+        if (s_wpos >= 512u) break;  // block-uniform: every thread reads s_wpos after the barrier
       }
+      if (s_wpos >= 512u) break;
     }
-    __syncthreads();
   }
   if (tid < 3) {
     const int p = complete_g * 4 + tid;
