@@ -180,11 +180,96 @@ static void test_rejections() {
   CHECK(at + size_t(pos) * 4 == good.size());
 }
 
+// The host section inside a whole v2 blob (q4_state_blob.hpp), as state_save writes it and state_restore reads it:
+// q4_state_take_host fills a NEW controller from the blob and never touches the live one; on refusal *why says why.
+static std::vector<uint8_t> blob_with(const HybridSpecController& h, const Q4StateConfig& c, int pos, bool fix_crc = true,
+                                      void (*edit)(uint8_t* host) = nullptr) {
+  const uint64_t dev = q4_state_payload_bytes(c, pos), host = q4_state_host_bytes(c, pos);
+  std::vector<uint8_t> b(sizeof(Q4StateHeader) + dev + host);
+  std::mt19937 rng(5);
+  for (uint64_t i = 0; i < dev; ++i) b[sizeof(Q4StateHeader) + i] = uint8_t(rng());
+  CHECK(h.save_host_state(b.data() + sizeof(Q4StateHeader) + dev, host, pos));
+  if (edit) edit(b.data() + sizeof(Q4StateHeader) + dev);
+  const uint32_t crc = fix_crc ? q4_crc32c(0, b.data() + sizeof(Q4StateHeader), dev + host) : 0;
+  const Q4StateHeader hd = q4_state_make_header(c, 7, pos, 0, 0, 1, 2, crc);
+  std::memcpy(b.data(), &hd, sizeof hd);
+  return b;
+}
+
+static void test_blob_host_section() {
+  Q4StateConfig c{};
+  c.n_gdn = 1; c.n_qsa = 1; c.H = 64; c.V = 1000; c.max_ctx = 8192; c.kv_rotg4 = 1; c.hybrid_on = 1;
+  HybridSpecController a;
+  a.configure(true);
+  Script s(31);
+  int pos = 0;
+  feed(a, s, pos, 3000);
+  for (int r = 0; r < 120; ++r) round(a, s, pos);
+  const auto good = blob_with(a, c, pos);
+  CHECK(good.size() == q4_state_blob_bytes(c, pos));
+  Q4StateHeader hd{};
+  std::string why;
+  CHECK(q4_state_check(good.data(), good.size(), c, 7, &hd, &why));
+  // the live controller holds another conversation; the one taken from the blob is `a`
+  HybridSpecController live;
+  live.configure(true);
+  Script o(99);
+  int po = 0;
+  feed(live, o, po, 700);
+  const auto live_before = saved(live, po);
+  HybridSpecController got;
+  CHECK(q4_state_take_host(live, good.data(), good.size(), hd, &got, &why));
+  CHECK(why.empty());
+  CHECK(saved(got, pos) == saved(a, pos));
+  CHECK(got.tables_digest() == a.tables_digest());
+  CHECK(saved(live, po) == live_before);
+  {  // `got` continues exactly like `a`
+    Script sa(4), sb(4);
+    int pa = pos, pb = pos, diff = 0;
+    HybridSpecController a2 = a;
+    for (int r = 0; r < 200; ++r) diff += round(a2, sa, pa) != round(got, sb, pb);
+    CHECK(diff == 0);
+  }
+  // a length that is not the one of the checked header: refused before reading the host section
+  {
+    HybridSpecController g1;
+    CHECK(!q4_state_take_host(live, good.data(), good.size() - 1, hd, &g1, &why) && !why.empty());
+    CHECK(!q4_state_take_host(live, good.data(), good.size() + 1, hd, &g1, &why) && !why.empty());
+    Q4StateHeader big = hd;
+    big.host_bytes = uint32_t(good.size() + 1);
+    CHECK(!q4_state_take_host(live, good.data(), good.size(), big, &g1, &why) && !why.empty());
+  }
+  // the lookup settings of the live engine differ from the saved ones: refused, nothing taken, live untouched
+  {
+    HybridSpecController other;
+    other.configure(true, 4);
+    HybridSpecController g2;
+    CHECK(!q4_state_take_host(other, good.data(), good.size(), hd, &g2, &why) && !why.empty());
+  }
+  // a host section damaged INSIDE (CRC recomputed, so q4_state_check passes): refused by the controller
+  {
+    const auto bad = blob_with(a, c, pos, true, [](uint8_t* h) { h[0] = 'X'; });
+    Q4StateHeader h2{};
+    CHECK(q4_state_check(bad.data(), bad.size(), c, 7, &h2, &why));
+    HybridSpecController g3;
+    CHECK(!q4_state_take_host(live, bad.data(), bad.size(), h2, &g3, &why) && !why.empty());
+    CHECK(saved(live, po) == live_before);
+  }
+  // fresh_like: same settings, empty history and stats
+  {
+    HybridSpecController f = a.fresh_like();
+    CHECK(f.enabled() == a.enabled() && f.min_cand() == a.min_cand() && f.min_ngram() == a.min_ngram() &&
+          f.min_hist() == a.min_hist());
+    CHECK(f.history_size() == 0 && f.stats().total_rounds == 0);
+  }
+}
+
 int main() {
   test_round_trip();
   test_disabled();
   test_inconsistent_save_refused();
   test_rejections();
+  test_blob_host_section();
   if (g_fail) { std::printf("%d FAILED\n", g_fail); return 1; }
   std::printf("ALL OK\n");
   return 0;

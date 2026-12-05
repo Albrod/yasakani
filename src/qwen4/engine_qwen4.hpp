@@ -2,6 +2,7 @@
 // YASAKANI Qwen4-35B-A3B Standalone Engine Header (v7: DenseTurbo + Prefill TC + DFlash2 + Hybrid Lookup + Native LNORD + PLE4)
 #pragma once
 
+#include "q4_state_blob.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -337,6 +338,12 @@ class HybridSpecController {
   }
 
   bool enabled() const noexcept { return enabled_; }
+  // A controller with these settings and nothing else (no history, stats, guards): what reset() leaves.
+  HybridSpecController fresh_like() const {
+    HybridSpecController h;
+    h.configure(enabled_, min_cand_, min_ngram_, debug_log_, min_hist_);
+    return h;
+  }
   int min_cand() const noexcept { return min_cand_; }
   int min_ngram() const noexcept { return min_ngram_; }
   int min_hist() const noexcept { return min_hist_; }
@@ -983,6 +990,25 @@ inline Q4SpecAcceptResult q4_speculative_verify_slot(
     }
   }
   return Q4SpecAcceptResult{(last_other >= 0) ? last_other : scratch_dist.back().id, false};
+}
+
+// The host section of a v2 blob that passed q4_state_check (header `hd`) into *out, a controller with the settings of
+// `live`.  `live` is never touched; on false *why says why and *out is unspecified.
+inline bool q4_state_take_host(const HybridSpecController& live, const void* blob, uint64_t n, const Q4StateHeader& hd,
+                               HybridSpecController* out, std::string* why) {
+  if (!blob || !out || hd.total_bytes != n || hd.host_bytes > n) {
+    if (why) *why = "bad saved state host section";
+    return false;
+  }
+  HybridSpecController h = live.fresh_like();
+  std::string w;
+  if (!h.load_host_state(static_cast<const uint8_t*>(blob) + q4_state_host_offset(hd), hd.host_bytes, hd.pos, &w)) {
+    if (why) *why = w;
+    return false;
+  }
+  *out = std::move(h);
+  if (why) why->clear();
+  return true;
 }
 
 }  // namespace yskn_q4

@@ -4295,6 +4295,7 @@ Q4StateConfig EngineQwen4::state_config() const {
   c.has_ple_conv = (ple_layer_idx_ >= 0 && ple_layer_idx_ < int(layers_.size()) && layers_[ple_layer_idx_].has_ple) ? 1 : 0;
   c.has_draft = dflash_ ? 1 : 0;
   c.tap_mode = dflash_tap_mode_;
+  c.hybrid_on = hybrid_.enabled() ? 1 : 0;
   return c;
 }
 
@@ -4342,15 +4343,19 @@ void EngineQwen4::state_segments(F&& f) const {
 
 uint64_t EngineQwen4::state_bytes() const {
   if (pos_ < 1) throw Q4StateBadCall("state_bytes: the engine holds no conversation (position 0)");
-  return sizeof(Q4StateHeader) + q4_state_payload_bytes(state_config(), pos_);
+  return q4_state_blob_bytes(state_config(), pos_);
 }
 
 uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
   if (pos_ < 1) throw Q4StateBadCall("state_save: the engine holds no conversation (position 0)");
   if (rope_delta_ != 0) throw Q4StateBadCall("state_save: multimodal (3D MRoPE) state is not saved");
   const Q4StateConfig cfg = state_config();
-  const uint64_t need = sizeof(Q4StateHeader) + q4_state_payload_bytes(cfg, pos_);
+  const uint64_t need = q4_state_blob_bytes(cfg, pos_);
+  const uint64_t host_n = q4_state_host_bytes(cfg, pos_);
   if (!host || cap < need) throw Q4StateBadCall("state_save: the buffer needs " + std::to_string(need) + " bytes");
+  if (hybrid_.enabled() && hybrid_.history_size() != pos_)
+    throw Q4StateBadCall("state_save: the lookup history (" + std::to_string(hybrid_.history_size()) +
+                         " tokens) is not the conversation (" + std::to_string(pos_) + ")");
   // quiescent point: the commit of a speculative round (st_ple_) and the PLE staging are over
   ck(cudaStreamSynchronize(st_ple_), "state_save sync ple");
   materialize_logits();
@@ -4367,7 +4372,8 @@ uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
   if (ce == cudaSuccess) ce = se;
   if (ce == cudaSuccess) ce = cudaGetLastError();
   if (ce != cudaSuccess) throw std::runtime_error(std::string("state_save CUDA: ") + cudaGetErrorString(ce));
-  if (uint64_t(w - base) != need) throw std::runtime_error("state_save: internal size mismatch");
+  if (uint64_t(w - base) + host_n != need) throw std::runtime_error("state_save: internal size mismatch");
+  if (!hybrid_.save_host_state(w, size_t(host_n), pos_)) throw std::runtime_error("state_save: lookup state not saved");
   const uint32_t crc = q4_crc32c(0, base + sizeof(Q4StateHeader), size_t(need - sizeof(Q4StateHeader)));
   const int32_t dkv = dflash_ ? dflash_->kv_pos() : 0;
   const Q4StateHeader hd = q4_state_make_header(cfg, instance_id_, pos_, rope_delta_, dkv, ple_ctx2_h_[0], ple_ctx2_h_[1], crc);
@@ -4381,6 +4387,9 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   std::string why;
   if (!q4_state_check(host, n, cfg, instance_id_, &hd, &why)) throw Q4StateRefused("state_restore: " + why);
   if (!dflash_ && hd.draft_kv_pos != 0) throw Q4StateRefused("state_restore: drafter position without a drafter");
+  // the host section is parsed into a new controller before anything is written; it replaces hybrid_ only at the end
+  HybridSpecController hy;
+  if (!q4_state_take_host(hybrid_, host, n, hd, &hy, &why)) throw Q4StateRefused("state_restore: " + why);
   // from here on the live state is overwritten: wait for everything in flight on it first
   ck(cudaStreamSynchronize(st_ple_), "state_restore sync ple");
   ck(cudaStreamSynchronize(st_), "state_restore sync");
@@ -4396,7 +4405,7 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   const cudaError_t se = cudaStreamSynchronize(st_);  // the copies are over before the caller may reuse the buffer
   if (ce == cudaSuccess) ce = se;
   if (ce == cudaSuccess) ce = cudaGetLastError();
-  const bool size_ok = uint64_t(r - static_cast<const uint8_t*>(host)) == n;
+  const bool size_ok = uint64_t(r - static_cast<const uint8_t*>(host)) + hd.host_bytes == n;
   if (ce != cudaSuccess || !size_ok) {
     pos_ = old_pos;
     try { reset(); } catch (...) {}
@@ -4409,6 +4418,7 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   logits_dirty_ = false;  // d_logits_ holds the saved logits
   last_logits_slot_ = 0;
   if (dflash_) dflash_->set_kv_pos(hd.draft_kv_pos);
+  hybrid_ = std::move(hy);
 }
 
 }  // namespace yskn_q4

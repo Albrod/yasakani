@@ -3,13 +3,16 @@
 // The saved conversation state of the Qwen4 engine (yskn_q4_state_save / _restore): header, payload size, CRC32C and the
 // checks a blob passes before anything of it is written to the engine.  Host only (no CUDA), so that it is tested on CPU.
 //
-// Blob = Q4StateHeader (104 bytes, little-endian, fixed-width fields) + payload, in this order:
+// Blob (v2) = Q4StateHeader (112 bytes, little-endian, fixed-width fields) + device payload + host section, in this order:
 //   GDN recurrent S pool [n_gdn,32,128,128] f32, GDN conv pool [n_gdn,8192,3] f32, PLE conv [8192,9] f32 (if the engine has
 //   the PLE layer), PLE context on the device (2 int32);
 //   per QSA layer: RotG4 -> kp, vp (per KV head h=0,1 the rows [0,pos) x 128 B), ks, vs (per head [0,pos) x 8 B), ksink, vsink,
 //   kring, vring (whole), rtag (whole); BF16 KV -> k, v (per head [0,pos) x 512 B); then the indexer: idx_kp_fp8 of the
 //   pos/4 complete groups (x 128 B), idx_kp_sc (x 4 B), the tail (128 f32 + pos0 + len);
-//   the drafter rings (5 layers x K, V, whole) when a drafter is loaded; last the logits of the last position (V f32).
+//   the drafter rings (5 layers x K, V, whole) when a drafter is loaded; the logits of the last position (V f32);
+//   last the host section: the hybrid lookup controller (HybridSpecController::save_host_state in engine_qwen4.hpp:
+//   kQ4HostFixedBytes + 4 bytes per token when the lookup is on).  crc_payload covers everything after the header.
+//   v1 blobs (no host section) are refused: restoring one would leave the lookup history of another conversation.
 #pragma once
 
 #include <cstddef>
@@ -28,7 +31,7 @@
 
 namespace yskn_q4 {
 
-constexpr uint32_t kQ4StateVersion = 1;
+constexpr uint32_t kQ4StateVersion = 2;
 
 // What the engine is; a blob is only restored into an engine whose values are all equal.
 struct Q4StateConfig {
@@ -38,6 +41,7 @@ struct Q4StateConfig {
   int32_t has_ple_conv = 0;  // the engine has the PLE layer (its conv state is saved)
   int32_t has_draft = 0;     // a DFlash2 drafter is loaded (its rings are saved)
   int32_t tap_mode = 0;      // the drafter tap mode
+  int32_t hybrid_on = 0;     // the hybrid n-gram lookup is on (its token history is saved in the host section)
 };
 
 #pragma pack(push, 1)
@@ -53,11 +57,13 @@ struct Q4StateHeader {
   int32_t rope_delta;     // always 0 (multimodal state is not saved)
   int32_t draft_kv_pos;   // drafter ring position (0..pos)
   int32_t ple_ctx2_0, ple_ctx2_1;  // host mirror of the PLE context (the last two tokens)
-  uint32_t crc_payload;   // CRC32C of the payload
+  uint32_t crc_payload;   // CRC32C of the payload (device part + host section)
   int32_t reserved0, reserved1;    // 0
+  int32_t hybrid_on;      // v2: Q4StateConfig::hybrid_on
+  uint32_t host_bytes;    // v2: bytes of the host section (the last ones of the blob)
 };
 #pragma pack(pop)
-static_assert(sizeof(Q4StateHeader) == 104, "Q4StateHeader layout");
+static_assert(sizeof(Q4StateHeader) == 112, "Q4StateHeader layout");
 
 // ---- CRC32C (Castagnoli, reflected 0x82F63B78; crc32c("123456789") = 0xE3069283) --------------------------------------------
 namespace detail {
@@ -161,6 +167,17 @@ inline uint64_t q4_state_payload_bytes(const Q4StateConfig& c, int32_t pos) {
   return n + uint64_t(c.V) * 4;
 }
 
+// the host section: the hybrid lookup controller (fixed part + the token history when the lookup is on)
+constexpr uint64_t kQ4HostFixedBytes = 744;
+inline uint64_t q4_state_host_bytes(const Q4StateConfig& c, int32_t pos) {
+  return kQ4HostFixedBytes + (c.hybrid_on ? uint64_t(pos > 0 ? pos : 0) * 4 : 0);
+}
+inline uint64_t q4_state_blob_bytes(const Q4StateConfig& c, int32_t pos) {
+  return sizeof(Q4StateHeader) + q4_state_payload_bytes(c, pos) + q4_state_host_bytes(c, pos);
+}
+// where the host section starts in a blob whose header passed q4_state_check
+inline uint64_t q4_state_host_offset(const Q4StateHeader& h) { return h.total_bytes - h.host_bytes; }
+
 inline Q4StateHeader q4_state_make_header(const Q4StateConfig& c, uint64_t instance_id, int32_t pos, int32_t rope_delta,
                                           int32_t draft_kv_pos, int32_t ple_ctx2_0, int32_t ple_ctx2_1, uint32_t crc_payload) {
   Q4StateHeader h;
@@ -168,11 +185,13 @@ inline Q4StateHeader q4_state_make_header(const Q4StateConfig& c, uint64_t insta
   std::memcpy(h.magic, "YQ4S", 4);
   h.version = kQ4StateVersion;
   h.header_bytes = uint32_t(sizeof h);
-  h.total_bytes = sizeof h + q4_state_payload_bytes(c, pos);
+  h.total_bytes = q4_state_blob_bytes(c, pos);
   h.instance_id = instance_id;
   h.n_gdn = c.n_gdn; h.n_qsa = c.n_qsa; h.H = c.H; h.V = c.V; h.max_ctx = c.max_ctx;
   h.kv_rotg4 = c.kv_rotg4; h.ple_mode = c.ple_mode; h.has_ple_conv = c.has_ple_conv; h.has_draft = c.has_draft;
   h.tap_mode = c.tap_mode;
+  h.hybrid_on = c.hybrid_on;
+  h.host_bytes = uint32_t(q4_state_host_bytes(c, pos));
   h.pos = pos; h.rope_delta = rope_delta; h.draft_kv_pos = draft_kv_pos;
   h.ple_ctx2_0 = ple_ctx2_0; h.ple_ctx2_1 = ple_ctx2_1;
   h.crc_payload = crc_payload;
@@ -202,7 +221,7 @@ inline bool q4_state_check(const void* blob, uint64_t n, const Q4StateConfig& c,
   }
   if (h.n_gdn != c.n_gdn || h.n_qsa != c.n_qsa || h.H != c.H || h.V != c.V || h.max_ctx != c.max_ctx ||
       h.kv_rotg4 != c.kv_rotg4 || h.ple_mode != c.ple_mode || h.has_ple_conv != c.has_ple_conv ||
-      h.has_draft != c.has_draft || h.tap_mode != c.tap_mode)
+      h.has_draft != c.has_draft || h.tap_mode != c.tap_mode || h.hybrid_on != c.hybrid_on)
     return no("saved with other engine settings");
   if (h.instance_id != instance_id) return no("saved by another load of the model");
   if (h.pos < 1 || h.pos > c.max_ctx) return no("bad saved position " + std::to_string(h.pos));
@@ -210,7 +229,8 @@ inline bool q4_state_check(const void* blob, uint64_t n, const Q4StateConfig& c,
   if (h.draft_kv_pos < 0 || h.draft_kv_pos > h.pos) return no("bad saved drafter position");
   if (h.ple_ctx2_0 < 0 || h.ple_ctx2_0 >= c.V || h.ple_ctx2_1 < 0 || h.ple_ctx2_1 >= c.V) return no("bad saved PLE context");
   if (h.reserved0 != 0 || h.reserved1 != 0) return no("bad saved state header (reserved fields)");
-  const uint64_t need = sizeof(Q4StateHeader) + q4_state_payload_bytes(c, h.pos);
+  if (h.host_bytes != q4_state_host_bytes(c, h.pos)) return no("bad saved state host section size");
+  const uint64_t need = q4_state_blob_bytes(c, h.pos);
   if (h.total_bytes != need || n != need)
     return no("the saved state has " + std::to_string(n) + " bytes, expected " + std::to_string(need));
   if (q4_crc32c(0, static_cast<const uint8_t*>(blob) + sizeof h, size_t(need - sizeof h)) != h.crc_payload)

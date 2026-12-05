@@ -213,9 +213,10 @@ YSKN_Q4_API int32_t         yskn_q4_set_sampling(yskn_q4_engine* e,
                                                  uint64_t seed);
 
 /* Optional: save the whole conversation state (recurrent GDN S + conv, PLE context, QSA KV rows [0,pos) + sinks + ring +
-   indexer, drafter rings, last logits) to host memory and restore it bit for bit (the conversation cache, --conv-cache-mib).
-   The blob is versioned ("YQ4S"), carries the engine settings, a per-load instance id and a CRC32C, and only serves the
-   engine instance (load) that wrote it.
+   indexer, drafter rings, last logits, and the host state of the hybrid n-gram lookup: token history, table size, stats,
+   guards) to host memory and restore it bit for bit (the conversation cache, --conv-cache-mib).
+   The blob is versioned ("YQ4S" v2; v1 blobs, without the lookup state, are refused), carries the engine settings, a
+   per-load instance id and a CRC32C, and only serves the engine instance (load) that wrote it.
    - state_bytes: bytes `state_save` writes at the current position (`YSKN_Q4_ERR_INVALID_ARG` at position 0).
    - state_save: writes them into `host` (pinned memory recommended: see yskn_q4_host_pinned); the engine keeps its state.
      Refused while multimodal (3D MRoPE) state is live.
