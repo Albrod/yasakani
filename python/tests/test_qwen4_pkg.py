@@ -2639,8 +2639,9 @@ class TestQwen4PackageIntegration(unittest.TestCase):
             + list(qnat.OPTIONAL_SIGNATURES)
             + list(qnat.LOOP_SIGNATURES)
             + list(qnat.STEER_SIGNATURES)
+            + list(qnat.SUPPRESS_SIGNATURES)
         )
-        self.assertEqual(len(all_syms), 30)
+        self.assertEqual(len(all_syms), 31)
         for sym in all_syms:
             self.assertIn(sym, abi_txt, f"yskn_qwen4_abi.h missing {sym}")
 
@@ -3260,18 +3261,21 @@ class TestVisionAndMultimodal(unittest.TestCase):
             + list(qnat.OPTIONAL_SIGNATURES)
             + list(qnat.LOOP_SIGNATURES)
             + list(qnat.STEER_SIGNATURES)
+            + list(qnat.SUPPRESS_SIGNATURES)
         )
         self.assertEqual(sorted(lib.fn.keys()), expected)
-        self.assertEqual(len(lib.fn), 30)
+        self.assertEqual(len(lib.fn), 31)
         self.assertTrue(lib.supports_vision)
         self.assertTrue(lib.supports_loop)
         self.assertTrue(lib.supports_steer)
+        self.assertTrue(lib.supports_suppress)
         binfo = lib.build_info()
         self.assertIn("abi=1", binfo)
         self.assertIn("vision=1", binfo)
         self.assertIn("mrope3d=1", binfo)
         self.assertIn("loop_q4=1", binfo)
         self.assertIn("steer=1", binfo)
+        self.assertIn("suppress=1", binfo)
 
     @unittest.skipUnless(HAVE_QWEN4_TOK and _HAVE_PIL, "Qwen4 tokenizer or Pillow not installed")
     def test_v063_h2_h4_vision_tool_reorder_cache_overwrite_and_auto_unload_finally(self):
