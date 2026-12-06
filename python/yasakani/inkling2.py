@@ -1985,6 +1985,8 @@ class Ink2Runner:
                               tokens_per_pass=round(n_out / passes, 3) if passes else 0.0)
         usage.reasoning_tokens = stream.reasoning_count
         usage.finish = "tool_calls" if (finish == "stop" and usage.tool_calls) else finish
+        if stopf.hit and usage.finish == "stop":
+            usage.stop_sequence = stopf.hit_sequence
         return usage
 
 

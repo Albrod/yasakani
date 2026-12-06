@@ -407,6 +407,22 @@ print(r.choices[0].message.tool_calls)
   them. These times are measured inside the engine. The speed tables of this project are measured by the client, from the first to the
   last chunk ([docs/MEASUREMENTS.md](https://github.com/yasakani-dev/yasakani/blob/main/docs/MEASUREMENTS.md)), so their numbers differ from these.
 
+### Anthropic Messages API (`/v1/messages`)
+
+`yasakani serve` also exposes Anthropic-compatible endpoints alongside `/v1/chat/completions`:
+
+* **`POST /v1/messages`**: non-streaming `message` responses and SSE streaming (`message_start`, `content_block_start`, `content_block_delta` with `thinking_delta` / `text_delta` / `input_json_delta`, `content_block_stop`, `message_delta`, `message_stop`).
+* **`POST /v1/messages/count_tokens`**: renders the request through the active model's chat template and tokenizer (including `system`, `tools`, and `thinking`) and returns `{"input_tokens": N}`.
+* **Authentication & errors**: when `--api-key` is configured, both `x-api-key` and `Authorization: Bearer ...` headers are accepted on `/v1/messages*`, and errors use Anthropic's `{"type": "error", "error": {"type": ..., "message": ...}}` envelope.
+* **Supported fields**: `model`, `max_tokens`, `messages` (`text`, `image` base64/url, `thinking`, `tool_use`, `tool_result`), `system` (string or text block list, ignoring `cache_control`), `stop_sequences`, `temperature`, `top_p`, `top_k`, `stream`, `seed` (derives deterministic `toolu_` IDs for reproducible traces), `thinking` (`enabled` with `budget_tokens`, `adaptive`, `disabled`), `output_config.effort` (`low`, `medium`, `high`, `max`), `tools`, and `tool_choice` (`auto`, `any`, `tool`, `none`).
+
+```python
+from anthropic import Anthropic
+client = Anthropic(base_url="http://127.0.0.1:8765", api_key="unused")
+r = client.messages.create(model="qwen3.8-27b", max_tokens=512, messages=[{"role": "user", "content": "Hello!"}])
+print(r.content[0].text)
+```
+
 ### Output token suppression (`--suppress-tokens`)
 
 `yasakani serve` and `yasakani chat` accept `--suppress-tokens PATH` (repeatable; or `YASAKANI_SUPPRESS_TOKENS`, paths separated by the

@@ -44,10 +44,10 @@ from typing import Dict, Optional, Sequence
 
 import numpy as np
 
-from . import grammar
+from . import anthropic, grammar
 from ._native import YasakaniError
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
-                   clean_tools, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P)
+                   clean_tools, parse_num as _num, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P)
 
 MAX_BODY = 64 * 1024 * 1024
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
@@ -284,23 +284,6 @@ class SingleServer(ThreadingHTTPServer):
         if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
             return                                           # the client went away: nothing to report
         super().handle_error(request, client_address)
-
-
-def _num(body, key, default, lo=None, hi=None, kind=float):
-    v = body.get(key)
-    if v is None:
-        return default
-    if isinstance(v, bool):
-        raise RequestError("%s must be a number" % key)
-    try:
-        v = kind(v)
-    except (TypeError, ValueError, OverflowError):
-        raise RequestError("%s must be a number" % key)
-    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
-        raise RequestError("%s must be a finite number" % key)
-    if (lo is not None and v < lo) or (hi is not None and v > hi):
-        raise RequestError("%s must be between %s and %s" % (key, lo, hi))
-    return v
 
 
 def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> ChatParams:
@@ -545,8 +528,22 @@ def make_handler(state: ApiState):
             self.end_headers()
             self.wfile.write(b)
 
+        def _is_anthropic_path(self) -> bool:
+            path = self.path.split("?", 1)[0]
+            return path == "/v1/messages" or path.startswith("/v1/messages/")
+
         def _error(self, code, message, kind="invalid_request_error", close=False, err_code=None, headers=None):
+            if self._is_anthropic_path():
+                self._json(code, anthropic.error_payload(code, message), close, headers)
+                return
             self._json(code, dict(error=dict(message=message, type=kind, code=err_code or code)), close, headers)
+
+        def _start_sse(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
 
         def _client_gone(self) -> bool:
             return client_gone(self.connection)
@@ -659,8 +656,12 @@ def make_handler(state: ApiState):
         def _unauthorized(self) -> bool:
             if not cfg.api_key:
                 return False
+            expected = str(cfg.api_key).encode("utf-8")
             auth = self.headers.get("Authorization") or ""
-            ok = auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].encode(), str(cfg.api_key).encode())
+            ok = auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].encode("utf-8"), expected)
+            if not ok and self._is_anthropic_path():
+                xkey = self.headers.get("x-api-key") or ""
+                ok = bool(xkey) and hmac.compare_digest(xkey.encode("utf-8"), expected)
             if not ok:
                 close = not self._drain()
                 self._error(401, "invalid or missing API key", "authentication_error", close=close)
@@ -713,38 +714,77 @@ def make_handler(state: ApiState):
                 return self._error(403, "forbidden: " + why, "forbidden", close=not self._drain())
             if self._unauthorized():
                 return
-            if self.path.split("?", 1)[0] != "/v1/chat/completions":
+            path = self.path.split("?", 1)[0]
+            if path not in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):
                 return self._error(404, "not found", "not_found", close=not self._drain())
             runner = state.runner
             if runner is None:
                 close = not self._drain()
-                state.metrics.on_request_start()
-                state.metrics.on_request_end(errored=True)
+                if path != "/v1/messages/count_tokens":
+                    state.metrics.on_request_start()
+                    state.metrics.on_request_end(errored=True)
                 return self._error(503, "the model is still loading", "unavailable", close=close)
             raw_body, err_code, err_msg = self._read_post_body()
             if err_code is not None:
-                state.metrics.on_request_start()
-                state.metrics.on_request_end(errored=True)
+                if path != "/v1/messages/count_tokens":
+                    state.metrics.on_request_start()
+                    state.metrics.on_request_end(errored=True)
                 return self._error(err_code, err_msg or "invalid request body", "invalid_request_error", close=True)
+            if path == "/v1/messages/count_tokens":
+                return self._handle_count_tokens(runner, raw_body)
             state.metrics.on_request_start()
             errored = True
             try:
+                body = self._parse_json_body(runner, raw_body)
+                if body is None:
+                    return
                 try:
-                    body = json.loads(raw_body or b"{}")
-                    if not cfg.sampling_defaults and getattr(runner, "sampling_defaults", None):
-                        cfg.sampling_defaults = dict(runner.sampling_defaults)
-                    params = parse_chat_request(body, cfg, images=getattr(runner, "vision", None) is not None)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    return self._error(400, "the request body is not valid JSON")
+                    images = getattr(runner, "vision", None) is not None
+                    if path == "/v1/messages":
+                        params, opts = anthropic.parse_messages_request(body, cfg, images=images)
+                        reply_fn = lambda r, b, p, prep, sched=None: self._reply_anthropic(r, b, p, prep, opts, sched=sched)  # noqa: E731
+                    else:
+                        params = parse_chat_request(body, cfg, images=images)
+                        reply_fn = self._reply
                 except RequestError as ex:
-                    return self._error(400, str(ex))
-                errored = not self._chat(runner, body, params)
+                    return self._error(400, str(ex), err_code=getattr(ex, "code", None))
+                errored = not self._chat(runner, body, params, reply_fn=reply_fn)
             finally:
                 state.metrics.on_request_end(errored=errored)
 
-        def _chat(self, runner: ChatRunner, body: dict, params: ChatParams) -> bool:
+        def _parse_json_body(self, runner: ChatRunner, raw_body: bytes) -> Optional[dict]:
+            try:
+                body = json.loads(raw_body or b"{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._error(400, "the request body is not valid JSON")
+                return None
+            if not cfg.sampling_defaults and getattr(runner, "sampling_defaults", None):
+                cfg.sampling_defaults = dict(runner.sampling_defaults)
+            return body
+
+        def _handle_count_tokens(self, runner: ChatRunner, raw_body: bytes) -> None:
+            body = self._parse_json_body(runner, raw_body)
+            if body is None:
+                return
+            try:
+                params = anthropic.parse_count_tokens_request(body, cfg, images=getattr(runner, "vision", None) is not None)
+                if has_images(params):
+                    lock = state.image_lock if state.sched is not None else state.gen_lock
+                    with lock:
+                        tokens = anthropic.count_input_tokens(runner, params)
+                else:
+                    tokens = anthropic.count_input_tokens(runner, params)
+            except RequestError as ex:
+                return self._error(400, str(ex), err_code=getattr(ex, "code", None))
+            except Exception as ex:                              # noqa: BLE001
+                return self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
+            self._json(200, {"input_tokens": tokens})
+
+        def _chat(self, runner: ChatRunner, body: dict, params: ChatParams, reply_fn=None) -> bool:
+            if reply_fn is None:
+                reply_fn = self._reply
             if state.sched is not None:
-                return self._chat_parallel(runner, body, params)
+                return self._chat_parallel(runner, body, params, reply_fn=reply_fn)
             # One request at a time.  With image input, prepare_checked also reads and encodes the images on the CPU, inside this
             # lock: while an image is encoded (about 15 s at the default limit of 1,024 image tokens on a 16-core CPU) no other
             # request is served and nothing is sent to this client yet.
@@ -757,12 +797,14 @@ def make_handler(state: ApiState):
                 except Exception as ex:                          # noqa: BLE001 - e.g. the image encoder failed: answer, do not drop
                     self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
                     return False
-                return self._reply(runner, body, params, prepared)
+                return reply_fn(runner, body, params, prepared)
 
-        def _chat_parallel(self, runner: ChatRunner, body: dict, params: ChatParams) -> bool:
+        def _chat_parallel(self, runner: ChatRunner, body: dict, params: ChatParams, reply_fn=None) -> bool:
             """--parallel N: the scheduler generates; the template, the tokens and the length check are made here, outside any lock
             (only the images are read and encoded one request at a time).  A request that waits or runs without a stream is cancelled
             when its client goes away (the socket is looked at once a second)."""
+            if reply_fn is None:
+                reply_fn = self._reply
             try:
                 if has_images(params):
                     with state.image_lock:
@@ -775,45 +817,14 @@ def make_handler(state: ApiState):
             except Exception as ex:                              # noqa: BLE001
                 self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
                 return False
-            return self._reply(runner, body, params, prepared, sched=state.sched)
+            return reply_fn(runner, body, params, prepared, sched=state.sched)
 
-        def _reply(self, runner: ChatRunner, body: dict, params: ChatParams, prepared, sched=None) -> bool:
-            """Generate and answer.  ``sched`` (several requests at once): a stream's headers go out with its first piece of text (or
-            at its end), so that a request that cannot be queued still gets a plain error status (503 when the queue is full)."""
-            cid = "chatcmpl-" + uuid.uuid4().hex[:24]
-            created = int(time.time())
-            stream = bool(body.get("stream"))
+        def _execute_reply(self, runner: ChatRunner, params: ChatParams, prepared, *, stream: bool, sched,
+                           make_stream=None, on_emit=None, on_finish=None) -> bool:
             started = [False]
-            write_lock = threading.Lock()
+            write_lock = threading.RLock()
             last_write = [time.monotonic()]
             disconnected = threading.Event()
-
-            def _write_chunk_locked(delta=None, finish=None, usage=None, timings=None):
-                o = dict(id=cid, object="chat.completion.chunk", created=created, model=cfg.model_id,
-                         choices=[] if usage else [dict(index=0, delta=delta or {}, finish_reason=finish)])
-                if usage:
-                    o["usage"] = usage
-                if timings:
-                    o["timings"] = timings
-                self.wfile.write(b"data: " + json.dumps(o, ensure_ascii=False).encode("utf-8") + b"\n\n")
-                self.wfile.flush()
-                last_write[0] = time.monotonic()
-
-            def chunk(delta=None, finish=None, usage=None, timings=None):
-                with write_lock:
-                    _write_chunk_locked(delta=delta, finish=finish, usage=usage, timings=timings)
-
-            def start():
-                with write_lock:
-                    if not started[0]:
-                        started[0] = True
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        _write_chunk_locked(delta=dict(role="assistant"))
-
             eng = None
             closed = [False]
             cancel_lock = threading.Lock()
@@ -826,20 +837,13 @@ def make_handler(state: ApiState):
                     if disconnected.is_set():
                         return
                     disconnected.set()
-                if eng is not None:
-                    _ec = getattr(eng, "cancel", None)
-                    if callable(_ec):
-                        try:
-                            _ec()
-                        except Exception:
-                            pass
-                else:
-                    _ec = getattr(getattr(runner, "engine", None), "cancel", None)
-                    if callable(_ec):
-                        try:
-                            _ec()
-                        except Exception:
-                            pass
+                target = eng if eng is not None else getattr(runner, "engine", None)
+                _ec = getattr(target, "cancel", None)
+                if callable(_ec):
+                    try:
+                        _ec()
+                    except Exception:
+                        pass
 
             if sched is not None:
                 from .sched import ScheduledEngine
@@ -854,20 +858,45 @@ def make_handler(state: ApiState):
                 if eng is not None and not closed[0]:
                     closed[0] = True
                     eng.close(next_turn=u.finish == "tool_calls")
+
+            def _reset_single_engine() -> None:
+                if eng is None:
+                    _rst = getattr(getattr(runner, "engine", None), "reset", None)
+                    if callable(_rst):
+                        try:
+                            _rst()
+                        except Exception:
+                            pass
+
+            on_stream_error = None
             try:
                 if stream:
+                    def send_sse(raw: bytes) -> None:
+                        try:
+                            with write_lock:
+                                self.wfile.write(raw)
+                                self.wfile.flush()
+                                last_write[0] = time.monotonic()
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                            trigger_cancel()
+                            raise
+
+                    on_start, stream_emit, on_finish, on_stream_error = make_stream(send_sse)
+
+                    def start():
+                        with write_lock:
+                            if not started[0]:
+                                started[0] = True
+                                on_start()
+                                last_write[0] = time.monotonic()
+
                     if eng is None:
                         start()
-                    n_calls = [0]
 
                     def emit(kind, item):
                         try:
                             start()
-                            if kind == "tool_call":
-                                chunk(delta={"tool_calls": [tool_call_json(item, n_calls[0])]})
-                                n_calls[0] += 1
-                            else:
-                                chunk(delta={"reasoning_content" if kind == "reasoning" else "content": item})
+                            stream_emit(kind, item)
                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                             trigger_cancel()
                             raise
@@ -935,76 +964,38 @@ def make_handler(state: ApiState):
                     generated(u)
                     if disconnected.is_set():
                         self.close_connection = True
-                        if eng is None:
-                            _rst = getattr(getattr(runner, "engine", None), "reset", None)
-                            if callable(_rst):
-                                try:
-                                    _rst()
-                                except Exception:
-                                    pass
+                        _reset_single_engine()
                         return False
-                    if prepared is not None:
-                        state.prefix_cache.record(prepared[0])
-                    state.metrics.record_usage(u)
+                else:
+                    if eng is None:
+                        if getattr(runner, "supports_cancel_cb", False):
+                            u = runner.run(params, on_emit, prepared, cancel_cb=self._client_gone)
+                        else:
+                            u = runner.run(params, on_emit, prepared)
+                    else:
+                        u = runner.run(params, on_emit, prepared, eng=eng)
+                    generated(u)
+                if prepared is not None:
+                    state.prefix_cache.record(prepared[0])
+                state.metrics.record_usage(u)
+                if stream:
                     start()
                     # the timings go with the last chunk, as with the llama.cpp server: the usage chunk when it is asked for,
                     # else the chunk with the finish reason
-                    stream_opts = body.get("stream_options")
                     with write_lock:
-                        if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
-                            _write_chunk_locked(delta={}, finish=u.finish)
-                            _write_chunk_locked(usage=usage_json(u), timings=timings_json(u))
-                        else:
-                            _write_chunk_locked(delta={}, finish=u.finish, timings=timings_json(u))
-                        self.wfile.write(b"data: [DONE]\n\n")
+                        on_finish(u)
                         self.wfile.flush()
                     self.close_connection = True
-                    return True
                 else:
-                    parts = {"reasoning": [], "content": [], "tool_call": []}
-
-                    def collect(kind, item):
-                        parts[kind].append(item)
-                    if eng is None:
-                        if getattr(runner, "supports_cancel_cb", False):
-                            u = runner.run(params, collect, prepared, cancel_cb=self._client_gone)
-                        else:
-                            u = runner.run(params, collect, prepared)
-                    else:
-                        u = runner.run(params, collect, prepared, eng=eng)
-                    generated(u)
-                    if prepared is not None:
-                        state.prefix_cache.record(prepared[0])
-                    state.metrics.record_usage(u)
-                    msg = dict(role="assistant", content="".join(parts["content"]))
-                    if parts["reasoning"]:
-                        msg["reasoning_content"] = "".join(parts["reasoning"])
-                    if parts["tool_call"]:
-                        msg["tool_calls"] = [tool_call_json(c) for c in parts["tool_call"]]
-                        if not msg["content"]:
-                            msg["content"] = None
-                    self._json(200, dict(id=cid, object="chat.completion", created=created, model=cfg.model_id,
-                                         choices=[dict(index=0, message=msg, finish_reason=u.finish)], usage=usage_json(u),
-                                         timings=timings_json(u)))
-                    return True
+                    on_finish(u)
+                return True
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True                   # the client went away: reset single-request engine state cleanly
-                if eng is None:
-                    _rst = getattr(getattr(runner, "engine", None), "reset", None)
-                    if callable(_rst):
-                        try:
-                            _rst()
-                        except Exception:
-                            pass
+                _reset_single_engine()
                 return False
             except Exception as ex:                              # noqa: BLE001
-                if eng is None and not isinstance(ex, RequestError):
-                    _rst = getattr(getattr(runner, "engine", None), "reset", None)
-                    if callable(_rst):
-                        try:
-                            _rst()
-                        except Exception:
-                            pass
+                if not isinstance(ex, RequestError):
+                    _reset_single_engine()
                 if disconnected.is_set():
                     self.close_connection = True
                     return False
@@ -1014,14 +1005,14 @@ def make_handler(state: ApiState):
                 try:
                     if stream and started[0]:
                         with write_lock:
-                            self.wfile.write(b"data: " + json.dumps(dict(error=dict(message=msg, type="server_error", code=code))).encode() + b"\n\n")
-                            self.wfile.write(b"data: [DONE]\n\n")
+                            on_stream_error(code, msg)
                             self.wfile.flush()
                         self.close_connection = True
                     elif full:
                         self._error(503, msg, "unavailable", headers={"Retry-After": str(int(ex.retry_after))})
                     else:
-                        self._error(code, msg, "server_error" if code == 500 else "invalid_request_error")
+                        self._error(code, msg, "server_error" if code == 500 else "invalid_request_error",
+                                    err_code=getattr(ex, "code", None))
                 except Exception:                                # noqa: BLE001
                     self.close_connection = True
                 return False
@@ -1029,6 +1020,110 @@ def make_handler(state: ApiState):
                 if eng is not None and not closed[0]:              # an error: nothing kept
                     closed[0] = True
                     eng.close()
+
+        def _reply(self, runner: ChatRunner, body: dict, params: ChatParams, prepared, sched=None) -> bool:
+            """Generate and answer.  ``sched`` (several requests at once): a stream's headers go out with its first piece of text (or
+            at its end), so that a request that cannot be queued still gets a plain error status (503 when the queue is full)."""
+            cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+            created = int(time.time())
+            stream = bool(body.get("stream"))
+            n_calls = [0]
+            parts = {"reasoning": [], "content": [], "tool_call": []}
+
+            if stream:
+                def make_stream(send_sse):
+                    def chunk(delta=None, finish=None, usage=None, timings=None):
+                        o = dict(id=cid, object="chat.completion.chunk", created=created, model=cfg.model_id,
+                                 choices=[] if usage else [dict(index=0, delta=delta or {}, finish_reason=finish)])
+                        if usage:
+                            o["usage"] = usage
+                        if timings:
+                            o["timings"] = timings
+                        send_sse(b"data: " + json.dumps(o, ensure_ascii=False).encode("utf-8") + b"\n\n")
+
+                    def on_start():
+                        self._start_sse()
+                        chunk(delta=dict(role="assistant"))
+
+                    def on_emit(kind, item):
+                        if kind == "tool_call":
+                            chunk(delta={"tool_calls": [tool_call_json(item, n_calls[0])]})
+                            n_calls[0] += 1
+                        else:
+                            chunk(delta={"reasoning_content" if kind == "reasoning" else "content": item})
+
+                    def on_finish(u):
+                        stream_opts = body.get("stream_options")
+                        if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
+                            chunk(delta={}, finish=u.finish)
+                            chunk(usage=usage_json(u), timings=timings_json(u))
+                        else:
+                            chunk(delta={}, finish=u.finish, timings=timings_json(u))
+                        send_sse(b"data: [DONE]\n\n")
+
+                    def on_stream_error(code, msg):
+                        send_sse(b"data: " + json.dumps(dict(error=dict(message=msg, type="server_error", code=code))).encode() + b"\n\n")
+                        send_sse(b"data: [DONE]\n\n")
+
+                    return on_start, on_emit, on_finish, on_stream_error
+
+                return self._execute_reply(runner, params, prepared, stream=True, sched=sched, make_stream=make_stream)
+
+            def on_finish_complete(u):
+                msg = dict(role="assistant", content="".join(parts["content"]))
+                if parts["reasoning"]:
+                    msg["reasoning_content"] = "".join(parts["reasoning"])
+                if parts["tool_call"]:
+                    msg["tool_calls"] = [tool_call_json(c) for c in parts["tool_call"]]
+                    if not msg["content"]:
+                        msg["content"] = None
+                self._json(200, dict(id=cid, object="chat.completion", created=created, model=cfg.model_id,
+                                     choices=[dict(index=0, message=msg, finish_reason=u.finish)], usage=usage_json(u),
+                                     timings=timings_json(u)))
+
+            return self._execute_reply(
+                runner, params, prepared, stream=False, sched=sched,
+                on_emit=lambda k, v: parts[k].append(v), on_finish=on_finish_complete,
+            )
+
+        def _reply_anthropic(self, runner: ChatRunner, body: dict, params: ChatParams, prepared, opts: dict, sched=None) -> bool:
+            msg_id = "msg_" + uuid.uuid4().hex[:24]
+            stream = bool(opts.get("stream"))
+            omitted_thinking = bool(opts.get("omitted_thinking"))
+            prompt_tokens = len(prepared[0]) if prepared is not None else 0
+
+            if stream:
+                def make_stream(send_sse):
+                    def write_sse(event: str, payload: dict):
+                        data = json.dumps({"type": event, **payload}, ensure_ascii=False)
+                        send_sse(f"event: {event}\ndata: {data}\n\n".encode("utf-8"))
+
+                    sw = anthropic.AnthropicStream(
+                        write_sse, msg_id=msg_id, model=cfg.model_id, prompt_tokens=prompt_tokens,
+                        seed=params.seed, omitted_thinking=omitted_thinking,
+                    )
+
+                    def on_start():
+                        self._start_sse()
+                        sw.start()
+
+                    return (
+                        on_start,
+                        sw.emit,
+                        sw.finish,
+                        lambda code, msg: write_sse("error", {"error": anthropic.error_payload(code, msg)["error"]}),
+                    )
+
+                return self._execute_reply(runner, params, prepared, stream=True, sched=sched, make_stream=make_stream)
+
+            collector = anthropic.AnthropicCollector(
+                msg_id=msg_id, model=cfg.model_id, seed=params.seed, omitted_thinking=omitted_thinking,
+            )
+            return self._execute_reply(
+                runner, params, prepared, stream=False, sched=sched,
+                on_emit=collector.emit,
+                on_finish=lambda u: self._json(200, collector.message(u)),
+            )
 
     return Handler
 
