@@ -245,7 +245,7 @@ PROFILES: Dict[str, Qwen4WeightProfile] = {
         dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
         embed_head_scheme="LNORD K=6 / Q8_32",
         weights_gib=14.59,
-        active_read_gib=1.72,
+        active_read_gib=2.73,
         target_vram_gb=16,
         est_5090_tok_s=650,
         base_vram_gib=15.07,

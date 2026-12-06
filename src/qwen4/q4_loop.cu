@@ -1560,6 +1560,7 @@ void q4_loop_load(Q4LoopState& st, const Q4LoopLoadOptions& opt,
     st.d_think_state = q4l_alloc_zero<int32_t>(st, 1, &sbytes);
     st.d_row_think_mask = q4l_alloc_zero<int32_t>(st, static_cast<size_t>(st.max_tokens), &sbytes);
 
+    q4l_ck(cudaStreamSynchronize(nullptr), "q4_loop_load legacy stream sync");
     st.adapter_bytes = abytes;
     st.scratch_bytes = sbytes;
     st.on = true;
@@ -1577,11 +1578,17 @@ void q4_loop_reset_state(Q4LoopState& st, cudaStream_t s) {
 void q4_loop_ensure_cd_buffers(Q4LoopState& st) {
   if (!st.on) return;
   const size_t h_elems = static_cast<size_t>(st.max_tokens) * kQ4LoopStreamDim;
+  bool allocated = false;
   if (!st.m0) {
     st.m0 = q4l_alloc_zero<float>(st, h_elems, &st.scratch_bytes);
+    allocated = true;
   }
   if (st.cfg.num_passes >= 3 && !st.cfg.cd_ref_first && !st.m_penult) {
     st.m_penult = q4l_alloc_zero<float>(st, h_elems, &st.scratch_bytes);
+    allocated = true;
+  }
+  if (allocated) {
+    q4l_ck(cudaStreamSynchronize(nullptr), "q4_loop_ensure_cd_buffers legacy stream sync");
   }
 }
 

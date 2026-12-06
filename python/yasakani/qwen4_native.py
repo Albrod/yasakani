@@ -531,6 +531,13 @@ class Qwen4NativeLib:
         return "yskn_q4_set_sampling" in self.fn
 
     @property
+    def supports_spec_sampling(self) -> bool:
+        if not self.supports_set_sampling:
+            return False
+        info = self.build_info()
+        return "spec_sample=1" in {tok.strip() for tok in info.split(";") if tok.strip()}
+
+    @property
     def supports_vision(self) -> bool:
         return all(name in self.fn for name in VISION_SIGNATURES)
 
@@ -722,6 +729,10 @@ class Qwen4Engine:
     @property
     def supports_draft(self) -> bool:
         return self.draft_mode != DRAFT_NONE and self.draft_block_size > 0
+
+    @property
+    def supports_spec_sampling(self) -> bool:
+        return self.lib.supports_spec_sampling
 
     @property
     def supports_vision(self) -> bool:

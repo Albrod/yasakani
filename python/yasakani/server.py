@@ -52,6 +52,8 @@ from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatR
 MAX_BODY = 64 * 1024 * 1024
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 DEFAULT_PREFIX_CACHE_MB = 512
+SSE_KEEPALIVE_INTERVAL_S = 15.0
+SSE_CANCEL_POLL_S = 0.5
 
 
 class PrefixCacheIndex:
@@ -782,8 +784,11 @@ def make_handler(state: ApiState):
             created = int(time.time())
             stream = bool(body.get("stream"))
             started = [False]
+            write_lock = threading.Lock()
+            last_write = [time.monotonic()]
+            disconnected = threading.Event()
 
-            def chunk(delta=None, finish=None, usage=None, timings=None):
+            def _write_chunk_locked(delta=None, finish=None, usage=None, timings=None):
                 o = dict(id=cid, object="chat.completion.chunk", created=created, model=cfg.model_id,
                          choices=[] if usage else [dict(index=0, delta=delta or {}, finish_reason=finish)])
                 if usage:
@@ -792,23 +797,54 @@ def make_handler(state: ApiState):
                     o["timings"] = timings
                 self.wfile.write(b"data: " + json.dumps(o, ensure_ascii=False).encode("utf-8") + b"\n\n")
                 self.wfile.flush()
+                last_write[0] = time.monotonic()
+
+            def chunk(delta=None, finish=None, usage=None, timings=None):
+                with write_lock:
+                    _write_chunk_locked(delta=delta, finish=finish, usage=usage, timings=timings)
 
             def start():
-                if not started[0]:
-                    started[0] = True
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    chunk(delta=dict(role="assistant"))
+                with write_lock:
+                    if not started[0]:
+                        started[0] = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        _write_chunk_locked(delta=dict(role="assistant"))
 
             eng = None
             closed = [False]
+            cancel_lock = threading.Lock()
+
+            def is_client_gone() -> bool:
+                return disconnected.is_set() or self._client_gone()
+
+            def trigger_cancel() -> None:
+                with cancel_lock:
+                    if disconnected.is_set():
+                        return
+                    disconnected.set()
+                if eng is not None:
+                    _ec = getattr(eng, "cancel", None)
+                    if callable(_ec):
+                        try:
+                            _ec()
+                        except Exception:
+                            pass
+                else:
+                    _ec = getattr(getattr(runner, "engine", None), "cancel", None)
+                    if callable(_ec):
+                        try:
+                            _ec()
+                        except Exception:
+                            pass
+
             if sched is not None:
                 from .sched import ScheduledEngine
                 # Keep disconnect detection active both while queued/prefilling and during long silent/buffered phases.
-                eng = ScheduledEngine(sched, client_gone=self._client_gone)
+                eng = ScheduledEngine(sched, client_gone=is_client_gone)
 
             def generated(u):
                 """The request generates nothing more: its view of the scheduler is closed before the end of the answer goes out (the
@@ -825,21 +861,88 @@ def make_handler(state: ApiState):
                     n_calls = [0]
 
                     def emit(kind, item):
-                        start()
-                        if kind == "tool_call":
-                            chunk(delta={"tool_calls": [tool_call_json(item, n_calls[0])]})
-                            n_calls[0] += 1
-                        else:
-                            chunk(delta={"reasoning_content" if kind == "reasoning" else "content": item})
+                        try:
+                            start()
+                            if kind == "tool_call":
+                                chunk(delta={"tool_calls": [tool_call_json(item, n_calls[0])]})
+                                n_calls[0] += 1
+                            else:
+                                chunk(delta={"reasoning_content" if kind == "reasoning" else "content": item})
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                            trigger_cancel()
+                            raise
 
-                    if eng is None:
-                        if getattr(runner, "supports_cancel_cb", False):
-                            u = runner.run(params, emit, prepared, cancel_cb=self._client_gone)
+                    stop_ka = threading.Event()
+
+                    def _keepalive_loop():
+                        ka_iv = float(SSE_KEEPALIVE_INTERVAL_S)
+                        poll_iv = float(SSE_CANCEL_POLL_S)
+                        if poll_iv <= 0.0:
+                            poll_iv = 0.05
+                        next_poll = time.monotonic() + poll_iv
+                        while not stop_ka.is_set() and not disconnected.is_set():
+                            now = time.monotonic()
+                            wait_s = max(0.0, next_poll - now)
+                            if ka_iv > 0.0:
+                                with write_lock:
+                                    is_started = started[0]
+                                    ka_due = last_write[0] + ka_iv
+                                wait_s = min(wait_s, max(0.0, ka_due - now) if is_started else ka_iv)
+                            if wait_s > 0.0:
+                                if stop_ka.wait(wait_s):
+                                    break
+                            if stop_ka.is_set() or disconnected.is_set():
+                                break
+                            now = time.monotonic()
+                            if now >= next_poll:
+                                next_poll = now + poll_iv
+                                try:
+                                    gone = self._client_gone()
+                                except Exception:
+                                    gone = False
+                                if gone:
+                                    trigger_cancel()
+                                    break
+                            if ka_iv > 0.0:
+                                write_failed = False
+                                with write_lock:
+                                    if stop_ka.is_set() or disconnected.is_set():
+                                        break
+                                    if started[0] and (time.monotonic() - last_write[0]) >= ka_iv:
+                                        try:
+                                            self.wfile.write(b": keepalive\n\n")
+                                            self.wfile.flush()
+                                            last_write[0] = time.monotonic()
+                                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                            write_failed = True
+                                if write_failed:
+                                    trigger_cancel()
+                                    break
+
+                    ka_thread = threading.Thread(target=_keepalive_loop, name="yskn-sse-keepalive", daemon=True)
+                    ka_thread.start()
+                    try:
+                        if eng is None:
+                            if getattr(runner, "supports_cancel_cb", False):
+                                u = runner.run(params, emit, prepared, cancel_cb=is_client_gone)
+                            else:
+                                u = runner.run(params, emit, prepared)
                         else:
-                            u = runner.run(params, emit, prepared)
-                    else:
-                        u = runner.run(params, emit, prepared, eng=eng)
+                            u = runner.run(params, emit, prepared, eng=eng)
+                    finally:
+                        stop_ka.set()
+                        ka_thread.join(timeout=2.0)
                     generated(u)
+                    if disconnected.is_set():
+                        self.close_connection = True
+                        if eng is None:
+                            _rst = getattr(getattr(runner, "engine", None), "reset", None)
+                            if callable(_rst):
+                                try:
+                                    _rst()
+                                except Exception:
+                                    pass
+                        return False
                     if prepared is not None:
                         state.prefix_cache.record(prepared[0])
                     state.metrics.record_usage(u)
@@ -847,13 +950,14 @@ def make_handler(state: ApiState):
                     # the timings go with the last chunk, as with the llama.cpp server: the usage chunk when it is asked for,
                     # else the chunk with the finish reason
                     stream_opts = body.get("stream_options")
-                    if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
-                        chunk(delta={}, finish=u.finish)
-                        chunk(usage=usage_json(u), timings=timings_json(u))
-                    else:
-                        chunk(delta={}, finish=u.finish, timings=timings_json(u))
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
+                    with write_lock:
+                        if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
+                            _write_chunk_locked(delta={}, finish=u.finish)
+                            _write_chunk_locked(usage=usage_json(u), timings=timings_json(u))
+                        else:
+                            _write_chunk_locked(delta={}, finish=u.finish, timings=timings_json(u))
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
                     self.close_connection = True
                     return True
                 else:
@@ -901,14 +1005,18 @@ def make_handler(state: ApiState):
                             _rst()
                         except Exception:
                             pass
+                if disconnected.is_set():
+                    self.close_connection = True
+                    return False
                 full = getattr(ex, "retry_after", None) is not None          # the scheduler's queue is full (QueueFull)
                 code = 400 if isinstance(ex, RequestError) else (503 if full else 500)
                 msg = str(ex)[:500] or type(ex).__name__
                 try:
                     if stream and started[0]:
-                        self.wfile.write(b"data: " + json.dumps(dict(error=dict(message=msg, type="server_error", code=code))).encode() + b"\n\n")
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
+                        with write_lock:
+                            self.wfile.write(b"data: " + json.dumps(dict(error=dict(message=msg, type="server_error", code=code))).encode() + b"\n\n")
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
                         self.close_connection = True
                     elif full:
                         self._error(503, msg, "unavailable", headers={"Retry-After": str(int(ex.retry_after))})

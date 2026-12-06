@@ -72,7 +72,7 @@ def _make_mock_backend(handler_cls):
 
 class PackagingAndMetadataTests(unittest.TestCase):
     def test_version_and_disabled_plugins(self):
-        self.assertEqual(H.HARNESS_VERSION, "0.6.4")
+        self.assertEqual(H.HARNESS_VERSION, "0.6.6")
         for pid in (
             "session-title-llm",
             "otel",
@@ -109,8 +109,8 @@ class PackagingAndMetadataTests(unittest.TestCase):
 
     def test_harness_readme_updated_to_063(self):
         txt = README_TXT.read_text(encoding="utf-8")
-        self.assertIn("YASAKANI harness 0.6.4", txt)
-        self.assertIn("yasakani-quickstart-0.6.4.zip", txt)
+        self.assertIn("YASAKANI harness 0.6.6", txt)
+        self.assertIn("yasakani-quickstart-0.6.6.zip", txt)
         self.assertNotIn("0.5.2", txt)
         self.assertIn("Qwen4-35B-A3B", txt)
         self.assertIn("yskn_qwen4.dll", txt)
@@ -406,7 +406,7 @@ class Qwen4ContextAndLoopTests(unittest.TestCase):
             (q38 / "yasakani.json").write_text(json.dumps({"model_id": "qwen3.8-27b", "max_ctx": 262144}), encoding="utf-8")
 
             self.assertFalse(H.is_loop_capable_dir(str(g4)))
-            self.assertFalse(H.is_loop_capable_dir(str(q4)))
+            self.assertTrue(H.is_loop_capable_dir(str(q4)))
             self.assertTrue(H.is_loop_capable_dir(str(q38)))
 
             log_path = os.path.join(td, "srv.txt")
@@ -425,16 +425,16 @@ class Qwen4ContextAndLoopTests(unittest.TestCase):
                 H.start_server("python", base_env, str(q4), "yskn_qwen4.dll", 29702, log_path, loop_passes=3, loop_adapter=str(adp))
                 H.start_server("python", base_env, str(q38), "yskn.dll", 29703, log_path, loop_passes=3, loop_adapter=str(adp))
 
-            # Gemma 4 and Qwen4: no --loop flag AND YASAKANI_LOOP / YSKN_LOOP_PASSES cleared!
-            for idx in (0, 1):
-                cmd, env = calls[idx]
-                self.assertNotIn("--loop", cmd)
-                self.assertNotIn("--loop-adapter", cmd)
-                self.assertNotIn("YASAKANI_LOOP", env)
-                self.assertNotIn("YSKN_LOOP_PASSES", env)
-            # Qwen3.8: gets --loop 3 --loop-adapter <adp>
-            self.assertIn("--loop", calls[2][0])
-            self.assertIn("--loop-adapter", calls[2][0])
+            # Gemma 4: no --loop flag AND YASAKANI_LOOP / YSKN_LOOP_PASSES cleared!
+            cmd_g4, env_g4 = calls[0]
+            self.assertNotIn("--loop", cmd_g4)
+            self.assertNotIn("--loop-adapter", cmd_g4)
+            self.assertNotIn("YASAKANI_LOOP", env_g4)
+            self.assertNotIn("YSKN_LOOP_PASSES", env_g4)
+            # Qwen4 and Qwen3.8: both get --loop 3 --loop-adapter <adp>
+            for idx in (1, 2):
+                self.assertIn("--loop", calls[idx][0])
+                self.assertIn("--loop-adapter", calls[idx][0])
 
     def test_find_loop_adapter_standard_locations(self):
         with tempfile.TemporaryDirectory(prefix="yskn_adp_") as td:
@@ -906,7 +906,7 @@ class MainEndToEndAndLauncherSyncTests(unittest.TestCase):
             self.assertEqual(seen["loop_passes"], 1)
             # Single-model mode STILL routes through Switchboard (backend listens on back_port != eng_port)!
             self.assertNotEqual(seen["port"], eng_port)
-            self.assertIn("Qwen3.8-27B only", out_buf.getvalue())
+            self.assertIn("Qwen3.8-27B / Qwen4-35B-A3B only", out_buf.getvalue())
 
 
 if __name__ == "__main__":

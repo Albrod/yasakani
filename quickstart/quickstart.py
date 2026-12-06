@@ -43,6 +43,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -55,9 +56,9 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-QS_VERSION = "0.6.5"
-ENGINE_ZIP = "yasakani-0.6.5-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.5/" + ENGINE_ZIP
+QS_VERSION = "0.6.6"
+ENGINE_ZIP = "yasakani-0.6.6-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.6.6/" + ENGINE_ZIP
 ENGINE_SHA256 = "81ee0bf3ead370a47aa4a15207b4e7cba04b9e6cd08d8a36b1c4b7be334f748a"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
@@ -118,10 +119,10 @@ QWEN4_LOOP_ROTG4_EXTRA_B_PER_TOK = 2308
 QWEN4_LOOP_BF16_EXTRA_B_PER_TOK = 8324
 
 # ---- Integrated DeepSeek Harness (zero-telemetry local agent workspace)
-HARNESS_VERSION = "0.6.4"
+HARNESS_VERSION = "0.6.6"
 HARNESS_ZIP = "yasakani-harness-%s.zip" % HARNESS_VERSION
 HARNESS_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v%s/%s" % (QS_VERSION, HARNESS_ZIP)
-HARNESS_SHA256 = "57573677e50f9b001e0246af9ddccb2562c9c07cd12f07ec44d9c091cd85ed19"
+HARNESS_SHA256 = "58c9222d2f7a9b615fdec41ab9603f9a0875a457439c2c84b8d76e84397909fa"
 DSH_VERSION = "0.2.1-rc.2"
 DSH_NODE_MIN = 24
 DSH_NODE_VERSION = "v24.16.0"
@@ -6119,6 +6120,84 @@ def strip_dsh_web_search_tools(body_bytes):
     return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 
 
+def _qs_client_disconnected(sock):
+    if sock is None:
+        return True
+    try:
+        r, _, _ = select.select([sock], [], [], 0.0)
+    except (OSError, ValueError):
+        return True
+    if not r:
+        return False
+    try:
+        return len(sock.recv(1, socket.MSG_PEEK)) == 0
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
+def _qs_wait_backend_readable(back_sock, client_sock, deadline, poll_s=0.5):
+    """Wait until back_sock is readable while watching client_sock for disconnect."""
+    while True:
+        if _qs_client_disconnected(client_sock):
+            return "client_gone"
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return "timeout"
+        slice_s = min(poll_s, rem)
+        if back_sock is None:
+            return "ready"
+        try:
+            if hasattr(select, "poll") and os.name != "nt":
+                poller = select.poll()
+                b_fd = back_sock.fileno()
+                c_fd = client_sock.fileno() if client_sock is not None else -1
+                poller.register(b_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                if c_fd >= 0 and c_fd != b_fd:
+                    poller.register(c_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                evs = poller.poll(max(1, int(slice_s * 1000)))
+                for fd, _ in evs:
+                    if fd == b_fd:
+                        return "ready"
+                if evs and _qs_client_disconnected(client_sock):
+                    return "client_gone"
+            else:
+                watch = [back_sock]
+                if client_sock is not None and client_sock is not back_sock:
+                    watch.append(client_sock)
+                r, _, _ = select.select(watch, [], [], slice_s)
+                if back_sock in r:
+                    return "ready"
+                if client_sock in r and _qs_client_disconnected(client_sock):
+                    return "client_gone"
+        except (OSError, ValueError):
+            return "client_gone" if _qs_client_disconnected(client_sock) else "ready"
+
+
+def _qs_resp_sock(conn, resp):
+    if conn is not None and getattr(conn, "sock", None) is not None:
+        return conn.sock
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None) if fp is not None else None
+    return getattr(raw, "_sock", None)
+
+
+def _qs_resp_has_buffered(resp):
+    fp = getattr(resp, "fp", None)
+    if fp is None:
+        return False
+    peek = getattr(fp, "peek", None)
+    if callable(peek):
+        try:
+            # Only check already-buffered bytes via _read_buf/read1 avoidance
+            if hasattr(fp, "raw") and getattr(fp, "_read_buf", None):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
     """Start a tiny loopback relay between DeepSeek Harness and `yasakani serve` that strips `web_search` from tools.
 
@@ -6225,7 +6304,9 @@ def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
                 if self.path.split("?", 1)[0].endswith("/chat/completions"):
                     body = strip_dsh_web_search_tools(body)
             conn = http.client.HTTPConnection("127.0.0.1", engine_port, timeout=900)
+            resp = None
             started = False
+            deadline = time.monotonic() + 900.0
             try:
                 hdrs = {"Accept": self.headers.get("Accept") or "*/*"}
                 if self.headers.get("Authorization"):
@@ -6233,6 +6314,12 @@ def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
                 if body is not None:
                     hdrs["Content-Type"] = self.headers.get("Content-Type") or "application/json"
                 conn.request(method, self.path, body=body, headers=hdrs)
+                st = _qs_wait_backend_readable(conn.sock, self.connection, deadline)
+                if st == "client_gone":
+                    self.close_connection = True
+                    return
+                if st == "timeout":
+                    raise socket.timeout("upstream header timeout")
                 resp = conn.getresponse()
                 ctype = resp.getheader("Content-Type") or "application/octet-stream"
                 if ctype.lower().startswith("text/event-stream"):
@@ -6244,6 +6331,13 @@ def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
                     self.end_headers()
                     self.close_connection = True
                     while True:
+                        back_sock = _qs_resp_sock(conn, resp)
+                        if back_sock is not None and not _qs_resp_has_buffered(resp):
+                            st = _qs_wait_backend_readable(back_sock, self.connection, deadline)
+                            if st == "client_gone":
+                                return
+                            if st == "timeout":
+                                raise socket.timeout("upstream stream timeout")
                         chunk = resp.read1(65536)
                         if not chunk:
                             break
@@ -6274,7 +6368,15 @@ def open_dsh_relay(engine_port, preferred_port=None, avoid=()):
                     except OSError:
                         pass
             finally:
-                conn.close()
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except OSError:
+                        pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
         def do_GET(self):
             self._forward("GET")
@@ -6315,6 +6417,7 @@ def build_dsh_patch(engine_port, model_id, model_name, context, workspace, think
         "        api: openai-completions\n"
         "        baseURL: http://127.0.0.1:%d/v1\n"
         "        apiKeyEnv: YASAKANI_API_KEY\n"
+        "        streamIdleTimeoutMs: 900000\n"
         "        compat:\n"
         "          supportsStore: false\n"
         "          supportsDeveloperRole: false\n"

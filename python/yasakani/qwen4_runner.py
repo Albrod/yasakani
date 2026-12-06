@@ -99,8 +99,9 @@ except ImportError:
         parse_qwen4_tool_call,
     )
 
-# Default greedy decoding (temperature=0.0) enables full DFlash2 speculative speed out of the box;
-# callers can pass temperature > 0 whenever stochastic sampling is desired.
+# Default greedy decoding (temperature=0.0) delivers full DFlash2 speculative speed out of the box;
+# callers can pass temperature > 0 whenever stochastic sampling is desired (using exact lossless DFlash2
+# speculative rejection sampling whenever the native library reports ``spec_sample=1``).
 QWEN4_DEFAULT_TEMPERATURE = 0.0
 QWEN4_DEFAULT_TOP_P = 0.95
 QWEN4_DEFAULT_TOP_K = 20
@@ -246,6 +247,7 @@ def configure_server_config(
 
 # ---- Looped-Qwen4 Environment Wiring & Engine Open Helpers ----------------------------------------------------------
 _QWEN4_LOOP_ENV_KEYS: Tuple[str, ...] = (
+    "YSKN_Q4_LOOP_ADAPTER",
     "YSKN_LOOP_ADAPTER",
     "YSKN_LOOP_PASSES",
     "YSKN_LOOP_OMEGA",
@@ -322,13 +324,21 @@ def qwen4_loop_env_scope(
     *,
     clear_when_off: bool = False,
 ):
-    """Temporarily apply ``YSKN_LOOP_*`` overrides around ``yskn_q4_create()`` and restore afterwards."""
+    """Temporarily apply ``YSKN_LOOP_*`` overrides around ``yskn_q4_create()`` and restore afterwards.
+
+    Also stashes/clears the higher-priority ``YSKN_Q4_LOOP_ADAPTER`` override whenever
+    ``YSKN_LOOP_ADAPTER`` is explicitly set (without an explicit ``YSKN_Q4_LOOP_ADAPTER`` override)
+    or when ``clear_when_off=True``, preventing stale parent env vars from hijacking adapter loading.
+    """
     overrides = dict(env_overrides or {})
     if not overrides and not clear_when_off:
         yield
         return
     with _LOOP_ENV_LOCK:
+        clear_q4_alias = ("YSKN_LOOP_ADAPTER" in overrides) and ("YSKN_Q4_LOOP_ADAPTER" not in overrides)
         keys = set(overrides.keys()) | (set(_QWEN4_LOOP_ENV_KEYS) if clear_when_off else set())
+        if clear_q4_alias:
+            keys.add("YSKN_Q4_LOOP_ADAPTER")
         prev: Dict[str, Optional[str]] = {k: os.environ.get(k) for k in keys}
         to_apply: Dict[str, Optional[str]] = {}
         try:
@@ -336,7 +346,7 @@ def qwen4_loop_env_scope(
                 if k in overrides:
                     os.environ[k] = str(overrides[k])
                     to_apply[k] = str(overrides[k])
-                elif clear_when_off and k in os.environ:
+                elif clear_when_off or (clear_q4_alias and k == "YSKN_Q4_LOOP_ADAPTER"):
                     os.environ.pop(k, None)
                     to_apply[k] = None
             if to_apply:
@@ -2129,7 +2139,12 @@ class Qwen4Runner:
         loop_cut_reasoning = False
         pending_loop_bridge = False
 
-        use_spec = bool(engine.supports_draft and p.temperature <= 0.0)
+        # Use DFlash2 / Hybrid Lookup speculative decoding for greedy (temperature <= 0.0) and also for
+        # stochastic sampling (temperature > 0.0) when the native library supports exact lossless
+        # speculative rejection sampling (`spec_sample=1` in `yskn_q4_build_info()`).
+        use_spec = bool(
+            engine.supports_draft and (p.temperature <= 0.0 or getattr(engine, "supports_spec_sampling", False))
+        )
         draft_passes = 0
         draft_proposed = 0
         draft_accepted = 0

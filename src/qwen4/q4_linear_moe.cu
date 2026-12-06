@@ -3958,6 +3958,21 @@ __global__ void __launch_bounds__(128, 8) k_linear_bf16_tc_prefill_sk(
   }
 }
 
+int lb_sm_count() {
+  static int cached = 0;
+  if (cached <= 0) {
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+      cached = sms;
+    } else {
+      cached = 170;
+    }
+  }
+  return cached;
+}
+
 }  // namespace
 
 void launch_q4_embed_inject_vision(float* d_H, const uint16_t* d_vis_bf16,
@@ -4042,7 +4057,7 @@ void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __h
                                     const int32_t* qx_opt, const float* xsc_opt,
                                     float* logits_8, float* cta_val_8x1024, int32_t* cta_idx_8x1024,
                                     int32_t* out_toks_8, int T, cudaStream_t s) {
-  constexpr int kG = 1020;  // 170 SMs x 6 exact (0% tail wave on RTX 5090!)
+  const int kG = std::max(1, std::min(1024, lb_sm_count() * 6));  // 170 SMs x 6 = 1020 on RTX 5090; scales cleanly on small-SM GPUs
   if (T >= 2 && T <= 8 && w.dtype == 3 && x_h_opt && (w.cols & 127) == 0) {
     k_lm_head_tc_m8_1020<0><<<kG, 128, 0, s>>>(
         w.data, w.scale, w.outer, reinterpret_cast<const uint32_t*>(x_h_opt), nullptr,

@@ -314,7 +314,7 @@ def resolve_qwen4_loop_adapter(
     if not download:
         raise YasakaniError(
             "Looped Qwen4-35B-A3B adapter (%s, %s license, ~99.8 MiB, SHA-256 %s) not found locally.  "
-            "Download %s (and sibling %s) into %s, pass --loop-adapter PATH, or run with download enabled."
+            "Download %s (and sibling %s) into %s, pass --loop-adapter PATH, or use Quickstart for 1-click download."
             % (
                 QWEN4_LOOP_REPO_ID,
                 QWEN4_LOOP_LICENSE,

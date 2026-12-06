@@ -159,7 +159,10 @@ struct MmapYqd2 {
     fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("Q4DFlash2: cannot open " + path);
     struct stat st{};
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+      close();
+      throw std::runtime_error("Q4DFlash2: fstat failed or empty file " + path);
+    }
     size = static_cast<size_t>(st.st_size);
     void* p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (p == MAP_FAILED) {
@@ -2697,6 +2700,7 @@ void Q4DFlash2::init(const std::string& yskn_path, const DFlashWeight& embed_tok
   set_max_smem(reinterpret_cast<const void*>(k_dfl_lin_q8_tc_m8<3, true>));
   set_max_smem(reinterpret_cast<const void*>(k_dfl_attn_part));
 #endif
+  cuda_chk(cudaStreamSynchronize(nullptr), "Q4DFlash2::init legacy stream sync");
   cuda_chk(cudaStreamSynchronize(st_), "Q4DFlash2::init sync");
 }
 

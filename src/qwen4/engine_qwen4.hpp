@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -487,6 +488,354 @@ class HybridSpecController {
   int global_cooldown_ = 0;
 };
 
+// ============================================================================
+// Exact Lossless Target-Distribution Sampler + Speculative Rejection Sampler
+//   - Matches `qwen4_runner.py::sample_logits` mathematically:
+//       temperature -> top_k -> softmax -> min_p -> top_p (double precision).
+//   - Implements Leviathan et al. (2023) Theorem 1 for deterministic drafts:
+//       accept draft d with probability p(d);
+//       on reject (u >= p(d)), sample from residual p'(x) \propto 1[x != d] p(x).
+//   - Pure host C++ (zero SM-specific PTX -> 100% V100 / AMD HIP / CPU-testable).
+// ============================================================================
+struct Q4SamplingParams {
+  float temperature = 0.0f;
+  float top_p = 1.0f;
+  int32_t top_k = 0;
+  float min_p = 0.0f;
+  uint64_t seed = 0;
+
+  bool stochastic() const noexcept {
+    return temperature > 0.0f && std::isfinite(temperature);
+  }
+};
+
+struct Q4SplitMix64Rng {
+  uint64_t state = 0x9E3779B97F4A7C15ULL;
+
+  explicit Q4SplitMix64Rng(uint64_t seed = 0) noexcept { reseed(seed); }
+
+  void reseed(uint64_t seed) noexcept {
+    state = seed ^ 0x9E3779B97F4A7C15ULL;
+    (void)next_u64();
+  }
+
+  uint64_t next_u64() noexcept {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  }
+
+  // Uniform double in [0, 1) with full 53-bit IEEE-754 mantissa resolution.
+  double next_u01() noexcept {
+    return static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+  }
+};
+
+struct Q4TokenProb {
+  int32_t id = 0;
+  double prob = 0.0;
+};
+
+struct Q4SpecAcceptResult {
+  int32_t token = 0;
+  bool accepted = false;
+};
+
+// Build exact normalized target probability distribution p(.) from FP32 logits[0..V-1]
+// applying (temperature, top_k, softmax, min_p, top_p) in the exact same order as M=1 sampling.
+inline void q4_build_target_distribution(const float* logits, int V,
+                                         const Q4SamplingParams& cfg,
+                                         std::vector<Q4TokenProb>& out_dist) {
+  out_dist.clear();
+  if (!logits || V <= 0) return;
+
+  double max_fin = 0.0;
+  double min_fin = 0.0;
+  int n_fin = 0;
+  int32_t best_id = 0;
+  for (int i = 0; i < V; ++i) {
+    const float v = logits[i];
+    if (std::isfinite(v)) {
+      const double dv = static_cast<double>(v);
+      if (n_fin == 0 || dv > max_fin) {
+        max_fin = dv;
+        best_id = static_cast<int32_t>(i);
+      }
+      if (n_fin == 0 || dv < min_fin) {
+        min_fin = dv;
+      }
+      ++n_fin;
+    }
+  }
+
+  if (!cfg.stochastic()) {
+    out_dist.push_back(Q4TokenProb{best_id, 1.0});
+    return;
+  }
+
+  const double temp = static_cast<double>(cfg.temperature);
+  const bool all_fin = (n_fin == V);
+  const bool none_fin = (n_fin == 0);
+  const double floor_val = (n_fin > 0) ? (min_fin - 1e6) : 0.0;
+  const double max_score = none_fin ? 0.0 : max_fin;
+  const double min_p = (std::isfinite(cfg.min_p) && cfg.min_p > 0.0f) ? static_cast<double>(cfg.min_p) : 0.0;
+  const double top_p =
+      (std::isfinite(cfg.top_p) && cfg.top_p > 0.0f && cfg.top_p < 1.0f) ? static_cast<double>(cfg.top_p) : 1.0;
+  const int top_k = cfg.top_k;
+
+  auto score_at = [&](int i) noexcept -> double {
+    if (all_fin) return static_cast<double>(logits[i]);
+    if (none_fin) return 0.0;
+    const float v = logits[i];
+    return std::isfinite(v) ? static_cast<double>(v) : floor_val;
+  };
+
+  bool min_p_applied = false;
+
+  if (top_k > 0 && top_k < V) {
+    struct Cand {
+      int32_t id;
+      double s;
+    };
+    // Returns true when `a` is strictly BETTER than `b` (higher score, tie -> lower id).
+    // With std::make_heap, the WORST element sits at front (`heap[0]`).
+    auto is_better = [](const Cand& a, const Cand& b) noexcept {
+      return (a.s > b.s) || (a.s == b.s && a.id < b.id);
+    };
+
+    std::vector<Cand> cands;
+    if (top_k <= 512) {
+      cands.resize(static_cast<size_t>(top_k));
+      for (int i = 0; i < top_k; ++i) {
+        cands[static_cast<size_t>(i)] = Cand{static_cast<int32_t>(i), score_at(i)};
+      }
+      std::make_heap(cands.begin(), cands.end(), is_better);
+      for (int i = top_k; i < V; ++i) {
+        const double si = score_at(i);
+        // Since i > cands[0].id always holds, a tie (si == cands[0].s) never beats cands[0].
+        if (si > cands[0].s) {
+          cands[0] = Cand{static_cast<int32_t>(i), si};
+          int idx = 0;
+          while (true) {
+            const int left = 2 * idx + 1;
+            if (left >= top_k) break;
+            const int right = left + 1;
+            const int worst_child =
+                (right < top_k && is_better(cands[static_cast<size_t>(left)], cands[static_cast<size_t>(right)]))
+                    ? right
+                    : left;
+            if (!is_better(cands[static_cast<size_t>(idx)], cands[static_cast<size_t>(worst_child)])) break;
+            std::swap(cands[static_cast<size_t>(idx)], cands[static_cast<size_t>(worst_child)]);
+            idx = worst_child;
+          }
+        }
+      }
+    } else {
+      cands.resize(static_cast<size_t>(V));
+      for (int i = 0; i < V; ++i) {
+        cands[static_cast<size_t>(i)] = Cand{static_cast<int32_t>(i), score_at(i)};
+      }
+      std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(), is_better);
+      cands.resize(static_cast<size_t>(top_k));
+    }
+
+    double max_c = cands[0].s;
+    for (const auto& c : cands) {
+      if (c.s > max_c) max_c = c.s;
+    }
+    out_dist.reserve(cands.size());
+    double w_sum = 0.0;
+    for (const auto& c : cands) {
+      const double ds = (c.s - max_c) / temp;
+      const double w = (ds >= -745.0) ? std::exp(ds) : 0.0;
+      out_dist.push_back(Q4TokenProb{c.id, w});
+      w_sum += w;
+    }
+    if (!std::isfinite(w_sum) || w_sum <= 0.0) {
+      out_dist.assign(1, Q4TokenProb{best_id, 1.0});
+      return;
+    }
+    const double inv_sum = 1.0 / w_sum;
+    for (auto& tp : out_dist) tp.prob *= inv_sum;
+  } else if (min_p > 0.0 && min_p <= 1.0) {
+    // Full-vocab softmax followed by min_p:
+    //   p(i) >= min_p * max_j p(j)  <=>  exp((s_i - max_s) / T) >= min_p
+    // Normalization constant Z cancels out exactly!
+    const double log_mp = std::log(min_p) - 1e-12;
+    double w_sum = 0.0;
+    for (int i = 0; i < V; ++i) {
+      const double ds = (score_at(i) - max_score) / temp;
+      if (ds < log_mp) continue;
+      const double w = std::exp(ds);
+      if (w >= min_p) {
+        out_dist.push_back(Q4TokenProb{static_cast<int32_t>(i), w});
+        w_sum += w;
+      }
+    }
+    if (out_dist.empty() || !std::isfinite(w_sum) || w_sum <= 0.0) {
+      out_dist.assign(1, Q4TokenProb{best_id, 1.0});
+      return;
+    }
+    const double inv_sum = 1.0 / w_sum;
+    for (auto& tp : out_dist) tp.prob *= inv_sum;
+    min_p_applied = true;
+  } else {
+    // Full-vocab softmax (no top_k, and min_p == 0 or min_p > 1 no-op).
+    double w_sum = 0.0;
+    double hi_sum = 0.0;
+    const bool use_top_p_fast = (top_p < 1.0);
+    constexpr double kHiLogCut = -16.0;
+    for (int i = 0; i < V; ++i) {
+      const double ds = (score_at(i) - max_score) / temp;
+      if (ds < -745.0) continue;
+      const double w = std::exp(ds);
+      w_sum += w;
+      if (use_top_p_fast && ds >= kHiLogCut) {
+        out_dist.push_back(Q4TokenProb{static_cast<int32_t>(i), w});
+        hi_sum += w;
+      }
+    }
+    if (!std::isfinite(w_sum) || w_sum <= 0.0) {
+      out_dist.assign(1, Q4TokenProb{best_id, 1.0});
+      return;
+    }
+    const double inv_sum = 1.0 / w_sum;
+    if (use_top_p_fast && !out_dist.empty() && hi_sum * inv_sum >= top_p + 1e-12) {
+      // Exact two-stage top_p pruning: every element outside `out_dist` has strictly smaller weight
+      // than every element inside `out_dist`, and the inside mass already exceeds `top_p`.
+      for (auto& tp : out_dist) tp.prob *= inv_sum;
+    } else {
+      out_dist.clear();
+      out_dist.reserve(static_cast<size_t>(V));
+      for (int i = 0; i < V; ++i) {
+        const double ds = (score_at(i) - max_score) / temp;
+        if (ds < -745.0) continue;
+        const double w = std::exp(ds);
+        if (w > 0.0) {
+          out_dist.push_back(Q4TokenProb{static_cast<int32_t>(i), w * inv_sum});
+        }
+      }
+      if (out_dist.empty()) {
+        out_dist.assign(1, Q4TokenProb{best_id, 1.0});
+        return;
+      }
+    }
+    min_p_applied = true;
+  }
+
+  // Apply min_p when top_k was active (matches sample_logits order: top_k -> softmax -> min_p -> top_p).
+  if (!min_p_applied && min_p > 0.0 && min_p <= 1.0 && !out_dist.empty()) {
+    double max_p = 0.0;
+    for (const auto& tp : out_dist) {
+      if (tp.prob > max_p) max_p = tp.prob;
+    }
+    const double thresh = min_p * max_p;
+    size_t write = 0;
+    double kept_sum = 0.0;
+    for (size_t i = 0; i < out_dist.size(); ++i) {
+      if (out_dist[i].prob >= thresh) {
+        out_dist[write++] = out_dist[i];
+        kept_sum += out_dist[i].prob;
+      }
+    }
+    if (write > 0 && kept_sum > 0.0 && std::isfinite(kept_sum)) {
+      out_dist.resize(write);
+      const double inv_sum = 1.0 / kept_sum;
+      for (auto& tp : out_dist) tp.prob *= inv_sum;
+    }
+  }
+
+  // Apply top_p nucleus truncation (stable tie-break by ascending token ID).
+  if (top_p < 1.0 && out_dist.size() > 1) {
+    std::sort(out_dist.begin(), out_dist.end(), [](const Q4TokenProb& a, const Q4TokenProb& b) noexcept {
+      return (a.prob > b.prob) || (a.prob == b.prob && a.id < b.id);
+    });
+    double csum = 0.0;
+    size_t cutoff = out_dist.size();
+    for (size_t i = 0; i < out_dist.size(); ++i) {
+      csum += out_dist[i].prob;
+      if (csum >= top_p) {
+        cutoff = i + 1;
+        break;
+      }
+    }
+    if (cutoff < 1) cutoff = 1;
+    out_dist.resize(cutoff);
+    double kept_sum = 0.0;
+    for (const auto& tp : out_dist) kept_sum += tp.prob;
+    if (kept_sum > 0.0 && std::isfinite(kept_sum)) {
+      const double inv_sum = 1.0 / kept_sum;
+      for (auto& tp : out_dist) tp.prob *= inv_sum;
+    }
+  }
+}
+
+inline int32_t q4_sample_from_dist(const std::vector<Q4TokenProb>& dist,
+                                   Q4SplitMix64Rng& rng) noexcept {
+  if (dist.empty()) return 0;
+  if (dist.size() == 1) return dist[0].id;
+  const double u = rng.next_u01();
+  double csum = 0.0;
+  for (size_t i = 0; i < dist.size(); ++i) {
+    csum += dist[i].prob;
+    if (u < csum) return dist[i].id;
+  }
+  return dist.back().id;
+}
+
+inline int32_t q4_sample_from_logits(const float* logits, int V,
+                                     const Q4SamplingParams& cfg,
+                                     Q4SplitMix64Rng& rng,
+                                     std::vector<Q4TokenProb>& scratch_dist) {
+  q4_build_target_distribution(logits, V, cfg, scratch_dist);
+  return q4_sample_from_dist(scratch_dist, rng);
+}
+
+// Exact lossless speculative sampling step for deterministic draft `draft_tok`
+// (Leviathan et al. 2023 Theorem 1). Marginal distribution equals p(.) exactly.
+inline Q4SpecAcceptResult q4_speculative_verify_slot(
+    const float* logits, int V, int32_t draft_tok,
+    const Q4SamplingParams& cfg, Q4SplitMix64Rng& rng,
+    std::vector<Q4TokenProb>& scratch_dist) {
+  q4_build_target_distribution(logits, V, cfg, scratch_dist);
+  if (scratch_dist.empty()) return Q4SpecAcceptResult{0, false};
+
+  double p_draft = 0.0;
+  double rem_sum = 0.0;
+  int32_t last_other = -1;
+  for (const auto& tp : scratch_dist) {
+    if (tp.id == draft_tok) {
+      p_draft += tp.prob;
+    } else if (tp.prob > 0.0) {
+      rem_sum += tp.prob;
+      last_other = tp.id;
+    }
+  }
+
+  // Deterministic accept when draft carries 100% of probability mass (no residual support).
+  if (rem_sum <= 0.0 && p_draft > 0.0) {
+    return Q4SpecAcceptResult{draft_tok, true};
+  }
+
+  const double u = rng.next_u01();
+  if (u < p_draft) {
+    return Q4SpecAcceptResult{draft_tok, true};
+  }
+
+  // Reject: sample from residual p'(x) \propto 1[x != draft_tok] * p(x).
+  const double target = rng.next_u01() * rem_sum;
+  double csum = 0.0;
+  for (const auto& tp : scratch_dist) {
+    if (tp.id == draft_tok || tp.prob <= 0.0) continue;
+    csum += tp.prob;
+    if (target < csum) {
+      return Q4SpecAcceptResult{tp.id, false};
+    }
+  }
+  return Q4SpecAcceptResult{(last_other >= 0) ? last_other : scratch_dist.back().id, false};
+}
+
 }  // namespace yskn_q4
 
 #ifndef YSKN_Q4_HYBRID_LOOKUP_ONLY
@@ -698,6 +1047,16 @@ class EngineQwen4 {
   void clear_cancel() { cancel_flag_.store(false, std::memory_order_relaxed); }
   bool is_cancelled() const { return cancel_flag_.load(std::memory_order_relaxed); }
 
+  void set_sampling(float temperature, float top_p, int32_t top_k, float min_p, uint64_t seed) {
+    samp_cfg_.temperature = (std::isfinite(temperature) && temperature > 0.0f) ? temperature : 0.0f;
+    samp_cfg_.top_p = std::isfinite(top_p) ? top_p : 1.0f;
+    samp_cfg_.top_k = top_k;
+    samp_cfg_.min_p = (std::isfinite(min_p) && min_p > 0.0f) ? min_p : 0.0f;
+    samp_cfg_.seed = seed;
+    rng_.reseed(seed);
+  }
+  const Q4SamplingParams& sampling_params() const noexcept { return samp_cfg_; }
+
   int vocab_size() const { return V_; }
   int hidden_size() const { return H_; }
   int num_layers() const { return L_; }
@@ -766,6 +1125,8 @@ class EngineQwen4 {
                       const uint16_t* d_vis_bf16 = nullptr,
                       const int32_t* d_vis_pos_idx = nullptr, int n_vis_toks = 0);
   void ensure_verify_buffers();
+  void ensure_spec_sampling_host_buf();
+  void compute_slot_logits_to_host(int slot, float* h_out);
   void ensure_commit_graph();
   void destroy_graph();
   void stage_ple_mmap_async(const int32_t* ids, int T);
@@ -880,6 +1241,10 @@ class EngineQwen4 {
   int32_t* d_ver_toks_out_ = nullptr;     // alias into d_ids_ + 8 (single 64B D2H readback!)
   int32_t* d_n_commit_ = nullptr;         // [1] device parameter for unified parallel commit_graph_
   int32_t* h_ver_pin_ = nullptr;          // [16] pinned host buffer [verify_ids[0..7], ver_toks[0..7]]
+  float* h_spec_logits_ = nullptr;        // [V] pinned host buffer (lazily allocated only when temperature > 0)
+  Q4SamplingParams samp_cfg_{};
+  Q4SplitMix64Rng rng_{0};
+  std::vector<Q4TokenProb> spec_dist_scratch_;
   bool logits_dirty_ = false;             // true after speculative round -> lazy 1-row lm_head in get_logits()
   int last_logits_slot_ = 0;              // row index [0..7] inside d_x_/d_x_h_ for lazy get_logits()
   Q4QsaVerifyMeta* d_qsa_metas_ = nullptr;  // [n_qsa_total_] device metadata for 1-kernel all-QSA snap/restore

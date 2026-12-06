@@ -11,7 +11,7 @@ It starts two programs and stops them together:
 
 The folder of the quickstart (engine, Python environment, model) is used as it is; run START.cmd of the quickstart once before
 this.  That folder is looked for where START_HARNESS.cmd is, in the folder above it and in the folders next to it (or name it
-with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.6.4 recommended).
+with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.6.6 recommended).
 Nothing of the quickstart is changed.
 DeepSeek Harness is installed on first use from the npm registry (exactly the packages of dsh.package-lock.json, each checked
 against its checksum).  If the PC has no Node.js 24 or newer, Node.js is fetched from nodejs.org into the harness folder.
@@ -41,7 +41,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-HARNESS_VERSION = "0.6.4"
+HARNESS_VERSION = "0.6.6"
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_VERSION = "0.2.1-rc.2"                       # the version all tests were run with
 DSH_SOURCE = "https://github.com/deepseek-ai/deepseek-harness"
@@ -59,13 +59,22 @@ THINKING_BUDGET = 49152                          # a thinking longer than this i
 LOOP_MAX = 3
 LOOP_MODELS = ("quality", "speed", "max", "light")
 LOOP_FILE = "ckpt_200.safetensors"
+LOOP_FILE_QWEN4 = "ckpt_best.safetensors"
 LOOP_CACHE_SUBDIR = ("loop_adapters", "v3.1")
+LOOP_CACHE_SUBDIRS_QWEN4 = (("loop_adapters", "qwen4_v1.0"), ("loop_adapters", "qwen4"))
+LOOP_QWEN4_DIR_CANDIDATES = (
+    LOOP_FILE_QWEN4,
+    "ckpt_best_alesha_v3.safetensors",
+    "loop_adapter_mlx.safetensors",
+)
 LOOP_ENV_KEYS = (
     "YASAKANI_LOOP",
     "YASAKANI_LOOP_ADAPTER",
+    "YASAKANI_Q4_LOOP_ADAPTER",
     "YASAKANI_LOOP_OMEGA",
     "YASAKANI_LOOP_THINK_ONLY",
     "YSKN_LOOP_ADAPTER",
+    "YSKN_Q4_LOOP_ADAPTER",
     "YSKN_LOOP_PASSES",
     "YSKN_LOOP_OMEGA",
     "YSKN_LOOP_THINK_ONLY",
@@ -87,6 +96,9 @@ COMPACT_HEADROOM = 65536                         # DeepSeek Harness default head
 COMPACT_HEADROOM_CTX_LIMIT = 104025              # smallest context where DSH default headroomTokens=65536 leaves positive pressure margin
 MAX_RELAY_BODY = 64 * 1024 * 1024                # 64 MiB cap on relay POST bodies
 MAX_BODY = MAX_RELAY_BODY                        # alias matching server.MAX_BODY (64 MiB)
+DSH_STREAM_IDLE_TIMEOUT_MS = 900000              # 15 min idle watchdog (dsh-llm-pi-ai profile.streamIdleTimeoutMs; default 300s)
+RELAY_POLL_INTERVAL = 0.5                        # seconds between client-disconnect checks during backend waits
+RELAY_BACKEND_TIMEOUT = 1800.0                   # seconds before an idle backend wait times out
 FORWARDED_RESPONSE_HEADERS = (
     "Retry-After",
     "Cache-Control",
@@ -105,6 +117,7 @@ PATCH = """# Written by the YASAKANI harness starter at every start - changes ma
         api: openai-completions
         baseURL: http://127.0.0.1:{engine_port}/v1
         apiKeyEnv: YASAKANI_API_KEY
+        streamIdleTimeoutMs: 900000
         compat:
           supportsStore: false
           supportsDeveloperRole: false
@@ -228,12 +241,12 @@ T = {
                     "en": "[{t}] The {b} could not be loaded; going back to the {a}. Log: {p}"},
     "loop_no_adapter": {
         "ja": "注意：--loop {p} が指定されましたが、LOOPthinking アダプター（{f}）が見つからないため通常モード（1 パス）で起動します。\n"
-              "  --loop-adapter でファイルを指定するか、<モデルフォルダー>/loop_adapter/ または ~/.cache/yasakani/loop_adapters/v3.1/ に置いてください。",
+              "  --loop-adapter でファイルを指定するか、<モデルフォルダー>/loop_adapter/ または {c} に置いてください。",
         "en": "Warning: --loop {p} was requested, but the LOOPthinking adapter ({f}) was not found; starting in standard 1-pass mode.\n"
-              "  Pass --loop-adapter PATH, or place it in <model-dir>/loop_adapter/ or ~/.cache/yasakani/loop_adapters/v3.1/."},
+              "  Pass --loop-adapter PATH, or place it in <model-dir>/loop_adapter/ or {c}."},
     "loop_unsupported": {
-        "ja": "注意：--loop {p} は Qwen3.8-27B 専用です。{m} には適用せず通常モードで起動します。",
-        "en": "Warning: --loop {p} is for Qwen3.8-27B only; ignoring it for {m}."},
+        "ja": "注意：--loop {p} は Qwen3.8-27B / Qwen4-35B-A3B 専用です。{m} には適用せず通常モードで起動します。",
+        "en": "Warning: --loop {p} is for Qwen3.8-27B / Qwen4-35B-A3B only; ignoring it for {m}."},
     "ws_migrated": {
         "ja": "サンドボックス権限対応のため作業フォルダーを {p} へ移行しました。",
         "en": "Migrated the workspace folder to {p} for Windows sandbox write permissions."},
@@ -473,9 +486,9 @@ def detect_model_family(folder, hint=None):
 
 
 def is_loop_capable_dir(folder, hint=None):
-    """LOOPthinking (--loop / --loop-adapter) is exclusively for Qwen3.8-27B model folders."""
+    """LOOPthinking (--loop / --loop-adapter) is supported for Qwen3.8-27B and Qwen4-35B-A3B model folders."""
     fam = detect_model_family(folder, hint=hint)
-    return fam in LOOP_MODELS or fam == "qwen38"
+    return fam in LOOP_MODELS or fam in ("qwen38", "qwen4")
 
 
 def has_vision_sidecar(folder):
@@ -711,23 +724,48 @@ def find_engine_dll(home, explicit_dll=None, for_qwen4=False):
     return main_dll if os.path.isfile(main_dll) else (q4_dll if os.path.isfile(q4_dll) else main_dll)
 
 
+def _expand_loop_candidate(path_str, is_qwen4):
+    """Expand a file or folder path candidate for a loop adapter into concrete file paths."""
+    p = os.path.abspath(os.path.expanduser(path_str))
+    if os.path.isdir(p):
+        names = LOOP_QWEN4_DIR_CANDIDATES if is_qwen4 else (LOOP_FILE,)
+        out = [os.path.join(p, n) for n in names]
+        out.append(os.path.join(p, "loop_adapter", LOOP_FILE_QWEN4 if is_qwen4 else LOOP_FILE))
+        return out
+    return [p]
+
+
 def find_loop_adapter(explicit=None, home=None, mdir=None):
-    """Search standard local locations for the Looped-Qwen3.8-27B adapter (ckpt_200.safetensors)."""
+    """Search standard local locations for the LOOPthinking adapter.
+
+    Searches ``ckpt_best.safetensors`` for Qwen4-35B-A3B model folders (aligned with
+    ``yasakani.loop_adapter.resolve_qwen4_loop_adapter``) and ``ckpt_200.safetensors``
+    for Qwen3.8-27B model folders.
+    """
+    is_qwen4 = bool(mdir and detect_model_family(mdir) == "qwen4")
     cands = []
     if explicit:
-        cands.append(os.path.abspath(os.path.expanduser(explicit)))
-    env_adp = (os.environ.get("YASAKANI_LOOP_ADAPTER") or "").strip()
-    if env_adp:
-        cands.append(os.path.abspath(os.path.expanduser(env_adp)))
+        cands.extend(_expand_loop_candidate(explicit, is_qwen4))
+    env_names = ("YASAKANI_Q4_LOOP_ADAPTER", "YSKN_Q4_LOOP_ADAPTER", "YASAKANI_LOOP_ADAPTER") if is_qwen4 else ("YASAKANI_LOOP_ADAPTER",)
+    for ename in env_names:
+        env_adp = (os.environ.get(ename) or "").strip()
+        if env_adp:
+            cands.extend(_expand_loop_candidate(env_adp, is_qwen4))
+    fname = LOOP_FILE_QWEN4 if is_qwen4 else LOOP_FILE
     if mdir:
-        cands.append(os.path.join(mdir, "loop_adapter", LOOP_FILE))
-        cands.append(os.path.join(mdir, LOOP_FILE))
+        cands.append(os.path.join(mdir, "loop_adapter", fname))
+        cands.append(os.path.join(mdir, fname))
     if home:
-        cands.append(os.path.join(home, "models", "loop_adapter", LOOP_FILE))
+        cands.append(os.path.join(home, "models", "loop_adapter", fname))
+    cache_subdirs = LOOP_CACHE_SUBDIRS_QWEN4 if is_qwen4 else (LOOP_CACHE_SUBDIR,)
     cache_base = (os.environ.get("YASAKANI_CACHE_DIR") or "").strip()
     if cache_base:
-        cands.append(os.path.join(os.path.expanduser(cache_base), *LOOP_CACHE_SUBDIR, LOOP_FILE))
-    cands.append(os.path.join(os.path.expanduser("~"), ".cache", "yasakani", *LOOP_CACHE_SUBDIR, LOOP_FILE))
+        exp_cache = os.path.expanduser(cache_base)
+        for sub in cache_subdirs:
+            cands.append(os.path.join(exp_cache, *sub, fname))
+    home_cache = os.path.join(os.path.expanduser("~"), ".cache", "yasakani")
+    for sub in cache_subdirs:
+        cands.append(os.path.join(home_cache, *sub, fname))
     for p in cands:
         if p and os.path.isfile(p):
             return os.path.abspath(p)
@@ -1230,16 +1268,148 @@ def _client_disconnected(sock):
     if sock is None:
         return True
     try:
+        if sock.fileno() < 0:
+            return True
+        if hasattr(select, "poll"):
+            p = select.poll()
+            p.register(sock, select.POLLIN | select.POLLPRI)
+            ev = p.poll(0)
+            if not ev:
+                return False
+            mask = ev[0][1]
+            if mask & (select.POLLERR | select.POLLNVAL):
+                return True
+            if (mask & select.POLLHUP) and not (mask & (select.POLLIN | select.POLLPRI)):
+                return True
+            peek = sock.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0))
+            if not peek:
+                return True
+            return bool(mask & select.POLLHUP)
         r, _, err = select.select([sock], [], [sock], 0)
         if err:
             return True
         if r:
-            peek = sock.recv(1, socket.MSG_PEEK)
+            peek = sock.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0))
             if not peek:
                 return True
-    except OSError:
+    except (BlockingIOError, InterruptedError):
+        return False
+    except (OSError, ValueError):
         return True
     return False
+
+
+def _response_socket(conn, resp):
+    """Return the underlying socket for an HTTPResponse (even when Connection: close detached conn.sock)."""
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None:
+        return sock
+    return getattr(conn, "sock", None)
+
+
+def _response_has_buffered_data(resp, back_sock):
+    """True when `resp.fp` already has unread body bytes buffered without blocking on `back_sock`."""
+    fp = getattr(resp, "fp", None)
+    if fp is None or back_sock is None:
+        return True
+    try:
+        old_timeout = back_sock.gettimeout()
+    except OSError:
+        return True
+    try:
+        back_sock.setblocking(False)
+        try:
+            peeked = fp.peek(3)
+        except BlockingIOError:
+            return False
+        if not peeked:
+            return False
+        if getattr(resp, "chunked", False) and getattr(resp, "chunk_left", None) == 0:
+            return len(peeked) > 2
+        return True
+    except OSError:
+        return True
+    finally:
+        try:
+            back_sock.settimeout(old_timeout)
+        except OSError:
+            pass
+
+
+def _wait_backend_readable(back_sock, client_sock, deadline, stop_check=None, poll_interval=RELAY_POLL_INTERVAL):
+    """Wait until `back_sock` is readable while watching `client_sock` for disconnect.
+
+    Returns one of ``"ready"``, ``"client_gone"``, ``"stopping"``, or ``"timeout"``.
+    Uses ``select.poll`` on POSIX (no 1024-fd cap) and ``select.select`` on Windows,
+    never triggering ``SocketIO`` timeout poisoning on the backend stream.
+    """
+    watch_client = client_sock is not None
+    while True:
+        if stop_check is not None and stop_check():
+            return "stopping"
+        if _client_disconnected(client_sock):
+            return "client_gone"
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return "timeout"
+        wait = min(poll_interval, rem)
+        if back_sock is None:
+            return "ready"
+        try:
+            if back_sock.fileno() < 0:
+                return "ready"
+            if hasattr(select, "poll"):
+                p = select.poll()
+                b_fd = back_sock.fileno()
+                p.register(b_fd, select.POLLIN | select.POLLPRI)
+                c_fd = None
+                if watch_client:
+                    try:
+                        c_fd = client_sock.fileno()
+                        if c_fd >= 0:
+                            p.register(c_fd, select.POLLIN | select.POLLPRI)
+                        else:
+                            return "client_gone"
+                    except OSError:
+                        return "client_gone"
+                events = p.poll(int(max(1, wait * 1000)))
+                if not events:
+                    continue
+                b_ready = False
+                c_ready = False
+                for fd, _mask in events:
+                    if fd == b_fd:
+                        b_ready = True
+                    elif c_fd is not None and fd == c_fd:
+                        c_ready = True
+                if c_ready:
+                    if _client_disconnected(client_sock):
+                        return "client_gone"
+                    watch_client = False
+                if b_ready:
+                    return "ready"
+                continue
+
+            rlist = [back_sock]
+            xlist = [back_sock]
+            if watch_client:
+                rlist.append(client_sock)
+                xlist.append(client_sock)
+            rd, _, xr = select.select(rlist, [], xlist, wait)
+            if watch_client and (client_sock in rd or client_sock in xr):
+                if _client_disconnected(client_sock):
+                    return "client_gone"
+                watch_client = False
+            if back_sock in rd or back_sock in xr:
+                return "ready"
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            if _client_disconnected(client_sock):
+                return "client_gone"
+            return "ready"
 
 
 class _NoDelayHTTPConnection(http.client.HTTPConnection):
@@ -1482,19 +1652,43 @@ class Switchboard:
                         pass
 
                 chat = (method == "POST")
+                locked = False
                 if chat:
-                    board.lock.acquire()
-                c = None
-                try:
-                    with board.state:
-                        if board._stopping:
-                            return self._plain(503, "the server is stopping", "unavailable", close=True)
-                    if chat and want and len(board.dirs) > 1 and want != board.model:
+                    while not board.lock.acquire(timeout=RELAY_POLL_INTERVAL):
+                        with board.state:
+                            if board._stopping:
+                                try:
+                                    return self._plain(503, "the server is stopping", "unavailable", close=True)
+                                except OSError:
+                                    self.close_connection = True
+                                    return
                         if _client_disconnected(self.connection):
                             self.close_connection = True
                             return
+                    locked = True
+                c = None
+                r = None
+                try:
+                    with board.state:
+                        if board._stopping:
+                            try:
+                                return self._plain(503, "the server is stopping", "unavailable", close=True)
+                            except OSError:
+                                self.close_connection = True
+                                return
+                    if _client_disconnected(self.connection):
+                        self.close_connection = True
+                        return
+                    if chat and want and len(board.dirs) > 1 and want != board.model:
                         if not board.ensure(want):
-                            return self._plain(503, "the model could not be loaded", "unavailable", close=True)
+                            try:
+                                return self._plain(503, "the model could not be loaded", "unavailable", close=True)
+                            except OSError:
+                                self.close_connection = True
+                                return
+                        if _client_disconnected(self.connection):
+                            self.close_connection = True
+                            return
                     if chat and parsed_body is not None and "thinking_budget" not in parsed_body:
                         with board.state:
                             eff_tb = board.effective_thinking_budget
@@ -1504,20 +1698,45 @@ class Switchboard:
                             parsed_body["thinking_budget"] = eff_tb
                             raw = json.dumps(parsed_body, ensure_ascii=False).encode("utf-8")
 
+                    def _is_stopping():
+                        with board.state:
+                            return board._stopping
+
                     # Phase 1: Backend connect / request / response headers (errors here are HTTP 502)
                     try:
-                        c = _NoDelayHTTPConnection("127.0.0.1", board.back, timeout=1800)
+                        c = _NoDelayHTTPConnection("127.0.0.1", board.back, timeout=RELAY_BACKEND_TIMEOUT)
                         hdrs = {}
                         if raw:
                             hdrs["Content-Type"] = self.headers.get("Content-Type") or "application/json"
                             hdrs["Content-Length"] = str(len(raw))
                         c.request(method, self.path, raw if raw else None, hdrs)
+                        wait_res = _wait_backend_readable(
+                            c.sock,
+                            self.connection,
+                            time.monotonic() + RELAY_BACKEND_TIMEOUT,
+                            stop_check=_is_stopping,
+                        )
+                        if wait_res == "client_gone":
+                            self.close_connection = True
+                            return
+                        if wait_res == "stopping":
+                            try:
+                                return self._plain(503, "the server is stopping", "unavailable", close=True)
+                            except OSError:
+                                self.close_connection = True
+                                return
+                        if wait_res == "timeout":
+                            raise TimeoutError("backend response headers timed out")
                         r = c.getresponse()
                     except (OSError, http.client.HTTPException):
                         try:
                             self._plain(502, "the model server did not answer", "unavailable", close=True)
                         except OSError:
                             self.close_connection = True
+                        return
+
+                    if _client_disconnected(self.connection):
+                        self.close_connection = True
                         return
 
                     # Phase 2: Forward headers + body to client (write errors here are client disconnects)
@@ -1540,7 +1759,23 @@ class Switchboard:
                             self.send_header("Connection", "close")
                             self.close_connection = True
                         self.end_headers()
+                        back_sock = _response_socket(c, r)
                         while True:
+                            if r.fp is None or (not r.chunked and r.length == 0):
+                                break
+                            if _client_disconnected(self.connection):
+                                self.close_connection = True
+                                break
+                            if back_sock is not None and not _response_has_buffered_data(r, back_sock):
+                                wait_res = _wait_backend_readable(
+                                    back_sock,
+                                    self.connection,
+                                    time.monotonic() + RELAY_BACKEND_TIMEOUT,
+                                    stop_check=_is_stopping,
+                                )
+                                if wait_res != "ready":
+                                    self.close_connection = True
+                                    break
                             try:
                                 b = r.read1(65536)
                             except (OSError, http.client.HTTPException):
@@ -1551,14 +1786,19 @@ class Switchboard:
                             self.wfile.write(b)
                             self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                        self.close_connection = True            # the screen went away (cancelled request): closing `c` alerts backend
+                        self.close_connection = True            # the screen went away (cancelled request): closing `r`/`c` alerts backend
                 finally:
+                    if r is not None:
+                        try:
+                            r.close()
+                        except OSError:
+                            pass
                     if c is not None:
                         try:
                             c.close()
                         except OSError:
                             pass
-                    if chat:
+                    if locked:
                         board.lock.release()
 
             def do_GET(self):
@@ -1568,6 +1808,7 @@ class Switchboard:
                 self._pass("POST")
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", self.front), Relay)
+        self.front = self.httpd.server_address[1]
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
@@ -1731,8 +1972,12 @@ def main(argv=None):
     ap.add_argument("--no-browser", action="store_true", help="do not open a browser window; print the address only")
     ap.add_argument("--yes", action="store_true", help="answer yes to questions")
     ap.add_argument("--loop", type=int, choices=tuple(range(1, LOOP_MAX + 1)), metavar="1..3", default=None,
-                    help="Qwen3.8 LOOPthinking mode passes (1..3)")
-    ap.add_argument("--loop-adapter", help="path to the Looped-Qwen3.8 adapter file (default: <model-dir>/loop_adapter or ~/.cache/yasakani/loop_adapters/v3.1)")
+                    help="LOOPthinking mode passes (1..3) for Qwen3.8-27B / Qwen4-35B-A3B")
+    ap.add_argument(
+        "--loop-adapter",
+        help="path to the LOOPthinking adapter file for Qwen3.8-27B (ckpt_200.safetensors) or Qwen4-35B-A3B (ckpt_best.safetensors) "
+             "(default: <model-dir>/loop_adapter or ~/.cache/yasakani/loop_adapters/{v3.1,qwen4_v1.0})",
+    )
     ap.add_argument("--engine-port", type=int, default=8765)
     ap.add_argument("--web-port", type=int, default=3180)        # not 3080, the usual port of a DeepSeek Harness the user may run himself:
                                                                  # a browser keeps the settings of a page per address, and the two would share them
@@ -1916,13 +2161,16 @@ def main(argv=None):
 
     loop_passes = int(a.loop) if a.loop is not None else int(st.get("loop_passes") or 1)
     loop_adapter = find_loop_adapter(a.loop_adapter, home, mdir)
+    is_q4_initial = (detect_model_family(mdir, hint=model) == "qwen4")
+    expected_loop_file = LOOP_FILE_QWEN4 if is_q4_initial else LOOP_FILE
+    expected_loop_cache = "~/.cache/yasakani/loop_adapters/qwen4_v1.0/" if is_q4_initial else "~/.cache/yasakani/loop_adapters/v3.1/"
     if a.loop and a.loop > 1:
         if not multi and not is_loop_capable_dir(mdir, hint=model):
             ui.say("loop_unsupported", p=a.loop, m=model_short_name(ui, model, mdir))
-        elif not loop_adapter:
-            ui.say("loop_no_adapter", p=a.loop, f=LOOP_FILE)
+        elif is_loop_capable_dir(mdir, hint=model) and not loop_adapter:
+            ui.say("loop_no_adapter", p=a.loop, f=expected_loop_file, c=expected_loop_cache)
     elif loop_passes > 1 and not loop_adapter and is_loop_capable_dir(mdir, hint=model):
-        ui.say("loop_no_adapter", p=loop_passes, f=LOOP_FILE)
+        ui.say("loop_no_adapter", p=loop_passes, f=expected_loop_file, c=expected_loop_cache)
 
     active_dirs = {m: dirs[m] for m in ordered_keys} if multi else {model: mdir}
     active_model_ids = {}

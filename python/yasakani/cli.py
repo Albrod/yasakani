@@ -281,7 +281,8 @@ def _add_loop_args(sp: argparse.ArgumentParser) -> None:
                         "(default: 0.0 for Qwen4, 0.15 for Qwen3.8 T>=3 / 0.0 for T=2, or $YASAKANI_LOOP_OMEGA)")
     g.add_argument("--loop-adapter", default=None, metavar="PATH",
                    help="local path (or folder) to the loop adapter .safetensors "
-                        "(Qwen4: auto-downloads ckpt_best.safetensors if missing; Qwen3.8: local cache/path)")
+                        "(offline only: place in <model_dir>/loop_adapter/ or ~/.cache/yasakani/loop_adapters/, "
+                        "pass --loop-adapter PATH, or use Quickstart for 1-click download)")
     g.add_argument("--loop-all-tokens", action="store_true",
                    help="apply LoopCD-Hidden on all tokens instead of gating to <think>...</think> only")
 
@@ -472,6 +473,8 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
     loop_passes = loop_adapter.parse_loop_passes(getattr(args, "loop", None), env=True)
     loop_omega = loop_adapter.parse_loop_omega(getattr(args, "loop_omega", None), loop_passes, env=True)
     loop_think_only = not bool(getattr(args, "loop_all_tokens", False))
+    if loop_passes <= 1 and getattr(args, "loop_adapter", None) is not None:
+        raise YasakaniError("--loop-adapter requires --loop T (e.g. --loop 3)")
     if loop_passes > 1 and cmd == "selfcheck":
         raise YasakaniError("selfcheck does not support --loop: the reference files were made with T=1")
     pack = ModelPack.load(_model_dir(args), hf_inkling2=True)    # a folder of the #28 engine: the library is checked below
@@ -482,12 +485,12 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         if yarn2:
             raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Inkling-2)")
         if loop_passes > 1:
-            raise YasakaniError("--loop is for Qwen3.8-27B model folders only (not for Inkling-2)")
+            raise YasakaniError("--loop is for Qwen3.8-27B and Qwen4-35B-A3B model folders only (not for Inkling-2)")
     if getattr(pack, "is_gemma4", False):
         if yarn2:
             raise YasakaniError("--yarn2 is for Qwen3.8 model folders only (not for Gemma 4)")
         if loop_passes > 1:
-            raise YasakaniError("--loop is for Qwen3.8-27B model folders only (not for Gemma 4)")
+            raise YasakaniError("--loop is for Qwen3.8-27B and Qwen4-35B-A3B model folders only (not for Gemma 4)")
         if any(getattr(args, k, None) for k in ("mmproj", "llama_dir", "vision_model", "vision_threads", "vision_cache")):
             raise YasakaniError("Qwen3.8 vision options (--mmproj, --llama-dir, --vision-model, --vision-threads, --vision-cache) "
                                 "are not supported for Gemma 4")
@@ -1849,6 +1852,8 @@ def _qwen4_open_stack(args, *, warm: bool = True):
 
     cmd = getattr(args, "cmd", None)
     loop_passes, loop_omega, loop_think_only, loop_adapter_arg = _qwen4_loop_options(args, allow_env=True)
+    if loop_passes <= 1 and loop_adapter_arg is not None:
+        raise YasakaniError("--loop-adapter requires --loop T (e.g. --loop 3)")
     if loop_passes > 1 and cmd == "selfcheck":
         raise YasakaniError("selfcheck does not support --loop: the reference files were made with T=1")
 
@@ -1874,7 +1879,7 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     loop_env: dict = {}
     if loop_passes > 1:
         loop_adapter_path = loop_adapter.resolve_qwen4_loop_adapter(
-            loop_adapter_arg, model_dir=root, download=True
+            loop_adapter_arg, model_dir=root, download=False
         )
         loop_env = loop_adapter.loop_env_overrides(
             loop_passes, loop_omega, loop_adapter_path, think_only=loop_think_only, arch="qwen4"
@@ -1928,6 +1933,14 @@ def _qwen4_open_stack(args, *, warm: bool = True):
             draft_mode=plan.draft_mode_code,
             use_graph=True,
             dll=q4_dll,
+        )
+    if loop_passes > 1 and not getattr(eng, "supports_loop", False):
+        try:
+            eng.close()
+        except Exception:
+            pass
+        raise YasakaniError(
+            "this Qwen4 engine library does not support --loop (update yskn_qwen4.dll / libyskn_qwen4.so)"
         )
     vision_path = info["vision"]
     if vision_path is not None and not getattr(eng, "supports_vision", False):

@@ -154,6 +154,15 @@ struct PrefillProf {
     if (!active || spans.empty()) return;
     cudaEventRecord(spans.back().b, s);
   }
+  void abort() {
+    if (!active) return;
+    for (auto& sp : spans) {
+      cudaEventDestroy(sp.a);
+      cudaEventDestroy(sp.b);
+    }
+    spans.clear();
+    active = false;
+  }
   void finish_and_print(int N_tok, cudaStream_t s) {
     if (!active) return;
     cudaStreamSynchronize(s);
@@ -926,6 +935,10 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     load_dflash2(dflash2_path);
   }
 
+  // Drain all legacy-stream (stream-0) weight/table uploads and workspace memsets
+  // before non-blocking streams (`st_`, `st_ple_`) execute `reset()` or inference.
+  ck(cudaStreamSynchronize(nullptr), "init legacy stream sync");
+
   reset();
   const char* head_s = lm_head_.dtype == DT_LNORD_K8 ? "LNORD-K8"
                        : (lm_head_.dtype == DT_NVFP4 ? "NVFP4"
@@ -975,6 +988,7 @@ EngineQwen4::~EngineQwen4() {
   moe_lnord_ws_.free_all();
   q4_gdn_chunk_destroy(gdn_wy_);
   gdn_wy_ = nullptr;
+  if (h_spec_logits_) cudaFreeHost(h_spec_logits_);
   if (h_ver_pin_) cudaFreeHost(h_ver_pin_);
   if (h_ple_stage_f32_) cudaFreeHost(h_ple_stage_f32_);
   if (h_ple_stage_h_) cudaFreeHost(h_ple_stage_h_);
@@ -1073,9 +1087,40 @@ void EngineQwen4::ensure_verify_buffers() {
   }
   d_qsa_metas_ = static_cast<Q4QsaVerifyMeta*>(alloc_gpu(std::max<size_t>(1, n_qsa_total_) * sizeof(Q4QsaVerifyMeta)));
   if (n_qsa_total_ > 0) {
-    ck(cudaMemcpy(d_qsa_metas_, h_metas.data(), size_t(n_qsa_total_) * sizeof(Q4QsaVerifyMeta), cudaMemcpyHostToDevice), "upload qsa_metas");
+    // Upload on `st_` and synchronize before `h_metas` leaves scope so non-blocking `st_`
+    // never races against a legacy-stream pageable H2D copy.
+    ck(cudaMemcpyAsync(d_qsa_metas_, h_metas.data(), size_t(n_qsa_total_) * sizeof(Q4QsaVerifyMeta),
+                       cudaMemcpyHostToDevice, st_), "upload qsa_metas");
+    ck(cudaStreamSynchronize(st_), "upload qsa_metas sync");
   }
   verify_bufs_ready_ = true;
+}
+
+void EngineQwen4::ensure_spec_sampling_host_buf() {
+  if (h_spec_logits_) return;
+  ck(cudaMallocHost(&h_spec_logits_, size_t(V_) * sizeof(float)), "cudaMallocHost h_spec_logits");
+}
+
+void EngineQwen4::compute_slot_logits_to_host(int slot, float* h_out) {
+  const float* x_row = d_x_ + size_t(slot) * H_;
+  const __half* x_h_row = d_x_h_ + size_t(slot) * H_;
+  const float* src_dev = d_logits_;
+  if (lm_head_.dtype == DT_NVFP4) {
+    ck(q4_lm_head_argmax_nvfp4(dt_ws_, as_nvfp4_view(lm_head_), x_h_row, d_tok_out_, nullptr, d_logits_, false, st_),
+       "spec logits nvfp4");
+  } else if (lm_head_.dtype == DT_Q8_32) {
+    ck(q4_lm_head_argmax_q8(dt_ws_, as_q8_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_),
+       "spec logits q8");
+  } else if (lm_head_.dtype == DT_LNORD_K8) {
+    ck(q4_lm_head_argmax_lnord_k8(dt_ws_, as_lnord_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_),
+       "spec logits lnord");
+  } else if (d_logits_8_ != nullptr) {
+    src_dev = d_logits_8_ + size_t(slot) * V_;
+  } else {
+    run_linear(lm_head_, x_row, x_h_row, d_logits_, 1, false);
+  }
+  ck(cudaMemcpyAsync(h_out, src_dev, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "spec logits d2h");
+  ck(cudaStreamSynchronize(st_), "spec logits sync");
 }
 
 void EngineQwen4::ensure_commit_graph() {
@@ -1111,6 +1156,7 @@ void EngineQwen4::load_dflash2(const std::string& yskn_path) {
   ensure_verify_buffers();
   dflash_ = std::make_unique<Q4DFlash2>();
   dflash_->init(yskn_path, to_dflash_weight(embed_), st_, kTmax);
+  ck(cudaStreamSynchronize(nullptr), "load_dflash2 legacy stream sync");
   std::printf("[EngineQwen4] DFlash2 loaded: %s (%.2f GiB VRAM, mode=%s, block=8, tap_mode=%d)\n",
               yskn_path.c_str(), double(dflash_->vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
               dflash_->config().mode.c_str(), dflash_tap_mode_);
@@ -2180,11 +2226,18 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
   const int loop_chunk_cap = loop_.on ? loop_.max_tokens : kTmax;
   const int pos_end = pos_ + N;
   const int dfl_keep_start = std::max(0, pos_end - Q4DFlash2::kWin);
-  int off = 0;
-  while (off < N) {
+  auto check_prefill_cancel = [&]() {
     if (cancel_flag_.load(std::memory_order_relaxed)) {
+      (void)cudaStreamSynchronize(st_);
+      if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
+      ple_stage_busy_ = false;
+      if (do_pf_prof) g_pf_prof.abort();
       throw std::runtime_error("EngineQwen4::prefill cancelled");
     }
+  };
+  int off = 0;
+  while (off < N) {
+    check_prefill_cancel();
     int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
     cap = std::min(cap, loop_chunk_cap);
     const int T = std::min(cap, N - off);
@@ -2213,6 +2266,13 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
     }
     pos_ += T;
     off += T;
+    if (!is_last) {
+      // Wait for this chunk before queuing the next so mid-prefill cancel aborts promptly at chunk boundaries
+      // and never leaves in-flight host-memory DMA referencing `ids` if cancelled.
+      ck(cudaStreamSynchronize(st_), "prefill chunk sync");
+      ple_stage_busy_ = false;
+      check_prefill_cancel();
+    }
   }
   int32_t next_tok = 0;
   logits_dirty_ = false;
@@ -2221,6 +2281,7 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
   hybrid_.append_tokens(ids.data(), N);
   ck(cudaStreamSynchronize(st_), "prefill sync");
   ple_stage_busy_ = false;
+  check_prefill_cancel();
   if (do_pf_prof) g_pf_prof.finish_and_print(N, st_);
   return next_tok;
 }
@@ -2287,12 +2348,18 @@ int32_t EngineQwen4::prefill_multimodal(
   h_vpos.reserve(chunk_max);
 
   const int idx_chunk_cap = (max_ctx_ > 131072) ? 64 : kTmax;
+  auto check_mm_cancel = [&]() {
+    if (cancel_flag_.load(std::memory_order_relaxed)) {
+      (void)cudaStreamSynchronize(st_);
+      if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
+      ple_stage_busy_ = false;
+      throw std::runtime_error("EngineQwen4::prefill_multimodal cancelled");
+    }
+  };
   int off = 0;
   int vis_cursor = 0;
   while (off < N) {
-    if (cancel_flag_.load(std::memory_order_relaxed)) {
-      throw std::runtime_error("EngineQwen4::prefill_multimodal cancelled");
-    }
+    check_mm_cancel();
     int cap = (pos_ + kTmax > 2051) ? idx_chunk_cap : kTmax;
     cap = std::min(cap, loop_chunk_cap);
     const int T = std::min(cap, N - off);
@@ -2336,6 +2403,11 @@ int32_t EngineQwen4::prefill_multimodal(
     pos_ += T;
     vis_cursor += n_vis_chunk;
     off += T;
+    if (!is_last) {
+      ck(cudaStreamSynchronize(st_), "mm prefill chunk sync");
+      ple_stage_busy_ = false;
+      check_mm_cancel();
+    }
   }
 
   rope_delta_ += static_cast<int>(mrope.mrope_position_delta);
@@ -2346,6 +2418,7 @@ int32_t EngineQwen4::prefill_multimodal(
   hybrid_.append_tokens(ids.data(), N);
   ck(cudaStreamSynchronize(st_), "mm sync");
   ple_stage_busy_ = false;
+  check_mm_cancel();
   return next_tok;
 }
 
@@ -2411,7 +2484,14 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
 
   const bool eff_graph = use_graph && graph_allowed_;
   if (!dflash_ || max_draft <= 0 || max_out <= 1 || pos_ + 8 > max_ctx_) {
-    const int32_t nxt = decode_one(frontier_tok, eff_graph, true);
+    int32_t nxt = decode_one(frontier_tok, eff_graph, true);
+    if (samp_cfg_.stochastic()) {
+      ensure_spec_sampling_host_buf();
+      ck(cudaMemcpyAsync(h_spec_logits_, d_logits_, size_t(V_) * sizeof(float),
+                         cudaMemcpyDeviceToHost, st_), "spec fallback logits d2h");
+      ck(cudaStreamSynchronize(st_), "spec fallback logits sync");
+      nxt = q4_sample_from_logits(h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_);
+    }
     if (out_tokens && max_out > 0) out_tokens[0] = nxt;
     res.n_tokens = 1;
     res.n_drafted = 0;
@@ -2525,28 +2605,60 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   const int32_t* drafted    = h_ver_pin_ + 1;  // [0..6]
   const int32_t* ver_toks   = h_ver_pin_ + 8;  // [0..7]
 
-  // 3. Exact Greedy Verification + Stop-Token Handling (100% token-for-token identical regardless of drafter!)
+  // 3. Exact Verification + Stop-Token Handling:
+  //    - temperature <= 0.0: 100% untouched greedy fast path (zero extra overhead!).
+  //    - temperature >  0.0: exact lossless Leviathan et al. (2023) Theorem 1 rejection sampling
+  //      for deterministic drafts (reuses single d_logits_ buffer -> 0 B extra VRAM!).
   const int draft_cap = use_lookup ? std::min(lprop.n_cand, draft_cap_req) : draft_cap_req;
   int n_draft_acc = 0;
   bool hit_stop = false;
   int n_emit = 0;
-  for (int k = 0; k < draft_cap; ++k) {
-    if (out_tokens) out_tokens[n_emit] = ver_toks[k];
-    ++n_emit;
-    if (is_stop(ver_toks[k])) {
-      hit_stop = true;
-      break;
+  if (!samp_cfg_.stochastic()) {
+    for (int k = 0; k < draft_cap; ++k) {
+      if (out_tokens) out_tokens[n_emit] = ver_toks[k];
+      ++n_emit;
+      if (is_stop(ver_toks[k])) {
+        hit_stop = true;
+        break;
+      }
+      if (ver_toks[k] == drafted[k]) {
+        ++n_draft_acc;
+      } else {
+        break;
+      }
     }
-    if (ver_toks[k] == drafted[k]) {
-      ++n_draft_acc;
-    } else {
-      break;
+    if (!hit_stop && n_draft_acc == draft_cap && n_emit < max_out) {
+      if (out_tokens) out_tokens[n_emit] = ver_toks[draft_cap];
+      ++n_emit;
+      if (is_stop(ver_toks[draft_cap])) hit_stop = true;
     }
-  }
-  if (!hit_stop && n_draft_acc == draft_cap && n_emit < max_out) {
-    if (out_tokens) out_tokens[n_emit] = ver_toks[draft_cap];
-    ++n_emit;
-    if (is_stop(ver_toks[draft_cap])) hit_stop = true;
+  } else {
+    ensure_spec_sampling_host_buf();
+    for (int k = 0; k < draft_cap; ++k) {
+      compute_slot_logits_to_host(k, h_spec_logits_);
+      const Q4SpecAcceptResult vr = q4_speculative_verify_slot(
+          h_spec_logits_, V_, drafted[k], samp_cfg_, rng_, spec_dist_scratch_);
+      if (out_tokens) out_tokens[n_emit] = vr.token;
+      ++n_emit;
+      if (vr.accepted) {
+        ++n_draft_acc;
+        if (is_stop(vr.token)) {
+          hit_stop = true;
+          break;
+        }
+      } else {
+        if (is_stop(vr.token)) hit_stop = true;
+        break;
+      }
+    }
+    if (!hit_stop && n_draft_acc == draft_cap && n_emit < max_out) {
+      compute_slot_logits_to_host(draft_cap, h_spec_logits_);
+      const int32_t bonus_tok = q4_sample_from_logits(
+          h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_);
+      if (out_tokens) out_tokens[n_emit] = bonus_tok;
+      ++n_emit;
+      if (is_stop(bonus_tok)) hit_stop = true;
+    }
   }
 
   if (use_lookup) {

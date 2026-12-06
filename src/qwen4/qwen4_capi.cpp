@@ -316,6 +316,7 @@ YSKN_Q4_API int32_t yskn_q4_set_sampling(yskn_q4_engine* e,
   e->top_k = top_k;
   e->min_p = min_p;
   e->seed = seed;
+  e->eng->set_sampling(temperature, top_p, top_k, min_p, seed);
   return YSKN_Q4_OK;
 }
 
@@ -325,13 +326,13 @@ YSKN_Q4_API const char* yskn_q4_last_error(void) {
 
 YSKN_Q4_API const char* yskn_q4_build_info(void) {
 #if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
-  return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop_q4=1";
+  return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1";
 #elif defined(YSKN_FORCE_AMD_SIM_PATH)
-  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop_q4=1";
+  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1";
 #elif defined(YSKN_FORCE_SM70_PATH)
-  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop_q4=1";
+  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1";
 #else
-  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop_q4=1";
+  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1";
 #endif
 }
 

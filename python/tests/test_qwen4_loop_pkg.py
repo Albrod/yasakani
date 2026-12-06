@@ -712,6 +712,7 @@ class TestQwen4LoopCliWiring(unittest.TestCase):
 
             class FakeEng:
                 supports_vision = False
+                supports_loop = True
                 max_ctx = 1048576
                 kv_bytes_per_tok = 10376
                 ple_mode_name = "q4_pinned"
@@ -754,10 +755,10 @@ class TestQwen4LoopCliWiring(unittest.TestCase):
                     os.environ.pop("YASAKANI_LOOP_ADAPTER", None)
                     _, eng, _, _, plan = ycli._qwen4_open_stack(args, warm=False)
 
-                # Auto-download enabled when --loop-adapter is omitted
+                # Offline-only in inference package (download=False; 1-click download lives in Quickstart)
                 self.assertEqual(len(resolve_calls), 1, sub)
                 self.assertIsNone(resolve_calls[0]["explicit"], sub)
-                self.assertTrue(resolve_calls[0]["download"], sub)
+                self.assertFalse(resolve_calls[0]["download"], sub)
                 # Default Qwen4 omega is 0.0 (not Qwen3.8's 0.15!)
                 self.assertEqual(args.loop_info["passes"], 3, sub)
                 self.assertEqual(args.loop_info["omega"], 0.0, sub)
@@ -801,6 +802,130 @@ class TestQwen4LoopCliWiring(unittest.TestCase):
                 with self.assertRaises(YasakaniError) as ctx:
                     ycli._qwen4_open_stack(args, warm=False)
                 self.assertIn("selfcheck does not support --loop", str(ctx.exception))
+
+    def test_issue53_cli_help_and_missing_adapter_user_error(self):
+        # 1. --loop-adapter help text must not claim auto-download
+        help_text = ycli.build_parser().format_help()
+        for sub in ("serve", "chat", "bench"):
+            sub_help = ycli.build_parser()._subparsers._group_actions[0].choices[sub].format_help()
+            self.assertNotIn("auto-downloads ckpt_best.safetensors if missing", sub_help, sub)
+            self.assertIn("Quickstart", sub_help, sub)
+        self.assertNotIn("auto-downloads", help_text)
+
+        # 2. Missing Qwen4 adapter under --loop 3 raises user-facing offline error (not internal fetcher= error)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "w.yskn").write_bytes(b"YQK4" + b"\x00" * 32)
+            (d / "q.ple4").write_bytes(b"PLE4" + b"\x00" * 32)
+            (d / "yasakani.json").write_text(
+                json.dumps({"architecture": "qwen4_moe", "max_ctx": 1048576, "profile": "P1"}),
+                encoding="utf-8",
+            )
+            empty_cache = d / "empty_cache"
+            g32 = ygpu.GpuInfo(
+                index=0, name="NVIDIA GeForce RTX 5090", uuid="GPU-5090", compute_cap=(12, 0),
+                total_mib=32607, used_mib=800, driver="580.88",
+            )
+            det32 = ygpu.Detected(gpus=[g32], candidates=[g32], device=0, numbered=True)
+            args = ycli.build_parser().parse_args(["serve", str(d), "--loop", "3"])
+            args.qwen4_model_dir = d
+            with mock.patch.dict(os.environ, {"YASAKANI_CACHE_DIR": str(empty_cache)}, clear=False), \
+                 mock.patch.object(ygpu, "detect", return_value=det32):
+                os.environ.pop("YASAKANI_Q4_LOOP_ADAPTER", None)
+                os.environ.pop("YASAKANI_LOOP_ADAPTER", None)
+                with self.assertRaises(YasakaniError) as ctx:
+                    ycli._qwen4_open_stack(args, warm=False)
+            msg = str(ctx.exception)
+            self.assertNotIn("fetcher=", msg)
+            self.assertNotIn("run with download enabled", msg)
+            self.assertIn(la.QWEN4_LOOP_REPO_ID, msg)
+            self.assertIn("--loop-adapter PATH", msg)
+            self.assertIn("Quickstart", msg)
+
+    def test_issue53_loop_adapter_without_loop_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            adp = d / "ckpt_best.safetensors"
+            adp.write_bytes(b"stub")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("YASAKANI_LOOP", None)
+                for extra in ([], ["--loop", "1"]):
+                    # Qwen4 path
+                    args_q4 = ycli.build_parser().parse_args(["serve", str(d), "--loop-adapter", str(adp)] + extra)
+                    args_q4.qwen4_model_dir = d
+                    with self.assertRaises(YasakaniError) as ctx_q4:
+                        ycli._qwen4_open_stack(args_q4, warm=False)
+                    self.assertEqual(str(ctx_q4.exception), "--loop-adapter requires --loop T (e.g. --loop 3)")
+
+                    # Standard _open_stack path
+                    args_std = ycli.build_parser().parse_args(["serve", str(d), "--loop-adapter", str(adp)] + extra)
+                    with self.assertRaises(YasakaniError) as ctx_std:
+                        ycli._open_stack(args_std, warm=False)
+                    self.assertEqual(str(ctx_std.exception), "--loop-adapter requires --loop T (e.g. --loop 3)")
+
+    def test_issue53_inkling2_and_gemma4_reject_loop_with_updated_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for label, fake_pack in (
+                ("Inkling-2", types.SimpleNamespace(root=d, is_hf_inkling2=True, is_gemma4=False)),
+                ("Gemma 4", types.SimpleNamespace(root=d, is_hf_inkling2=False, is_gemma4=True)),
+            ):
+                args = ycli.build_parser().parse_args(["serve", str(d), "--loop", "3"])
+                with mock.patch.object(ycli.ModelPack, "load", return_value=fake_pack):
+                    with self.assertRaises(YasakaniError) as ctx:
+                        ycli._open_stack(args, warm=False)
+                self.assertEqual(
+                    str(ctx.exception),
+                    f"--loop is for Qwen3.8-27B and Qwen4-35B-A3B model folders only (not for {label})",
+                )
+
+    def test_issue53_qwen4_legacy_dll_without_supports_loop_closes_and_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "w.yskn").write_bytes(b"YQK4" + b"\x00" * 32)
+            (d / "q.ple4").write_bytes(b"PLE4" + b"\x00" * 32)
+            (d / "yasakani.json").write_text(
+                json.dumps({"architecture": "qwen4_moe", "max_ctx": 1048576, "profile": "P1"}),
+                encoding="utf-8",
+            )
+            adp = (d / "loop_adapter" / la.QWEN4_LOOP_FILENAME).resolve()
+            adp.parent.mkdir(parents=True, exist_ok=True)
+            adp.write_bytes(b"adapter-bytes")
+
+            closed_calls: list[bool] = []
+
+            class LegacyFakeEng:
+                supports_vision = False
+                supports_loop = False
+                max_ctx = 1048576
+                kv_bytes_per_tok = 5760
+                ple_mode_name = "q4_pinned"
+
+                def __init__(self, *a, **kw):
+                    pass
+
+                def close(self):
+                    closed_calls.append(True)
+
+            g32 = ygpu.GpuInfo(
+                index=0, name="NVIDIA GeForce RTX 5090", uuid="GPU-5090", compute_cap=(12, 0),
+                total_mib=32607, used_mib=800, driver="580.88",
+            )
+            det32 = ygpu.Detected(gpus=[g32], candidates=[g32], device=0, numbered=True)
+            args = ycli.build_parser().parse_args(["serve", str(d), "--loop", "3", "--loop-adapter", str(adp)])
+            args.qwen4_model_dir = d
+
+            with mock.patch.object(ygpu, "detect", return_value=det32), \
+                 mock.patch.object(qnat, "Qwen4Engine", LegacyFakeEng), \
+                 mock.patch.object(qtok, "Qwen4ChatFormatter", lambda r: types.SimpleNamespace()), \
+                 mock.patch.object(ycli, "_say", lambda *a: None):
+                with self.assertRaises(YasakaniError) as ctx:
+                    ycli._qwen4_open_stack(args, warm=False)
+            self.assertEqual(closed_calls, [True])
+            self.assertIn("does not support --loop", str(ctx.exception))
+
+    def test_p3_v2_16gb_active_read_gib_matches_measured(self):
+        self.assertAlmostEqual(qplan.PROFILES["P3"].active_read_gib, 2.73, places=2)
 
 
 if __name__ == "__main__":

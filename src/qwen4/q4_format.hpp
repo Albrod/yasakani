@@ -93,7 +93,10 @@ struct MmapFile {
     fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("Cannot open file: " + path);
     struct stat st{};
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+      close();
+      throw std::runtime_error("fstat failed or empty file: " + path);
+    }
     size = static_cast<size_t>(st.st_size);
     void* p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (p == MAP_FAILED) {

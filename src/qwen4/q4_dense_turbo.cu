@@ -97,6 +97,7 @@ cudaError_t Q4DenseTurboWorkspace::allocate(int max_tokens) {
   if ((e = cudaMemset(d_ss_slots, 0, 16 * sizeof(float))) != cudaSuccess) goto fail;
   if ((e = cudaMemset(d_lo_part_slots, 0, 4 * 260 * sizeof(float))) != cudaSuccess) goto fail;
   if ((e = cudaMemset(d_hc_lo_part16, 0, 4 * 2048 * sizeof(float))) != cudaSuccess) goto fail;
+  if ((e = cudaStreamSynchronize(nullptr)) != cudaSuccess) goto fail;
   return cudaSuccess;
 
 fail:
@@ -3599,10 +3600,9 @@ k_dt_hc_pre_down_inj_tc_m8_pdl(
   }
   __syncthreads();
   if (tid == 0) {
-    uint32_t prev;
-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(tile_cnt + tile) : "memory");
+    const uint32_t prev = dt_atom_acqrel_add_u32(tile_cnt + tile, 1u);
     if (prev == 15u) {
-      asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(tile_cnt + tile) : "memory");
+      dt_st_rlx_u32(tile_cnt + tile, 0u);
     }
     s_prev = prev;
   }
@@ -4091,10 +4091,9 @@ k_dt_hc_pre_fused_tc_m8(
       }
       __syncthreads();
       if (tid == 0) {
-        uint32_t prev;
-        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(tile_cnt + tile) : "memory");
+        const uint32_t prev = dt_atom_acqrel_add_u32(tile_cnt + tile, 1u);
         if (prev == 7u) {
-          asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(tile_cnt + tile) : "memory");
+          dt_st_rlx_u32(tile_cnt + tile, 0u);
         }
         s_prev_f = prev;
       }

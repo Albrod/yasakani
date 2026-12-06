@@ -314,12 +314,12 @@ class _ScriptedQwen4Engine:
 # ---- 1. Version Bump Tests ------------------------------------------------------------------------------------------
 class VersionBumpTests(unittest.TestCase):
     def test_package_and_harness_version_064(self):
-        self.assertEqual(yasakani.__version__, "0.6.5")
+        self.assertEqual(yasakani.__version__, "0.6.6")
         toml_txt = PYPROJECT_TOML.read_text(encoding="utf-8")
         self.assertIn('version = { attr = "yasakani.__version__" }', toml_txt)
         H = _load_harness()
-        self.assertEqual(H.HARNESS_VERSION, "0.6.4")
-        self.assertIn("0.6.4 recommended", H.__doc__ or "")
+        self.assertEqual(H.HARNESS_VERSION, "0.6.6")
+        self.assertIn("0.6.6 recommended", H.__doc__ or "")
 
 
 # ---- 2. Issue #44: _visible_gpu & Asymmetric TP=2 VRAM Budget -------------------------------------------------------

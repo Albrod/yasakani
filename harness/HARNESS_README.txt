@@ -1,4 +1,4 @@
-YASAKANI harness 0.6.4
+YASAKANI harness 0.6.6
 ======================
 
 日本語
@@ -12,7 +12,7 @@ YASAKANI harness 0.6.4
 YASAKANI は DeepSeek 社とは関係のない個人の開発で、この組み合わせは公式の物ではありません。
 
 使い方
-  1. 先に、クイックスタート（yasakani-quickstart-0.6.4.zip の START.cmd）を最後まで済ませます。
+  1. 先に、クイックスタート（yasakani-quickstart-0.6.6.zip の START.cmd）を最後まで済ませます。
   2. この zip を、クイックスタートのフォルダーの中か、その隣に展開します（英数字だけの場所）。
   3. START_HARNESS.cmd をダブルクリックします。ブラウザーに画面が開きます。
      （作業フォルダーを指定する時は `--workspace フォルダー`、モデルを選ぶ時は `--model 名前` を付けられます。）
@@ -44,9 +44,10 @@ START_HARNESS.cmd がすること
     を自動選択）、Qwen3.8-27B（品質・最速・最高品質・軽量〔12 GB〜〕）、Inkling-2 Mini（`inkling_2_mini_vision.yskn` があれば
     画像対応）、Gemma 4 31B（3-bit）。モデルを 2 つ以上入れてある時は、入力欄の下のモデル名のボタンで切り替えられます
     （GPU に載せかえるので、10 秒ほどかかります）。各モデルの文脈長（`yasakani.json` の `max_ctx`）はモデルごとに独立して反映されます。
-  - `--loop 2..3`（LOOPthinking モード）は Qwen3.8-27B 専用です（Gemma 4・Inkling-2・Qwen4 には適用しません）。
-    アダプター（`ckpt_200.safetensors`）は `--loop-adapter`、`<モデルフォルダー>/loop_adapter/`、`models/loop_adapter/`、
-    `~/.cache/yasakani/loop_adapters/v3.1/` の順に探します。
+  - `--loop 2..3`（LOOPthinking モード）は Qwen3.8-27B / Qwen4-35B-A3B に対応しています（Gemma 4・Inkling-2 には適用しません）。
+    アダプター（Qwen3.8-27B：`ckpt_200.safetensors`、Qwen4-35B-A3B：`ckpt_best.safetensors`）は `--loop-adapter`、
+    `<モデルフォルダー>/loop_adapter/`、`<モデルフォルダー>/`、`models/loop_adapter/`、`~/.cache/yasakani/loop_adapters/`
+    （Qwen3.8：`v3.1/`、Qwen4：`qwen4_v1.0/` または `qwen4/`）の順に探します。
   - モデルがファイルを書きかえてよいかどうかは、入力欄の下で選べます（読み取り専用／作業フォルダーへの書き込み）。
     モデルはコマンドも実行できます。大事なファイルのある場所を作業フォルダーにする時は、気をつけてください。
   - 最初は、一番長く考える設定（思考量 high）です。入力欄の下のモデル名のボタンから変えられます。
@@ -81,7 +82,7 @@ used unchanged. YASAKANI adds a settings file, a local loopback relay, and a Jap
 YASAKANI is an independent project, not affiliated with DeepSeek; this combination is not an official product.
 
 How to use
-  1. Run the quickstart first (START.cmd of yasakani-quickstart-0.6.4.zip), to the end.
+  1. Run the quickstart first (START.cmd of yasakani-quickstart-0.6.6.zip), to the end.
      (You can also start DeepSeek Harness directly from the "Agent" tab of the quickstart browser page.)
   2. Unpack this zip into the quickstart folder or next to it (a plain ASCII path).
   3. Double-click START_HARNESS.cmd. The screen opens in your browser.
@@ -114,9 +115,10 @@ Good to know
     Inkling-2 Mini (image input when `inkling_2_mini_vision.yskn` is present), and Gemma 4 31B (3-bit). With two or more models
     installed, the model button switches between them (reloading the GPU takes about 10 seconds), preserving each model's own
     `max_ctx` context window independently.
-  - `--loop 2..3` (LOOPthinking mode) applies to Qwen3.8-27B only (never passed to Gemma 4, Inkling-2, or Qwen4). The adapter
-    (`ckpt_200.safetensors`) is searched in `--loop-adapter`, `<model-dir>/loop_adapter/`, `models/loop_adapter/`, and
-    `~/.cache/yasakani/loop_adapters/v3.1/`.
+  - `--loop 2..3` (LOOPthinking mode) applies to Qwen3.8-27B and Qwen4-35B-A3B (never passed to Gemma 4 or Inkling-2).
+    The adapter (`ckpt_200.safetensors` for Qwen3.8-27B, `ckpt_best.safetensors` for Qwen4-35B-A3B) is searched in
+    `--loop-adapter`, `<model-dir>/loop_adapter/`, `<model-dir>/`, `models/loop_adapter/`, and
+    `~/.cache/yasakani/loop_adapters/` (`v3.1/` for Qwen3.8-27B, `qwen4_v1.0/` or `qwen4/` for Qwen4-35B-A3B).
   - "Read Only / Workspace Write" under the message box decides whether the model may change files. The model can also run
     commands. Take care when the work folder holds files that matter.
   - A new session starts with the model's longest thinking setting (high). The button with the model name, under the message
