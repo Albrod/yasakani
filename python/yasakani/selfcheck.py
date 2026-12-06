@@ -67,6 +67,13 @@ M1_M8_MAX_ABS_LOGIT_DIFF = 0.05
 # Qwen4 batched M=8 uses BF16/INT8 Tensor Cores (tc_m8=1) while M=1 uses FP32/dp4a GEMV across
 # 40 layers and 248,320 vocab; measured healthy RTX 5090 spread is ~1.6-2.1 with 100% top-1 match.
 QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF = 3.0
+# Architectures whose M=1 vs M=8 check uses QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF (qwen4_m1_vs_m8_consistency and
+# ink2_m1_vs_m8_consistency set it as the default of their result).  New reference files carry that limit.  Two kinds of
+# older files do not, and normalize_reference leaves the limit to the result for them: files with no
+# m1_m8_max_abs_logit_diff at all (format 1 / Qwen4 v1, written before the check existed), and files written by 0.7.0,
+# whose writer copied the generic M1_M8_MAX_ABS_LOGIT_DIFF.  Any other explicit value is honoured.
+WIDE_M1_M8_ARCHS = ("qwen4_moe", "inkling2")
+_GENERIC_M1_M8_WRITERS = ("0.7.0",)
 M1_M8_TOP1_MATCH_MIN = 1.0
 DEFAULT_THRESHOLDS: Dict[str, float] = dict(
     top1_min=TOLERANCE["top1"],
@@ -477,6 +484,14 @@ class SelfcheckReference:
         return {c.name: c for c in self.cases}
 
 
+def thresholds_for(arch: str) -> Dict[str, float]:
+    """The thresholds a new reference file of ``arch`` carries: DEFAULT_THRESHOLDS with the M=1 vs M=8 limit of the family."""
+    t = dict(DEFAULT_THRESHOLDS)
+    if arch in WIDE_M1_M8_ARCHS:
+        t["m1_m8_max_abs_logit_diff"] = QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF
+    return t
+
+
 def thresholds_to_tolerance(thresholds: Optional[Mapping[str, Any]]) -> Dict[str, float]:
     """Map v2 ``thresholds`` keys into :meth:`CloseResult.failures` tolerance keys."""
     out = dict(TOLERANCE)
@@ -561,6 +576,12 @@ def normalize_reference(raw: Mapping[str, Any]) -> SelfcheckReference:
                 thresholds[str(k)] = float(v)
             except (TypeError, ValueError):
                 pass
+    if arch in WIDE_M1_M8_ARCHS:
+        given = raw.get("thresholds") if isinstance(raw.get("thresholds"), Mapping) else {}
+        copied = (version in _GENERIC_M1_M8_WRITERS
+                  and thresholds.get("m1_m8_max_abs_logit_diff") == M1_M8_MAX_ABS_LOGIT_DIFF)
+        if "m1_m8_max_abs_logit_diff" not in given or copied:
+            thresholds.pop("m1_m8_max_abs_logit_diff", None)     # the family limit of the result applies
     builtin_data: Dict[str, dict] = {}
     if fmt in (FORMAT_V1, FORMAT_V2) and arch in ("qwen35", "gemma4"):
         builtin_data = full_data(dict(raw))
@@ -875,7 +896,7 @@ def qwen4_reference_record(
     if gpu:
         rec["gpu"] = gpu
         rec["reference_gpu"] = gpu
-    rec["thresholds"] = dict(DEFAULT_THRESHOLDS)
+    rec["thresholds"] = thresholds_for("qwen4_moe")
     rec["cases"] = cs
     if first_prompt and first_ids:
         rec["consistency"] = dict(
@@ -1142,7 +1163,7 @@ def ink2_reference_record(
     if gpu:
         rec["gpu"] = gpu
         rec["reference_gpu"] = gpu
-    rec["thresholds"] = dict(DEFAULT_THRESHOLDS)
+    rec["thresholds"] = thresholds_for("inkling2")
     rec["cases"] = cs
     if first_prompt and first_ids:
         rec["consistency"] = dict(
