@@ -967,6 +967,9 @@ def make_handler(state: ApiState):
             # lock: while an image is encoded (about 15 s at the default limit of 1,024 image tokens on a 16-core CPU) no other
             # request is served and nothing is sent to this client yet.
             with state.gen_lock:
+                if self._client_gone():                          # it left while it waited: the engine (and the conversation it
+                    self.close_connection = True                 # holds, which the conversation cache may continue) is not touched
+                    return False
                 try:
                     prepared = runner.prepare_checked(params)        # before any header: a request that cannot be served gets a plain 400
                 except RequestError as ex:
@@ -1167,8 +1170,12 @@ def make_handler(state: ApiState):
                     closed[0] = True
                     eng.close(next_turn=not disconnected.is_set() and (u.finish == "tool_calls" or single_tool_gate.fired))
 
+            ran = [False]                                        # the engine was given this request (one request at a time)
+
             def _reset_single_engine() -> None:
-                if eng is None:
+                """One request at a time: after a request that ran and did not end cleanly, the engine is reset.  A request that
+                never ran (its client left before) leaves the engine and the conversation it holds as they are."""
+                if eng is None and ran[0]:
                     _rst = getattr(getattr(runner, "engine", None), "reset", None)
                     if callable(_rst):
                         try:
@@ -1229,6 +1236,7 @@ def make_handler(state: ApiState):
                     thread_name=wd_name,
                 ):
                     if eng is None:
+                        ran[0] = True
                         if getattr(runner, "supports_cancel_cb", False):
                             u = runner.run(params, on_event, prepared, cancel_cb=is_client_gone)
                         else:
