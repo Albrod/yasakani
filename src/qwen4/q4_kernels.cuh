@@ -81,7 +81,8 @@ void launch_q4_moe_router_route(const Q4Weight& router_bf16, const float* x, con
                                 const int8_t* sg_in_opt = nullptr, int8_t* d_qx_out = nullptr,
                                 float* d_al_out = nullptr,
                                 int32_t* d_gcount_opt = nullptr, int32_t* d_gexp_opt = nullptr,
-                                int32_t* d_goff_opt = nullptr, int32_t* d_gpairs_opt = nullptr);
+                                int32_t* d_goff_opt = nullptr, int32_t* d_gpairs_opt = nullptr,
+                                uint32_t* d_arrived_opt = nullptr);
 void launch_q4_moe_route_shgate(const float* router_logits, const float* x, const float* sh_gate_w,
                                 uint32_t* d_eid, float* d_ew8, float* d_sh_g_opt,
                                 int T, int E, int K_top, int H, cudaStream_t s);
@@ -112,10 +113,11 @@ void launch_q4_hc_down_inj_act(const Q4Weight& down_w, const Q4Weight* inj_bf16_
                                const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
                                float* lo_out, __half* lo_h_out, float* inj_out_opt,
                                int T, cudaStream_t s);
-// Fused HC up [8192, 256] + sigmoid(gate) * Hn + 4-stream mean -> x_out (FP32) + x_h_out (__half)
+// Fused HC up [8192, 256] + sigmoid(gate) * Hn + 4-stream mean -> x_out (FP32) + x_h_out (__half) [+ optional Q8 quant]
 void launch_q4_hc_up_mix_mean(const Q4Weight& up_w, const float* Hn,
                               const float* lo256, const __half* lo256_h,
-                              float* x_out, __half* x_h_out, int T, cudaStream_t s);
+                              float* x_out, __half* x_h_out, int T, cudaStream_t s,
+                              int32_t* x_qx_out = nullptr, float* x_xsc_out = nullptr);
 // Fused residual combine (H_s += inj_s * y) + optional Split-K=2 reduce + optional next grouped RMSNorm (Hn + Hn_h + Hn_qx/xsc)
 void launch_q4_hc_combine_norm(float* H, const float* y, const float* inj4,
                                const float* next_norm_1plus,
@@ -229,7 +231,7 @@ void launch_q4_qsa_idx_restore_slot(
 void launch_q4_qsa_index_select(
     const float* iq, const uint8_t* idx_kp_fp8, const float* idx_kp_sc,
     const int32_t* d_pos0, int T, int max_groups_cap, int32_t* d_sel_idx,
-    float* d_idx_scores, cudaStream_t s);
+    float* d_idx_scores, cudaStream_t s, int score_batch_cap = 0);
 
 void launch_q4_qsa_attn(
     const float* q, const float* gate,
@@ -239,7 +241,7 @@ void launch_q4_qsa_attn(
     float* part_m, float* part_l, float* part_o,
     float* out4096, __half* out4096_h, cudaStream_t s,
     uint16_t* k_dec_scratch = nullptr, uint16_t* v_dec_scratch = nullptr,
-    int host_ctx_len = 0);
+    int host_ctx_len = 0, uint32_t* used_mask_scratch = nullptr);
 
 void q4_set_pdl_mask(int mask);
 int q4_get_pdl_mask();

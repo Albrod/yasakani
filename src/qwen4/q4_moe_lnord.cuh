@@ -123,6 +123,20 @@ struct Q4MoeLnordHcDesc {
   const float* sh_out_unrot = nullptr; // [T, 2048] (already in unrotated space!)
   const float* sh_g_unrot   = nullptr; // [T] sigmoid gate for sh_out_unrot
   cudaEvent_t  ev_sh_ready  = nullptr; // optional event to wait right before combine_hc_norm (concurrent shared stream!)
+#if defined(YSKN_HIP_RDNA4)
+  // Optional M=1 Q8_32 shared expert fused into LNORD W13 (sh_gu+swiglu_q8) & W2 (sh_down)
+  const int8_t*  sh_gu_wq         = nullptr;
+  const __half*  sh_gu_ws         = nullptr;
+  const int8_t*  sh_down_wq       = nullptr;
+  const __half*  sh_down_ws       = nullptr;
+  const int32_t* sh_in_qx         = nullptr;
+  const float*   sh_in_xsc        = nullptr;
+  int32_t*       sh_act_qx        = nullptr;
+  float*         sh_act_xsc       = nullptr;
+  float*         sh_out_dst       = nullptr;
+  bool           sh_gu_contiguous = false;
+  uint32_t*      arrived_hip      = nullptr;  // >= 8 zero-init uint32s: [0..7]=W13 per-slot counters
+#endif
 };
 
 // Byte size of one LNORD matrix [N, Kc] at trellis width K in {4, 6, 8}

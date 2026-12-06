@@ -142,7 +142,10 @@ __device__ __forceinline__ uint8_t q4_f32_to_e4m3_u8(float x) {
 // Host-side runtime SM80+ capability check (false on HIP, forced V100/AMD sim, YSKN_VOLTA_PATH=1, CC<8, or PTX<80)
 template <typename KernelFn>
 inline bool q4_runtime_has_sm80(KernelFn probe_fn) {
-#if Q4_IS_HIP || defined(YSKN_FORCE_SM70_PATH) || defined(YSKN_FORCE_AMD_SIM_PATH)
+#if defined(YSKN_HIP_RDNA4) && !defined(YSKN_FORCE_AMD_SIM_PATH)
+  (void)probe_fn;
+  return true;   // RDNA 4: the tensor-core kernels run on gfx12 WMMA (src/hip/qwen4/q4_hip.h)
+#elif Q4_IS_HIP || defined(YSKN_FORCE_SM70_PATH) || defined(YSKN_FORCE_AMD_SIM_PATH)
   (void)probe_fn;
   return false;
 #else
@@ -177,7 +180,10 @@ inline bool q4_runtime_has_sm80(KernelFn probe_fn) {
 // and -DYSKN_Q4_FORCE_SM70_SIM=ON / -DYSKN_Q4_FORCE_AMD_SIM=ON virtual-silicon execution.
 template <typename KernelFn>
 inline bool q4_runtime_use_wmma(KernelFn wmma_fn) {
-#if Q4_IS_HIP || defined(YSKN_FORCE_SM70_PATH) || defined(YSKN_FORCE_AMD_SIM_PATH)
+#if defined(YSKN_HIP_RDNA4) && !defined(YSKN_FORCE_AMD_SIM_PATH)
+  (void)wmma_fn;
+  return false;  // RDNA 4 sets Q4_HAS_SM80=1 and dispatches its dedicated gfx12 WMMA kernels instead of !Q4_HAS_SM80 fallbacks
+#elif Q4_IS_HIP || defined(YSKN_FORCE_SM70_PATH) || defined(YSKN_FORCE_AMD_SIM_PATH)
   (void)wmma_fn;
   return true;
 #else
@@ -216,6 +222,9 @@ __device__ __forceinline__ float q4_warp_max(float v) {
   return v;
 }
 
+#if defined(YSKN_HIP_RDNA4)
+#include "../hip/qwen4/q4_quant_dev_hip.inc"
+#else
 // Cache-streaming PTX loads (L1::no_allocate + L2::256B prefetch for reused/shared weights on Blackwell!)
 __device__ __forceinline__ uint4 q4_ldl2pf_u4(const uint4* p) {
 #if Q4_HAS_SM90
@@ -543,6 +552,7 @@ __device__ __forceinline__ void q4_pdl_wait() {
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
+#endif  // YSKN_HIP_RDNA4
 
 // PDL domain bits for runtime verification/bisect:
 //   bit0(1)=HC, bit1(2)=GDN, bit2(4)=QSA, bit3(8)=Linear/Router/Head, bit4(16)=MoE_W13_W2, bit5(32)=Argmax
@@ -613,6 +623,9 @@ inline void q4_launch_pdl(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Ke
 // CUDA-Graph-safe sense-reversing GPU-scope barrier (zero host reset across infinite graph replays!).
 // Requires gridDim.x == n_ctas <= max_resident_ctas (e.g. <= num_sms).
 // Each barrier site uses a dedicated pair (bar_cnt, bar_gen) spaced >= 128B apart.
+#if defined(YSKN_HIP_RDNA4)
+#include "../hip/qwen4/q4_gpu_barrier_hip.inc"
+#else
 __device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_gen, int n_ctas) {
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -664,6 +677,7 @@ __device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_ge
   }
   __syncthreads();
 }
+#endif  // YSKN_HIP_RDNA4
 
 __device__ __forceinline__ float q4_e4m3_f32(uint8_t b) {
   const uint16_t h = uint16_t(((uint32_t(b) & 0x80u) << 8) | ((uint32_t(b) & 0x7Fu) << 7));
@@ -864,7 +878,7 @@ __device__ __forceinline__ int q4_dp4a_32(int4 w0, int4 w1, int4 x0, int4 x1) {
   return d;
 }
 
-#if !Q4_HAS_SM80
+#if Q4_IS_HIP || !Q4_HAS_SM80
 // 4-lane sub-group reduce-scatter for delayed-reduction dp4a (3 SHFLs total per 4 accumulators):
 //   lane tig in {0,1,2,3} receives sum_{k=0..3} v_{tig} across the 4-lane sub-group.
 __device__ __forceinline__ int q4_reduce_scatter4_i32(int v0, int v1, int v2, int v3, int tig) {
@@ -1013,6 +1027,6 @@ __device__ __forceinline__ void q4_wmma_store_row_sync(
   q4_wmma_lds_fence();
 }
 #endif  // defined(__CUDACC__) || Q4_IS_HIP
-#endif  // !Q4_HAS_SM80
+#endif  // Q4_IS_HIP || !Q4_HAS_SM80
 
 }  // namespace yskn_q4

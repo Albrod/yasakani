@@ -235,16 +235,29 @@ if(YSKN_WITH_QWEN4)
     target_include_directories(q4_core BEFORE PUBLIC src/hip/compat)
     target_include_directories(q4_core PUBLIC "${ROCM_ROOT}/include")
     target_compile_definitions(q4_core PUBLIC __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+    set(_YSKN_Q4_RDNA4_INCLUDE "")
     if(_YSKN_HIP_ALL_GFX12)
+      # RDNA 4 (gfx1200/gfx1201): the sm_80 tensor-core kernels run on gfx12 WMMA (src/hip/qwen4/q4_hip.h,
+      # src/hip/rdna4/rdna4_helpers.cuh) instead of the portable dp4a/FMA fallbacks.
       target_compile_definitions(q4_core PUBLIC YSKN_HIP_RDNA4=1)
+      set(_YSKN_Q4_RDNA4_INCLUDE "-include;${CMAKE_SOURCE_DIR}/src/hip/qwen4/q4_hip.h")
+      message(STATUS "YSKN_WITH_QWEN4: RDNA 4 WMMA kernels (src/hip/qwen4)")
     endif()
     set_source_files_properties(${YSKN_Q4_GPU_SRCS} PROPERTIES
       LANGUAGE CXX
-      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;${_YSKN_Q4_RDNA4_INCLUDE};-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
     )
-    set_source_files_properties(${YSKN_Q4_HOST_SRCS} PROPERTIES
-      COMPILE_OPTIONS "-O3;-Wno-unused-result"
-    )
+    if(_YSKN_HIP_ALL_GFX12)
+      # The host engine picks its kernels from the compute capability that q4_hip.h reports, so it is compiled the same way.
+      set_source_files_properties(${YSKN_Q4_HOST_SRCS} PROPERTIES
+        LANGUAGE CXX
+        COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;${_YSKN_Q4_RDNA4_INCLUDE};-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+      )
+    else()
+      set_source_files_properties(${YSKN_Q4_HOST_SRCS} PROPERTIES
+        COMPILE_OPTIONS "-O3;-Wno-unused-result"
+      )
+    endif()
     message(STATUS "YSKN_WITH_QWEN4: AMD ROCm HIP build (${YSKN_HIP_ARCHITECTURES})")
   else()
     set(YSKN_Q4_GENCODE_FLAGS "")
@@ -309,6 +322,10 @@ if(YSKN_WITH_QWEN4)
     target_include_directories(yskn_qwen4 BEFORE PRIVATE src/hip/compat)
     target_include_directories(yskn_qwen4 PRIVATE "${ROCM_ROOT}/include")
     target_compile_definitions(yskn_qwen4 PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+    if(_YSKN_HIP_ALL_GFX12)
+      # qwen4_capi.cpp allocates EngineQwen4: it must see the same class layout as q4_core.
+      target_compile_definitions(yskn_qwen4 PRIVATE YSKN_HIP_RDNA4=1)
+    endif()
     target_compile_options(yskn_qwen4 PRIVATE -O3 -Wno-unused-result)
     target_link_directories(yskn_qwen4 PRIVATE "${ROCM_ROOT}/lib")
     target_link_libraries(yskn_qwen4 PRIVATE amdhip64)
@@ -338,6 +355,10 @@ if(YSKN_WITH_QWEN4)
       target_include_directories(qwen4_cli BEFORE PRIVATE src/hip/compat)
       target_include_directories(qwen4_cli PRIVATE "${ROCM_ROOT}/include")
       target_compile_definitions(qwen4_cli PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+      if(_YSKN_HIP_ALL_GFX12)
+        # qwen4_cli.cpp allocates EngineQwen4 on stack: it must see the same class layout as q4_core.
+        target_compile_definitions(qwen4_cli PRIVATE YSKN_HIP_RDNA4=1)
+      endif()
       target_compile_options(qwen4_cli PRIVATE -O3 -Wno-unused-result)
       target_link_directories(qwen4_cli PRIVATE "${ROCM_ROOT}/lib")
       target_link_libraries(qwen4_cli PRIVATE amdhip64)

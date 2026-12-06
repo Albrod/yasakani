@@ -1110,10 +1110,11 @@ class EngineQwen4 {
   Q4Weight upload_linear(const Yqk4Container& c, const std::string& name, bool has_rot_out = false);
 
   void run_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
-                  bool lnord_pre_rotated = false);
+                  bool lnord_pre_rotated = false, bool q8_prepped = false);
   void run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, const Q4Weight& up,
                   const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
-                  float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl);
+                  float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl,
+                  bool quant_x_q8 = false);
   void run_out_hc_combine(const Q4Weight& w_out, const float* act_f32, const __half* act_h,
                           const Q4HcCombineNormDesc& hc_desc, int T, bool use_pdl, bool act_prepped = false,
                           int layer_idx = -1);
@@ -1203,7 +1204,11 @@ class EngineQwen4 {
   Q4LoopState loop_{};
   std::vector<std::vector<Q4LoopLayerSlot>> loop_slots_;  // [E][core_len], empty when !loop_.on
 
+#if defined(YSKN_HIP_RDNA4)
+  static constexpr int kTmax = 1024;
+#else
   static constexpr int kTmax = 512;
+#endif
   int32_t *d_ids_ = nullptr, *d_pos0_ = nullptr, *d_tok_out_ = nullptr;
   float *d_H_ = nullptr, *d_Hn_ = nullptr, *d_hc_lo_ = nullptr, *d_hc_inj_ = nullptr;
   __half *d_Hn_h_ = nullptr, *d_hc_lo_h_ = nullptr, *d_x_h_ = nullptr;
@@ -1218,6 +1223,13 @@ class EngineQwen4 {
   float *d_qsa_in_ = nullptr, *d_qsa_qkv_tmp_ = nullptr, *d_qsa_idx_tmp_ = nullptr;
   float *d_qsa_q_ = nullptr, *d_qsa_gate_ = nullptr, *d_qsa_iq_ = nullptr, *d_qsa_out_ = nullptr;
   float *d_qsa_pm_ = nullptr, *d_qsa_pl_ = nullptr, *d_qsa_po_ = nullptr;
+#if defined(YSKN_HIP_RDNA4)
+  uint16_t* d_qsa_predec_k_ = nullptr;
+  uint16_t* d_qsa_predec_v_ = nullptr;
+  uint32_t* d_qsa_predec_mask_ = nullptr;
+  int qsa_predec_cap_ = 0;
+  int qsa_predec_mask_cap_ = 0;
+#endif
   int32_t* d_sel_idx_ = nullptr;
   float* d_idx_scores_ = nullptr;
   float *d_rlog_ = nullptr, *d_ew_ = nullptr, *d_sh_g_ = nullptr;
