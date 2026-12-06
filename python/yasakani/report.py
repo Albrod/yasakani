@@ -230,7 +230,7 @@ def selfcheck_part_qwen4(eng, fmt, info: Mapping[str, Any]) -> Dict[str, object]
     probe_prompt = (cons_spec.get("prompt_ids") if cons_spec else None) or (got[0]["_prompt"] if got else [])
     probe_tokens = (cons_spec.get("probe_tokens") if cons_spec else None) or (got[0]["_ids"][:sc.M8_ROWS] if got else [])
     bc = sc.qwen4_m1_vs_m8_consistency(eng, probe_prompt, probe_tokens)
-    tol_map = ref_obj.thresholds if ref_obj is not None else sc.DEFAULT_THRESHOLDS
+    tol_map = ref_obj.thresholds if ref_obj is not None else {}      # no file: the family limit of the result
     out["consistency"] = dict(
         kind="m1_vs_m8",
         status="skipped" if bc.skipped else ("passed" if not bc.failures(tol_map) else "failed"),
@@ -319,7 +319,7 @@ def selfcheck_part_inkling2(eng, fmt, pack) -> Dict[str, object]:
         ink.generate(eng, int(np.argmax(logits)), lambda tok: (probe_tokens.append(int(tok)), ink.END if len(probe_tokens) >= sc.M8_ROWS else None)[1])
         eng.reset()
     bc = sc.ink2_m1_vs_m8_consistency(eng, probe_prompt, probe_tokens)
-    tol_map = ref_obj.thresholds if ref_obj is not None else sc.DEFAULT_THRESHOLDS
+    tol_map = ref_obj.thresholds if ref_obj is not None else {}      # no file: the family limit of the result
     out["consistency"] = dict(
         kind="m1_vs_m8",
         status="skipped" if bc.skipped else ("passed" if not bc.failures(tol_map) else "failed"),

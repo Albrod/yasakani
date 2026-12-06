@@ -616,6 +616,33 @@ class SelfcheckV2SchemaAndCompatTests(unittest.TestCase):
             self.assertEqual(rc_v1, sc.RC_EXACT_PASS)
 
 
+class M1M8ThresholdTests(unittest.TestCase):
+    def test_family_limit_on_write_and_read(self):
+        before = dict(sc.DEFAULT_THRESHOLDS)
+        self.assertEqual(sc.thresholds_for("qwen4_moe")["m1_m8_max_abs_logit_diff"], sc.QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF)
+        self.assertEqual(sc.thresholds_for("inkling2")["m1_m8_max_abs_logit_diff"], sc.QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF)
+        self.assertEqual(sc.thresholds_for("qwen35")["m1_m8_max_abs_logit_diff"], sc.M1_M8_MAX_ABS_LOGIT_DIFF)
+        self.assertEqual(sc.DEFAULT_THRESHOLDS, before)
+
+        def norm(arch, version, thr):
+            raw = {"format": 2, "architecture": arch, "yasakani": version, "cases": []}
+            if thr is not None:
+                raw["thresholds"] = thr
+            return sc.normalize_reference(raw).thresholds.get("m1_m8_max_abs_logit_diff")
+
+        g = sc.M1_M8_MAX_ABS_LOGIT_DIFF
+        self.assertIsNone(norm("qwen4_moe", "0.7.0", {"m1_m8_max_abs_logit_diff": g}))     # copied by the 0.7.0 writer
+        self.assertIsNone(norm("inkling2", "0.7.0", {"m1_m8_max_abs_logit_diff": g}))
+        self.assertIsNone(norm("qwen4_moe", "0.6.7", None))                                 # no key at all
+        self.assertEqual(norm("qwen4_moe", "0.7.1", {"m1_m8_max_abs_logit_diff": g}), g)    # chosen
+        self.assertEqual(norm("qwen4_moe", "0.7.0", {"m1_m8_max_abs_logit_diff": 1.0}), 1.0)
+        self.assertEqual(norm("qwen35", "0.7.0", {"m1_m8_max_abs_logit_diff": g}), g)       # other families unchanged
+        self.assertEqual(norm("gemma4", "0.6.7", None), g)
+        r = sc.BatchConsistency(probe_tokens=8, top1_matches=8, max_abs_logit_diff=2.7,
+                                default_max_abs_logit_diff=sc.QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF)
+        self.assertEqual(r.failures({}), [])                                                # report without a file
+
+
 class Qwen4SelfcheckV2Tests(unittest.TestCase):
     def _run_q4_selfcheck(self, dll: _MockQwen4VerifyDll, root: Path, argv: list[str], *, untested_gpu: bool = False):
         lib = qnat.Qwen4NativeLib(cdll=dll)
@@ -697,15 +724,54 @@ class Qwen4SelfcheckV2Tests(unittest.TestCase):
             self.assertEqual(rc_nan, sc.RC_FAIL, out_nan)
             self.assertIn("NaN", out_nan)
 
-            # 6. M=1 vs M=8 logit divergence (> 0.05) -> FAIL (exit 1)
+            # 6. M=1 vs M=8 logit divergence above the Qwen4 limit (3.0) -> FAIL (exit 1); the reference written in step 1
+            #    carries that limit, not the generic 0.05
+            self.assertEqual(rec["thresholds"]["m1_m8_max_abs_logit_diff"], sc.QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF)
             dll_m8_bad = _MockQwen4VerifyDll(
                 export_verify_nll=True,
                 export_verify_batch_logits=True,
-                m8_logit_delta=0.25,
+                m8_logit_delta=3.5,
             )
             rc_m8, out_m8 = self._run_q4_selfcheck(dll_m8_bad, root, ["--reference", str(ref_file)])
             self.assertEqual(rc_m8, sc.RC_FAIL, out_m8)
             self.assertIn("M=1 vs M=8", out_m8)
+
+            # 6b. A spread inside the Qwen4 limit (BF16/INT8 M=8 vs FP32 M=1; ~1.6-2.7 on real GPUs) -> exit 0
+            dll_m8_spread = _MockQwen4VerifyDll(
+                export_verify_nll=True,
+                export_verify_batch_logits=True,
+                m8_logit_delta=2.0,
+            )
+            rc_sp, out_sp = self._run_q4_selfcheck(dll_m8_spread, root, ["--reference", str(ref_file)])
+            self.assertEqual(rc_sp, sc.RC_EXACT_PASS, out_sp)
+
+            # 6c. A reference written by 0.7.0 (generic 0.05 copied into a Qwen4 file) reads as "no limit given": the
+            #     Qwen4 limit applies; an explicit limit other than the generic one is still honoured
+            legacy = json.loads(ref_file.read_text(encoding="utf-8"))
+            legacy["thresholds"]["m1_m8_max_abs_logit_diff"] = sc.M1_M8_MAX_ABS_LOGIT_DIFF
+            ref_legacy = root / "q4_v2_ref_070.json"
+            ref_legacy.write_text(json.dumps(legacy), encoding="utf-8")
+            rc_lg, out_lg = self._run_q4_selfcheck(dll_m8_spread, root, ["--reference", str(ref_legacy)])
+            self.assertEqual(rc_lg, sc.RC_EXACT_PASS, out_lg)
+            #     ... but only for files written by 0.7.0: a 0.05 written by another version is a limit someone chose
+            chosen = dict(legacy, yasakani="0.7.1", engine_version="0.7.1")
+            ref_chosen = root / "q4_v2_ref_chosen.json"
+            ref_chosen.write_text(json.dumps(chosen), encoding="utf-8")
+            rc_ch, out_ch = self._run_q4_selfcheck(dll_m8_spread, root, ["--reference", str(ref_chosen)])
+            self.assertEqual(rc_ch, sc.RC_FAIL, out_ch)
+            self.assertIn("exceeds 0.0500", out_ch)
+            # 6d. A file without the key (Qwen4 v1 files shipped with older model folders) -> the Qwen4 limit applies
+            nokey = dict(legacy, thresholds={k: v for k, v in legacy["thresholds"].items() if k != "m1_m8_max_abs_logit_diff"})
+            ref_nokey = root / "q4_v2_ref_nokey.json"
+            ref_nokey.write_text(json.dumps(nokey), encoding="utf-8")
+            rc_nk, out_nk = self._run_q4_selfcheck(dll_m8_spread, root, ["--reference", str(ref_nokey)])
+            self.assertEqual(rc_nk, sc.RC_EXACT_PASS, out_nk)
+            strict = dict(legacy, thresholds=dict(legacy["thresholds"], m1_m8_max_abs_logit_diff=1.0))
+            ref_strict = root / "q4_v2_ref_strict.json"
+            ref_strict.write_text(json.dumps(strict), encoding="utf-8")
+            rc_st, out_st = self._run_q4_selfcheck(dll_m8_spread, root, ["--reference", str(ref_strict)])
+            self.assertEqual(rc_st, sc.RC_FAIL, out_st)
+            self.assertIn("exceeds 1.0000", out_st)
 
             # 7. M=1 vs M=8 argmax mismatch -> FAIL (exit 1)
             dll_m8_flip = _MockQwen4VerifyDll(
@@ -832,8 +898,12 @@ class Inkling2SelfcheckV2Tests(unittest.TestCase):
             self.assertEqual(rc_nan, sc.RC_FAIL, out_nan)
             self.assertIn("NaN", out_nan)
 
-            # 7. M=1 vs M=8 logit mismatch (> 0.05) -> exit 1 (FAIL)
-            nat_m8_bad = _MockInk2Native(m8_logit_delta=0.2)
+            # 7. M=1 vs M=8 logit mismatch above the Inkling-2 limit (3.0) -> exit 1 (FAIL); a spread inside it passes
+            self.assertEqual(rec["thresholds"]["m1_m8_max_abs_logit_diff"], sc.QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF)
+            nat_m8_spread = _MockInk2Native(m8_logit_delta=2.0)
+            rc_sp, out_sp, _ = self._run_ink2_selfcheck(nat_m8_spread, root, ["--reference", str(ref_file)])
+            self.assertEqual(rc_sp, sc.RC_EXACT_PASS, out_sp)
+            nat_m8_bad = _MockInk2Native(m8_logit_delta=3.5)
             rc_m8, out_m8, _ = self._run_ink2_selfcheck(nat_m8_bad, root, ["--reference", str(ref_file)])
             self.assertEqual(rc_m8, sc.RC_FAIL, out_m8)
             self.assertIn("M=1 vs M=8", out_m8)
