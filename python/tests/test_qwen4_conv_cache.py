@@ -425,6 +425,17 @@ class TestQwen4ServeConvCache(unittest.TestCase):
             self.assertIsNone(eng2.conv_cache)
             self.assertIn("cannot save", note)
 
+    def test_setup_off_with_looped_qwen4(self):
+        # the saved state does not carry the extra-pass slots of --loop T: the cache stays off rather than restore wrong state
+        from yasakani import cli as ycli
+        with _engine(StateMockDll()) as eng:
+            note = ycli._qwen4_setup_conv_cache(eng, 2048, loop_passes=2)
+            self.assertIsNone(eng.conv_cache)
+            self.assertIn("--loop", note)
+        with _engine(StateMockDll()) as eng2:
+            self.assertIn("2048 MiB", ycli._qwen4_setup_conv_cache(eng2, 2048, loop_passes=1))
+            self.assertIsNotNone(eng2.conv_cache)
+
     def test_health_reports_the_cache(self):
         import http.client
         import json
