@@ -275,6 +275,77 @@ class TestCmakeAndHipSourceGuards(unittest.TestCase):
         self.assertIn("option(YSKN_HIP_INK2", cm)
         self.assertIn("add_library(yskn_inkling2 SHARED", cm)
         self.assertIn("YSKN_WITH_INK2 builds on Linux CUDA only", cm)
+        # 5. YSKN_Q4_EMBED_PTX option (ON by default, gates compute_89 PTX)
+        self.assertIn('option(YSKN_Q4_EMBED_PTX "Embed compute_89 forward-compatibility PTX in yskn_qwen4" ON)', cm)
+        self.assertIn('if(YSKN_Q4_EMBED_PTX AND ("89" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES', cm)
+
+    def test_wsl2_ptxjit_preload_helper_and_silent_fallback(self):
+        import ctypes as C
+        from yasakani import _native as ynat
+        from yasakani import qwen4_native as qnat
+
+        self.assertIs(qnat.preload_wsl_ptxjit, ynat.preload_wsl_ptxjit)
+
+        with tempfile.TemporaryDirectory(prefix="yskn_wsl_drv_") as td:
+            drv = Path(td)
+            old_inf = drv / "nv_dispi.inf_amd64_111111"
+            new_inf = drv / "nv_dispi.inf_amd64_222222"
+            old_inf.mkdir()
+            new_inf.mkdir()
+            old_so = old_inf / "libnvidia-ptxjitcompiler.so.1"
+            new_so = new_inf / "libnvidia-ptxjitcompiler.so.1"
+            old_so.write_bytes(b"ELF_OLD")
+            new_so.write_bytes(b"ELF_NEW")
+            os.utime(old_so, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            os.utime(new_so, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+
+            seen = []
+
+            def fake_loader(path_str, mode=0):
+                seen.append((path_str, mode))
+                return object()
+
+            # Non-Linux platforms are no-op
+            self.assertIsNone(ynat.preload_wsl_ptxjit(drivers_dir=drv, plat="win32", environ={}, loader=fake_loader))
+            self.assertEqual(seen, [])
+
+            # Missing /usr/lib/wsl/drivers is no-op
+            self.assertIsNone(ynat.preload_wsl_ptxjit(drivers_dir=drv / "missing", plat="linux", environ={}, loader=fake_loader))
+            self.assertEqual(seen, [])
+
+            # Explicit env opt-out is no-op
+            self.assertIsNone(
+                ynat.preload_wsl_ptxjit(
+                    drivers_dir=drv,
+                    plat="linux",
+                    environ={"YASAKANI_WSL_PRELOAD_PTXJIT": "0"},
+                    loader=fake_loader,
+                )
+            )
+            self.assertEqual(seen, [])
+
+            # Normal WSL2 Linux picks newest nv_dispi.inf_* with RTLD_GLOBAL
+            picked = ynat.preload_wsl_ptxjit(drivers_dir=drv, plat="linux", environ={}, loader=fake_loader)
+            self.assertEqual(picked, str(new_so))
+            self.assertEqual(seen, [(str(new_so), getattr(C, "RTLD_GLOBAL", 0))])
+
+            # First candidate failing falls back to next; total failure stays silent (returns None)
+            calls_fb = []
+
+            def flaky_loader(path_str, mode=0):
+                calls_fb.append(path_str)
+                if path_str == str(new_so):
+                    raise OSError("corrupt first candidate")
+                return object()
+
+            picked_fb = ynat.preload_wsl_ptxjit(drivers_dir=drv, plat="linux", environ={}, loader=flaky_loader)
+            self.assertEqual(picked_fb, str(old_so))
+            self.assertEqual(calls_fb, [str(new_so), str(old_so)])
+
+            def always_fail(path_str, mode=0):
+                raise OSError("dlopen failed")
+
+            self.assertIsNone(ynat.preload_wsl_ptxjit(drivers_dir=drv, plat="linux", environ={}, loader=always_fail))
 
     def test_hip_syncwarp_mma_lnord_and_gemma4_occupancy_guards(self):
         rt = (REPO_ROOT / "src" / "hip" / "compat" / "cuda_runtime.h").read_text(encoding="utf-8")

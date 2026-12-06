@@ -18,12 +18,61 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 try:
-    from ._native import YasakaniError as _BaseError
+    from ._native import (
+        YasakaniError as _BaseError,
+        _ensure_wsl_ptxjit_preloaded as _nat_ensure_wsl_ptxjit,
+        preload_wsl_ptxjit,
+    )
 except ImportError:
     try:
-        from yasakani._native import YasakaniError as _BaseError  # type: ignore[import-not-found]
+        from yasakani._native import (  # type: ignore[import-not-found]
+            YasakaniError as _BaseError,
+            _ensure_wsl_ptxjit_preloaded as _nat_ensure_wsl_ptxjit,
+            preload_wsl_ptxjit,
+        )
     except Exception:
         _BaseError = RuntimeError  # type: ignore[assignment,misc]
+        _WSL_Q4_PTXJIT_DONE = False
+
+        def preload_wsl_ptxjit(
+            *,
+            drivers_dir: str | os.PathLike[str] = "/usr/lib/wsl/drivers",
+            plat: Optional[str] = None,
+            environ: Optional[Dict[str, str]] = None,
+            loader: Any = None,
+        ) -> Optional[str]:
+            p_sys = sys.platform if plat is None else plat
+            if not p_sys.startswith("linux"):
+                return None
+            env = os.environ if environ is None else environ
+            if (env.get("YASAKANI_WSL_PRELOAD_PTXJIT") or "").strip().lower() in ("0", "false", "no", "off"):
+                return None
+            try:
+                root = Path(drivers_dir)
+                if not root.is_dir():
+                    return None
+                cands = [p for p in root.glob("nv_dispi.inf_*/libnvidia-ptxjitcompiler.so.1") if p.is_file()]
+                if not cands:
+                    return None
+                cands.sort(key=lambda p: (p.stat().st_mtime_ns, str(p)), reverse=True)
+            except Exception:
+                return None
+            cdll_fn = C.CDLL if loader is None else loader
+            mode = getattr(C, "RTLD_GLOBAL", 0)
+            for cand in cands:
+                try:
+                    cdll_fn(str(cand), mode=mode)
+                    return str(cand)
+                except Exception:
+                    continue
+            return None
+
+        def _nat_ensure_wsl_ptxjit() -> None:
+            global _WSL_Q4_PTXJIT_DONE
+            if _WSL_Q4_PTXJIT_DONE:
+                return
+            _WSL_Q4_PTXJIT_DONE = True
+            preload_wsl_ptxjit()
 
 
 class Qwen4Error(_BaseError):
@@ -474,6 +523,7 @@ class Qwen4NativeLib:
         else:
             self.path = find_qwen4_library(str(path) if path is not None else None)
             os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+            _nat_ensure_wsl_ptxjit()
             try:
                 self.dll = C.CDLL(str(self.path))
             except OSError as ex:

@@ -178,6 +178,7 @@ option(YSKN_WITH_QWEN4 "Build the Qwen4-35B-A3B engine library (yskn_qwen4.dll /
 option(YSKN_QWEN4_CLI "Build the standalone qwen4_cli binary when YSKN_WITH_QWEN4=ON" OFF)
 option(YSKN_Q4_FORCE_SM70_SIM "Force V100 sm_70 execution path for virtual-silicon verification" OFF)
 option(YSKN_Q4_FORCE_AMD_SIM "Force AMD RDNA Wave32/64KiB-LDS portable execution path for virtual-silicon verification" OFF)
+option(YSKN_Q4_EMBED_PTX "Embed compute_89 forward-compatibility PTX in yskn_qwen4" ON)
 if(NOT YSKN_HIP)
   if(CUDAToolkit_VERSION_MAJOR LESS 13)
     if(CUDAToolkit_VERSION VERSION_LESS "12.8")
@@ -291,8 +292,8 @@ if(YSKN_WITH_QWEN4)
       YSKN_Q4_COMPILED_ARCHS="${_yskn_q4_compiled_archs}"
       YSKN_Q4_HAS_PDL=${_yskn_q4_has_pdl}
     )
-    # Embed compute_89 PTX for forward JIT compatibility on Hopper (sm_90) and Spark (sm_121).
-    if("89" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES OR "89-real" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES)
+    # Embed compute_89 PTX for forward JIT compatibility on Hopper (sm_90) and Spark (sm_121) unless opted out.
+    if(YSKN_Q4_EMBED_PTX AND ("89" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES OR "89-real" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES))
       list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_89,code=compute_89")
     endif()
     set_target_properties(q4_core PROPERTIES CUDA_ARCHITECTURES OFF)

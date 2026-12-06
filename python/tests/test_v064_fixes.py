@@ -760,6 +760,8 @@ class CliVisionVramAndRelativeSidecarTests(unittest.TestCase):
         p_resident = qplan.plan_qwen4(
             vram_total_mib=16311,
             vram_free_mib=16311,
+            ram_total_mib=65536,
+            ram_avail_mib=49152,
             profile="P3",
             max_ctx=32768,
             kv_mode="rotg4",
@@ -772,6 +774,8 @@ class CliVisionVramAndRelativeSidecarTests(unittest.TestCase):
         p_autounload = qplan.plan_qwen4(
             vram_total_mib=16311,
             vram_free_mib=16311,
+            ram_total_mib=65536,
+            ram_avail_mib=49152,
             profile="P3",
             max_ctx=32768,
             kv_mode="rotg4",
@@ -802,7 +806,9 @@ class CliVisionVramAndRelativeSidecarTests(unittest.TestCase):
             info = ycli._qwen4_resolve_files(root, meta, parser.parse_args(["serve"]))
             fake_det = mock.MagicMock()
             fake_det.worst.return_value = types.SimpleNamespace(total_mib=16311, free_mib=16311)
-            plan, _, _, _ = ycli._qwen4_plan(info, parser.parse_args(["serve", "--ple-mode", "q4_pinned"]), det=fake_det)
+            fake_ram = types.SimpleNamespace(total_mib=65536, available_mib=49152)
+            with mock.patch.object(qplan, "detect_host_ram", return_value=fake_ram):
+                plan, _, _, _ = ycli._qwen4_plan(info, parser.parse_args(["serve", "--ple-mode", "q4_pinned"]), det=fake_det)
             self.assertTrue(plan.vision)
             self.assertAlmostEqual(plan.addon_gib, qplan.DFLASH2_VRAM_GIB["q8"], places=2)
 

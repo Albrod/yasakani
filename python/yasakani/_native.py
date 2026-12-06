@@ -108,6 +108,52 @@ def pci_bus_order(environ=None) -> None:
 
 
 _LOADED = []                                     # paths of the engine libraries loaded in this process
+_WSL_PTXJIT_DONE = False
+
+
+def preload_wsl_ptxjit(
+    *,
+    drivers_dir: str | os.PathLike[str] = "/usr/lib/wsl/drivers",
+    plat: Optional[str] = None,
+    environ: Optional[Dict[str, str]] = None,
+    loader=None,
+) -> Optional[str]:
+    """Best-effort WSL2 guard (#48): preload the Windows-projected ``libnvidia-ptxjitcompiler.so.1`` with ``RTLD_GLOBAL``
+    before opening the engine so a stray native Linux apt copy under ``/lib/x86_64-linux-gnu`` does not shadow it.
+    Silent no-op outside WSL2, when ``YASAKANI_WSL_PRELOAD_PTXJIT=0``, or on any error."""
+    p_sys = sys.platform if plat is None else plat
+    if not p_sys.startswith("linux"):
+        return None
+    env = os.environ if environ is None else environ
+    if (env.get("YASAKANI_WSL_PRELOAD_PTXJIT") or "").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    try:
+        root = Path(drivers_dir)
+        if not root.is_dir():
+            return None
+        cands = [p for p in root.glob("nv_dispi.inf_*/libnvidia-ptxjitcompiler.so.1") if p.is_file()]
+        if not cands:
+            return None
+        cands.sort(key=lambda p: (p.stat().st_mtime_ns, str(p)), reverse=True)
+    except Exception:
+        return None
+    cdll_fn = C.CDLL if loader is None else loader
+    mode = getattr(C, "RTLD_GLOBAL", 0)
+    for cand in cands:
+        try:
+            cdll_fn(str(cand), mode=mode)
+            return str(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _ensure_wsl_ptxjit_preloaded() -> None:
+    global _WSL_PTXJIT_DONE
+    if _WSL_PTXJIT_DONE:
+        return
+    _WSL_PTXJIT_DONE = True
+    preload_wsl_ptxjit()
 
 
 def library_loaded() -> bool:
@@ -123,6 +169,7 @@ class NativeLib:
     def __init__(self, path: Optional[str] = None):
         self.path = find_library(path)
         pci_bus_order()                          # before CUDA starts in this process: --device counts as nvidia-smi does
+        _ensure_wsl_ptxjit_preloaded()
         try:
             self.dll = C.CDLL(str(self.path))
         except OSError as ex:
