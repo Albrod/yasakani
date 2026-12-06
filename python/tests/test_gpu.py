@@ -908,8 +908,11 @@ class CompareScriptTests(unittest.TestCase):
 
     def plan(self, card, gpus=G, environ=None):
         said = []
+        env_clean = {k: v for k, v in os.environ.items()
+                     if k not in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")}
+        env_clean.update(environ or {"YASAKANI_PREFILL": "", "YASAKANI_EDIT_COPY": ""})
         with mock.patch.object(G, "query", return_value=G.parse(self.CARDS[card] + "\n")), \
-                mock.patch.dict(os.environ, environ or {"YASAKANI_PREFILL": "", "YASAKANI_EDIT_COPY": ""}):
+                mock.patch.dict(os.environ, env_clean, clear=True):
             max_ctx, env = self.lc.engine_plan(FakePack(FASTEST), gpus, said.append)
         return max_ctx, env, said
 

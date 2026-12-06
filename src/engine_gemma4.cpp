@@ -386,7 +386,7 @@ void EngineGemma4::drop_graphs() {
 
 void EngineGemma4::reset() {
   cudaStreamSynchronize(st_);
-  pos_ = 0; last_M_ = 0; ++sh_epoch_;
+  pos_ = 0; last_M_ = 0; wk_set_ = false; ++sh_epoch_;
   launch_set_int(d_pos_, 0, st_);
   cudaMemsetAsync(part_, 0, part_i64_ * sizeof(long long), st_);
   cudaMemsetAsync(head_part_, 0, (size_t)Mmax_ * V_ * sizeof(long long), st_);
@@ -643,8 +643,11 @@ void EngineGemma4::run_pass(int M, bool advance, int head_mode, bool topk, bool 
 }
 
 int EngineGemma4::prefill(const int32_t* ids, int n) {
-  if (n < 1 || pos_ + n > max_ctx_) throw std::runtime_error("EngineGemma4::prefill: bad length or context overflow");
+  if (!ids || n < 1 || pos_ + n > max_ctx_) throw std::runtime_error("EngineGemma4::prefill: bad length or context overflow");
+  last_M_ = 0;
+  wk_set_ = false;
   ++sh_epoch_;
+  int last_m = 0;
   for (int done = 0; done < n;) {
     const int m = std::min(Mmax_, n - done);
     const bool last = (done + m == n);
@@ -655,19 +658,22 @@ int EngineGemma4::prefill(const int32_t* ids, int n) {
     if (bdr_.on) bdraft_ctx(0, m, pos_);
     pos_ += m;
     done += m;
-    last_M_ = m;
+    last_m = m;
   }
-  cudaMemcpyAsync(h_pin_ + G4_PIN_AM, d_next8_ + (last_M_ - 1), 4, cudaMemcpyDeviceToHost, st_);
-  cudaMemcpyAsync(d_toks_, d_next8_ + (last_M_ - 1), 4, cudaMemcpyDeviceToDevice, st_);
+  cudaMemcpyAsync(h_pin_ + G4_PIN_AM, d_next8_ + (last_m - 1), 4, cudaMemcpyDeviceToHost, st_);
+  cudaMemcpyAsync(d_toks_, d_next8_ + (last_m - 1), 4, cudaMemcpyDeviceToDevice, st_);
   launch_set_int(d_pos_, pos_, st_);
   cudaStreamSynchronize(st_);
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) throw std::runtime_error(std::string("EngineGemma4::prefill: ") + cudaGetErrorString(e));
+  last_M_ = 0;
   return h_pin_[G4_PIN_AM];
 }
 
 int EngineGemma4::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, int32_t* top_ids, float* top_vals) {
-  if (n < 1 || pos_ + n > max_ctx_) throw std::runtime_error("EngineGemma4::prefill_rows: bad length or context overflow");
+  if (!ids || n < 1 || pos_ + n > max_ctx_) throw std::runtime_error("EngineGemma4::prefill_rows: bad length or context overflow");
+  last_M_ = 0;
+  wk_set_ = false;
   ++sh_epoch_;
   int32_t first = 0;
   for (int done = 0; done < n;) {
@@ -687,18 +693,20 @@ int EngineGemma4::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, i
     first = h_pin_[G4_PIN_AM + m - 1];
     pos_ += m;
     done += m;
-    last_M_ = m;
   }
   cudaMemcpyAsync(d_toks_, &first, 4, cudaMemcpyHostToDevice, st_);
   launch_set_int(d_pos_, pos_, st_);
   cudaStreamSynchronize(st_);
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) throw std::runtime_error(std::string("EngineGemma4::prefill_rows: ") + cudaGetErrorString(e));
+  last_M_ = 0;
   return first;
 }
 
 void EngineGemma4::decode(int32_t* out, int steps) {
-  if (steps < 0 || pos_ + steps > max_ctx_) throw std::runtime_error("EngineGemma4::decode: context overflow");
+  if (steps < 0 || (steps > 0 && !out) || pos_ + steps > max_ctx_) throw std::runtime_error("EngineGemma4::decode: context overflow");
+  last_M_ = 0;
+  wk_set_ = false;
   ++sh_epoch_;
   launch_set_int(d_pos_, pos_, st_);
   for (int s = 0; s < steps; ++s) {
@@ -710,13 +718,14 @@ void EngineGemma4::decode(int32_t* out, int steps) {
       std::memcpy(out + base, h_pin_ + G4_PIN_AM, (size_t)cnt * 4);
     }
     ++pos_;
-    last_M_ = 1;
   }
+  last_M_ = 0;
 }
 
 void EngineGemma4::verify(const int32_t* ids, int M, int use_graph, int32_t* out_argmax, int32_t* top_ids, float* top_vals,
                           const int32_t* targets, float* out_nll) {
-  if (M < 1 || M > Mmax_ || pos_ + M > max_ctx_) throw std::runtime_error("EngineGemma4::verify: bad M or context overflow");
+  if (!ids || M < 1 || M > Mmax_ || pos_ + M > max_ctx_) throw std::runtime_error("EngineGemma4::verify: bad M or context overflow");
+  last_M_ = 0;
   std::memcpy(h_pin_ + G4_PIN_IDS, ids, (size_t)M * 4);
   cudaMemcpyAsync(d_toks_, h_pin_ + G4_PIN_IDS, (size_t)M * 4, cudaMemcpyHostToDevice, st_);
   if (targets) {
@@ -748,6 +757,7 @@ void EngineGemma4::verify(const int32_t* ids, int M, int use_graph, int32_t* out
 
 void EngineGemma4::verify_device(int M, int use_graph, int32_t* out_argmax, int32_t* out_toks, int32_t* top_ids, float* top_vals) {
   if (M < 1 || M > HM_ || pos_ + M > max_ctx_) throw std::runtime_error("EngineGemma4::verify_device: bad M or context overflow");
+  last_M_ = 0;
   launch_set_int(d_pos_, pos_, st_);
   if (opt_lo_ && !wk_set_) {
     uint8_t plain[128] = {};
@@ -773,20 +783,30 @@ void EngineGemma4::verify_device(int M, int use_graph, int32_t* out_argmax, int3
 }
 
 void EngineGemma4::commit(int n_accept) {
-  if (n_accept < 0 || pos_ + n_accept + 1 > max_ctx_) throw std::runtime_error("EngineGemma4::commit: bad n_accept");
+  if (last_M_ <= 0 || n_accept < 0 || n_accept >= last_M_) {
+    throw std::runtime_error("EngineGemma4::commit: n_accept out of range of the last verify pass");
+  }
+  if (pos_ + n_accept + 1 > max_ctx_) {
+    throw std::runtime_error("EngineGemma4::commit: context overflow");
+  }
+  ++sh_epoch_;
   pos_ += n_accept + 1;
   launch_set_int(d_pos_, pos_, st_);
   cudaMemcpyAsync(d_toks_, d_next8_ + n_accept, 4, cudaMemcpyDeviceToDevice, st_);
+  last_M_ = 0;
 }
 
 void EngineGemma4::set_verify_tokens(const int32_t* ids, int first_row, int n) {
   if (first_row < 0 || n < 0 || first_row + n > kVerifyMax) throw std::runtime_error("set_verify_tokens: out of range");
+  if (n == 0) return;
+  if (!ids) throw std::runtime_error("set_verify_tokens: null ids");
   int32_t* stg = h_pin_ + G4_PIN_VT + 64 * (vt_slot_++ & 3);
   std::memcpy(stg, ids, (size_t)n * 4);
   cudaMemcpyAsync(d_toks_ + first_row, stg, (size_t)n * 4, cudaMemcpyHostToDevice, st_);
 }
 
 int32_t EngineGemma4::get_verify_token(int row) {
+  if (row < 0 || row >= kVerifyMax) throw std::runtime_error("EngineGemma4::get_verify_token: row out of range");
   cudaMemcpyAsync(h_pin_ + G4_PIN_GT, d_toks_ + row, 4, cudaMemcpyDeviceToHost, st_);
   cudaStreamSynchronize(st_);
   return h_pin_[G4_PIN_GT];
@@ -794,6 +814,7 @@ int32_t EngineGemma4::get_verify_token(int row) {
 
 void EngineGemma4::nll(const int32_t* ids, int n, float* out) {
   if (n < 2) return;
+  if (!ids || !out || n - 1 > max_ctx_) throw std::runtime_error("EngineGemma4::nll: bad args or context overflow");
   reset();
   int done = 0;
   while (done < n - 1) {
@@ -805,6 +826,7 @@ void EngineGemma4::nll(const int32_t* ids, int n, float* out) {
     pos_ += m;
     done += m;
   }
+  last_M_ = 0;
 }
 
 void EngineGemma4::logits(float* out) {
@@ -826,6 +848,7 @@ void EngineGemma4::logits_rows(int row0, int n, float* out) {
 }
 
 void EngineGemma4::set_capture(const int* layers, int n) {
+  if (n < 0 || (n > 0 && !layers)) throw std::runtime_error("EngineGemma4::set_capture: bad args");
   drop_graphs();
   if (cap_) { cudaFree(cap_); cap_ = nullptr; }
   cap_layers_.assign(layers, layers + n);
@@ -942,6 +965,9 @@ void EngineGemma4::lfrow_device_table() {
 
 void EngineGemma4::lfrow_promote(int src, int dst) {
   if (src == dst) return;
+  if (src < 0 || src >= Mmax_ || dst < 0 || dst >= Mmax_ || pos_ + src >= max_ctx_ || pos_ + dst >= max_ctx_) {
+    throw std::runtime_error("EngineGemma4::lfrow_promote: row out of range");
+  }
   launch_g4_kv_promote(d_promote_, nlayers_, cap_, (int)cap_layers_.size(), Pmax_,
                        d_next8_, d_toks_, pos_, src, dst, st_);
 }
@@ -967,6 +993,7 @@ void EngineGemma4::prepare_wide(int max_rows) {
 
 void EngineGemma4::time_cycle(const int32_t* ids, int M, int iters, float* ms) {
   const int p0 = pos_;
+  if (!ids || !ms || M < 1 || M > Mmax_ || iters < 1 || iters > 4096) throw std::runtime_error("time_cycle: bad args");
   if (p0 < 1 || p0 + M > max_ctx_) throw std::runtime_error("time_cycle: read a prompt first");
   using clk = std::chrono::steady_clock;
   std::vector<int32_t> am((size_t)M), ti((size_t)M * 8);
@@ -999,12 +1026,14 @@ int EngineGemma4::wide_state(int32_t* out, int n) const {
 }
 
 float EngineGemma4::time_verify(int M, int, int iters) {
+  if (M < 1 || M > Mmax_ || pos_ + M > max_ctx_ || iters < 1) throw std::runtime_error("EngineGemma4::time_verify: bad M or iters");
   std::vector<int32_t> ids(M, 2), am(M);
   verify(ids.data(), M, 1, am.data(), nullptr, nullptr);
   using clk = std::chrono::steady_clock;
   const auto t0 = clk::now();
   for (int i = 0; i < iters; ++i) verify(ids.data(), M, 1, am.data(), nullptr, nullptr);
   cudaStreamSynchronize(st_);
+  last_M_ = 0;
   return (float)(std::chrono::duration<double, std::milli>(clk::now() - t0).count() / std::max(1, iters));
 }
 
@@ -1221,6 +1250,9 @@ void EngineGemma4::bdr_ctx_rows(const float*, int row0, int m) {
 
 void EngineGemma4::bdraft_ctx(int row0, int n, int pos0) {
   if (!bdr_.on) return;
+  if (row0 < 0 || n < 0 || (n > 0 && (row0 + n > Pmax_ || pos0 < 0 || pos0 + n > max_ctx_))) {
+    throw std::runtime_error("EngineGemma4::bdraft_ctx: bad context range");
+  }
   ++sh_epoch_;
   for (int s = 0; s < n; s += 16) {
     launch_set_int(bdr_.cpos, pos0 + s, st_);
@@ -1289,8 +1321,14 @@ void EngineGemma4::bdraft_draft(int use_graph) { bdraft_step(0, 0, 1, use_graph)
 
 void EngineGemma4::bdraft_step(int n_ctx, int pos_ctx, int draft, int use_graph) {
   if (!bdr_.on) throw std::runtime_error("bdraft_step: no drafter loaded");
-  if (n_ctx < 0 || n_ctx > 16 || (n_ctx && (pos_ctx < 0 || pos_ctx + n_ctx > max_ctx_))) {
+  constexpr int kSgraphCtxCap = (int)(sizeof(bdr_.sgraph) / sizeof(bdr_.sgraph[0]));
+  constexpr int kSgraphDraftCap = (int)(sizeof(bdr_.sgraph[0]) / sizeof(bdr_.sgraph[0][0]));
+  static_assert(kSgraphCtxCap == 17 && kSgraphDraftCap == 3, "G4Bdraft::sgraph[17][3] dimensions changed");
+  if (n_ctx < 0 || n_ctx >= kSgraphCtxCap || (n_ctx && (pos_ctx < 0 || pos_ctx + n_ctx > max_ctx_))) {
     throw std::runtime_error("bdraft_step: bad context rows");
+  }
+  if (draft < 0 || draft >= kSgraphDraftCap) {
+    throw std::runtime_error("bdraft_step: bad draft mode");
   }
   if (!n_ctx && !draft) return;
   ++sh_epoch_;
@@ -1323,6 +1361,8 @@ void EngineGemma4::bdraft_step(int n_ctx, int pos_ctx, int draft, int use_graph)
 }
 
 int EngineGemma4::bdraft_out(int32_t* drafts) {
+  if (!bdr_.on) throw std::runtime_error("EngineGemma4::bdraft_out: no drafter loaded");
+  if (!drafts) throw std::runtime_error("EngineGemma4::bdraft_out: null output");
   cudaMemcpyAsync(h_pin_ + G4_PIN_GT, bdr_.out, BDR_J * 4, cudaMemcpyDeviceToHost, st_);
   cudaStreamSynchronize(st_);
   std::memcpy(drafts, h_pin_ + G4_PIN_GT, BDR_J * 4);
@@ -1330,6 +1370,7 @@ int EngineGemma4::bdraft_out(int32_t* drafts) {
 }
 
 int EngineGemma4::bdraft_cands(int32_t* ids, float* vals) {
+  if (!bdr_.on) throw std::runtime_error("EngineGemma4::bdraft_cands: no drafter loaded");
   cudaStreamSynchronize(st_);
   if (ids) cudaMemcpy(ids, bdr_.tidx, BDR_J * 16 * 4, cudaMemcpyDeviceToHost);
   if (vals) cudaMemcpy(vals, bdr_.tval, BDR_J * 16 * 4, cudaMemcpyDeviceToHost);

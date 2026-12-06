@@ -120,115 +120,116 @@ AUTO_DRAFT_SLOWDOWN_RATIO = 1.15          # fallback when eff_ms_per_tok > basel
 AUTO_DRAFT_UNWARMED_PROBE_MS = 25.0       # if --no-warmup sees >=25 ms/tok over 4 passes, probe 3 T=1 steps
 
 
-# ---- Standalone / YASAKANI shared request & usage types -------------------------------------------------------------
-class RequestError(ValueError):
-    """Invalid request error (HTTP 400)."""
-
-
-class ContextLengthError(RequestError):
-    """Context overflow error (HTTP 400, ``code="context_length_exceeded"``)."""
-
-    code = "context_length_exceeded"
-
-
-@dataclass
-class ChatParams:
-    messages: List[dict]
-    max_tokens: int = 32768
-    temperature: float = QWEN4_DEFAULT_TEMPERATURE
-    top_p: float = QWEN4_DEFAULT_TOP_P
-    top_k: int = QWEN4_DEFAULT_TOP_K
-    min_p: float = 0.0
-    seed: Optional[int] = None
-    stop: List[str] = field(default_factory=list)
-    ignore_eos: bool = False
-    loop_guard: bool = True
-    thinking_budget: int = 0
-    template_kwargs: Dict[str, Any] = field(default_factory=dict)
-    tools: Optional[List[dict]] = None
-    tool_choice: Optional[str] = None
-    response_format: Optional[dict] = None
-
-
-@dataclass
-class Usage:
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    reasoning_tokens: int = 0
-    cached_tokens: int = 0
-    finish: str = "stop"
-    passes: int = 0
-    prefill_ms: float = 0.0
-    gen_ms: float = 0.0
-    prompt_ms: float = 0.0
-    draft_n: int = 0
-    draft_n_accepted: int = 0
-    snap_mode: int = 0
-    loop_guard: Optional[dict] = None
-    tool_calls: int = 0
-    queue_ms: Optional[float] = None
-    parallel_avg: Optional[float] = None
-    ms_passes: int = 0
-    spec: Optional[dict] = None
-    vision: Optional[dict] = None
-    stop_sequence: Optional[str] = None
-
-
-class StopFilter:
-    """Holds back text that might start a stop string; cuts cleanly at the first match."""
-
-    def __init__(self, stops: Sequence[str]):
-        self.stops = [s for s in stops if s]
-        self.buf = ""
-        self.hit = False
-        self.hit_sequence: Optional[str] = None
-
-    def push(self, text: str) -> str:
-        if not self.stops or self.hit:
-            return "" if self.hit else text
-        self.buf += text
-        cuts = [(self.buf.find(s), idx, s) for idx, s in enumerate(self.stops) if s in self.buf]
-        if cuts:
-            pos, _, hit_seq = min(cuts)
-            out = self.buf[:pos]
-            self.buf, self.hit, self.hit_sequence = "", True, hit_seq
-            return out
-        keep = 0
-        for s in self.stops:
-            for k in range(min(len(s) - 1, len(self.buf)), 0, -1):
-                if self.buf.endswith(s[:k]):
-                    keep = max(keep, k)
-                    break
-        cut = len(self.buf) - keep
-        out, self.buf = self.buf[:cut], self.buf[cut:]
-        return out
-
-    def flush(self) -> str:
-        out, self.buf = ("" if self.hit else self.buf), ""
-        return out
-
-
-def _make_request_error(msg: str) -> Exception:
-    mod = sys.modules.get("yasakani.chat")
-    cls = getattr(mod, "RequestError", RequestError) if mod is not None else RequestError
-    return cls(msg)
-
-
-def _make_context_length_error(n_tokens: int, max_ctx: int) -> Exception:
-    mod = sys.modules.get("yasakani.chat")
-    fn = getattr(mod, "context_length_error", None) if mod is not None else None
-    if callable(fn):
-        return fn(n_tokens, max_ctx)
-    return ContextLengthError(
-        f"the input is too long: {n_tokens} tokens exceeds the model's maximum context length "
-        f"of {max_ctx} tokens (input, thinking and answer together)"
+# ---- Canonical YASAKANI shared request & usage types ----------------------------------------------------------------
+try:
+    from .chat import (
+        ChatParams,
+        ContextLengthError,
+        RequestError,
+        StopFilter,
+        Usage,
+        context_length_error,
     )
+except ImportError:
+    try:
+        from yasakani.chat import (  # type: ignore[no-redef]
+            ChatParams,
+            ContextLengthError,
+            RequestError,
+            StopFilter,
+            Usage,
+            context_length_error,
+        )
+    except ImportError:
+        # Minimal fallback only when qwen4_runner is executed standalone outside the yasakani package.
+        class RequestError(ValueError):  # type: ignore[no-redef]
+            """Invalid request error (HTTP 400)."""
 
+        class ContextLengthError(RequestError):  # type: ignore[no-redef]
+            """Context overflow error (HTTP 400, ``code="context_length_exceeded"``)."""
 
-def _make_usage(**kw: Any) -> Any:
-    mod = sys.modules.get("yasakani.chat")
-    cls = getattr(mod, "Usage", Usage) if mod is not None else Usage
-    return cls(**kw)
+            code = "context_length_exceeded"
+
+        def context_length_error(n_tokens: int, max_ctx: int) -> ContextLengthError:  # type: ignore[no-redef]
+            return ContextLengthError(
+                f"the input is too long: {n_tokens} tokens exceeds the model's maximum context length "
+                f"of {max_ctx} tokens (input, thinking and answer together)"
+            )
+
+        @dataclass
+        class ChatParams:  # type: ignore[no-redef]
+            messages: List[dict]
+            max_tokens: int = 32768
+            temperature: float = QWEN4_DEFAULT_TEMPERATURE
+            top_p: float = QWEN4_DEFAULT_TOP_P
+            top_k: int = QWEN4_DEFAULT_TOP_K
+            min_p: float = 0.0
+            seed: Optional[int] = None
+            stop: List[str] = field(default_factory=list)
+            ignore_eos: bool = False
+            loop_guard: bool = True
+            thinking_budget: int = 0
+            template_kwargs: Dict[str, Any] = field(default_factory=dict)
+            tools: Optional[List[dict]] = None
+            tool_choice: Optional[str] = None
+            response_format: Optional[dict] = None
+            parallel_tool_calls: bool = True
+
+        @dataclass
+        class Usage:  # type: ignore[no-redef]
+            prompt_tokens: int = 0
+            completion_tokens: int = 0
+            reasoning_tokens: int = 0
+            cached_tokens: int = 0
+            finish: str = "stop"
+            passes: int = 0
+            prefill_ms: float = 0.0
+            gen_ms: float = 0.0
+            prompt_ms: float = 0.0
+            draft_n: int = 0
+            draft_n_accepted: int = 0
+            snap_mode: int = 0
+            loop_guard: Optional[dict] = None
+            tool_calls: int = 0
+            queue_ms: Optional[float] = None
+            parallel_avg: Optional[float] = None
+            ms_passes: int = 0
+            spec: Optional[dict] = None
+            stop_sequence: Optional[str] = None
+            vision: Optional[dict] = None
+
+        class StopFilter:  # type: ignore[no-redef]
+            """Holds back text that might start a stop string; cuts cleanly at the first match."""
+
+            def __init__(self, stops: Sequence[str]):
+                self.stops = [s for s in stops if s]
+                self.buf = ""
+                self.hit = False
+                self.hit_sequence: Optional[str] = None
+
+            def push(self, text: str) -> str:
+                if not self.stops or self.hit:
+                    return "" if self.hit else text
+                self.buf += text
+                cuts = [(self.buf.find(s), idx, s) for idx, s in enumerate(self.stops) if s in self.buf]
+                if cuts:
+                    pos, _, hit_seq = min(cuts)
+                    out = self.buf[:pos]
+                    self.buf, self.hit, self.hit_sequence = "", True, hit_seq
+                    return out
+                keep = 0
+                for s in self.stops:
+                    for k in range(min(len(s) - 1, len(self.buf)), 0, -1):
+                        if self.buf.endswith(s[:k]):
+                            keep = max(keep, k)
+                            break
+                cut = len(self.buf) - keep
+                out, self.buf = self.buf[:cut], self.buf[cut:]
+                return out
+
+            def flush(self) -> str:
+                out, self.buf = ("" if self.hit else self.buf), ""
+                return out
 
 
 def configure_server_config(
@@ -834,7 +835,7 @@ class Qwen4VisionConfig:
 
     def prepare_images(self, sources: Sequence[Any]) -> List[Qwen4PreparedImage]:
         if len(sources) > QWEN4_VISION_MAX_IMAGES:
-            raise _make_request_error(f"at most {QWEN4_VISION_MAX_IMAGES} images are supported per request")
+            raise RequestError(f"at most {QWEN4_VISION_MAX_IMAGES} images are supported per request")
         out: List[Qwen4PreparedImage] = []
         total_toks = 0
         for src in sources:
@@ -845,10 +846,10 @@ class Qwen4VisionConfig:
                     max_image_tokens=self.max_image_tokens,
                 )
             except (ValueError, ImportError, OSError) as ex:
-                raise _make_request_error(f"image input: {ex}") from ex
+                raise RequestError(f"image input: {ex}") from ex
             total_toks += img.n_tokens
             if total_toks > self.max_request_image_tokens:
-                raise _make_request_error(
+                raise RequestError(
                     f"image input: total image tokens ({total_toks}) exceed per-request limit ({self.max_request_image_tokens})"
                 )
             out.append(img)
@@ -906,7 +907,7 @@ def _extract_image_part_source(part: dict) -> Any:
         if isinstance(val, dict):
             val = val.get("url")
     if val is None or (isinstance(val, str) and not val.strip()):
-        raise _make_request_error("an image part needs a non-empty url, base64 payload, or image")
+        raise RequestError("an image part needs a non-empty url, base64 payload, or image")
     return val
 
 
@@ -933,10 +934,10 @@ def extract_qwen4_images(messages: Sequence[dict]) -> Tuple[List[dict], List[Any
         parts: List[Any] = []
         for p in content:
             if isinstance(p, dict) and p.get("type") in QWEN4_VIDEO_PART_TYPES:
-                raise _make_request_error(f"messages[{i}]: video is not supported (only still images)")
+                raise RequestError(f"messages[{i}]: video is not supported (only still images)")
             if isinstance(p, dict) and p.get("type") in QWEN4_IMAGE_PART_TYPES:
                 if role not in ("user", "tool"):
-                    raise _make_request_error(f"messages[{i}]: images are supported only in user and tool messages")
+                    raise RequestError(f"messages[{i}]: images are supported only in user and tool messages")
                 img_idx = len(sources)
                 sources.append(_extract_image_part_source(p))
                 parts.append({"type": "image", "_q4_img_idx": img_idx})
@@ -1653,9 +1654,9 @@ class Qwen4Runner:
                 if enable_thinking is None:
                     enable_thinking = t_bool
                 elif isinstance(enable_thinking, bool) and enable_thinking != t_bool:
-                    raise _make_request_error("conflicting enable_thinking and thinking settings")
+                    raise RequestError("conflicting enable_thinking and thinking settings")
             else:
-                raise _make_request_error("thinking must be {'type': 'enabled' | 'disabled'}")
+                raise RequestError("thinking must be {'type': 'enabled' | 'disabled'}")
         if enable_thinking is None:
             p_et = getattr(p, "enable_thinking", None)
             if isinstance(p_et, bool):
@@ -1664,13 +1665,13 @@ class Qwen4Runner:
         preserve_thinking = kw.pop("preserve_thinking", True)
         if kw:
             unknown = ", ".join(sorted(kw))
-            raise _make_request_error(f"unsupported Qwen4 chat_template_kwargs: {unknown}")
+            raise RequestError(f"unsupported Qwen4 chat_template_kwargs: {unknown}")
 
         norm_messages, image_sources = extract_qwen4_images(p.messages)
         prepared_images: List[Qwen4PreparedImage] = []
         if image_sources:
             if self.vision is None:
-                raise _make_request_error(
+                raise RequestError(
                     "image input is not available: pass --vision-file <path-to-q4_vision.yskn> "
                     "or place a YQV4 vision sidecar in the model folder"
                 )
@@ -1716,7 +1717,7 @@ class Qwen4Runner:
                     )
                 prompt_ids = np.asarray(ids_list, dtype=np.int32)
         except ValueError as ex:
-            raise _make_request_error(str(ex)) from ex
+            raise RequestError(str(ex)) from ex
 
         in_reasoning = eff != "off"
         return PreparedQwen4(
@@ -1735,7 +1736,7 @@ class Qwen4Runner:
         prepared = self.prepare(p)
         prompt_ids, _ = prepared  # Strict 2-tuple unpack verified here too!
         if len(prompt_ids) >= self.engine.max_ctx - CONTEXT_MARGIN:
-            raise _make_context_length_error(len(prompt_ids), self.engine.max_ctx)
+            raise context_length_error(len(prompt_ids), self.engine.max_ctx)
         return prepared
 
     def unload_vision(self) -> None:
@@ -1760,9 +1761,9 @@ class Qwen4Runner:
         if not mm_images:
             return eng.read_prompt(prompt)
         if self.vision is None:
-            raise _make_request_error("multimodal prompt requires Vision Tower configuration")
+            raise RequestError("multimodal prompt requires Vision Tower configuration")
         if not eng.supports_vision:
-            raise _make_request_error("loaded yskn_qwen4 library does not support Vision Tower APIs")
+            raise RequestError("loaded yskn_qwen4 library does not support Vision Tower APIs")
 
         grids = [img.grid_thw for img in mm_images]
         mm_sig = tuple((img.digest, img.grid_thw) for img in mm_images)
@@ -1879,7 +1880,7 @@ class Qwen4Runner:
 
         gmod = _get_yasakani_grammar()
         if gmod is None:
-            raise _make_request_error("response_format constrained decoding requires yasakani.grammar")
+            raise RequestError("response_format constrained decoding requires yasakani.grammar")
         gram = gmod.response_format_grammar(rf)
         cache = self._get_mask_cache()
         gstate = gram.initial_state()
@@ -1920,7 +1921,7 @@ class Qwen4Runner:
                     rng=rng,
                 )
             except ValueError as exc:
-                raise _make_request_error(str(exc)) from exc
+                raise RequestError(str(exc)) from exc
             gen_count += 1
             for kind, item in stream.feed_token(tok):
                 if kind == "content":
@@ -2134,7 +2135,7 @@ class Qwen4Runner:
                     rng=rng,
                 )
             except ValueError as exc:
-                raise _make_request_error(str(exc)) from exc
+                raise RequestError(str(exc)) from exc
             gen_count += 1
             if tok != close_id:
                 inner_ids.append(tok)
@@ -2190,7 +2191,7 @@ class Qwen4Runner:
         rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
         stops = frozenset() if p.ignore_eos else frozenset(self.eos_ids)
         stopf = StopFilter(getattr(p, "stop", None) or ())
-        usage = _make_usage(prompt_tokens=len(prompt))
+        usage = Usage(prompt_tokens=len(prompt))
 
         if _is_cancelled(engine, cancel_cb):
             usage.completion_tokens = 0

@@ -40,7 +40,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, Optional, Sequence
+from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
 
@@ -57,7 +57,11 @@ SSE_CANCEL_POLL_S = 0.5
 
 
 class PrefixCacheIndex:
-    """Bounded host-RAM LRU index tracking multi-turn conversation token prefixes across interleaved sessions."""
+    """Bounded host-RAM LRU telemetry index tracking multi-turn conversation token prefixes across interleaved sessions.
+
+    Measures cross-session prompt prefix overlap (hits and matched tokens) for ``GET /metrics``; actual prefill
+    skipping is performed by the native engine's live KV/state prefix cache (reported via ``Usage.cached_tokens``).
+    """
 
     _SCAN_LIMIT = 128
 
@@ -67,9 +71,10 @@ class PrefixCacheIndex:
         self._entries: "collections.OrderedDict[bytes, tuple[np.ndarray, int]]" = collections.OrderedDict()
         self._bytes_used = 0
         self._hits_total = 0
+        self._matched_tokens_total = 0
 
     def record(self, prompt_ids: Sequence[int]) -> int:
-        """Record ``prompt_ids`` in the LRU index and return the longest common prefix length matched."""
+        """Record ``prompt_ids`` in the LRU telemetry index and return the longest common prefix length matched."""
         if self.max_bytes <= 0:
             return 0
         arr = np.ascontiguousarray(np.asarray(prompt_ids, dtype=np.int32).ravel())
@@ -97,6 +102,7 @@ class PrefixCacheIndex:
                     break
             if best_lcp > 0:
                 self._hits_total += 1
+                self._matched_tokens_total += best_lcp
                 if best_key is not None and best_key != key and best_lcp == best_len:
                     _, old_b = self._entries.pop(best_key)
                     self._bytes_used -= old_b
@@ -118,6 +124,7 @@ class PrefixCacheIndex:
             return dict(
                 prefix_cache_entries=len(self._entries),
                 prefix_cache_hits_total=self._hits_total,
+                prefix_cache_matched_tokens_total=self._matched_tokens_total,
                 prefix_cache_bytes=self._bytes_used,
                 prefix_cache_capacity_bytes=self.max_bytes,
             )
@@ -185,7 +192,8 @@ class ServerMetrics:
         """Render standard Prometheus 0.0.4 text exposition lines."""
         s = self.snapshot()
         pc = prefix_cache.snapshot() if prefix_cache is not None else dict(
-            prefix_cache_entries=0, prefix_cache_hits_total=0, prefix_cache_bytes=0, prefix_cache_capacity_bytes=0
+            prefix_cache_entries=0, prefix_cache_hits_total=0, prefix_cache_matched_tokens_total=0,
+            prefix_cache_bytes=0, prefix_cache_capacity_bytes=0,
         )
         lines = [
             "# HELP yasakani_requests_total Total chat completion requests received.",
@@ -227,6 +235,9 @@ class ServerMetrics:
             "# HELP yasakani_prefix_cache_hits_total Total host-RAM conversation prefix cache hits.",
             "# TYPE yasakani_prefix_cache_hits_total counter",
             "yasakani_prefix_cache_hits_total %d" % pc["prefix_cache_hits_total"],
+            "# HELP yasakani_prefix_cache_matched_tokens_total Total prompt prefix tokens matched in the host-RAM index.",
+            "# TYPE yasakani_prefix_cache_matched_tokens_total counter",
+            "yasakani_prefix_cache_matched_tokens_total %d" % pc["prefix_cache_matched_tokens_total"],
             "# HELP yasakani_prefix_cache_bytes Current host-RAM bytes used by the conversation prefix index.",
             "# TYPE yasakani_prefix_cache_bytes untyped",
             "yasakani_prefix_cache_bytes %d" % pc["prefix_cache_bytes"],
@@ -459,10 +470,27 @@ def timings_json(u: Usage) -> dict:
     return d
 
 
-def client_gone(sock: socket.socket) -> bool:
+def _is_watchable_socket(sock: object) -> bool:
+    """Return True if ``sock`` looks like an open OS socket suitable for non-destructive polling."""
+    if sock is None:
+        return False
+    fileno = getattr(sock, "fileno", None)
+    recv = getattr(sock, "recv", None)
+    if not callable(fileno) or not callable(recv):
+        return False
+    try:
+        fd = fileno()
+    except Exception:                                        # noqa: BLE001
+        return False
+    return isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0
+
+
+def client_gone(sock: Optional[socket.socket]) -> bool:
     """The client closed the connection (or it broke): looks at the socket without reading from it.  POSIX uses poll() (select()
     cannot take a socket numbered 1024 or more).  When the socket cannot be looked at, the client is not taken for gone (a stream
     finds out by writing)."""
+    if not _is_watchable_socket(sock):
+        return False
     try:
         if hasattr(select, "poll"):
             p = select.poll()
@@ -477,10 +505,104 @@ def client_gone(sock: socket.socket) -> bool:
             if not ready:
                 return False
         return sock.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)) == b""
-    except (BlockingIOError, InterruptedError, ValueError):
+    except (BlockingIOError, InterruptedError, ValueError, TypeError, AttributeError):
         return False
     except OSError:
         return True
+
+
+class _RequestWatchdog:
+    """Reusable client-disconnect (and optional SSE keepalive) watchdog context manager.
+
+    Monitors ``sock`` non-destructively via :func:`client_gone` (``poll`` / ``select`` + ``MSG_PEEK``)
+    and invokes ``cancel_fn()`` once if the peer disconnects mid-prefill or mid-generation for both
+    streaming and non-streaming requests. Gracefully no-ops on mock or non-socket objects.
+    """
+
+    def __init__(
+        self,
+        sock: Optional[socket.socket],
+        cancel_fn: Callable[[], None],
+        poll_interval: float = 0.5,
+        *,
+        on_tick: Optional[Callable[[threading.Event], Optional[float]]] = None,
+        stop_event: Optional[threading.Event] = None,
+        thread_name: str = "yskn-req-watchdog",
+    ):
+        self._sock = sock
+        self._cancel_fn = cancel_fn
+        poll_iv = float(poll_interval)
+        self._poll_interval = poll_iv if poll_iv > 0.0 else 0.05
+        self._on_tick = on_tick
+        self._external_stop = stop_event
+        self._thread_name = thread_name
+        self._stop = threading.Event()
+        self.triggered = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def _should_stop(self) -> bool:
+        return (
+            self._stop.is_set()
+            or self.triggered.is_set()
+            or (self._external_stop is not None and self._external_stop.is_set())
+        )
+
+    def _fire_cancel(self) -> None:
+        if self.triggered.is_set():
+            return
+        self.triggered.set()
+        if callable(self._cancel_fn):
+            try:
+                self._cancel_fn()
+            except Exception:                                # noqa: BLE001
+                pass
+
+    def _run(self) -> None:
+        watch_sock = _is_watchable_socket(self._sock)
+        next_poll = time.monotonic() + self._poll_interval
+        while not self._should_stop():
+            now = time.monotonic()
+            wait_s: Optional[float] = max(0.0, next_poll - now) if watch_sock else None
+            if self._on_tick is not None:
+                try:
+                    tick_wait = self._on_tick(self._stop)
+                except Exception:                            # noqa: BLE001
+                    tick_wait = None
+                if self._should_stop():
+                    break
+                if tick_wait is not None:
+                    tick_wait = max(0.0, float(tick_wait))
+                    wait_s = tick_wait if wait_s is None else min(wait_s, tick_wait)
+            if wait_s is None:
+                break
+            if wait_s > 0.0 and self._stop.wait(wait_s):
+                break
+            if self._should_stop():
+                break
+            now = time.monotonic()
+            if watch_sock and now >= next_poll:
+                next_poll = now + self._poll_interval
+                try:
+                    gone = client_gone(self._sock)
+                except Exception:                            # noqa: BLE001
+                    gone = False
+                if gone:
+                    self._fire_cancel()
+                    break
+
+    def __enter__(self) -> "_RequestWatchdog":
+        if not _is_watchable_socket(self._sock) and self._on_tick is None:
+            return self
+        self._thread = threading.Thread(target=self._run, name=self._thread_name, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._stop.set()
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=2.0)
+        return False
 
 
 def has_images(params: ChatParams) -> bool:
@@ -488,12 +610,25 @@ def has_images(params: ChatParams) -> bool:
                for m in params.messages)
 
 
+def _runner_max_ctx(runner: object) -> Optional[int]:
+    """Return a positive integer context length from ``runner`` (``engine``/``eng``/self), or ``None``."""
+    if runner is None:
+        return None
+    for obj in (getattr(runner, "engine", None), getattr(runner, "eng", None), runner):
+        val = getattr(obj, "max_ctx", None) if obj is not None else None
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return int(val)
+    return None
+
+
 def model_json(state: "ApiState") -> dict:
-    """The entry of /v1/models: the model id, and whether the loaded model reads images (the chat page shows its image button
-    only then)."""
+    """The entry of /v1/models: the model id, vision capability, and loaded context length."""
     runner = state.runner
     obj = dict(id=state.cfg.model_id, object="model", owned_by="local",
                vision=runner is not None and getattr(runner, "vision", None) is not None)
+    max_ctx = _runner_max_ctx(runner)
+    if max_ctx is not None:
+        obj["context_length"] = max_ctx
     if state.cfg.loop_passes > 1:
         obj["loop_passes"] = state.cfg.loop_passes
         obj["loop_omega"] = state.cfg.loop_omega
@@ -695,13 +830,16 @@ def make_handler(state: ApiState):
                 return self._error(403, "forbidden: " + why, "forbidden")
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                code = 200 if state.runner else 503
+                loaded = state.runner is not None
+                code = 200 if loaded else 503
                 ms = state.metrics.snapshot()
-                body = dict(status="ok" if state.runner else "loading", version=state.version, model=cfg.model_id,
+                body = dict(status="ok" if loaded else "loading", loaded=loaded, version=state.version, model=cfg.model_id,
                             requests_total=ms["requests_total"], cached_tokens_total=ms["cached_tokens_total"],
                             draft_accept_rate=ms["draft_accept_rate"])
                 if state.runner:
-                    body["max_context_tokens"] = state.runner.engine.max_ctx
+                    max_ctx = _runner_max_ctx(state.runner)
+                    if max_ctx is not None:
+                        body["max_context_tokens"] = max_ctx
                     body["thinking_budget"] = cfg.default_thinking_budget
                     if cfg.loop_passes > 1:
                         body["loop_passes"] = cfg.loop_passes
@@ -874,7 +1012,12 @@ def make_handler(state: ApiState):
             cancel_lock = threading.Lock()
 
             def is_client_gone() -> bool:
-                return disconnected.is_set() or self._client_gone()
+                if disconnected.is_set():
+                    return True
+                if self._client_gone():
+                    disconnected.set()
+                    return True
+                return False
 
             def trigger_cancel() -> None:
                 with cancel_lock:
@@ -883,6 +1026,8 @@ def make_handler(state: ApiState):
                     disconnected.set()
                 target = eng if eng is not None else getattr(runner, "engine", None)
                 _ec = getattr(target, "cancel", None)
+                if not callable(_ec) and eng is None:
+                    _ec = getattr(runner, "cancel", None)
                 if callable(_ec):
                     try:
                         _ec()
@@ -1088,86 +1233,60 @@ def make_handler(state: ApiState):
                             trigger_cancel()
                             raise
 
-                    stop_ka = threading.Event()
-
-                    def _keepalive_loop():
+                    def _keepalive_tick(stop_ev: threading.Event) -> Optional[float]:
                         ka_iv = float(SSE_KEEPALIVE_INTERVAL_S)
-                        poll_iv = float(SSE_CANCEL_POLL_S)
-                        if poll_iv <= 0.0:
-                            poll_iv = 0.05
-                        next_poll = time.monotonic() + poll_iv
-                        while not stop_ka.is_set() and not disconnected.is_set():
-                            now = time.monotonic()
-                            wait_s = max(0.0, next_poll - now)
-                            if ka_iv > 0.0:
-                                with write_lock:
-                                    is_started = responder.started
-                                    ka_due = last_write[0] + ka_iv
-                                wait_s = min(wait_s, max(0.0, ka_due - now) if is_started else ka_iv)
-                            if wait_s > 0.0:
-                                if stop_ka.wait(wait_s):
-                                    break
-                            if stop_ka.is_set() or disconnected.is_set():
-                                break
-                            now = time.monotonic()
-                            if now >= next_poll:
-                                next_poll = now + poll_iv
-                                try:
-                                    gone = self._client_gone()
-                                except Exception:
-                                    gone = False
-                                if gone:
-                                    trigger_cancel()
-                                    break
-                            if ka_iv > 0.0:
-                                write_failed = False
-                                with write_lock:
-                                    if stop_ka.is_set() or disconnected.is_set():
-                                        break
-                                    if responder.started and (time.monotonic() - last_write[0]) >= ka_iv:
-                                        try:
-                                            self.wfile.write(b": keepalive\n\n")
-                                            self.wfile.flush()
-                                            note_write()
-                                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                                            write_failed = True
-                                if write_failed:
-                                    trigger_cancel()
-                                    break
+                        if ka_iv <= 0.0:
+                            return None
+                        write_failed = False
+                        with write_lock:
+                            if stop_ev.is_set() or disconnected.is_set():
+                                return None
+                            if not responder.started:
+                                return ka_iv
+                            rem = (last_write[0] + ka_iv) - time.monotonic()
+                            if rem > 0.0:
+                                return rem
+                            try:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                note_write()
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                write_failed = True
+                        if write_failed:
+                            trigger_cancel()
+                            return None
+                        return ka_iv
 
-                    ka_thread = threading.Thread(target=_keepalive_loop, name="yskn-sse-keepalive", daemon=True)
-                    ka_thread.start()
-                    try:
-                        if eng is None:
-                            if getattr(runner, "supports_cancel_cb", False):
-                                u = runner.run(params, emit, prepared, cancel_cb=is_client_gone)
-                            else:
-                                u = runner.run(params, emit, prepared)
-                        else:
-                            u = runner.run(params, emit, prepared, eng=eng)
-                    finally:
-                        stop_ka.set()
-                        ka_thread.join(timeout=2.0)
-                    generated(u)
-                    if disconnected.is_set():
-                        self.close_connection = True
-                        _reset_single_engine()
-                        return False
-                    if prepared is not None:
-                        state.prefix_cache.record(prepared[0])
-                    state.metrics.record_usage(u)
-                    responder.finish(u)
-                    return True
-                if eng is None:
-                    if getattr(runner, "supports_cancel_cb", False):
-                        u = runner.run(params, responder.on_event, prepared, cancel_cb=self._client_gone)
-                    else:
-                        u = runner.run(params, responder.on_event, prepared)
+                    on_event = emit
+                    keepalive_cb = _keepalive_tick
+                    wd_name = "yskn-sse-keepalive"
                 else:
-                    u = runner.run(params, responder.on_event, prepared, eng=eng)
+                    on_event = responder.on_event
+                    keepalive_cb = None
+                    wd_name = "yskn-req-watchdog"
+
+                with _RequestWatchdog(
+                    self.connection,
+                    trigger_cancel,
+                    poll_interval=float(SSE_CANCEL_POLL_S),
+                    on_tick=keepalive_cb,
+                    stop_event=disconnected,
+                    thread_name=wd_name,
+                ):
+                    if eng is None:
+                        if getattr(runner, "supports_cancel_cb", False):
+                            u = runner.run(params, on_event, prepared, cancel_cb=is_client_gone)
+                        else:
+                            u = runner.run(params, on_event, prepared)
+                    else:
+                        u = runner.run(params, on_event, prepared, eng=eng)
                 generated(u)
+                if disconnected.is_set():
+                    self.close_connection = True
+                    _reset_single_engine()
+                    return False
                 if prepared is not None:
-                    state.prefix_cache.record(prepared[0])
+                    state.prefix_cache.record(prepared[0])  # updates host-RAM prefix overlap metrics for /metrics
                 state.metrics.record_usage(u)
                 responder.finish(u)
                 return True

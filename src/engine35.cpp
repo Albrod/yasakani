@@ -3963,24 +3963,101 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
   const int SC = peer_ ? std::min(tc_rows_, peer_->tc_rows_) : tc_rows_, G0 = H_ / 512;
   const int ncap=(bdr_.on && cap_) ? (int)cap_layers_.size() : 0;
   const int TW=ncap ? std::min(2048,n) : 0;
-  float* const h_scr = h_; uint16_t* const xn_scr = xn_; float* const S_scr = S_; scr_qx_ = qx_; scr_al_ = alpha_;
-  fa2_sc_layer_ = -1; fa2_sc_rot_end_ = 0;
-  float* const ph_scr = peer_ ? peer_->h_ : nullptr; uint16_t* const pxn_scr = peer_ ? peer_->xn_ : nullptr; float* const pS_scr = peer_ ? peer_->S_ : nullptr;
-  if (peer_) { peer_->scr_qx_ = peer_->qx_; peer_->scr_al_ = peer_->alpha_; peer_->fa2_sc_layer_ = -1; peer_->fa2_sc_rot_end_ = 0; }
-  struct Restore {
-    Engine35* e; float* h; uint16_t* xn; float* S; float* ph; uint16_t* pxn; float* pS;
-    ~Restore() {
-      e->h_ = h; e->xn_ = xn; e->S_ = S; e->qx_ = e->scr_qx_; e->alpha_ = e->scr_al_;
-      e->tq_qx_ = nullptr; e->tq_al_ = nullptr; e->g6_.cached.clear();
-      e->host_pos_ = -1; e->fa2_sc_layer_ = -1; e->fa2_sc_rot_end_ = 0;
-      if (e->peer_) {
-        Engine35* p = e->peer_.get();
-        p->h_ = ph; p->xn_ = pxn; p->S_ = pS; p->qx_ = p->scr_qx_; p->alpha_ = p->scr_al_;
-        p->tq_qx_ = nullptr; p->tq_al_ = nullptr; p->g6_.cached.clear();
-        p->host_pos_ = -1; p->fa2_sc_layer_ = -1; p->fa2_sc_rot_end_ = 0;
-      }
+  struct ScopedVspBind {
+    struct Saved {
+      float* h = nullptr;
+      uint16_t* xn = nullptr;
+      float* S = nullptr;
+      int8_t* qx = nullptr;
+      float* alpha = nullptr;
+      int8_t* scr_qx = nullptr;
+      float* scr_al = nullptr;
+      const int8_t* dctx_q = nullptr;
+      const float* dctx_a = nullptr;
+    };
+    Engine35* e = nullptr;
+    Saved self{};
+    Saved peer{};
+    bool has_peer = false;
+    int pdl_rows = 1;
+
+    static Saved capture(Engine35* eng) noexcept {
+      Saved s{eng->h_, eng->xn_, eng->S_, eng->qx_, eng->alpha_,
+              eng->scr_qx_, eng->scr_al_, eng->dctx_q_, eng->dctx_a_};
+      eng->scr_qx_ = eng->qx_;
+      eng->scr_al_ = eng->alpha_;
+      eng->fa2_sc_layer_ = -1;
+      eng->fa2_sc_rot_end_ = 0;
+      return s;
     }
-  } restore{this, h_scr, xn_scr, S_scr, ph_scr, pxn_scr, pS_scr};
+
+    static void restore(Engine35* eng, const Saved& s) noexcept {
+      eng->h_ = s.h;
+      eng->xn_ = s.xn;
+      eng->S_ = s.S;
+      eng->qx_ = s.qx;
+      eng->alpha_ = s.alpha;
+      eng->scr_qx_ = s.scr_qx;
+      eng->scr_al_ = s.scr_al;
+      eng->tq_qx_ = nullptr;
+      eng->tq_al_ = nullptr;
+      eng->dctx_q_ = s.dctx_q;
+      eng->dctx_a_ = s.dctx_a;
+      eng->xsmc_ = false;
+      eng->wk_now_ = false;
+      eng->lo_now_ = false;
+      eng->in2_ = false;
+      eng->pf2_live_ = false;
+      eng->host_pos_ = -1;
+      eng->fa2_sc_layer_ = -1;
+      eng->fa2_sc_rot_end_ = 0;
+      eng->g6_.cached.clear();
+    }
+
+    static void bind_view(Engine35* eng, int s0, int m, int G0) noexcept {
+      g_pdl_rows = m;
+      eng->xsmc_ = true;
+      eng->wk_now_ = false;
+      eng->lo_now_ = false;
+      eng->in2_ = false;
+      eng->pf2_live_ = false;
+      eng->h_ = eng->tc_h_ + (size_t)s0 * eng->H_;
+      eng->xn_ = eng->tc_xn_ + (size_t)s0 * eng->H_;
+      eng->S_ = eng->tc_S_ + (size_t)s0 * Q35_SST;
+      eng->tq_qx_ = eng->tc_qx_ + (size_t)s0 * eng->H_;
+      eng->tq_al_ = eng->tc_al_ + (size_t)s0 * G0;
+      eng->qx_ = eng->tq_qx_;
+      eng->alpha_ = eng->tq_al_;
+    }
+
+    static void bind_head(Engine35* eng, int s, int G0) noexcept {
+      eng->qx_ = eng->tc_qx_ + (size_t)s * eng->H_;
+      eng->alpha_ = eng->tc_al_ + (size_t)s * G0;
+      eng->S_ = eng->tc_S_ + (size_t)s * Q35_SST;
+    }
+
+    static void bind_scratch_head(Engine35* eng, float* S_orig) noexcept {
+      eng->qx_ = eng->scr_qx_;
+      eng->alpha_ = eng->scr_al_;
+      eng->S_ = S_orig;
+    }
+
+    explicit ScopedVspBind(Engine35* eng) noexcept
+        : e(eng), self(capture(eng)), has_peer(eng->peer_ != nullptr), pdl_rows(g_pdl_rows) {
+      if (has_peer) peer = capture(eng->peer_.get());
+    }
+    ScopedVspBind(const ScopedVspBind&) = delete;
+    ScopedVspBind& operator=(const ScopedVspBind&) = delete;
+    ScopedVspBind(ScopedVspBind&&) = delete;
+    ScopedVspBind& operator=(ScopedVspBind&&) = delete;
+    ~ScopedVspBind() noexcept {
+      restore(e, self);
+      if (has_peer && e->peer_) restore(e->peer_.get(), peer);
+      g_pdl_rows = pdl_rows;
+    }
+  } vsp_bind(this);
+  float* const S_scr = vsp_bind.self.S;
+  float* const pS_scr = vsp_bind.peer.S;
   const char* e_gdn = std::getenv("YSKN_Q35_PF_CHUNK_GDN");
   const int gdn_mode = (e_gdn && e_gdn[0]) ? std::atoi(e_gdn) : 1; // 0=off, 1=unoverlapped-only, 2=sequential-chunk
   const int pos0 = pos_; int last_m = 0;
@@ -4010,9 +4087,7 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
         Q35Layer& Y = L_[l];
         const int m = nsc;
         launch_set_int(d_pos_, pos_, st_);
-        g_pdl_rows = m; xsmc_ = true; wk_now_ = false; lo_now_ = false; in2_ = false; pf2_live_ = false;
-        h_ = tc_h_; xn_ = tc_xn_; S_ = tc_S_;
-        tq_qx_ = tc_qx_; tq_al_ = tc_al_; qx_ = tq_qx_; alpha_ = tq_al_;
+        ScopedVspBind::bind_view(this, 0, m, G0);
         if (l == 0) {
           cudaMemcpyAsync(d_toks_, tc_ids_, (size_t)m * 4, cudaMemcpyDeviceToDevice, st_);
           res_norm(nullptr, m, Y.ln1, Y.qkv.signs_in, xn_);
@@ -4052,9 +4127,7 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
         auto views = [&](int i) {
           const int s0 = i * per, m = sub_m(i);
           launch_set_int(d_pos_, pos_ + s0, st_);
-          g_pdl_rows = m; xsmc_ = true; wk_now_ = false; lo_now_ = false; in2_ = false; pf2_live_ = false;
-          h_ = tc_h_ + (size_t)s0 * H_; xn_ = tc_xn_ + (size_t)s0 * H_; S_ = tc_S_ + (size_t)s0 * Q35_SST;
-          tq_qx_ = tc_qx_ + (size_t)s0 * H_; tq_al_ = tc_al_ + (size_t)s0 * G0; qx_ = tq_qx_; alpha_ = tq_al_; };
+          ScopedVspBind::bind_view(this, s0, m, G0); };
         auto part_a = [&](int i) {
           const int s0 = i * per, m = sub_m(i);
           views(i);
@@ -4086,9 +4159,7 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
         const int m = std::min(per, nsc - s0);
         host_pos_ = pos_ + s0;
         launch_set_int(d_pos_, pos_ + s0, st_);
-        g_pdl_rows = m; xsmc_ = true; wk_now_ = false; lo_now_ = false; in2_ = false; pf2_live_ = false;
-        h_ = tc_h_ + (size_t)s0 * H_; xn_ = tc_xn_ + (size_t)s0 * H_; S_ = tc_S_ + (size_t)s0 * Q35_SST;   
-        tq_qx_ = tc_qx_ + (size_t)s0 * H_; tq_al_ = tc_al_ + (size_t)s0 * G0; qx_ = tq_qx_; alpha_ = tq_al_;
+        ScopedVspBind::bind_view(this, s0, m, G0);
         if (l == 0) {                                                    
           cudaMemcpyAsync(d_toks_, tc_ids_ + s0, (size_t)m * 4, cudaMemcpyDeviceToDevice, st_);
           const Q35Layer& L0 = L_[0]; res_norm(nullptr, m, L0.ln1, L0.full ? L0.q.signs_in : L0.qkv.signs_in, L0.full ? nullptr : xn_);
@@ -4097,9 +4168,7 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
           DevGuard g(peer_->dev_id_);
           peer_->host_pos_ = pos_ + s0;
           launch_set_int(peer_->d_pos_, pos_ + s0, peer_->st_);
-          g_pdl_rows = m; peer_->xsmc_ = true; peer_->wk_now_ = false; peer_->lo_now_ = false; peer_->in2_ = false; peer_->pf2_live_ = false;
-          peer_->h_ = peer_->tc_h_ + (size_t)s0 * H_; peer_->xn_ = peer_->tc_xn_ + (size_t)s0 * H_; peer_->S_ = peer_->tc_S_ + (size_t)s0 * Q35_SST;
-          peer_->tq_qx_ = peer_->tc_qx_ + (size_t)s0 * H_; peer_->tq_al_ = peer_->tc_al_ + (size_t)s0 * G0; peer_->qx_ = peer_->tq_qx_; peer_->alpha_ = peer_->tq_al_;
+          ScopedVspBind::bind_view(peer_.get(), s0, m, G0);
           if (l == 0) {
             cudaMemcpyAsync(peer_->d_toks_, peer_->tc_ids_ + s0, (size_t)m * 4, cudaMemcpyDeviceToDevice, peer_->st_);
             const Q35Layer& P0 = peer_->L_[0]; peer_->res_norm(nullptr, m, P0.ln1, P0.full ? P0.q.signs_in : P0.qkv.signs_in, P0.full ? nullptr : peer_->xn_);
@@ -4116,14 +4185,8 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
       // All body rows are retained. Emit exactly the same per-row heads on the original sampling-position grid.
       for (int s = 0; s < nsc; s += PM_) {
         const int m = std::min(PM_, nsc - s), dest = r0 + s;
-        qx_ = tc_qx_ + (size_t)s * H_;
-        alpha_ = tc_al_ + (size_t)s * G0;
-        S_ = tc_S_ + (size_t)s * Q35_SST;
-        if (peer_) {
-          peer_->qx_ = peer_->tc_qx_ + (size_t)s * H_;
-          peer_->alpha_ = peer_->tc_al_ + (size_t)s * G0;
-          peer_->S_ = peer_->tc_S_ + (size_t)s * Q35_SST;
-        }
+        ScopedVspBind::bind_head(this, s, G0);
+        if (peer_) ScopedVspBind::bind_head(peer_.get(), s, G0);
         int count = m;
         if (keep) {
           int selected = 0;
@@ -4135,16 +4198,12 @@ int Engine35::prefill_vsp(const int32_t* ids, int n, int32_t* prediction, int32_
         if (count < m) {
           cudaMemcpyAsync(d_toks_, h_pin_ + PIN_IDS, (size_t)count * sizeof(int), cudaMemcpyHostToDevice, st_);
           launch_prompt_head_rows({d_toks_, qx_, alpha_, S_, scr_qx_, scr_al_, S_scr, count, H_, Q35_SST}, st_);
-          qx_ = scr_qx_;
-          alpha_ = scr_al_;
-          S_ = S_scr;
+          ScopedVspBind::bind_scratch_head(this, S_scr);
           if (peer_) {
             DevGuard g(peer_->dev_id_);
             cudaMemcpyAsync(peer_->d_toks_, h_pin_ + PIN_IDS, (size_t)count * sizeof(int), cudaMemcpyHostToDevice, peer_->st_);
             launch_prompt_head_rows({peer_->d_toks_, peer_->qx_, peer_->alpha_, peer_->S_, peer_->scr_qx_, peer_->scr_al_, pS_scr, count, H_, Q35_SST}, peer_->st_);
-            peer_->qx_ = peer_->scr_qx_;
-            peer_->alpha_ = peer_->scr_al_;
-            peer_->S_ = pS_scr;
+            ScopedVspBind::bind_scratch_head(peer_.get(), pS_scr);
           }
         }
         // Only the last sample is consumed. Its depth is unchanged by the gather.
@@ -4197,8 +4256,43 @@ void Engine35::nll_layer(const int32_t* ids, int n, float* out) {
   if (smp_ || !layer_prepare() || r>tc_rows_) throw std::runtime_error("nll_layer: needs one supported super-chunk and greedy heads");
   prefill_vsp(ids, r);
   const int G0 = H_ / 512;
-  int8_t* const qx_s = qx_; float* const al_s = alpha_; float* const S_s = S_;
-  int8_t* const pqx_s = peer_ ? peer_->qx_ : nullptr; float* const pal_s = peer_ ? peer_->alpha_ : nullptr; float* const pS_s = peer_ ? peer_->S_ : nullptr;
+  struct ScopedNllBind {
+    Engine35* e;
+    int8_t* qx;
+    float* al;
+    float* S;
+    int8_t* pqx;
+    float* pal;
+    float* pS;
+    explicit ScopedNllBind(Engine35* eng) noexcept
+        : e(eng),
+          qx(eng->qx_),
+          al(eng->alpha_),
+          S(eng->S_),
+          pqx(eng->peer_ ? eng->peer_->qx_ : nullptr),
+          pal(eng->peer_ ? eng->peer_->alpha_ : nullptr),
+          pS(eng->peer_ ? eng->peer_->S_ : nullptr) {}
+    ScopedNllBind(const ScopedNllBind&) = delete;
+    ScopedNllBind& operator=(const ScopedNllBind&) = delete;
+    ScopedNllBind(ScopedNllBind&&) = delete;
+    ScopedNllBind& operator=(ScopedNllBind&&) = delete;
+    ~ScopedNllBind() noexcept {
+      e->qx_ = qx;
+      e->alpha_ = al;
+      e->S_ = S;
+      e->xsmc_ = false;
+      e->in2_ = false;
+      e->lo_now_ = false;
+      e->wk_now_ = false;
+      g_pdl_rows = 1;
+      if (e->peer_) {
+        e->peer_->qx_ = pqx;
+        e->peer_->alpha_ = pal;
+        e->peer_->S_ = pS;
+        e->peer_->xsmc_ = false;
+      }
+    }
+  } nll_bind(this);
   xsmc_ = true; in2_ = false; lo_now_ = false; wk_now_ = false;
   for (int c = 0; c < r; c += HM_) {
     const int rows = std::min(HM_, r - c);
@@ -4215,8 +4309,6 @@ void Engine35::nll_layer(const int32_t* ids, int n, float* out) {
     cudaStreamSynchronize(st_);
     std::memcpy(out + c, h_pinf_ + PINF_NLL, (size_t)rows * 4);
   }
-  qx_ = qx_s; alpha_ = al_s; S_ = S_s; xsmc_ = false; g_pdl_rows = 1;
-  if (peer_) { peer_->qx_ = pqx_s; peer_->alpha_ = pal_s; peer_->S_ = pS_s; peer_->xsmc_ = false; }
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("nll_layer: ") + cudaGetErrorString(e));
   last_M_ = 0; pre_committed_ = false;
 }

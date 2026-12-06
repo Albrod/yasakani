@@ -84,6 +84,7 @@ class Usage:
     ms_passes: int = 0                            # served in parallel: passes of the request in the multi-stream pass
     spec: Optional[dict] = None                   # Inkling-2 with its drafter: draft_mode, draft_passes, tokens_per_pass
     stop_sequence: Optional[str] = None
+    vision: Optional[dict] = None                 # multimodal request: {"images": N, "image_tokens": M}
 
 
 def parse_num(body: dict, key: str, default, lo=None, hi=None, kind=float):

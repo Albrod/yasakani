@@ -1,0 +1,55 @@
+# Ready-to-activate GitHub Actions CI workflow (CPU-only, Linux + Windows).
+#
+# Kept under docs/ci/ so repositories pushed with a `repo`-only OAuth token
+# do not fail on `.github/workflows/` writes. Once your GitHub CLI token has
+# the `workflow` scope, activate in one line:
+#
+#   gh auth refresh -s workflow && git mv docs/ci/github_actions_ci.yml .github/workflows/ci.yml
+#
+name: CI (CPU-only)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: CPU CI (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy tokenizers jinja2 tiktoken
+
+      - name: Run CPU-only CI checks and unit tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HIP_VISIBLE_DEVICES: ""
+          ROCR_VISIBLE_DEVICES: ""
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
+        run: python -B -X utf8 tools/ci/run_ci.py --full
+
+      - name: Check Linux launcher script syntax
+        if: runner.os == 'Linux'
+        run: bash -n START.sh
