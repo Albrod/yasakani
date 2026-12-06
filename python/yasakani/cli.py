@@ -25,7 +25,7 @@ from . import gpu as gpus
 from . import loop_adapter
 from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
-from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, is_qwen4_folder, lib_has_hf_inkling2, lib_has_loop, suppress_fingerprint
+from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, is_qwen4_folder, lib_has_hf_inkling2, lib_has_loop, load_qwen4_suppress_tokens, suppress_fingerprint
 from .selfcheck import FORMAT as SELFCHECK_FORMAT
 from .selfcheck import cases as _selfcheck_cases, ids_sha as _ids_sha, run as _selfcheck_run    # noqa: F401  (names of 0.1.3: bench scripts use them)
 
@@ -1846,11 +1846,20 @@ def _qwen4_plan(info: dict, args, det=None):
 
 
 def _qwen4_open_stack(args, *, warm: bool = True):
-    from .qwen4_native import DRAFT_NONE, Qwen4Engine
+    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4NativeLib
     from .qwen4_runner import Qwen4Runner, qwen4_loop_env_scope
     from .qwen4_tokenizer import Qwen4ChatFormatter
 
     cmd = getattr(args, "cmd", None)
+    use_suppress = cmd not in ("selfcheck", "bench")
+    if not use_suppress:
+        if getattr(args, "suppress_tokens", None):
+            raise YasakaniError("%s does not support --suppress-tokens" % (cmd or "this command"))
+        if (os.environ.get("YASAKANI_SUPPRESS_TOKENS") or "").strip():
+            _say("note: ignoring YASAKANI_SUPPRESS_TOKENS for %s (unmasked output is required)" % (cmd or "this command"))
+        suppress_paths: List[Path] = []
+    else:
+        suppress_paths = _suppress_paths(args)
     loop_passes, loop_omega, loop_think_only, loop_adapter_arg = _qwen4_loop_options(args, allow_env=True)
     if loop_passes <= 1 and loop_adapter_arg is not None:
         raise YasakaniError("--loop-adapter requires --loop T (e.g. --loop 3)")
@@ -1895,6 +1904,21 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     if not (root / "tiktoken.model").is_file() and info.get("tokenizer") is not None:
         tok_root = info["tokenizer"].parent
     fmt = Qwen4ChatFormatter(tok_root)
+    if suppress_paths:
+        q4_tok = getattr(fmt, "tok", None)
+        tok_vs = getattr(q4_tok, "vocab_size", None)
+        q4_vocab = tok_vs if isinstance(tok_vs, int) and not isinstance(tok_vs, bool) and tok_vs > 0 else 248320
+        suppress_ids = load_qwen4_suppress_tokens(
+            suppress_paths,
+            vocab_size=q4_vocab,
+            tok=q4_tok,
+            tok_root=tok_root,
+            tokenizer_path=info.get("tokenizer"),
+            allow_special=bool(getattr(args, "allow_suppress_special", False)),
+        )
+    else:
+        suppress_ids = ()
+    args.suppress_hash = suppress_fingerprint(suppress_ids)
     note = gpus.untested_note(det)
     if note:
         _say(note)
@@ -1921,6 +1945,8 @@ def _qwen4_open_stack(args, *, warm: bool = True):
             q4_dll = str(find_qwen4_library(None, prefer_hip=True))
         except YasakaniError:
             q4_dll = None
+    if suppress_ids and not Qwen4NativeLib(q4_dll).supports_suppress:
+        raise YasakaniError("this Qwen4 engine library does not support --suppress-tokens (yskn_q4_set_suppress)")
     with qwen4_loop_env_scope(loop_env, clear_when_off=(loop_passes <= 1)):
         eng = Qwen4Engine(
             info["weights"],
@@ -1954,6 +1980,10 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     eng.loop_adapter_path = loop_adapter_path
     allow_local = getattr(args, "vision_allow_local_files", None) or (True if getattr(args, "cmd", None) == "chat" else False)
     try:
+        if suppress_ids:
+            n_sup = eng.set_suppress(suppress_ids)
+            _say("suppressing %d output token(s) for this process from %s" % (
+                n_sup, ", ".join(sp.name for sp in suppress_paths)))
         runner = Qwen4Runner(
             eng,
             fmt,

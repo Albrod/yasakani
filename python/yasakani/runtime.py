@@ -14,7 +14,7 @@ import platform
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ._native import YasakaniError
 
@@ -539,6 +539,147 @@ def _validate_int_ids(raw: object, path: Path, vocab_size: int = VOCAB_SIZE) -> 
             raise YasakaniError("%s: token ID %d out of range [0, %d)" % (path, item, vocab_size))
         out.append(item)
     return out
+
+
+def _active_qwen4_tokenizer_hash(
+    tok_root: Optional[Path] = None,
+    tokenizer_path: Optional[Path] = None,
+    tok: Any = None,
+) -> Optional[str]:
+    candidates: List[Path] = []
+    if tok is not None:
+        for attr in ("vocab_file", "model_path", "tokenizer_path"):
+            val = getattr(tok, attr, None)
+            if isinstance(val, (str, os.PathLike)):
+                candidates.append(Path(val))
+    if tokenizer_path is not None:
+        candidates.append(Path(tokenizer_path))
+    if tok_root is not None:
+        root_p = Path(tok_root)
+        candidates.extend((root_p / "tiktoken.model", root_p / "tokenizer.json"))
+    for cand in candidates:
+        try:
+            if not cand.is_file():
+                continue
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        try:
+            return hashlib.sha256(resolved.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise YasakaniError("cannot read tokenizer file %s: %s" % (resolved, exc)) from exc
+    return None
+
+
+def load_qwen4_suppress_tokens(
+    paths: Sequence[Path],
+    *,
+    vocab_size: int = QWEN4_VOCAB_SIZE,
+    tok: Any = None,
+    tok_root: Optional[Path] = None,
+    tokenizer_path: Optional[Path] = None,
+    allow_special: bool = False,
+) -> Tuple[int, ...]:
+    """Load and validate output-token suppression JSON files against Qwen4's vocabulary."""
+    if not paths:
+        return ()
+    vsize = int(vocab_size)
+    tok_sha: Optional[str] = None
+    special_ids: Set[int] = set(range(248044, vsize))
+    if tok is not None:
+        raw_sp = getattr(tok, "special_tokens", None)
+        if isinstance(raw_sp, dict):
+            for sid in raw_sp.values():
+                if isinstance(sid, int) and not isinstance(sid, bool) and 0 <= sid < vsize:
+                    special_ids.add(sid)
+        tok_fn = getattr(tok, "token_to_id", None)
+        if callable(tok_fn):
+            for cname in PROTECTED_CONTROL_TOKENS:
+                ctid = tok_fn(cname)
+                if isinstance(ctid, int) and not isinstance(ctid, bool) and 0 <= ctid < vsize:
+                    special_ids.add(ctid)
+
+    merged: Set[int] = set()
+    for p in paths:
+        path = Path(p)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise YasakaniError("cannot read suppression mask %s: %s" % (path, exc)) from exc
+        if isinstance(data, list):
+            merged.update(_validate_int_ids(data, path, vsize))
+            continue
+        if not isinstance(data, dict):
+            raise YasakaniError("%s: expected a JSON array or object" % path)
+        if "vocab_size" in data:
+            vs = data["vocab_size"]
+            if isinstance(vs, bool) or vs != vsize:
+                raise YasakaniError("%s: vocab_size %r does not match %d" % (path, vs, vsize))
+        if "tokenizer_sha256" in data:
+            want = data["tokenizer_sha256"]
+            allowed = (
+                [want]
+                if isinstance(want, str)
+                else (want if isinstance(want, list) and all(isinstance(s, str) for s in want) else None)
+            )
+            if allowed is None:
+                raise YasakaniError("%s: tokenizer_sha256 must be a string or JSON array of strings" % path)
+            if tok_sha is None:
+                tok_sha = _active_qwen4_tokenizer_hash(tok_root=tok_root, tokenizer_path=tokenizer_path, tok=tok)
+            if tok_sha is None:
+                raise YasakaniError(
+                    "%s: tokenizer_sha256 specified but no active tokenizer file was found to verify against" % path
+                )
+            if tok_sha not in allowed:
+                raise YasakaniError(
+                    "%s: tokenizer SHA-256 (%s) does not match expected %r" % (path, tok_sha, want)
+                )
+        found = False
+        for key in ("target_token_ids", "suppress_tokens", "token_ids"):
+            if key in data:
+                ids = _validate_int_ids(data[key], path, vsize)
+                if key == "target_token_ids" and "n_target" in data:
+                    nt = data["n_target"]
+                    if isinstance(nt, bool) or not isinstance(nt, int) or len(ids) != nt:
+                        raise YasakaniError(
+                            "%s: n_target (%r) does not match target_token_ids length (%d)" % (path, nt, len(ids))
+                        )
+                merged.update(ids)
+                found = True
+        if "tokens" in data:
+            raw_toks = data["tokens"]
+            if not isinstance(raw_toks, list) or not all(isinstance(t, str) for t in raw_toks):
+                raise YasakaniError("%s: 'tokens' must be a JSON array of strings" % path)
+            tok_fn = getattr(tok, "token_to_id", None) if tok is not None else None
+            if not callable(tok_fn):
+                raise YasakaniError("%s: 'tokens' requires a Qwen4 tokenizer vocabulary" % path)
+            for t in raw_toks:
+                tid = tok_fn(t)
+                if tid is None or isinstance(tid, bool) or not isinstance(tid, int):
+                    raise YasakaniError("%s: token %r not found as a single token in Qwen4 vocabulary" % (path, t))
+                if tid < 0 or tid >= vsize:
+                    raise YasakaniError("%s: token %r maps to out-of-range ID %d" % (path, t, tid))
+                merged.add(tid)
+            found = True
+        if not found:
+            raise YasakaniError(
+                "%s: expected a JSON array of IDs or an object with 'target_token_ids', 'suppress_tokens', 'token_ids', or 'tokens'" % path
+            )
+    remaining = vsize - len(merged)
+    if remaining < MIN_UNSUPPRESSED_TOKENS:
+        raise YasakaniError(
+            "suppression mask must leave at least %d unmasked token IDs (got %d)" % (MIN_UNSUPPRESSED_TOKENS, remaining)
+        )
+    if not allow_special:
+        blocked = sorted(merged & special_ids)
+        if blocked:
+            sample = ", ".join(str(i) for i in blocked[:5])
+            extra = " (+%d more)" % (len(blocked) - 5) if len(blocked) > 5 else ""
+            raise YasakaniError(
+                "suppression mask includes special/control/EOS token ID(s) %s%s; pass --allow-suppress-special to override"
+                % (sample, extra)
+            )
+    return tuple(sorted(merged))
 
 
 def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_special: bool = False) -> Tuple[int, ...]:

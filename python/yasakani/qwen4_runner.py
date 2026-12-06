@@ -969,6 +969,27 @@ class PreparedQwen4(tuple):
 
 
 # ---- Sampling Helper ------------------------------------------------------------------------------------------------
+def _engine_suppressed_ids(eng: Any) -> Sequence[int] | np.ndarray:
+    arr = getattr(eng, "_suppress_arr", None)
+    if isinstance(arr, np.ndarray) and arr.size > 0:
+        return arr
+    attr = getattr(eng, "suppressed_ids", ())
+    raw = attr() if callable(attr) else attr
+    if not raw:
+        return ()
+    if isinstance(raw, (tuple, list, np.ndarray)):
+        return raw
+    return tuple(int(x) for x in raw)
+
+
+def _engine_suppress_set(eng: Any) -> FrozenSet[int] | Set[int]:
+    sset = getattr(eng, "_suppress_set", None)
+    if isinstance(sset, (frozenset, set)):
+        return sset
+    ids = _engine_suppressed_ids(eng)
+    return frozenset(ids) if len(ids) > 0 else frozenset()
+
+
 def sample_logits(
     logits: np.ndarray,
     *,
@@ -977,23 +998,65 @@ def sample_logits(
     top_k: int = 20,
     min_p: float = 0.0,
     allowed_ids: Optional[Sequence[int] | np.ndarray] = None,
+    suppressed_ids: Optional[Sequence[int] | np.ndarray] = None,
     rng: Optional[np.random.Generator] = None,
 ) -> int:
     """Deterministic greedy or temperature / top-k / min-p / top-p sampling (with optional mask)."""
-    lg = np.asarray(logits, dtype=np.float64)
+    sup = np.empty(0, dtype=np.intp)
+    if suppressed_ids is not None:
+        if isinstance(suppressed_ids, np.ndarray):
+            sup = suppressed_ids.astype(np.intp, copy=False).ravel()
+        elif isinstance(suppressed_ids, (list, tuple)):
+            sup = np.asarray(suppressed_ids, dtype=np.intp).ravel()
+        else:
+            sup = np.asarray(list(suppressed_ids), dtype=np.intp).ravel()
+        sup = sup[(sup >= 0) & (sup < logits.shape[0])]
     if allowed_ids is not None:
         cand = np.asarray(allowed_ids, dtype=np.int32)
-        cand = cand[(cand >= 0) & (cand < lg.shape[0])]
+        cand = cand[(cand >= 0) & (cand < logits.shape[0])]
         if cand.size == 0:
             raise ValueError("sample_logits received no valid allowed token IDs")
+        if sup.size > 0:
+            sup_mask = np.zeros(logits.shape[0], dtype=bool)
+            sup_mask[sup] = True
+            cand = cand[~sup_mask[cand]]
+            if cand.size == 0:
+                raise ValueError("constraint conflict: all allowed token IDs are suppressed by --suppress-tokens")
         if cand.size == 1:
             return int(cand[0])
+        lg = np.asarray(logits, dtype=np.float64)
         scores = lg[cand]
     else:
+        lg = np.array(logits, dtype=np.float64, copy=True) if sup.size > 0 else np.asarray(logits, dtype=np.float64)
+        if sup.size > 0:
+            lg[sup] = -np.inf
         if temperature <= 0.0:
+            if sup.size > 0 and not np.any(np.isfinite(lg)):
+                unmasked = np.ones(lg.shape[0], dtype=bool)
+                unmasked[sup] = False
+                rem = np.flatnonzero(unmasked)
+                if rem.size > 0:
+                    return int(rem[0])
             return int(np.argmax(lg))
-        cand = None
-        scores = lg
+        if sup.size > 0:
+            cand = np.flatnonzero(np.isfinite(lg)).astype(np.int32)
+            if cand.size == 0:
+                unmasked = np.ones(lg.shape[0], dtype=bool)
+                unmasked[sup] = False
+                cand = np.flatnonzero(unmasked).astype(np.int32)
+                if cand.size == 0 or cand.size == lg.shape[0]:
+                    cand = None
+                    scores = lg
+                else:
+                    scores = lg[cand]
+            elif cand.size == lg.shape[0]:
+                cand = None
+                scores = lg
+            else:
+                scores = lg[cand]
+        else:
+            cand = None
+            scores = lg
 
     finite = np.isfinite(scores)
     if not np.any(finite):
@@ -1704,8 +1767,12 @@ class Qwen4Runner:
         min_p: float,
         rng: np.random.Generator,
     ) -> int:
+        sup_set = _engine_suppress_set(eng)
         if temperature <= 0.0:
-            return int(greedy_tok)
+            if not sup_set or int(greedy_tok) not in sup_set:
+                return int(greedy_tok)
+            logits = eng.get_logits(copy=False)
+            return sample_logits(logits, temperature=0.0, suppressed_ids=_engine_suppressed_ids(eng))
         logits = eng.get_logits(copy=False)
         return sample_logits(
             logits,
@@ -1713,6 +1780,7 @@ class Qwen4Runner:
             top_p=top_p,
             top_k=top_k,
             min_p=min_p,
+            suppressed_ids=_engine_suppressed_ids(eng) if sup_set else (),
             rng=rng,
         )
 
@@ -1762,6 +1830,7 @@ class Qwen4Runner:
         gram = gmod.response_format_grammar(rf)
         cache = self._get_mask_cache()
         gstate = gram.initial_state()
+        sup_ids = _engine_suppressed_ids(eng)
 
         t0 = time.perf_counter()
         _, cached = self._prefill_prompt(eng, prefix, mm_images, usage)
@@ -1786,15 +1855,19 @@ class Qwen4Runner:
             if allowed.size == 0:
                 finish = "stop" if gram.is_accepting(gstate) else "length"
                 break
-            tok = sample_logits(
-                logits,
-                temperature=p.temperature,
-                top_p=p.top_p,
-                top_k=p.top_k,
-                min_p=p.min_p,
-                allowed_ids=allowed,
-                rng=rng,
-            )
+            try:
+                tok = sample_logits(
+                    logits,
+                    temperature=p.temperature,
+                    top_p=p.top_p,
+                    top_k=p.top_k,
+                    min_p=p.min_p,
+                    allowed_ids=allowed,
+                    suppressed_ids=sup_ids,
+                    rng=rng,
+                )
+            except ValueError as exc:
+                raise _make_request_error(str(exc)) from exc
             gen_count += 1
             for kind, item in stream.feed_token(tok):
                 if kind == "content":
@@ -1986,6 +2059,7 @@ class Qwen4Runner:
         gen_count = 1
         t_gen0 = time.perf_counter()
         made_call = False
+        sup_ids = _engine_suppressed_ids(eng)
 
         for step in range(rem - 1):
             if _is_cancelled(eng, cancel_cb):
@@ -1993,15 +2067,19 @@ class Qwen4Runner:
             allowed = cache.allowed_token_ids(gram, gstate, eos_ids=(close_id,), ignore_eos=False)
             if allowed.size == 0:
                 break
-            tok = sample_logits(
-                logits,
-                temperature=p.temperature,
-                top_p=p.top_p,
-                top_k=p.top_k,
-                min_p=p.min_p,
-                allowed_ids=allowed,
-                rng=rng,
-            )
+            try:
+                tok = sample_logits(
+                    logits,
+                    temperature=p.temperature,
+                    top_p=p.top_p,
+                    top_k=p.top_k,
+                    min_p=p.min_p,
+                    allowed_ids=allowed,
+                    suppressed_ids=sup_ids,
+                    rng=rng,
+                )
+            except ValueError as exc:
+                raise _make_request_error(str(exc)) from exc
             gen_count += 1
             if tok != close_id:
                 inner_ids.append(tok)

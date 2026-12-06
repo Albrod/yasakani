@@ -276,6 +276,14 @@ YSKN_Q4_API int32_t         yskn_q4_loop_info(const yskn_q4_engine* e,
 YSKN_Q4_API int32_t         yskn_q4_set_loop_omega(yskn_q4_engine* e,
                                                    float omega);
 
+/* =========================================================================
+ * Optional Process-Wide Output Token Suppression (`--suppress-tokens`)
+ * ========================================================================= */
+/* Set or clear process-wide output token IDs to suppress during generation (`n == 0` clears). */
+YSKN_Q4_API int32_t         yskn_q4_set_suppress(yskn_q4_engine* e,
+                                                 const int32_t* ids,
+                                                 int32_t n);
+
 #ifdef __cplusplus
 }
 #endif
