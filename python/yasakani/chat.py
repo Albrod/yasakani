@@ -60,6 +60,7 @@ class ChatParams:
                                                   # server then offers only that function); enforced via constrained decoding on
                                                   # Qwen3.8, Gemma 4 and Inkling-2
     response_format: Optional[dict] = None        # OpenAI response_format: {"type": "json_object"} or {"type": "json_schema", ...}
+    parallel_tool_calls: bool = True              # False: stop after emitting the first valid tool call
 
 
 @dataclass
@@ -498,14 +499,17 @@ class ChatRunner:
         # text until a tool call appears; if the model complies naturally we keep full speculative speed, and only if it
         # finishes without any tool call do we fall back to grammar-constrained tool enforcement.
         tool_req_fallback = (not is_ink2 and want_tool_req and has_logits)
+        single_tool = not getattr(p, "parallel_tool_calls", True)
         buffered_answer: List[Tuple[str, object]] = []
         seen_tool_call = [False]
+        single_tool_stop = [False]
 
         def emit_or_buf(kind, item):
+            if single_tool_stop[0]:
+                return
             if not tool_req_fallback:
                 emit(kind, item)
-                return
-            if kind == "tool_call":
+            elif kind == "tool_call":
                 seen_tool_call[0] = True
                 if buffered_answer:
                     for bk, bi in buffered_answer:
@@ -516,16 +520,27 @@ class ChatRunner:
                 buffered_answer.append((kind, item))
             else:
                 emit(kind, item)
+            if kind == "tool_call" and single_tool:
+                single_tool_stop[0] = True
+                eng.cancel()
 
         def answer(text):
+            if single_tool_stop[0]:
+                return
             if toolf is None:
                 emit_or_buf("content", text)
             else:
                 for kind, item in toolf.push(text):          # ("content", text) or ("tool_call", {"name", "arguments"})
+                    if single_tool_stop[0]:
+                        break
                     emit_or_buf(kind, item)
+                    if single_tool_stop[0]:
+                        break
 
         def deliver(events):
             for kind, text in events:
+                if single_tool_stop[0]:
+                    break
                 if kind == "tool_call":
                     emit_or_buf("tool_call", text)
                     usage.tool_calls += 1
@@ -535,7 +550,7 @@ class ChatRunner:
                         answer(text)
                 elif text:
                     emit_or_buf(kind, text)
-            if stopf.hit:
+            if stopf.hit or single_tool_stop[0]:
                 eng.cancel()
 
         # ---- stage 1: the request as asked ----------------------------------------------------------------------------
@@ -617,19 +632,31 @@ class ChatRunner:
             info = dict(where=hit.where, kind=hit.kind, period=hit.period, run=hit.run, at=hit.at, tokens_before=n_out)
             usage.loop_guard = info
             ended = finish == "stop" and n_out == produced          # the model's own end of text is among the ids kept
-            if hit.where == "reasoning" and not ended and not stopf.hit:
+            if hit.where == "reasoning" and not ended and not stopf.hit and not single_tool_stop[0]:
                 finish = self._finish_after_loop(p, prompt, out_ids, usage, stops, stopf, emit, deliver, info, max_new, eng)
             else:
-                finish = "length" if not stopf.hit else "stop"
-        if stopf.hit:
+                finish = "length" if (not stopf.hit and not single_tool_stop[0]) else "stop"
+        if stopf.hit or single_tool_stop[0]:
             finish = "stop"
-        tail = stopf.flush()
-        if tail:
-            answer(tail)
-        if toolf is not None:
-            for kind, item in toolf.flush():
-                emit_or_buf(kind, item)
-            usage.tool_calls = toolf.calls
+        if single_tool_stop[0]:
+            usage.tool_calls = 1
+        else:
+            tail = stopf.flush()
+            if tail:
+                answer(tail)
+            if single_tool_stop[0]:
+                finish = "stop"
+                usage.tool_calls = 1
+            elif toolf is not None:
+                for kind, item in toolf.flush():
+                    if single_tool_stop[0]:
+                        break
+                    emit_or_buf(kind, item)
+                if single_tool_stop[0]:
+                    finish = "stop"
+                    usage.tool_calls = 1
+                else:
+                    usage.tool_calls = toolf.calls
         if tool_req_fallback and usage.tool_calls == 0 and not stopf.hit:
             # Model tried to skip calling a tool despite tool_choice="required": enforce a valid tool call via
             # constrained logits decoding from the end of thinking (if any).  If the engine returns dummy all-zero
@@ -725,26 +752,41 @@ class ChatRunner:
         max_new = max(1, int(p.max_tokens))
         gram = (grammar.tool_choice_grammar(p.tools, p.tool_choice, is_gemma4=is_gemma4)
                 if want_tool_req else grammar.response_format_grammar(rf))
+        single_tool = not getattr(p, "parallel_tool_calls", True)
+        single_tool_stop = [False]
 
         def answer(text):
+            if single_tool_stop[0]:
+                return
             if toolf is None:
                 emit("content", text)
             else:
                 for kind, item in toolf.push(text):
+                    if single_tool_stop[0]:
+                        break
                     emit(kind, item)
+                    if kind == "tool_call" and single_tool:
+                        single_tool_stop[0] = True
+                        eng.cancel()
+                        break
 
         def deliver(events):
             for kind, text in events:
+                if single_tool_stop[0]:
+                    break
                 if kind == "tool_call":
                     emit("tool_call", text)
                     usage.tool_calls += 1
+                    if single_tool:
+                        single_tool_stop[0] = True
+                        break
                 elif kind == "content":
                     text = stopf.push(text)
                     if text:
                         answer(text)
                 elif text:
                     emit(kind, text)
-            if stopf.hit:
+            if stopf.hit or single_tool_stop[0]:
                 eng.cancel()
 
         prefix = np.asarray(prompt, np.int32)
@@ -909,7 +951,7 @@ class ChatRunner:
             if not p.ignore_eos and tok in eos_set:
                 finish = "stop"
                 break
-            if stopf.hit:
+            if stopf.hit or single_tool_stop[0]:
                 finish = "stop"
                 break
             nxt = gram.advance(gstate, mask_cache.token_text(tok))
@@ -926,15 +968,30 @@ class ChatRunner:
                 usage.passes += 1
 
         deliver(ans_stream.feed(np.asarray(gen_ids, np.int32), final=True))
-        if stopf.hit:
+        if stopf.hit or single_tool_stop[0]:
             finish = "stop"
-        tail = stopf.flush()
-        if tail:
-            answer(tail)
-        if toolf is not None:
-            for kind, item in toolf.flush():
-                emit(kind, item)
-            usage.tool_calls = toolf.calls
+        if single_tool_stop[0]:
+            usage.tool_calls = 1
+        else:
+            tail = stopf.flush()
+            if tail:
+                answer(tail)
+            if single_tool_stop[0]:
+                finish = "stop"
+                usage.tool_calls = 1
+            elif toolf is not None:
+                for kind, item in toolf.flush():
+                    if single_tool_stop[0]:
+                        break
+                    emit(kind, item)
+                    if kind == "tool_call" and single_tool:
+                        single_tool_stop[0] = True
+                        break
+                if single_tool_stop[0]:
+                    finish = "stop"
+                    usage.tool_calls = 1
+                else:
+                    usage.tool_calls = toolf.calls
         if usage.loop_guard is not None:
             usage.loop_guard.update(answer_tokens=len(gen_ids), extra_tokens=len(self.bridge) + len(gen_ids))
         usage.completion_tokens = n_prefix_gen + len(gen_ids)

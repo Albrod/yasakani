@@ -2087,15 +2087,18 @@ class Qwen4Runner:
 
         # ---- Branch 2: Standard / Speculative Generation (+ thinking_budget + loop_guard + tools + stop pruning) ----
         want_tool_req = (getattr(p, "tool_choice", None) == "required") and bool(p.tools)
+        single_tool = not bool(getattr(p, "parallel_tool_calls", True))
         buffered_answer: List[Tuple[str, Any]] = []
         seen_tool_call = False
+        single_tool_stop = False
 
         def emit_or_buf(kind: str, item: Any) -> None:
-            nonlocal seen_tool_call
+            nonlocal seen_tool_call, single_tool_stop
+            if single_tool_stop:
+                return
             if not want_tool_req:
                 emit(kind, item)
-                return
-            if kind == "tool_call":
+            elif kind == "tool_call":
                 seen_tool_call = True
                 if buffered_answer:
                     for bk, bi in buffered_answer:
@@ -2106,9 +2109,13 @@ class Qwen4Runner:
                 buffered_answer.append((kind, item))
             else:
                 emit(kind, item)
+            if kind == "tool_call" and single_tool:
+                single_tool_stop = True
 
         def deliver(events: Sequence[Tuple[str, Any]]) -> None:
             for kind, item in events:
+                if single_tool_stop:
+                    break
                 if kind == "tool_call":
                     usage.tool_calls += 1
                     emit_or_buf("tool_call", item)
@@ -2170,7 +2177,7 @@ class Qwen4Runner:
             gen_arr[gen_len] = tid
             gen_len += 1
             deliver(stream.feed_token(tid))
-            if stopf.hit:
+            if stopf.hit or single_tool_stop:
                 finish = "stop"
                 return True
             if not p.ignore_eos and tid in stops:
@@ -2309,11 +2316,14 @@ class Qwen4Runner:
                     if consume_one(cur_tok):
                         break
 
-        if not stopf.hit:
+        if not stopf.hit and not single_tool_stop:
             deliver(stream.flush())
-            tail = stopf.flush()
-            if tail:
-                emit_or_buf("content", tail)
+            if single_tool_stop:
+                finish = "stop"
+            else:
+                tail = stopf.flush()
+                if tail:
+                    emit_or_buf("content", tail)
 
         usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
         usage.reasoning_tokens = stream.reasoning_tokens
@@ -2357,7 +2367,7 @@ class Qwen4Runner:
             buffered_answer.clear()
 
         usage.completion_tokens = len(gen_ids)
-        usage.finish = "stop" if (finish == "stop" or stopf.hit) else "length"
+        usage.finish = "stop" if (finish == "stop" or stopf.hit or single_tool_stop) else "length"
         if usage.tool_calls > 0 and usage.finish == "stop":
             usage.finish = "tool_calls"
         elif stopf.hit:
