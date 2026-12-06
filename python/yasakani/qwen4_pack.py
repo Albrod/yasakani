@@ -115,8 +115,8 @@ def _resolve_pack_tables(
         cat.get("QWEN4_ADDON_FILES") or {
             "ple8": "qwen4.ple8",
             "ple4": "qwen4.ple4",
-            "dflash2": "qwen4-dflash2-q8.yq4",
-            "vision": "qwen4-vision-q8.yskn",
+            "dflash2": "q4_dflash2_q8.yskn",
+            "vision": "qwen4_vision_q8.yskn",
         }
     )
     eff_shared_base = tuple(shared_base_files) if shared_base_files is not None else tuple(
@@ -928,20 +928,31 @@ def inspect_qwen4_folder(
             pass
     files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
 
-    def _find_file(key: str, suffix: str, exclude: Tuple[str, ...] = ()) -> Optional[str]:
+    abs_path = os.path.abspath(path)
+    _shared_dirs: List[str] = []
+    for _cand_sd in (
+        os.path.join(os.path.dirname(abs_path), "qwen4_shared"),
+        os.path.join(os.path.dirname(os.path.dirname(abs_path)), "qwen4_shared"),
+    ):
+        if os.path.isdir(_cand_sd) and _cand_sd not in _shared_dirs:
+            _shared_dirs.append(_cand_sd)
+
+    def _find_file(key: str, suffix: str, exclude: Tuple[str, ...] = (), *, search_shared: bool = False) -> Optional[str]:
         if files.get(key):
             cand = os.path.join(path, str(files[key]))
             if os.path.isfile(cand):
                 return cand
-        try:
-            for fn in sorted(os.listdir(path)):
-                low = fn.lower()
-                if low.endswith(suffix) and not any(ex in low for ex in exclude):
-                    full = os.path.join(path, fn)
-                    if os.path.isfile(full):
-                        return full
-        except OSError:
-            pass
+        dirs = [path] + (_shared_dirs if search_shared else [])
+        for cur_dir in dirs:
+            try:
+                for fn in sorted(os.listdir(cur_dir)):
+                    low = fn.lower()
+                    if low.endswith(suffix) and not any(ex in low for ex in exclude):
+                        full = os.path.join(cur_dir, fn)
+                        if os.path.isfile(full):
+                            return full
+            except OSError:
+                pass
         return None
 
     weights: Optional[str] = None
@@ -967,56 +978,62 @@ def inspect_qwen4_folder(
             pass
     if weights is None:
         weights = _find_file("weights", ".yq4", exclude=("dflash", "draft", "mtp", "vision"))
-    ple8 = _find_file("ple8", ".ple8")
-    ple4 = _find_file("ple4", ".ple4")
+    ple8 = _find_file("ple8", ".ple8", search_shared=True)
+    ple4 = _find_file("ple4", ".ple4", search_shared=True)
     draft: Optional[str] = None
     if files.get("draft"):
         cand = os.path.join(path, str(files["draft"]))
         if os.path.isfile(cand):
             draft = cand
     if draft is None:
-        try:
-            for fn in sorted(os.listdir(path)):
-                low = fn.lower()
-                if low.endswith(".yq4") or low.endswith(".yskn"):
-                    full = os.path.join(path, fn)
-                    if os.path.isfile(full) and read_magic4(full) == QWEN4_DFLASH2_MAGIC:
-                        draft = full
-                        break
-            if draft is None:
-                for fn in sorted(os.listdir(path)):
+        for cur_dir in [path] + _shared_dirs:
+            try:
+                for fn in sorted(os.listdir(cur_dir)):
                     low = fn.lower()
-                    if ("dflash" in low or "draft" in low) and (low.endswith(".yq4") or low.endswith(".yskn")):
-                        full = os.path.join(path, fn)
-                        if os.path.isfile(full):
+                    if low.endswith(".yq4") or low.endswith(".yskn"):
+                        full = os.path.join(cur_dir, fn)
+                        if os.path.isfile(full) and read_magic4(full) == QWEN4_DFLASH2_MAGIC:
                             draft = full
                             break
-        except OSError:
-            pass
+                if draft is None:
+                    for fn in sorted(os.listdir(cur_dir)):
+                        low = fn.lower()
+                        if ("dflash" in low or "draft" in low) and (low.endswith(".yq4") or low.endswith(".yskn")):
+                            full = os.path.join(cur_dir, fn)
+                            if os.path.isfile(full):
+                                draft = full
+                                break
+            except OSError:
+                pass
+            if draft is not None:
+                break
     vision: Optional[str] = None
     if files.get("vision"):
         cand = os.path.join(path, str(files["vision"]))
         if os.path.isfile(cand):
             vision = cand
     if vision is None:
-        try:
-            for fn in sorted(os.listdir(path)):
-                low = fn.lower()
-                if low.endswith(".yskn"):
-                    full = os.path.join(path, fn)
-                    if os.path.isfile(full) and read_magic4(full) == QWEN4_VISION_MAGIC:
-                        vision = full
-                        break
-            if vision is None:
-                for fn in sorted(os.listdir(path)):
+        for cur_dir in [path] + _shared_dirs:
+            try:
+                for fn in sorted(os.listdir(cur_dir)):
                     low = fn.lower()
-                    if "vision" in low and low.endswith(".yskn"):
-                        full = os.path.join(path, fn)
-                        if os.path.isfile(full):
+                    if low.endswith(".yskn"):
+                        full = os.path.join(cur_dir, fn)
+                        if os.path.isfile(full) and read_magic4(full) == QWEN4_VISION_MAGIC:
                             vision = full
                             break
-        except OSError:
-            pass
+                if vision is None:
+                    for fn in sorted(os.listdir(cur_dir)):
+                        low = fn.lower()
+                        if "vision" in low and low.endswith(".yskn"):
+                            full = os.path.join(cur_dir, fn)
+                            if os.path.isfile(full):
+                                vision = full
+                                break
+            except OSError:
+                pass
+            if vision is not None:
+                break
 
     prof_key = infer_qwen4_profile_key(
         meta, weights, profiles=tables["QWEN4_PROFILES"], profile_order=tables["QWEN4_PROFILE_ORDER"], catalog=catalog
@@ -1027,7 +1044,11 @@ def inspect_qwen4_folder(
         ple_plan = ple_planner(available_ple_files=avail_ple or None)
     else:
         ple_plan = _default_ple_plan(ram, avail_ple or None, tables)
-    abs_path = os.path.abspath(path)
+    has_tok = os.path.isfile(os.path.join(path, "tiktoken.model"))
+    if not has_tok and files.get("tokenizer"):
+        has_tok = os.path.isfile(os.path.join(path, str(files["tokenizer"])))
+    if not has_tok:
+        has_tok = any(os.path.isfile(os.path.join(sd, "tiktoken.model")) for sd in _shared_dirs)
     return {
         "path": abs_path,
         "name": os.path.basename(abs_path),
@@ -1041,7 +1062,7 @@ def inspect_qwen4_folder(
         "ple_plan": ple_plan,
         "draft": os.path.basename(draft) if draft else None,
         "vision": os.path.basename(vision) if vision else None,
-        "has_tokenizer": os.path.isfile(os.path.join(path, "tiktoken.model")),
+        "has_tokenizer": has_tok,
     }
 
 

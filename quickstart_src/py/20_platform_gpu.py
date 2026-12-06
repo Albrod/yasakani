@@ -125,11 +125,25 @@ def resolve_command_dll(mdir, dll, home=None, qs_dir=None, environ=None, plat=No
 
 
 def linux_pkg_source_info(pkg_dir):
-    """Version and content fingerprint of the local Python package source (pyproject.toml + yasakani/__init__.py)."""
+    """Version and content fingerprint of the local Python package source (pyproject.toml + yasakani/**/*.{py,json})."""
     want_ver = QS_VERSION
     h = hashlib.sha256()
     found = False
-    for rel in ("pyproject.toml", os.path.join("yasakani", "__init__.py")):
+    rels = ["pyproject.toml"]
+    pkg_sub = os.path.join(pkg_dir, "yasakani") if pkg_dir else ""
+    if pkg_sub and os.path.isdir(pkg_sub):
+        extra_rels = []
+        for root_d, dirs, files in os.walk(pkg_sub):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for fn in sorted(files):
+                if fn.endswith((".py", ".json")):
+                    full = os.path.join(root_d, fn)
+                    rel_p = os.path.relpath(full, pkg_dir).replace("\\", "/")
+                    extra_rels.append(rel_p)
+        rels.extend(sorted(extra_rels))
+    else:
+        rels.append(os.path.join("yasakani", "__init__.py"))
+    for rel in rels:
         p = os.path.join(pkg_dir, rel) if pkg_dir else ""
         if p and os.path.isfile(p):
             try:
@@ -138,8 +152,8 @@ def linux_pkg_source_info(pkg_dir):
             except OSError:
                 continue
             found = True
-            h.update(rel.encode("utf-8") + b"\0" + data + b"\0")
-            if rel.endswith("__init__.py"):
+            h.update(rel.replace("\\", "/").encode("utf-8") + b"\0" + data + b"\0")
+            if rel.replace("\\", "/") == "yasakani/__init__.py":
                 m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', data.decode("utf-8", "replace"), re.M)
                 if m:
                     want_ver = m.group(1).strip()

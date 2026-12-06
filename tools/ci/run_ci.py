@@ -1543,10 +1543,84 @@ def check_version_consistency(repo_root: Path) -> Dict[str, Any]:
     if pkg_ver and qs_ver and pkg_ver != qs_ver:
         issues.append(f"version mismatch: yasakani.__version__={pkg_ver!r} != quickstart.QS_VERSION={qs_ver!r}")
 
+    harness_py = repo_root / "harness" / "harness_files" / "harness.py"
+    qs_harness_ver: Optional[str] = None
+    h_ver: Optional[str] = None
+    if qs_py.is_file() and harness_py.is_file():
+        qs_harness_ver = _extract_string_constant(qs_py, "HARNESS_VERSION")
+        h_ver = _extract_string_constant(harness_py, "HARNESS_VERSION")
+        if qs_harness_ver and h_ver and qs_harness_ver != h_ver:
+            issues.append(
+                f"harness version mismatch: quickstart.HARNESS_VERSION={qs_harness_ver!r} != harness.HARNESS_VERSION={h_ver!r}"
+            )
+
     return {
         "ok": len(issues) == 0,
         "package_version": pkg_ver,
         "quickstart_version": qs_ver,
+        "harness_version": h_ver,
+        "issues": issues,
+        "seconds": round(time.monotonic() - t0, 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# (c1) Packaging manifest check (python/pyproject.toml covers all subpackages & JSON data)
+# ---------------------------------------------------------------------------
+def check_packaging_manifest(repo_root: Path) -> Dict[str, Any]:
+    """Verify ``python/pyproject.toml`` includes all ``yasakani`` subpackages and JSON data files."""
+    t0 = time.monotonic()
+    py_root = repo_root / "python"
+    toml_path = py_root / "pyproject.toml"
+    pkg_dir = py_root / "yasakani"
+    issues: List[str] = []
+    declared_pkgs: List[str] = []
+    declared_data: List[str] = []
+
+    if not toml_path.is_file():
+        issues.append("missing python/pyproject.toml")
+    elif not pkg_dir.is_dir():
+        issues.append("missing python/yasakani directory")
+    else:
+        raw = toml_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            import tomllib  # Python 3.11+
+            parsed = tomllib.loads(raw)
+            st = (parsed.get("tool") or {}).get("setuptools") or {}
+            declared_pkgs = [str(x) for x in (st.get("packages") or [])]
+            pdata = st.get("package-data") or {}
+            declared_data = [str(x) for x in (pdata.get("yasakani") or [])]
+        except Exception:
+            m_pkg = re.search(r"^\s*packages\s*=\s*\[([^\]]*)\]", raw, re.M)
+            if m_pkg:
+                declared_pkgs = re.findall(r'"([^"]+)"|\'([^\']+)\'', m_pkg.group(1))
+                declared_pkgs = [a or b for a, b in declared_pkgs]
+            m_dat = re.search(r"^\s*yasakani\s*=\s*\[([^\]]*)\]", raw, re.M)
+            if m_dat:
+                declared_data = re.findall(r'"([^"]+)"|\'([^\']+)\'', m_dat.group(1))
+                declared_data = [a or b for a, b in declared_data]
+
+        expected_pkgs = ["yasakani"]
+        for init_py in sorted(pkg_dir.rglob("__init__.py")):
+            rel_parts = init_py.parent.relative_to(py_root).parts
+            if "__pycache__" in rel_parts:
+                continue
+            mod_name = ".".join(rel_parts)
+            if mod_name not in expected_pkgs:
+                expected_pkgs.append(mod_name)
+        for ep in expected_pkgs:
+            if ep not in declared_pkgs:
+                issues.append(f"python/pyproject.toml missing package {ep!r} in [tool.setuptools].packages")
+
+        expected_json = sorted(p.name for p in pkg_dir.glob("*.json") if p.is_file())
+        for jf in expected_json:
+            if jf not in declared_data and "*.json" not in declared_data:
+                issues.append(f"python/pyproject.toml missing data file {jf!r} in [tool.setuptools.package-data].yasakani")
+
+    return {
+        "ok": len(issues) == 0,
+        "packages": declared_pkgs,
+        "package_data": declared_data,
         "issues": issues,
         "seconds": round(time.monotonic() - t0, 3),
     }
@@ -1818,6 +1892,7 @@ def run_ci(
         checks["v2_abi_parity"] = check_v2_abi_parity(repo_root, require=require_v2_abi)
         checks["cleanroom"] = check_cleanroom_terms(repo_root)
         checks["version"] = check_version_consistency(repo_root)
+        checks["packaging"] = check_packaging_manifest(repo_root)
         checks["quickstart_bundle"] = check_quickstart_bundle(repo_root)
         checks["unit_tests"] = run_unit_tests(
             repo_root,
@@ -1907,6 +1982,15 @@ def _print_human_report(report: Dict[str, Any]) -> None:
         st = "PASS" if c["ok"] else "FAIL"
         print(
             f"  [version]  {st}  (pkg={c['package_version']} quickstart={c['quickstart_version']}, {c['seconds']}s)"
+        )
+        for issue in c["issues"]:
+            print(f"    - {issue}")
+
+    if "packaging" in checks:
+        c = checks["packaging"]
+        st = "PASS" if c["ok"] else "FAIL"
+        print(
+            f"  [pkg]      {st}  (packages={len(c.get('packages') or [])} data={len(c.get('package_data') or [])} issues={len(c['issues'])}, {c['seconds']}s)"
         )
         for issue in c["issues"]:
             print(f"    - {issue}")

@@ -196,9 +196,12 @@ What is in `src/inkling2/`:
   `ink2_feed_many_img`; `ink2_capabilities()` bit 32). `build.cmd cuda` builds it in; the host build has no image tower.
 * Unified CMake build (since 0.7.0): `-DYSKN_BUILD_INK2=ON` builds `yskn_inkling2.dll` / `libyskn_inkling2.so` directly with zero `CUDA::cublas` dependency (`-DYSKN_INK2_HOST_ONLY=ON` builds the Windows CPU host emulator; `build.cmd` remains as a standalone script).
 
-The released `yskn_inkling2.dll` of 0.7.0 to 0.7.1 has SHA-256 `66899cd11d6560bcddc0b5aac816447700064d0b0d635d742976b0824856b9f3` (29,253,632 bytes),
+The released `yskn_inkling2.dll` of 0.7.1 has SHA-256 `50f29fd6124e7069e7364f62ef7617badc3578c0e13b51d42d7cbe196815c2fe` (29,253,120 bytes),
+built via the unified CMake target (`-DYSKN_BUILD_INK2=ON`, zero `CUDA::cublas` and zero `VCOMP140.DLL` OpenMP runtime dependency) for
+`sm_86`, `sm_89`, `sm_120`, and `sm_120a` plus `compute_120` PTX, keeping interface version 4 and full vision + NVFP4 + `--fast off` compatibility.
+Earlier, the released `yskn_inkling2.dll` of 0.7.0 had SHA-256 `66899cd11d6560bcddc0b5aac816447700064d0b0d635d742976b0824856b9f3` (29,253,632 bytes),
 built via the unified CMake target (`-DYSKN_BUILD_INK2=ON`, zero `CUDA::cublas` dependency, retiring `-DYSKN_WITH_INK2=ON`) with 19 cubins across
-`sm_86`, `sm_89`, `sm_120`, and `sm_120a` plus 6 `compute_120` PTX entries, exporting 90 `ink2_*` C ABI symbols. It completes the unified cuBLAS-free
+`sm_86`, `sm_89`, `sm_120`, and `sm_120a` plus 6 `compute_120` PTX entries, exporting 90 `ink2_*` C ABI symbols. It completed the unified cuBLAS-free
 Inkling-2 engine (`set_suppress`, RotG4-128 `Ink2PrefixCache`, cuBLAS-free TreeDraft/Select/Commit, DFlash2 look-ahead drafting, deterministic
 rejection sampling, and UTF-8 path loading) while keeping interface version 4, capabilities 63, and bit-exact `--fast off` compatibility.
 Earlier, the released `yskn_inkling2.dll` of 0.6.1 to 0.6.7 had SHA-256 `24f1367bf028def03d55a856f5d5e7c4ac0b680c3edd32db043fc1c6c828e6f5` (27,884,544 bytes),
@@ -213,8 +216,8 @@ upgrading the fast path from 8-bit MXFP8 to 4-bit **RotG4-128** (`ink2_kv_rotg4.
 Earlier, the released `yskn_inkling2.dll` of 0.3.5 to 0.4.4 had SHA-256 `84916af8672a428f5aa512c54161ee7594a19b6d0cf719623fe6c7f2f18d9771` (25,181,184 bytes), and 0.3.3 to 0.3.4 shipped `282ddcc470e570207dae1362c188be57e6170518e03283475790a28c46a28c7f` (24,137,728 bytes) without the image tower. It was built with the tools of
 the table above (Visual C++ 19.44, CUDA Toolkit 13.2) by `build.cmd cuda`. Like `yskn.dll` it has machine code for compute capability 8.6
 (RTX 30 series), 8.9 (RTX 40 series) and 12.0 (RTX 50 series), plus PTX for `compute_120`, and machine code for `sm_120a` for the NVFP4
-prompt products; the CUDA runtime is linked statically. It
-also uses the OpenMP library of Visual C++ (`vcomp140.dll`, part of the Visual C++ 2015-2022 x64 runtime). Only the RTX 5090 has been
+prompt products; the CUDA runtime is linked statically. Earlier releases (through 0.7.0)
+also used the OpenMP library of Visual C++ (`vcomp140.dll`, part of the Visual C++ 2015-2022 x64 runtime); starting with 0.7.1, the CUDA `yskn_inkling2.dll` no longer depends on `vcomp140.dll` (only the CPU-only `yskn_inkling2_host` target enables `/openmp`). Only the RTX 5090 has been
 tested. At a context of 32,768 tokens the engine allocates about 23 GB of GPU memory for the published weights (24 GB with the drafter)
 and about 19 GB for the weights of `--scheme quality` (19.5 GB with their 4-bit drafter), so cards with less than 24 GB cannot run it. The image tower takes about 0.75 GB more with the defaults (`--vision off` does not load it).
 With the fast path (its 8-bit key/value cache) the weights of `--scheme quality` with their drafter took 17.9 GB at 32,768 tokens and

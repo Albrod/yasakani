@@ -24,10 +24,10 @@ yasakani = "yasakani.cli:main"
 vision = ["Pillow>=10"]
 
 [tool.setuptools]
-packages = ["yasakani"]
+packages = ["yasakani", "yasakani.core", "yasakani.families"]
 
 [tool.setuptools.package-data]
-yasakani = ["edit_tasks.json"]
+yasakani = ["edit_tasks.json", "models_catalog.json"]
 
 [tool.setuptools.dynamic]
 version = { attr = "yasakani.__version__" }

@@ -160,6 +160,20 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
               "(set \"files\": {\"weights\": \"...\"} in yasakani.json or keep one weight file to choose another)"
               % (root, ", ".join(p.name for p in weight_cands), weights.name))
 
+    shared_dirs: List[Path] = []
+    try:
+        abs_root = root.resolve()
+    except OSError:
+        abs_root = root
+    for cand_sd in (abs_root.parent / "qwen4_shared", abs_root.parent.parent / "qwen4_shared"):
+        if cand_sd.is_dir() and cand_sd not in shared_dirs:
+            shared_dirs.append(cand_sd)
+    shared_containers: List[Path] = []
+    for sd in shared_dirs:
+        shared_containers.extend(
+            sorted(p for p in sd.iterdir() if p.is_file() and p.suffix.lower() in (".yskn", ".yq4"))
+        )
+
     ple_by_suffix: dict = {}
     for key, suf in (("ple8", ".ple8"), ("ple4", ".ple4")):
         cand = _resolve_file(root, files.get(key))
@@ -173,6 +187,12 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
             found = sorted(root.glob("*" + suf))
             if found:
                 ple_by_suffix[suf] = found[0]
+            else:
+                for sd in shared_dirs:
+                    s_found = sorted(sd.glob("*" + suf))
+                    if s_found:
+                        ple_by_suffix[suf] = s_found[0]
+                        break
 
     cli_draft = c._draft_mode_of(args)
     cli_dflash2 = getattr(args, "dflash2", None)
@@ -191,7 +211,7 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
             if cand_draft is not None:
                 draft_path = cand_draft
             if draft_path is None:
-                for p in containers:
+                for p in list(containers) + shared_containers:
                     if is_qwen4_dflash2_file(p):
                         draft_path = p
                         break
@@ -214,12 +234,18 @@ def resolve_files(root: Path, meta: dict, args) -> dict:
             if cand_vision is not None:
                 vision_path = cand_vision
             if vision_path is None:
-                for p in containers:
+                for p in list(containers) + shared_containers:
                     if is_qwen4_vision_file(p):
                         vision_path = p
                         break
 
     tok_path = _resolve_file(root, files.get("tokenizer"))
+    if tok_path is None and not (root / "tiktoken.model").is_file():
+        for sd in shared_dirs:
+            cand_tok = sd / "tiktoken.model"
+            if cand_tok.is_file():
+                tok_path = cand_tok
+                break
 
     return {
         "root": root,
@@ -482,6 +508,17 @@ def open_stack(args, *, warm: bool = True):
             n_sup = eng.set_suppress(suppress_ids)
             h.say("suppressing %d output token(s) for this process from %s" % (
                 n_sup, ", ".join(sp.name for sp in suppress_paths)))
+        keep_vision_resident = bool(
+            vision_path is not None
+            and (
+                str(getattr(args, "vision", None) or "").strip().lower() == "on"
+                or (
+                    not bool(getattr(cur_plan, "tight_12gb", False))
+                    and cur_plan.vram_free_gib is not None
+                    and (float(cur_plan.estimated_vram_gib) + 0.65) <= float(cur_plan.vram_free_gib)
+                )
+            )
+        )
         runner = Qwen4Runner(
             eng,
             fmt,
@@ -490,7 +527,7 @@ def open_stack(args, *, warm: bool = True):
             vision_allow_local_files=allow_local,
             vision_max_image_tokens=getattr(args, "vision_max_image_tokens", None),
             vision_max_request_image_tokens=getattr(args, "vision_max_request_image_tokens", None),
-            vision_auto_unload=True,
+            vision_auto_unload=not keep_vision_resident,
             model_id=info["model_id"],
             loop_passes=loop_passes,
             loop_adapter=loop_adapter_path,
@@ -566,9 +603,39 @@ def cmd_info(args) -> int:
             fmt = Qwen4ChatFormatter(tok_root)
             ids, _ = fmt.prompt([{"role": "user", "content": "hello"}])
             print("  tokenizer  ok (tiktoken vocab %d, sample prompt %d ids)" % (fmt.vocab_size, len(ids)))
+            from . import qwen4_gpu_plan as qplan
             try:
                 cur_plan, _, _, _ = _resolve("_qwen4_plan", plan)(info, args)
                 print("  plan       %s" % cur_plan.summary())
+            except qplan.Qwen4PlanError as ex:
+                print("  plan       NOTE: %s" % ex)
+                if _found:
+                    totals = [getattr(g, "total_mib", None) for g in _found if getattr(g, "total_mib", None)]
+                    if totals:
+                        tot_mib = min(totals)
+                        try:
+                            nom_free = int(round(tot_mib * 0.94))
+                            w_path = info.get("weights")
+                            w_bytes = w_path.stat().st_size if (w_path is not None and w_path.is_file()) else None
+                            avail_ple = [p.name for p in info["ple_by_suffix"].values()] or None
+                            nom_plan = qplan.plan_qwen4_auto_draft(
+                                cli_draft=_resolve("_qwen4_draft_policy", draft_policy)(args),
+                                draft_name=info["draft"].name if info.get("draft") is not None else "off",
+                                vram_total_mib=tot_mib,
+                                vram_free_mib=nom_free,
+                                profile=info["profile"],
+                                weights_bytes=w_bytes,
+                                max_ctx=getattr(args, "max_ctx", None),
+                                kv_mode=_resolve("_qwen4_kv_mode", kv_mode)(args),
+                                ple_mode=_resolve("_qwen4_ple_mode", ple_mode)(args),
+                                drafter=_resolve("_qwen4_drafter_key", drafter_key)(info["draft"]),
+                                vision=_resolve("_qwen4_vision_key", vision_key)(info["vision"]),
+                                vision_auto_unload=True,
+                                available_ple_files=avail_ple,
+                            )
+                            print("  plan(idle) %s" % nom_plan.summary())
+                        except Exception:
+                            pass
             except Exception as ex:
                 print("  plan       PROBLEM:", ex)
                 ok = False
@@ -672,6 +739,7 @@ def cmd_serve(args) -> int:
     c = h.cli_mod
     cli_common.validate_family_options("qwen4", "serve", args, say=h.say)
     _, prefix_cache_mb = cli_common.validate_serve_args(args)
+    conv_cache_mib = c._conv_cache_mib(args)
     if c._parallel_count(None, env=True) >= 2:
         h.say("note: --parallel is not supported for Qwen4-35B-A3B yet: serving one request at a time")
 
@@ -694,7 +762,7 @@ def cmd_serve(args) -> int:
         cur_cfg.model_id = info["model_id"]
         cur_cfg.steer_specs = tuple(getattr(args, "steer_specs", ()) or ())
         li = getattr(args, "loop_info", None) or {}
-        note = setup_conv_cache(eng, c._conv_cache_mib(args), loop_passes=int(li.get("passes", 1)))
+        note = setup_conv_cache(eng, conv_cache_mib, loop_passes=int(li.get("passes", 1)))
         if note:
             h.say(note)
         qrun.configure_server_config(
@@ -704,12 +772,13 @@ def cmd_serve(args) -> int:
             loop_think_only=bool(li.get("think_only", True)),
         )
         ready = [
-            "ready: OpenAI-compatible API at %s/v1   (model id %r%s%s, KV=%s, PLE=%s%s)" % (
+            "ready: OpenAI-compatible API at %s/v1   (model id %r%s%s, KV=%s, PLE=%s%s%s)" % (
                 base, cur_cfg.model_id,
                 ", API key required" if cur_cfg.api_key else "",
                 ", fixed seed %d" % cur_cfg.default_seed if cur_cfg.default_seed is not None else "",
                 cur_plan.kv_mode_name, eng.ple_mode_name,
                 ", loop T=%d" % cur_cfg.loop_passes if cur_cfg.loop_passes > 1 else "",
+                ", image input on" if getattr(runner, "vision", None) is not None else "",
             )
         ]
         return eng, runner, None, ready

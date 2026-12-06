@@ -1401,9 +1401,18 @@ class Qwen4Runner:
             raise ValueError(f"unsupported draft_policy={draft_policy!r}; expected one of {QWEN4_DRAFT_POLICIES}")
 
         self.engine = engine
-        if vision is None and vision_path is not None:
+        eff_vision_path = (
+            vision_path
+            if vision_path is not None
+            else (
+                getattr(engine, "vision_path", None)
+                or getattr(engine, "vision_file", None)
+                or getattr(engine, "_vision_path", None)
+            )
+        )
+        if vision is None and eff_vision_path is not None:
             self._vision: Any = Qwen4VisionConfig(
-                vision_path,
+                eff_vision_path,
                 allow_local_files=vision_allow_local_files,
                 max_image_tokens=(
                     QWEN4_VISION_DEFAULT_MAX_TOKENS

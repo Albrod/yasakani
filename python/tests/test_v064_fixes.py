@@ -318,8 +318,8 @@ class VersionBumpTests(unittest.TestCase):
         toml_txt = PYPROJECT_TOML.read_text(encoding="utf-8")
         self.assertIn('version = { attr = "yasakani.__version__" }', toml_txt)
         H = _load_harness()
-        self.assertEqual(H.HARNESS_VERSION, "0.7.0")
-        self.assertIn("0.7.0 recommended", H.__doc__ or "")
+        self.assertEqual(H.HARNESS_VERSION, "0.7.1")
+        self.assertIn("0.7.1 recommended", H.__doc__ or "")
 
 
 # ---- 2. Issue #44: _visible_gpu & Asymmetric TP=2 VRAM Budget -------------------------------------------------------

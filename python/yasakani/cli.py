@@ -1562,6 +1562,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("info", help="check this computer, the engine library and (with --model-dir) a model folder")
     _add_model_dir_args(sp)
     sp.add_argument("--dll")
+    _add_qwen4_args(sp)
     sp.set_defaults(func=cmd_info)
 
     sp = sub.add_parser("verify", help="check the model files against the checksums listed in yasakani.json")

@@ -820,6 +820,152 @@ class Inkling2Dialect:
             )
 
         # ---- mode == "pack" ----
+        from ..inkling2 import IMAGE_TOKEN, _part_kind
+
+        has_media = any(
+            isinstance(m.get("content"), list) and any(_part_kind(q) for q in m["content"])
+            for m in params.messages
+        )
+        if has_media:
+            from .. import inkling2_vision as V
+
+            messages_mm: List[dict] = []
+            sources_mm: List[Tuple[int, dict]] = []
+            for i, m in enumerate(params.messages):
+                content = m.get("content")
+                if isinstance(content, list) and any(_part_kind(q) for q in content):
+                    if any(_part_kind(q) == "video" for q in content):
+                        raise RequestError("messages[%d]: video is not supported (only still images)" % i)
+                    if m.get("role") not in ("user", "tool"):
+                        raise RequestError("messages[%d]: images are supported only in user and tool messages" % i)
+                    parts: List[dict] = []
+                    for q in content:
+                        if _part_kind(q) == "image":
+                            sources_mm.append((i, q))
+                            parts.append({"type": "image"})
+                        elif isinstance(q, str):
+                            parts.append({"type": "text", "text": q})
+                        elif isinstance(q, dict) and q.get("type") in ("text", "input_text", None):
+                            parts.append({"type": "text", "text": str(q.get("text", ""))})
+                        else:
+                            raise RequestError(
+                                "messages[%d]: content part %s is not supported for this model"
+                                % (i, repr(q.get("type") if isinstance(q, dict) else type(q).__name__)[:60])
+                            )
+                    msg_mm = dict(m, content=parts)
+                elif isinstance(content, list):
+                    if any(isinstance(q, dict) and q.get("type") not in ("text", None) for q in content):
+                        raise RequestError("messages[%d]: only text content is supported for this model" % i)
+                    msg_mm = dict(m, content="".join(str(q.get("text", "")) for q in content if isinstance(q, dict)))
+                else:
+                    msg_mm = dict(m)
+                if msg_mm.get("tool_calls"):
+                    calls = []
+                    for k, c in enumerate(msg_mm["tool_calls"]):
+                        f = c.get("function") if isinstance(c, dict) else None
+                        args_v = f.get("arguments") if isinstance(f, dict) else None
+                        if isinstance(args_v, str):
+                            try:
+                                args_v = json.loads(args_v) if args_v.strip() else {}
+                            except ValueError:
+                                raise RequestError("messages[%d].tool_calls[%d]: arguments is not valid JSON" % (i, k))
+                            c = dict(c, function=dict(f, arguments=args_v))
+                        calls.append(c)
+                    msg_mm["tool_calls"] = calls
+                messages_mm.append(msg_mm)
+
+            if vision is None:
+                raise RequestError("image input is not available: %s" % V.NO_TOWER)
+            if len(sources_mm) > V.MAX_IMAGES:
+                raise RequestError(
+                    "image input: at most %d images are supported per request (got %d)"
+                    % (V.MAX_IMAGES, len(sources_mm))
+                )
+            cap = int(getattr(vision, "max_image_tokens", V.DEFAULT_IMAGE_TOKENS))
+            req_lim = int(getattr(vision, "max_request_tokens", cap * 8))
+            allow_local = getattr(vision, "allow_local_files", None)
+            images_prep = []
+            for i, q in sources_mm:
+                try:
+                    t_kind = q.get("type")
+                    x = (
+                        q.get("image_url")
+                        if t_kind == "image_url"
+                        else (q.get("image_url", q.get("image")) if t_kind == "input_image" else q.get("image", q.get("image_url")))
+                    )
+                    if isinstance(x, dict):
+                        x = x.get("url")
+                    if isinstance(x, V.PreparedImage):
+                        im_p = x if x.tokens <= cap else V.prepare_rgb(x.rgb, cap)
+                    elif isinstance(x, (bytes, bytearray, memoryview)):
+                        im_p = V.prepare_image(bytes(x), cap)
+                    elif isinstance(x, str) and x:
+                        im_p = V.prepare_image(V.source_bytes(x, allow_local_files=allow_local), cap)
+                    else:
+                        raise V.VisionError(
+                            "an image part needs its image: a data:image/...;base64 URI, file bytes, or a local path (with %s)"
+                            % V.LOCAL_FILES_HINT
+                        )
+                    images_prep.append(im_p)
+                except V.VisionError as ex:
+                    raise RequestError("messages[%d]: image input: %s" % (i, ex)) from None
+                except ImportError as ex:
+                    raise YasakaniError(str(ex)) from ex
+            try:
+                total_img_tok = V.check_request(images_prep, cap, req_lim)
+            except V.VisionError as ex:
+                raise RequestError("image input: %s" % ex) from None
+
+            try:
+                from jinja2.exceptions import TemplateError
+
+                if not params.tools:
+                    ids_mm, in_answer_mm = self.fmt.prompt(messages_mm, params.template_kwargs)
+                    out_rest: Tuple[Any, ...] = (bool(in_answer_mm),)
+                    start_m = "content" if in_answer_mm else "free"
+                    plan_mm = None
+                else:
+                    call_mm: Optional[str] = None
+                    if params.tool_choice == "required":
+                        call_mm = params.tools[0]["function"]["name"] if len(params.tools) == 1 else ""
+                    ids_mm, start_m, ban_first_mm = self.fmt.tool_prompt(
+                        messages_mm, params.tools, params.template_kwargs, call_mm
+                    )
+                    trie_mm = self.fmt.name_trie(params.tools) if call_mm == "" else None
+                    plan_mm = {"call": call_mm, "ban_first": ban_first_mm, "trie": trie_mm}
+                    out_rest = (start_m, plan_mm)
+            except TemplateError as ex:
+                raise RequestError("the chat template does not accept these messages: %s" % ex) from ex
+            except YasakaniError as ex:
+                raise RequestError(str(ex)) from ex
+
+            if sum(1 for t in ids_mm if t == IMAGE_TOKEN) != len(images_prep):
+                raise RequestError(
+                    "the text of the messages contains the image placeholder <|unused_200054|>, which is reserved for images"
+                )
+            expanded = PromptIds()
+            placed = []
+            k_img = 0
+            for t in ids_mm:
+                if t == IMAGE_TOKEN:
+                    im_cur = images_prep[k_img]
+                    k_img += 1
+                    placed.append((len(expanded), im_cur))
+                    expanded.extend([IMAGE_TOKEN] * int(im_cur.tokens))
+                else:
+                    expanded.append(int(t))
+            expanded.images = tuple(placed)
+            expanded.image_tokens = total_img_tok
+            arr_mm = np.ascontiguousarray(np.asarray(expanded, dtype=np.int32).ravel())
+            return PreparedTurn(
+                prompt_ids=arr_mm,
+                in_reasoning=(str(start_m) == "reasoning"),
+                start_mode=str(start_m),
+                visual=expanded,
+                tool_plan=plan_mm,
+                legacy_tuple=(expanded,) + out_rest,
+            )
+
         clean_msgs: List[dict] = []
         for i, m in enumerate(params.messages):
             msg = dict(m)

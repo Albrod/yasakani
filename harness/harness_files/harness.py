@@ -11,7 +11,7 @@ It starts two programs and stops them together:
 
 The folder of the quickstart (engine, Python environment, model) is used as it is; run START.cmd of the quickstart once before
 this.  That folder is looked for where START_HARNESS.cmd is, in the folder above it and in the folders next to it (or name it
-with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.7.0 recommended).
+with --home).  The server runs with the `yasakani` package that the quickstart installed into its `venv` (0.7.1 recommended).
 Nothing of the quickstart is changed.
 DeepSeek Harness is installed on first use from the npm registry (exactly the packages of dsh.package-lock.json, each checked
 against its checksum).  If the PC has no Node.js 24 or newer, Node.js is fetched from nodejs.org into the harness folder.
@@ -53,7 +53,7 @@ except ImportError:
 
 _HARNESS_CATALOG = _mc.build_harness_projection() if _mc is not None else None
 
-HARNESS_VERSION = "0.7.0"
+HARNESS_VERSION = "0.7.1"
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_VERSION = "0.2.1-rc.2"                       # the version all tests were run with
 DSH_SOURCE = "https://github.com/deepseek-ai/deepseek-harness"
@@ -518,7 +518,7 @@ def is_loop_capable_dir(folder, hint=None):
 
 
 def has_vision_sidecar(folder):
-    """True when `folder` carries an Inkling-2 or Qwen4 vision sidecar."""
+    """True when `folder` carries an Inkling-2 or Qwen4 vision sidecar (or shared/embedded vision tower)."""
     if not folder or not os.path.isdir(folder):
         return False
     for name in ("inkling_2_mini_vision.yskn", "qwen4_vision_q8.yskn"):
@@ -529,6 +529,13 @@ def has_vision_sidecar(folder):
     vis = files.get("vision")
     if isinstance(vis, str) and vis and os.path.isfile(os.path.join(folder, vis)):
         return True
+    top_vis = meta.get("vision")
+    if isinstance(top_vis, dict):
+        vfn = top_vis.get("file")
+        if isinstance(vfn, str) and vfn and os.path.isfile(os.path.join(folder, vfn)):
+            return True
+    elif isinstance(top_vis, str) and top_vis and os.path.isfile(os.path.join(folder, top_vis)):
+        return True
     try:
         for fn in sorted(os.listdir(folder)):
             if fn.lower().endswith(".yskn"):
@@ -537,6 +544,33 @@ def has_vision_sidecar(folder):
                     return True
     except OSError:
         pass
+    # Qwen4 shared sidecar directory (../qwen4_shared or ../../qwen4_shared)
+    fam = detect_model_family(folder)
+    if fam == "qwen4":
+        abs_dir = os.path.abspath(folder)
+        for sd in (
+            os.path.join(os.path.dirname(abs_dir), "qwen4_shared"),
+            os.path.join(os.path.dirname(os.path.dirname(abs_dir)), "qwen4_shared"),
+        ):
+            if os.path.isfile(os.path.join(sd, "qwen4_vision_q8.yskn")):
+                return True
+    # Inkling-2 HF safetensors folder with embedded vision tower (config.json has vision_config)
+    w_meta = meta.get("weights") if isinstance(meta.get("weights"), dict) else {}
+    has_yskn = False
+    try:
+        has_yskn = any(fn.lower().endswith(".yskn") for fn in os.listdir(folder))
+    except OSError:
+        has_yskn = False
+    if fam == "inkling2" and (w_meta.get("format") == "hf-safetensors" or (not meta and not has_yskn)):
+        cfg_path = os.path.join(folder, "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+                if isinstance(cfg, dict) and isinstance(cfg.get("vision_config"), dict) and cfg["vision_config"]:
+                    return True
+            except (OSError, ValueError):
+                pass
     return False
 
 

@@ -90,27 +90,20 @@ class Gemma4Dialect(Qwen38Dialect):
         return np.asarray(fmt.encode("\n<channel|>"), dtype=np.int32)
 
     def prepare_turn(self, params: ChatParams, *, vision: Any = None, max_ctx: int = 0) -> PreparedTurn:
-        kw = dict(params.template_kwargs)
-        if params.tools:
-            kw["tools"] = params.tools
-        try:
-            from jinja2.exceptions import TemplateError
-
-            prompt, in_reasoning = self.fmt.prompt(params.messages, **kw)
-        except TemplateError as ex:
-            raise RequestError("the chat template does not accept these messages: %s" % ex) from ex
-
-        prompt_arr = np.ascontiguousarray(np.asarray(prompt, dtype=np.int32).ravel())
+        turn = Qwen38Dialect.prepare_turn(self, params, vision=None, max_ctx=max_ctx)
         g4_can_think = (
-            not bool(in_reasoning)
+            not bool(turn.in_reasoning)
             and bool(params.template_kwargs.get("enable_thinking"))
             and self.think_start_id >= 0
         )
         return PreparedTurn(
-            prompt_ids=prompt_arr,
-            in_reasoning=bool(in_reasoning),
+            prompt_ids=turn.prompt_ids,
+            in_reasoning=bool(turn.in_reasoning),
+            start_mode=turn.start_mode,
             g4_can_think=g4_can_think,
-            legacy_tuple=(prompt_arr, bool(in_reasoning)),
+            visual=turn.visual,
+            tool_plan=turn.tool_plan,
+            legacy_tuple=turn.legacy_tuple,
         )
 
     def create_tool_filter(self, params: ChatParams) -> Optional[ToolCallFilter]:

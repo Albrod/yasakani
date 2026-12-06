@@ -288,7 +288,9 @@ void emu_run(Thunk thunk, const void* args, int grid, int block, const char* kna
     set_error(std::string("emulator: bad block size for kernel ") + kname);
     return;
   }
+#if defined(_OPENMP)
 #pragma omp parallel for schedule(dynamic, 1) if (grid > 1)
+#endif
   for (int b = 0; b < grid; ++b) {
     run_block(get_pool(), thunk, args, b, block, kname);
   }

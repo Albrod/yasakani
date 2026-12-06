@@ -1007,6 +1007,19 @@ class Qwen4Engine:
             self._check(rc, "yskn_q4_set_loop_omega")
 
     @property
+    def vision_path(self) -> Optional[str]:
+        return self._vision_path
+
+    @property
+    def vision_file(self) -> Any:
+        vf = getattr(self, "_vision_file", None)
+        return vf if vf is not None else self._vision_path
+
+    @vision_file.setter
+    def vision_file(self, value: Any) -> None:
+        self._vision_file = value
+
+    @property
     def vision_loaded(self) -> bool:
         with self._lock:
             if not self._handle or "yskn_q4_vision_loaded" not in self._f:
@@ -1088,25 +1101,40 @@ class Qwen4Engine:
             got = int(n_toks.value) if n_toks.value > 0 else expected_toks
             return out[:got]
 
-    def encode_rgb_u8(self, rgb_u8: np.ndarray) -> np.ndarray:
-        """Encode raw ``uint8`` RGB image ``[H, W, 3]`` or frames ``[n_frames, H, W, 3]`` -> BF16 ``[n_toks, 2048]``."""
+    def encode_rgb_u8(self, rgb_u8: np.ndarray, *, auto_resize: bool = False) -> np.ndarray:
+        """Encode raw ``uint8`` RGB image ``[H, W, 3]`` or frames ``[n_frames, H, W, 3]`` -> BF16 ``[n_toks, 2048]``.
+
+        When ``auto_resize=True``, images whose dimensions are not multiples of 32 are resized via
+        :func:`yasakani.qwen4_runner.qwen4_smart_resize` (using Pillow) before encoding.
+        """
         arr = np.ascontiguousarray(np.asarray(rgb_u8, dtype=np.uint8))
         if arr.ndim == 3:
             arr = arr[None, ...]
         if arr.ndim != 4 or arr.shape[3] != 3:
             raise ValueError(f"encode_rgb_u8 expects [H, W, 3] or [n_frames, H, W, 3] uint8, got {arr.shape}")
         n_frames, h_px, w_px, _ = (int(x) for x in arr.shape)
-        if (
-            n_frames <= 0
-            or h_px <= 0
-            or w_px <= 0
-            or (h_px % VISION_STRIDE_PX) != 0
-            or (w_px % VISION_STRIDE_PX) != 0
-        ):
+        if n_frames <= 0 or h_px <= 0 or w_px <= 0:
             raise ValueError(
                 f"encode_rgb_u8 requires positive n_frames and H, W multiples of {VISION_STRIDE_PX}, "
                 f"got ({n_frames}, {h_px}, {w_px})"
             )
+        if (h_px % VISION_STRIDE_PX) != 0 or (w_px % VISION_STRIDE_PX) != 0:
+            if not auto_resize:
+                raise ValueError(
+                    f"encode_rgb_u8 requires positive n_frames and H, W multiples of {VISION_STRIDE_PX}, "
+                    f"got ({n_frames}, {h_px}, {w_px}) (pass auto_resize=True or preprocess with qwen4_smart_resize)"
+                )
+            from PIL import Image
+            from .qwen4_runner import qwen4_smart_resize
+
+            nh, nw = qwen4_smart_resize(h_px, w_px)
+            resampling = getattr(getattr(Image, "Resampling", Image), "BICUBIC", Image.BICUBIC)
+            resized = [
+                np.asarray(Image.fromarray(arr[i], mode="RGB").resize((nw, nh), resampling), dtype=np.uint8)
+                for i in range(n_frames)
+            ]
+            arr = np.ascontiguousarray(np.stack(resized, axis=0))
+            h_px, w_px = nh, nw
         grid_t = (n_frames + 1) // 2
         grid_h = h_px // VISION_PATCH_SIZE
         grid_w = w_px // VISION_PATCH_SIZE

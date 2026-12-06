@@ -695,7 +695,7 @@ def main(argv=None):
                     if q4_lib:
                         env["YASAKANI_QWEN4_DLL"] = q4_lib
                 context_note(gpu_watch.get(fresh=True)["used_mib"])
-                inst2 = installed_models(storage_dir, got, quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
+                inst2 = installed_models(storage_dir, got, quality_fits, speed_fits=speed_fits, max32_fits=max32_fits, total_mib=gpu["total"])
                 told = None if checks_done() else open_check_server(ui, reopen, model, inst2, gpu_watch, available=avail)
                 try:
                     rc = run_checks()

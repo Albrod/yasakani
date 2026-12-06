@@ -699,11 +699,13 @@ class SetupManager:
         self.done_event = threading.Event()
         self.selected_model = None
         self.selected_loop = 1
+        self._last_proc_detail = ""
         self._task = self._empty_task()
 
     def _empty_task(self):
         return {
             "phase": "idle",
+            "failed_phase": None,
             "model": None,
             "install_loop": False,
             "upgrade_v2": False,
@@ -826,10 +828,15 @@ class SetupManager:
             or is_qwen4_model_key(cur_model)
             or (isinstance(cur_model, str) and cur_model.lower().startswith("qwen4"))
         )
+        q38_env_vision = all(
+            (os.environ.get(k) or "").strip()
+            for k in ("YASAKANI_MMPROJ", "YASAKANI_LLAMA_DIR", "YASAKANI_VISION_MODEL")
+        )
         vision_on = bool(
             (session is not None and getattr(session, "vision_enabled", False))
             or is_q4_active
             or (cur_model == "inkling2" and bool(INK2_IMAGE and ENGINE_IMAGE))
+            or (cur_model in ("quality", "speed", "max", "light") and q38_env_vision)
         )
         vpy = venv_python(os.path.join(self.home, "venv"))
         pil_status = check_vision_pillow(vpy=vpy if os.path.isfile(vpy) else None, vision_enabled=vision_on)
@@ -934,7 +941,10 @@ class SetupManager:
             self._update(phase="cancelled", speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
                          message="Paused/cancelled. Partial files are kept and can be resumed.")
         except Exception as ex:  # noqa: BLE001
-            self._update(phase="error", speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
+            with self._lock:
+                prev_phase = self._task.get("phase")
+            self._update(phase="error", failed_phase=prev_phase if prev_phase not in ("idle", "error", "cancelled", "ready") else None,
+                         speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
                          error=str(ex) or type(ex).__name__, message=str(ex) or type(ex).__name__)
 
     def _run_real(self, model, install_loop, upgrade_v2=False):
@@ -955,7 +965,7 @@ class SetupManager:
             write_env=False,
         )
         pipeline = InstallerPipeline(
-            Path(self.home) / "state.json",
+            Path(self.state_path),
             WebInstallSink(self),
             state=self.st,
             save_fn=self.save,
@@ -963,14 +973,20 @@ class SetupManager:
         res = pipeline.run(req)
         self.selected_model = model
         self.selected_loop = res.loop_passes
-        self._update(phase="ready", percent=100.0, speed_mbps=0.0, mbps=0.0, eta_s=0.0, eta_sec=0.0,
+        self._update(phase="ready", failed_phase=None, percent=100.0, speed_mbps=0.0, mbps=0.0, eta_s=0.0, eta_sec=0.0,
                      verify_file=None, verify_pct=100.0, message="Setup complete!")
         self.done_event.set()
 
     def _run_proc(self, cmd, env=None, **kw):
         """Run a child command via Popen tracked in self._proc so cancel()/Quit terminates it cleanly."""
         self._check_cancel()
-        proc = subprocess.Popen(cmd, env=env, **kw)
+        self._last_proc_detail = ""
+        capture = ("stdout" not in kw and "stderr" not in kw)
+        popen_kw = dict(kw)
+        if capture:
+            popen_kw["stdout"] = subprocess.PIPE
+            popen_kw["stderr"] = subprocess.STDOUT
+        proc = subprocess.Popen(cmd, env=env, **popen_kw)
         with self._lock:
             if self._cancel.is_set():
                 try:
@@ -979,6 +995,31 @@ class SetupManager:
                     pass
                 raise SetupCancelled("cancelled by user")
             self._proc = proc
+        tail_lines = []
+        reader = None
+        p_out = getattr(proc, "stdout", None) if capture else None
+        if p_out is not None and callable(getattr(p_out, "readline", None)):
+            def _drain():
+                try:
+                    while True:
+                        raw = p_out.readline()
+                        if not raw:
+                            break
+                        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                        try:
+                            sys.stdout.write(text)
+                            sys.stdout.flush()
+                        except OSError:
+                            pass
+                        s = text.strip()
+                        if s:
+                            tail_lines.append(s)
+                            if len(tail_lines) > 40:
+                                del tail_lines[:-40]
+                except Exception:  # noqa: BLE001
+                    pass
+            reader = threading.Thread(target=_drain, daemon=True)
+            reader.start()
         try:
             while proc.poll() is None:
                 if self._cancel.is_set():
@@ -986,8 +1027,24 @@ class SetupManager:
                     raise SetupCancelled("cancelled by user")
                 time.sleep(0.2)
             self._check_cancel()
+            if reader is not None:
+                reader.join(timeout=2.0)
+            if proc.returncode != 0 and tail_lines:
+                picked = ""
+                for ln in reversed(tail_lines):
+                    if any(tok in ln for tok in ("PROBLEM:", "NOT FOUND:", "Error:", "error:", "Exception:", "MISSING", "ModuleNotFoundError", "FileNotFoundError")):
+                        picked = ln
+                        break
+                if not picked:
+                    picked = tail_lines[-1]
+                self._last_proc_detail = picked[:240]
             return proc.returncode
         finally:
+            if p_out is not None:
+                try:
+                    p_out.close()
+                except OSError:
+                    pass
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
@@ -2178,9 +2235,15 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
     proc = subprocess.Popen(serve_cmd, env=serve_env)
     name = "custom" if a.model_dir else model
     q4_mid = q4_info["model_id"] if (q4_info is not None and MODEL_ID_OK.fullmatch(q4_info["model_id"])) else None
+    q38_env_vis = (
+        not is_q4
+        and model not in ("inkling2", "gemma4")
+        and all((serve_env.get(k) or "").strip() for k in ("YASAKANI_MMPROJ", "YASAKANI_LLAMA_DIR", "YASAKANI_VISION_MODEL"))
+    )
     vis_on = bool(
         (q4_info is not None and q4_info.get("vision"))
         or (model == "inkling2" and ink2_has_image(mdir))
+        or q38_env_vis
     )
     session = WebSession(name, proc, eport, () if a.model_dir else installed,
                          on_ready=lambda seconds: ui.say("web_loaded", s="%.0f" % seconds),

@@ -493,7 +493,14 @@ class WebInstallSink:
         if done_bytes or total_bytes or "bytes_done" in extra:
             payload.setdefault("bytes_done", done_bytes)
             payload.setdefault("bytes_total", total_bytes)
+        elif stage in ("engine", "venv", "verifying", "linking", "ready"):
+            payload.setdefault("bytes_done", 0)
+            payload.setdefault("bytes_total", 0)
         self.mgr._update(**payload)
+
+    @property
+    def last_proc_detail(self) -> str:
+        return str(getattr(self.mgr, "_last_proc_detail", "") or "")
 
     def on_check(self, name: str, status: str) -> None:
         self.mgr._set_check(name, status)
@@ -659,6 +666,8 @@ class InstallerPipeline:
             if not got_models.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json")):
                 got_models[model] = True
                 self._save()
+            if model == "inkling2" and INK2_IMAGE and ink2_has_image(mdir) and os.path.isfile(vpy) and not pillow_ok(vpy):
+                add_pillow(vpy, call=self.sink.run_proc, env=env)
             if did_v2_upgrade:
                 self.st.setdefault("models_ok", {}).pop(model, None)
                 self._save()
@@ -696,6 +705,8 @@ class InstallerPipeline:
                         raise RuntimeError("Model download failed (exit code %d)" % rc)
                 got_models[model] = True
                 self._save()
+            if model == "inkling2" and INK2_IMAGE and ink2_has_image(mdir) and os.path.isfile(vpy) and not pillow_ok(vpy):
+                add_pillow(vpy, call=self.sink.run_proc, env=env)
 
         q4_lib = None
         if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
@@ -744,7 +755,8 @@ class InstallerPipeline:
         self._check_cancel()
         self.sink.on_step(5, 6, "s_verify")
         self.sink.on_progress(
-            "verifying", 0, 0, percent=90.0, speed_mbps=0.0, mbps=0.0,
+            "verifying", 0, 0, percent=90.0, bytes_done=0, bytes_total=0,
+            verify_file=None, verify_pct=None, speed_mbps=0.0, mbps=0.0,
             eta_s=None, eta_sec=None, message="Running verification checks...",
         )
         ok_map = self.st.setdefault("models_ok", {})
@@ -762,7 +774,7 @@ class InstallerPipeline:
                 self.sink.on_check(cmd, "running")
                 self.sink.on_progress(
                     "verifying", 0, 0, percent=90.0 + idx * 3.0,
-                    verify_file=cmd, verify_pct=0.0,
+                    bytes_done=0, bytes_total=0, verify_file=None, verify_pct=None,
                     message="Running yasakani " + cmd + "...",
                 )
                 args = [vpy, "-m", "yasakani", cmd, "--model-dir", mdir]
@@ -770,7 +782,7 @@ class InstallerPipeline:
                     eff_dll = resolve_command_dll(mdir, dll, home=home, qs_dir=qs_dir, environ=env)
                     if eff_dll:
                         args += ["--dll", eff_dll]
-                if cmd == "selfcheck" and ple_args:
+                if cmd in ("info", "selfcheck") and ple_args:
                     args += ple_args
                 rc = self.sink.run_proc(args, env=env)
                 if rc == 2 and q4_dir and cmd in ("verify", "selfcheck"):
@@ -782,7 +794,9 @@ class InstallerPipeline:
                     selfcheck_status = "close"
                 elif rc != 0:
                     self.sink.on_check(cmd, "fail")
-                    raise RuntimeError("yasakani %s failed (exit code %d)" % (cmd, rc))
+                    detail = str(getattr(self.sink, "last_proc_detail", "") or "").strip()
+                    suffix = (": " + detail) if detail else ""
+                    raise RuntimeError("yasakani %s failed (exit code %d)%s" % (cmd, rc, suffix))
                 else:
                     self.sink.on_check(cmd, "pass")
             ok_map[model] = True

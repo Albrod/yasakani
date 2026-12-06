@@ -86,10 +86,10 @@ QWEN4_LOOP_ROTG4_EXTRA_B_PER_TOK = 2308
 QWEN4_LOOP_BF16_EXTRA_B_PER_TOK = 8324
 
 # ---- Integrated DeepSeek Harness (zero-telemetry local agent workspace)
-HARNESS_VERSION = "0.7.0"
+HARNESS_VERSION = "0.7.1"
 HARNESS_ZIP = "yasakani-harness-%s.zip" % HARNESS_VERSION
 HARNESS_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v%s/%s" % (QS_VERSION, HARNESS_ZIP)
-HARNESS_SHA256 = "6e0b359d19b477125b782d6fe4717b84b4edc1b9242b0bc844dc9c15230d75fe"
+HARNESS_SHA256 = "dbfe04e9de975dd6f126e4b17c9efbc04a96a88ff380a539c42ba2cf1ae1e723"
 DSH_VERSION = "0.2.1-rc.2"
 DSH_NODE_MIN = 24
 DSH_NODE_VERSION = "v24.16.0"

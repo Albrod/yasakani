@@ -113,8 +113,8 @@ class PackagingAndSafetyTests(unittest.TestCase):
         self.assertEqual(QS.QS_VERSION, "0.7.1")
         self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.7.1-win-x64.zip")
         self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.1/" + QS.ENGINE_ZIP)
-        self.assertEqual(QS.HARNESS_VERSION, "0.7.0")
-        self.assertEqual(QS.HARNESS_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.1/yasakani-harness-0.7.0.zip")
+        self.assertEqual(QS.HARNESS_VERSION, "0.7.1")
+        self.assertEqual(QS.HARNESS_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.1/yasakani-harness-0.7.1.zip")
         self.assertRegex(QS.ENGINE_SHA256, r"^[0-9a-f]{64}$")
         self.assertEqual(QS.LOOP_MAX, 3)
         readme = README_PATH.read_text(encoding="utf-8")
@@ -481,7 +481,7 @@ class IntegratedDshZeroTelemetryTests(unittest.TestCase):
         if not hpy.is_file():
             self.skipTest("harness.py not next to quickstart in isolated packaging tree")
         txt = hpy.read_text(encoding="utf-8")
-        self.assertIn('HARNESS_VERSION = "0.7.0"', txt)
+        self.assertIn('HARNESS_VERSION = "0.7.1"', txt)
         self.assertIn('denv["DSH_TELEMETRY_DISABLED"] = "1"', txt)
         self.assertIn('"--loop"', txt)
         for pid in QS.DSH_DISABLED_PLUGINS:

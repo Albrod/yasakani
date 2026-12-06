@@ -537,7 +537,7 @@ elseif(YSKN_BUILD_INK2 OR YSKN_HIP_INK2)
       target_compile_options(ink2_gpu_fast PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/wd4996;-Xcompiler=/wd4819;-Xcompiler=/Zc:preprocessor;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/>)
       target_compile_options(yskn_inkling2 PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/O2;/bigobj;/EHsc;/arch:AVX2;/openmp;/fp:precise;/wd4996;/d1trimfile:${CMAKE_SOURCE_DIR}/>)
+        $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/O2;/bigobj;/EHsc;/arch:AVX2;/fp:precise;/wd4996;/d1trimfile:${CMAKE_SOURCE_DIR}/>)
       target_link_libraries(yskn_inkling2 PRIVATE CUDA::cudart_static)
       target_link_options(yskn_inkling2 PRIVATE /NODEFAULTLIB:LIBCMT)
     else()

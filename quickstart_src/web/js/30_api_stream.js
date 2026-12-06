@@ -383,7 +383,8 @@ function paintSetup() {
   $('wiz_prog_card').hidden = !showProg;
   if (showProg && prog) {
     const phaseMap = { engine: 0, venv: 1, model_download: 2, downloading: 2, loop_download: 2, linking: 2, verifying: 3, starting: 4, ready: 4 };
-    const curIdx = task.phase in phaseMap ? phaseMap[task.phase] : -1;
+    const effPhase = task.phase === 'error' ? (task.failed_phase || '') : task.phase;
+    const curIdx = effPhase in phaseMap ? phaseMap[effPhase] : -1;
     const stepper = $('wiz_stepper'); stepper.textContent = '';
     L.wiz_steps.forEach((lbl, idx) => {
       let cls = 'step-box';
