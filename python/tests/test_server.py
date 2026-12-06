@@ -12,7 +12,12 @@ from tests import support
 from yasakani import cli
 from yasakani.chat import ChatRunner, Usage
 from yasakani.runtime import EOS_IDS
-from yasakani.server import MAX_BODY, ApiState, PrefixCacheIndex, ServerConfig, bind, parse_chat_request, timings_json
+import hashlib
+import os
+from unittest import mock
+from yasakani._native import YasakaniError
+from yasakani.server import (MAX_BODY, ApiState, PrefixCacheIndex, ServerConfig, bind,
+                             parse_chat_request, seeded_tool_call_id, timings_json, tool_call_json)
 from yasakani.textio import ChatFormatter
 
 EOS = EOS_IDS[0]
@@ -710,6 +715,156 @@ class ServerHttpFramingAndValidationTests(unittest.TestCase):
         r.read()
         self.assertEqual(runner.engine.resets, 1)
 
+
+
+class DeterministicSeedAndToolCallIdTests(unittest.TestCase):
+    """Fixed --seed default on serve + deterministic SHA-256 seeded tool-call IDs."""
+
+    def _start_tool_server(self, *, default_seed=None):
+        class _ToolEngine:
+            max_ctx = 4096
+
+            def reset(self):
+                pass
+
+        class _ToolRunner:
+            def __init__(self):
+                self.engine = _ToolEngine()
+                self.vision = None
+                self.seen_seeds = []
+                self._next = 1
+
+            def prepare_checked(self, params):
+                return [1, 2, 3], False
+
+            def run(self, params, emit, prepared=None, eng=None):
+                effective_seed = params.seed
+                if effective_seed is None:
+                    effective_seed = self._next
+                    self._next += 1
+                self.seen_seeds.append((params.seed, effective_seed))
+                emit("tool_call", {"name": "alpha", "arguments": {"x": 1}})
+                emit("tool_call", {"name": "beta", "arguments": {"y": 2}})
+                return Usage(prompt_tokens=3, completion_tokens=8, finish="tool_calls", tool_calls=2)
+
+        cfg = ServerConfig(port=0, default_max_tokens=256, default_seed=default_seed)
+        state = ApiState(cfg)
+        state.version = "0.6.5"
+        runner = _ToolRunner()
+        state.runner = runner
+        httpd = bind(state)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.02), daemon=True)
+        th.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), th.join(timeout=3)))
+        return runner, port
+
+    def _post(self, port: int, payload: dict):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(c.close)
+        c.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps(payload).encode("utf-8"),
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+        )
+        r = c.getresponse()
+        return r.status, r.read()
+
+    def test_tool_call_json_seeded_and_unseeded(self):
+        c0 = {"name": "get_weather", "arguments": {"city": "Taipei"}}
+        want_42_0 = "call_" + hashlib.sha256(b"42:0").hexdigest()[:16]
+        want_42_1 = "call_" + hashlib.sha256(b"42:1").hexdigest()[:16]
+        want_0_0 = "call_" + hashlib.sha256(b"0:0").hexdigest()[:16]
+
+        self.assertEqual(seeded_tool_call_id(42, 0), want_42_0)
+        self.assertEqual(tool_call_json(c0, 0, seed=42), {
+            "index": 0,
+            "id": want_42_0,
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Taipei"}'},
+        })
+        self.assertEqual(tool_call_json(c0, seed=42, call_index=1), {
+            "id": want_42_1,
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Taipei"}'},
+        })
+        # seed=0 is a valid fixed seed (not treated as falsy)
+        self.assertEqual(tool_call_json(c0, 0, seed=0)["id"], want_0_0)
+        # unseeded falls back to random uuid4 (24 hex chars)
+        u1 = tool_call_json(c0)["id"]
+        u2 = tool_call_json(c0)["id"]
+        self.assertRegex(u1, r"^call_[0-9a-f]{24}$")
+        self.assertNotEqual(u1, u2)
+
+    def test_http_fixed_server_seed_and_explicit_seed_replay(self):
+        tools = [
+            {"type": "function", "function": {"name": "alpha", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "beta", "parameters": {"type": "object"}}},
+        ]
+        # 1. Server started with default_seed=42: requests omitting "seed" replay identically (stream & non-stream)
+        runner, port = self._start_tool_server(default_seed=42)
+        want_0 = "call_" + hashlib.sha256(b"42:0").hexdigest()[:16]
+        want_1 = "call_" + hashlib.sha256(b"42:1").hexdigest()[:16]
+
+        for _ in range(2):
+            code, raw = self._post(port, {"messages": [{"role": "user", "content": "hi"}], "tools": tools, "stream": False})
+            self.assertEqual(code, 200)
+            tcs = json.loads(raw)["choices"][0]["message"]["tool_calls"]
+            self.assertEqual([t["id"] for t in tcs], [want_0, want_1])
+            self.assertNotIn("index", tcs[0])
+
+        code, raw = self._post(port, {"messages": [{"role": "user", "content": "hi"}], "tools": tools, "stream": True})
+        self.assertEqual(code, 200)
+        stream_ids = []
+        for line in raw.decode("utf-8").splitlines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                ev = json.loads(line[6:])
+                delta = ev["choices"][0]["delta"] if ev.get("choices") else {}
+                if "tool_calls" in delta:
+                    stream_ids.append(delta["tool_calls"][0]["id"])
+        self.assertEqual(stream_ids, [want_0, want_1])
+
+        # Explicit request seed overrides server default_seed
+        code, raw = self._post(port, {"messages": [{"role": "user", "content": "hi"}], "tools": tools, "seed": 99})
+        self.assertEqual(code, 200)
+        tcs_99 = json.loads(raw)["choices"][0]["message"]["tool_calls"]
+        self.assertEqual([t["id"] for t in tcs_99], [
+            "call_" + hashlib.sha256(b"99:0").hexdigest()[:16],
+            "call_" + hashlib.sha256(b"99:1").hexdigest()[:16],
+        ])
+        self.assertEqual(runner.seen_seeds, [(42, 42), (42, 42), (42, 42), (99, 99)])
+
+        # 2. Unseeded server: omitted seed uses random uuid4 IDs + auto-increment seed0; explicit seed is deterministic
+        runner2, port2 = self._start_tool_server(default_seed=None)
+        _, r_u1 = self._post(port2, {"messages": [{"role": "user", "content": "hi"}], "tools": tools})
+        _, r_u2 = self._post(port2, {"messages": [{"role": "user", "content": "hi"}], "tools": tools})
+        ids_u1 = [t["id"] for t in json.loads(r_u1)["choices"][0]["message"]["tool_calls"]]
+        ids_u2 = [t["id"] for t in json.loads(r_u2)["choices"][0]["message"]["tool_calls"]]
+        self.assertNotEqual(ids_u1, ids_u2)
+        self.assertRegex(ids_u1[0], r"^call_[0-9a-f]{24}$")
+
+        _, r_s1 = self._post(port2, {"messages": [{"role": "user", "content": "hi"}], "tools": tools, "seed": 7})
+        _, r_s2 = self._post(port2, {"messages": [{"role": "user", "content": "hi"}], "tools": tools, "seed": 7})
+        ids_s1 = [t["id"] for t in json.loads(r_s1)["choices"][0]["message"]["tool_calls"]]
+        ids_s2 = [t["id"] for t in json.loads(r_s2)["choices"][0]["message"]["tool_calls"]]
+        self.assertEqual(ids_s1, ids_s2)
+        self.assertEqual(ids_s1[0], "call_" + hashlib.sha256(b"7:0").hexdigest()[:16])
+        self.assertEqual(runner2.seen_seeds, [(None, 1), (None, 2), (7, 7), (7, 7)])
+
+    def test_cli_serve_seed_flag_and_env(self):
+        ap = cli.build_parser()
+        args = ap.parse_args(["serve", "--seed", "42", "--seed0", "9"])
+        self.assertEqual(args.seed, 42)
+        self.assertEqual(args.seed0, 9)
+        self.assertEqual(cli._serve_default_seed(args), 42)
+
+        args_none = ap.parse_args(["serve"])
+        with mock.patch.dict(os.environ, {"YASAKANI_SEED": "123"}, clear=False):
+            self.assertEqual(cli._serve_default_seed(args_none), 123)
+        with mock.patch.dict(os.environ, {"YASAKANI_SEED": "bad"}, clear=False):
+            with self.assertRaisesRegex(YasakaniError, "YASAKANI_SEED"):
+                cli._serve_default_seed(args_none)
 
 if __name__ == "__main__":
     unittest.main()

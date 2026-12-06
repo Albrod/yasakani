@@ -458,6 +458,16 @@ platform path separator) to mask output token IDs (`-inf` logits before greedy a
 * Qwen3.8 model folders only: with an Inkling-2 model folder, `--suppress-tokens` is refused and `YASAKANI_SUPPRESS_TOKENS` is
   ignored with a note.
 
+### Fixed replay seed (`--seed`) and directional steering (`--steer`)
+
+`yasakani serve` accepts `--seed SEED` (or `YASAKANI_SEED`) as a fixed default replay seed whenever a request omits `seed` (alongside `--seed0` for incremental defaults). When a request runs with an effective integer seed (from request `seed` or server `--seed`), emitted tool-call IDs are deterministic `call_<sha256(f"{seed}:{index}")[:16]>` values instead of random UUIDs.
+
+`yasakani serve`, `yasakani chat`, and `yasakani bench` accept repeatable `--steer SPEC` (or `YASAKANI_STEER`, separated by `;`) for Qwen4-35B-A3B model folders (`FILE[:scale=S,attn=A,ffn=F,norm=0|1]`):
+
+* **`steer_v1` `.safetensors`**: `__metadata__` (`format="steer_v1"`, `hidden_size`, `num_layers`, `preserve_norm`, `site="subblock"`) with `attn_in`/`attn_out`/`attn_scale` and `ffn_in`/`ffn_out`/`ffn_scale` tensors (`F32`/`F16`/`BF16`), applied before the residual scatter.
+* **Raw `.f32` `[num_layers, hidden_size]`**: backward-compatible vector stack (`ffn=1.0, attn=0.0, norm=0` by default, overridable per spec).
+* **Zero-cost default**: omitting `--steer` (or setting effective scale `0`) allocates `0` GPU VRAM and skips steering kernels cleanly.
+
 ### Extended context with 2x YaRN (`--yarn2`, experimental)
 
 `yasakani serve`, `yasakani chat` and `yasakani bench` accept `--yarn2` (experimental) to turn on 2x YaRN rotary scaling

@@ -847,6 +847,7 @@ inline Q4SpecAcceptResult q4_speculative_verify_slot(
 #include "q4_moe_lnord.cuh"
 #include "q4_lnord_dense.cuh"
 #include "q4_dflash2.hpp"
+#include "q4_steer.hpp"
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
 #include <atomic>
@@ -1015,6 +1016,9 @@ class EngineQwen4 {
   // On-demand Vision Tower (0 GiB VRAM in text-only mode!) + 3D MRoPE Multimodal Prefill
   void load_vision(const std::string& yskn_path);
   void unload_vision();
+  void add_steer(const std::string& steer_spec);
+  void clear_steer();
+  int steer_count() const noexcept { return steer_.count(); }
   bool has_vision() const { return vision_ && vision_->is_loaded(); }
   size_t vision_vram_bytes() const {
     return (vision_ && vision_->is_loaded()) ? (vision_->weight_bytes() + vision_->scratch_bytes()) : 0u;
@@ -1077,7 +1081,7 @@ class EngineQwen4 {
   }
   size_t vram_bytes() const {
     return vram_alloc_ + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
-           loop_.adapter_bytes + loop_.scratch_bytes;
+           loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes();
   }
   size_t fixed_state_bytes() const {
     const size_t extra_gdn = (n_gdn_total_ > n_gdn_base_) ? size_t(n_gdn_total_ - n_gdn_base_) : 0u;
@@ -1111,7 +1115,8 @@ class EngineQwen4 {
                   const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
                   float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl);
   void run_out_hc_combine(const Q4Weight& w_out, const float* act_f32, const __half* act_h,
-                          const Q4HcCombineNormDesc& hc_desc, int T, bool use_pdl, bool act_prepped = false);
+                          const Q4HcCombineNormDesc& hc_desc, int T, bool use_pdl, bool act_prepped = false,
+                          int layer_idx = -1);
   void run_decoder_layer(int lid, const Q4LoopLayerSlot* extra_slot,
                          int T, bool verify_m8, bool sparse_now, int max_groups_cap,
                          bool use_pdl_hc, bool use_pdl_lin, bool pf_prof,
@@ -1261,6 +1266,7 @@ class EngineQwen4 {
   int32_t* d_ver_idx_m_snap_ = nullptr;   // [10, 8, 2]      (640 B)
 
   // On-Demand Vision Tower + 3D MRoPE State (0 GiB VRAM in text-only mode!)
+  Q4SteerEngine steer_{};
   std::unique_ptr<Qwen4VisionEngine> vision_;
   int rope_delta_ = 0;  // 0 for text-only; mrope_position_delta after multimodal prefill
 

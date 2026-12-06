@@ -39,6 +39,7 @@ UNSUPPORTED = {
     "loop_adapter": "--loop-adapter is for Qwen3.8-27B model folders only (not for Inkling-2)",
     "loop_omega": "--loop-omega is for Qwen3.8-27B model folders only (not for Inkling-2)",
     "loop_all_tokens": "--loop-all-tokens is for Qwen3.8-27B model folders only (not for Inkling-2)",
+    "steer": "--steer is for Qwen4-35B-A3B model folders only (not for Inkling-2)",
 }
 
 
@@ -76,6 +77,9 @@ def refuse_unsupported(args, images: bool = False) -> None:
     if (os.environ.get("YASAKANI_SUPPRESS_TOKENS") or "").strip() and not getattr(args, "suppress_env_noted", False):
         args.suppress_env_noted = True           # serve and bench come here twice
         _say("note: ignoring YASAKANI_SUPPRESS_TOKENS: output token suppression is not supported for Inkling-2 models yet")
+    if (os.environ.get("YASAKANI_STEER") or "").strip() and not getattr(args, "steer_env_noted", False):
+        args.steer_env_noted = True
+        _say("note: ignoring YASAKANI_STEER: directional steering is for Qwen4-35B-A3B model folders only")
 
 
 def context_of(args, pack: ink.Ink2Pack) -> int:
@@ -544,9 +548,10 @@ def cmd_chat(args) -> int:
 
 # ---- serve ------------------------------------------------------------------------------------------------------------------------
 def cmd_serve(args) -> int:
-    from .cli import _stop_on_signals
+    from .cli import _serve_default_seed, _stop_on_signals
     from .server import ApiState, ServerConfig, bind
     refuse_unsupported(args)
+    default_seed = _serve_default_seed(args)
     local = args.host in ("127.0.0.1", "localhost", "::1")
     if not local and not args.api_key:
         raise YasakaniError("refusing to listen on %s without --api-key: anyone who can reach this computer could use the GPU" % args.host)
@@ -559,7 +564,7 @@ def cmd_serve(args) -> int:
     context_of(args, pack)
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, model_id=pack.model_id,
                        default_max_tokens=args.default_max_tokens, max_tokens_cap=args.max_tokens_cap,
-                       hf_inkling2=True, prefix_cache_mb=prefix_cache_mb)
+                       hf_inkling2=True, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed)
     cfg.no_response_format = True                # converted Inkling-2 rejects response_format with HTTP 400
     cfg.sampling_defaults = dict(pack.sampling)
     cfg.effort_aliases = dict(ink.EFFORT_ALIASES)

@@ -1,0 +1,966 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+// Universal stackable subblock directional steering for Qwen4-35B-A3B (`steer_v1` safetensors & raw `.f32`).
+#include "q4_steer.hpp"
+#include "q4_format.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace yskn_q4 {
+namespace {
+
+inline void steer_cuda_chk(cudaError_t e, const char* msg) {
+  if (e != cudaSuccess) {
+    throw std::runtime_error(std::string("CUDA error in ") + msg + ": " + cudaGetErrorString(e));
+  }
+}
+
+std::string ascii_lower(std::string s) {
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+bool ends_with_ci(const std::string& s, const std::string& suf) {
+  if (s.size() < suf.size()) return false;
+  return ascii_lower(s.substr(s.size() - suf.size())) == ascii_lower(suf);
+}
+
+float parse_finite_float(const std::string& raw, const std::string& opt_name) {
+  if (raw.empty()) {
+    throw std::runtime_error("Invalid --steer option '" + opt_name + "': empty value");
+  }
+  char* end = nullptr;
+  const float v = std::strtof(raw.c_str(), &end);
+  if (end != raw.c_str() + raw.size() || !std::isfinite(v)) {
+    throw std::runtime_error("Invalid --steer option '" + opt_name + "': expected finite float, got '" + raw + "'");
+  }
+  return v;
+}
+
+bool parse_bool_flag(const std::string& raw, const std::string& opt_name) {
+  const std::string low = ascii_lower(raw);
+  if (low == "1" || low == "true") return true;
+  if (low == "0" || low == "false") return false;
+  throw std::runtime_error("Invalid --steer option '" + opt_name + "': expected 0 or 1, got '" + raw + "'");
+}
+
+int parse_meta_int(const nlohmann::json& j, const char* key) {
+  if (!j.contains(key)) {
+    throw std::runtime_error(std::string("Missing steer_v1 metadata key: ") + key);
+  }
+  const auto& v = j.at(key);
+  if (v.is_number_integer()) {
+    return v.get<int>();
+  }
+  if (v.is_string()) {
+    const std::string s = v.get<std::string>();
+    if (s.empty()) throw std::runtime_error(std::string("Invalid steer_v1 metadata key: ") + key);
+    char* end = nullptr;
+    const long long val = std::strtoll(s.c_str(), &end, 10);
+    if (end != s.c_str() + s.size()) {
+      throw std::runtime_error(std::string("Invalid steer_v1 integer metadata '") + key + "': " + s);
+    }
+    return static_cast<int>(val);
+  }
+  throw std::runtime_error(std::string("Invalid steer_v1 metadata type for key: ") + key);
+}
+
+bool parse_meta_bool(const nlohmann::json& j, const char* key, bool default_val) {
+  if (!j.contains(key)) return default_val;
+  const auto& v = j.at(key);
+  if (v.is_boolean()) return v.get<bool>();
+  if (v.is_number_integer()) {
+    const int n = v.get<int>();
+    if (n == 0 || n == 1) return n != 0;
+  }
+  if (v.is_string()) {
+    return parse_bool_flag(v.get<std::string>(), key);
+  }
+  throw std::runtime_error(std::string("Invalid steer_v1 metadata value for key: ") + key);
+}
+
+inline float f16_bits_to_f32(uint16_t h) {
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  const uint32_t exp  = (h >> 10) & 0x1Fu;
+  const uint32_t mant = h & 0x03FFu;
+  uint32_t out = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      out = sign;
+    } else {
+      uint32_t m = mant;
+      int e = -14;
+      while ((m & 0x0400u) == 0) {
+        m <<= 1;
+        --e;
+      }
+      m &= 0x03FFu;
+      out = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+    }
+  } else if (exp == 31) {
+    out = sign | 0x7F800000u | (mant << 13);
+  } else {
+    out = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &out, sizeof(float));
+  return f;
+}
+
+inline float bf16_bits_to_f32(uint16_t b) {
+  const uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(float));
+  return f;
+}
+
+struct StLoadedTensor {
+  std::vector<int64_t> shape;
+  std::vector<float> data;
+};
+
+StLoadedTensor read_safetensor_f32(
+    const nlohmann::json& hdr, const MmapFile& mf, size_t data_base, const std::string& name) {
+  if (!hdr.contains(name) || !hdr.at(name).is_object()) {
+    throw std::runtime_error("Missing steer_v1 tensor: " + name);
+  }
+  const auto& t = hdr.at(name);
+  if (!t.contains("dtype") || !t.at("dtype").is_string() ||
+      !t.contains("shape") || !t.at("shape").is_array() ||
+      !t.contains("data_offsets") || !t.at("data_offsets").is_array() ||
+      t.at("data_offsets").size() != 2) {
+    throw std::runtime_error("Invalid steer_v1 tensor header for: " + name);
+  }
+  const std::string dtype = t.at("dtype").get<std::string>();
+  size_t elem_bytes = 0;
+  if (dtype == "F32") elem_bytes = 4;
+  else if (dtype == "F16" || dtype == "BF16") elem_bytes = 2;
+  else throw std::runtime_error("Unsupported steer_v1 tensor dtype '" + dtype + "' for: " + name);
+
+  StLoadedTensor out;
+  size_t numel = 1;
+  for (const auto& dv : t.at("shape")) {
+    if (!dv.is_number_integer()) throw std::runtime_error("Invalid steer_v1 shape for: " + name);
+    const int64_t d = dv.get<int64_t>();
+    if (d < 0) throw std::runtime_error("Invalid negative steer_v1 dimension for: " + name);
+    out.shape.push_back(d);
+    if (d == 0) {
+      numel = 0;
+    } else if (numel > (SIZE_MAX / static_cast<size_t>(d))) {
+      throw std::runtime_error("Invalid steer_v1 tensor size overflow for: " + name);
+    } else {
+      numel *= static_cast<size_t>(d);
+    }
+  }
+  const uint64_t off0 = t.at("data_offsets").at(0).get<uint64_t>();
+  const uint64_t off1 = t.at("data_offsets").at(1).get<uint64_t>();
+  const uint64_t base_u64 = static_cast<uint64_t>(data_base);
+  const uint64_t size_u64 = static_cast<uint64_t>(mf.size);
+  if (base_u64 > size_u64 || off1 < off0 || off1 > (size_u64 - base_u64)) {
+    throw std::runtime_error("Truncated steer_v1 tensor data for: " + name);
+  }
+  if (off1 - off0 != static_cast<uint64_t>(numel) * elem_bytes) {
+    throw std::runtime_error("Invalid steer_v1 byte size for tensor: " + name);
+  }
+
+  out.data.resize(numel);
+  const uint8_t* src = mf.base + data_base + off0;
+  if (dtype == "F32") {
+    if (numel > 0) std::memcpy(out.data.data(), src, numel * sizeof(float));
+  } else if (dtype == "F16") {
+    for (size_t i = 0; i < numel; ++i) {
+      uint16_t bits = 0;
+      std::memcpy(&bits, src + i * 2, sizeof(uint16_t));
+      out.data[i] = f16_bits_to_f32(bits);
+    }
+  } else {
+    for (size_t i = 0; i < numel; ++i) {
+      uint16_t bits = 0;
+      std::memcpy(&bits, src + i * 2, sizeof(uint16_t));
+      out.data[i] = bf16_bits_to_f32(bits);
+    }
+  }
+  for (size_t i = 0; i < numel; ++i) {
+    if (!std::isfinite(out.data[i])) {
+      throw std::runtime_error("Invalid non-finite float in steer_v1 tensor: " + name);
+    }
+  }
+  return out;
+}
+
+bool vec_is_nonzero(const float* v, int D) {
+  for (int d = 0; d < D; ++d) {
+    if (v[d] != 0.0f) return true;
+  }
+  return false;
+}
+
+bool load_steer_v1_subblock(
+    const nlohmann::json& hdr, const MmapFile& mf, size_t data_base,
+    const std::string& prefix, int L, int D, float block_mult, bool preserve_norm,
+    bool& out_present, int& out_K, bool& out_symmetric,
+    std::vector<float>& out_in, std::vector<float>& out_out, std::vector<float>& out_scales) {
+  const std::string k_in = prefix + "_in";
+  const std::string k_out = prefix + "_out";
+  const std::string k_sc = prefix + "_scale";
+  const bool has_in = hdr.contains(k_in);
+  const bool has_out = hdr.contains(k_out);
+  const bool has_sc = hdr.contains(k_sc);
+  if (!has_in) {
+    if (has_out || has_sc) {
+      throw std::runtime_error("Invalid steer_v1: '" + prefix + "_out'/'_scale' present without '" + k_in + "'");
+    }
+    out_present = false;
+    out_K = 0;
+    return false;
+  }
+
+  auto normalize_subblock_k = [L, D](const std::vector<int64_t>& shape, const std::string& name) -> int {
+    if (shape.size() == 3 && shape[0] == L && shape[2] == D) {
+      return static_cast<int>(shape[1]);
+    }
+    if (shape.size() == 2 && shape[0] == L && shape[1] == D) {
+      return 1;
+    }
+    throw std::runtime_error("Invalid steer_v1 tensor shape for '" + name + "' (expected [num_layers, K, hidden_size])");
+  };
+
+  out_present = true;
+  StLoadedTensor tin = read_safetensor_f32(hdr, mf, data_base, k_in);
+  const int K = normalize_subblock_k(tin.shape, k_in);
+  out_K = K;
+  out_in = std::move(tin.data);
+
+  if (has_out) {
+    StLoadedTensor tout = read_safetensor_f32(hdr, mf, data_base, k_out);
+    const int out_K_norm = normalize_subblock_k(tout.shape, k_out);
+    if (out_K_norm != K || tout.data.size() != out_in.size()) {
+      throw std::runtime_error("Invalid steer_v1 tensor shape mismatch between '" + k_in + "' and '" + k_out + "'");
+    }
+    out_symmetric = false;
+    out_out = std::move(tout.data);
+  } else {
+    out_symmetric = true;
+    out_out.clear();
+  }
+
+  out_scales.assign(static_cast<size_t>(L) * static_cast<size_t>(K), block_mult);
+  if (has_sc) {
+    StLoadedTensor tsc = read_safetensor_f32(hdr, mf, data_base, k_sc);
+    if (tsc.shape.size() == 1 && tsc.shape[0] == L) {
+      for (int l = 0; l < L; ++l) {
+        const float sv = tsc.data[static_cast<size_t>(l)] * block_mult;
+        for (int k = 0; k < K; ++k) {
+          out_scales[static_cast<size_t>(l) * K + k] = sv;
+        }
+      }
+    } else if (tsc.shape.size() == 2 && tsc.shape[0] == L && tsc.shape[1] == K) {
+      for (size_t i = 0; i < tsc.data.size(); ++i) {
+        out_scales[i] = tsc.data[i] * block_mult;
+      }
+    } else {
+      throw std::runtime_error("Invalid steer_v1 tensor shape for '" + k_sc + "' (expected [L] or [L, K])");
+    }
+  }
+  (void)preserve_norm;
+  return true;
+}
+
+bool looks_like_safetensors(const MmapFile& mf) {
+  if (mf.size < 10) return false;
+  uint64_t hdr_len = 0;
+  std::memcpy(&hdr_len, mf.base, sizeof(uint64_t));
+  if (hdr_len == 0 || hdr_len > 64ull * 1024ull * 1024ull || 8ull + hdr_len > mf.size) return false;
+  for (size_t i = 8; i < 8 + static_cast<size_t>(hdr_len); ++i) {
+    const unsigned char c = mf.base[i];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+    return c == '{';
+  }
+  return false;
+}
+
+// ---- CUDA Kernels (portable across sm_86, sm_89, sm_120a, sm_121) --------------------------------------------------
+
+__device__ __forceinline__ float steer_sqrt_rn(float x) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP)
+  return sqrtf(x);
+#else
+  return __fsqrt_rn(x);
+#endif
+}
+
+__device__ __forceinline__ float steer_div_rn(float a, float b) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP)
+  return a / b;
+#else
+  return __fdiv_rn(a, b);
+#endif
+}
+
+__device__ __forceinline__ float steer_block_sum(float v, float* s_red, int warp, int lane) {
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, off);
+  }
+  if (lane == 0) s_red[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (lane < 8) ? s_red[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      tot += __shfl_xor_sync(0xffffffffu, tot, off);
+    }
+    if (lane == 0) s_red[0] = tot;
+  }
+  __syncthreads();
+  const float res = s_red[0];
+  __syncthreads();
+  return res;
+}
+
+__global__ void k_q4_steer_subblock_smem(
+    float* __restrict__ y,
+    int T,
+    int D,
+    const Q4SteerLayerOp* __restrict__ ops,
+    int n_ops) {
+  extern __shared__ float smem[];
+  float* s_y = smem;
+  float* s_out = smem + D;
+  __shared__ float s_red[8];
+
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= T) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  float* y_tok = y + static_cast<size_t>(t) * static_cast<size_t>(D);
+  for (int d = tid; d < D; d += 256) {
+    const float v = y_tok[d];
+    s_y[d] = v;
+    s_out[d] = v;
+  }
+  __syncthreads();
+
+  for (int oi = 0; oi < n_ops; ++oi) {
+    const Q4SteerLayerOp op = ops[oi];
+    float norm_before = 0.0f;
+    if (op.preserve_norm) {
+      float ss = 0.0f;
+      for (int d = tid; d < D; d += 256) {
+        const float v = s_y[d];
+        ss = fmaf(v, v, ss);
+      }
+      norm_before = steer_sqrt_rn(steer_block_sum(ss, s_red, warp, lane));
+    }
+
+    bool any_edit = false;
+    for (int k = 0; k < op.K; ++k) {
+      const float sc = op.d_scale[k];
+      if (sc == 0.0f) continue;
+      const float* qk = op.d_in + static_cast<size_t>(k) * static_cast<size_t>(D);
+      const float* pk = op.d_out + static_cast<size_t>(k) * static_cast<size_t>(D);
+      float dot_part = 0.0f;
+      for (int d = tid; d < D; d += 256) {
+        dot_part = fmaf(qk[d], s_y[d], dot_part);
+      }
+      const float ck = steer_block_sum(dot_part, s_red, warp, lane);
+      const float wk = sc * ck;
+      if (wk != 0.0f) {
+        any_edit = true;
+        for (int d = tid; d < D; d += 256) {
+          s_out[d] = fmaf(-wk, pk[d], s_out[d]);
+        }
+        __syncthreads();
+      }
+    }
+
+    if (op.preserve_norm && any_edit) {
+      float ss_after = 0.0f;
+      for (int d = tid; d < D; d += 256) {
+        const float v = s_out[d];
+        ss_after = fmaf(v, v, ss_after);
+      }
+      const float norm_after = steer_sqrt_rn(steer_block_sum(ss_after, s_red, warp, lane));
+      if (norm_after > 1e-8f) {
+        const float ratio = steer_div_rn(norm_before, norm_after);
+        for (int d = tid; d < D; d += 256) {
+          s_out[d] *= ratio;
+        }
+        __syncthreads();
+      }
+    }
+
+    if (oi + 1 < n_ops) {
+      for (int d = tid; d < D; d += 256) {
+        s_y[d] = s_out[d];
+      }
+      __syncthreads();
+    }
+  }
+
+  for (int d = tid; d < D; d += 256) {
+    y_tok[d] = s_out[d];
+  }
+}
+
+__global__ void k_q4_steer_subblock_large(
+    float* __restrict__ y,
+    float* __restrict__ scratch,
+    int T,
+    int D,
+    const Q4SteerLayerOp* __restrict__ ops,
+    int n_ops) {
+  __shared__ float s_red[8];
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= T) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  float* y_tok = y + static_cast<size_t>(t) * static_cast<size_t>(D);
+  float* out_tok = scratch + static_cast<size_t>(t) * static_cast<size_t>(D);
+
+  for (int oi = 0; oi < n_ops; ++oi) {
+    const Q4SteerLayerOp op = ops[oi];
+    for (int d = tid; d < D; d += 256) {
+      out_tok[d] = y_tok[d];
+    }
+    __syncthreads();
+
+    float norm_before = 0.0f;
+    if (op.preserve_norm) {
+      float ss = 0.0f;
+      for (int d = tid; d < D; d += 256) {
+        const float v = y_tok[d];
+        ss = fmaf(v, v, ss);
+      }
+      norm_before = steer_sqrt_rn(steer_block_sum(ss, s_red, warp, lane));
+    }
+
+    bool any_edit = false;
+    for (int k = 0; k < op.K; ++k) {
+      const float sc = op.d_scale[k];
+      if (sc == 0.0f) continue;
+      const float* qk = op.d_in + static_cast<size_t>(k) * static_cast<size_t>(D);
+      const float* pk = op.d_out + static_cast<size_t>(k) * static_cast<size_t>(D);
+      float dot_part = 0.0f;
+      for (int d = tid; d < D; d += 256) {
+        dot_part = fmaf(qk[d], y_tok[d], dot_part);
+      }
+      const float ck = steer_block_sum(dot_part, s_red, warp, lane);
+      const float wk = sc * ck;
+      if (wk != 0.0f) {
+        any_edit = true;
+        for (int d = tid; d < D; d += 256) {
+          out_tok[d] = fmaf(-wk, pk[d], out_tok[d]);
+        }
+        __syncthreads();
+      }
+    }
+
+    if (op.preserve_norm && any_edit) {
+      float ss_after = 0.0f;
+      for (int d = tid; d < D; d += 256) {
+        const float v = out_tok[d];
+        ss_after = fmaf(v, v, ss_after);
+      }
+      const float norm_after = steer_sqrt_rn(steer_block_sum(ss_after, s_red, warp, lane));
+      if (norm_after > 1e-8f) {
+        const float ratio = steer_div_rn(norm_before, norm_after);
+        for (int d = tid; d < D; d += 256) {
+          out_tok[d] *= ratio;
+        }
+        __syncthreads();
+      }
+    }
+
+    for (int d = tid; d < D; d += 256) {
+      y_tok[d] = out_tok[d];
+    }
+    __syncthreads();
+  }
+}
+
+}  // namespace
+
+Q4SteerSpec parse_q4_steer_spec(const std::string& raw) {
+  if (raw.empty()) {
+    throw std::runtime_error("Invalid --steer specification: empty string");
+  }
+  Q4SteerSpec spec;
+  spec.raw = raw;
+
+  const size_t colon = raw.rfind(':');
+  bool has_opts = false;
+  if (colon != std::string::npos) {
+    // Preserve Windows drive prefixes like `C:\path\file.f32` when no `:opts` suffix follows.
+    const bool win_drive =
+        (colon == 1 && std::isalpha(static_cast<unsigned char>(raw[0])) != 0 &&
+         (raw.size() == 2 || raw[2] == '/' || raw[2] == '\\'));
+    if (!win_drive) {
+      has_opts = true;
+      spec.path = raw.substr(0, colon);
+      const std::string opts = raw.substr(colon + 1);
+      if (spec.path.empty()) {
+        throw std::runtime_error("Invalid --steer specification (missing file path): " + raw);
+      }
+      if (opts.empty()) {
+        throw std::runtime_error("Invalid --steer specification (trailing ':' without options): " + raw);
+      }
+      size_t start = 0;
+      while (start <= opts.size()) {
+        const size_t comma = opts.find(',', start);
+        const std::string item =
+            (comma == std::string::npos) ? opts.substr(start) : opts.substr(start, comma - start);
+        if (item.empty()) {
+          throw std::runtime_error("Invalid --steer option (empty clause) in: " + raw);
+        }
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= item.size()) {
+          throw std::runtime_error("Invalid --steer option '" + item + "' (expected key=value)");
+        }
+        const std::string k = ascii_lower(item.substr(0, eq));
+        const std::string v = item.substr(eq + 1);
+        if (k == "scale") {
+          spec.scale = parse_finite_float(v, "scale");
+        } else if (k == "attn") {
+          spec.has_attn = true;
+          spec.attn = parse_finite_float(v, "attn");
+        } else if (k == "ffn") {
+          spec.has_ffn = true;
+          spec.ffn = parse_finite_float(v, "ffn");
+        } else if (k == "norm") {
+          spec.has_norm = true;
+          spec.preserve_norm = parse_bool_flag(v, "norm");
+        } else {
+          throw std::runtime_error("Invalid --steer option key '" + k + "' (expected scale, attn, ffn, or norm)");
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+      }
+    }
+  }
+  if (!has_opts) {
+    spec.path = raw;
+  }
+  if (spec.path.empty()) {
+    throw std::runtime_error("Invalid --steer specification: missing file path");
+  }
+  return spec;
+}
+
+void launch_q4_steer_subblock(
+    float* d_y, int T, int D, const Q4SteerLayerOp* d_ops, int n_ops,
+    float* d_scratch_opt, size_t scratch_floats, cudaStream_t stream) {
+  if (!d_y || T <= 0 || D <= 0 || !d_ops || n_ops <= 0) return;
+  if (D <= 4096) {
+    const size_t smem_bytes = static_cast<size_t>(2 * D) * sizeof(float);
+    k_q4_steer_subblock_smem<<<dim3(T), 256, smem_bytes, stream>>>(d_y, T, D, d_ops, n_ops);
+  } else {
+    if (!d_scratch_opt || scratch_floats < static_cast<size_t>(T) * static_cast<size_t>(D)) {
+      throw std::runtime_error("Invalid steer scratch buffer for large hidden_size");
+    }
+    k_q4_steer_subblock_large<<<dim3(T), 256, 0, stream>>>(d_y, d_scratch_opt, T, D, d_ops, n_ops);
+  }
+}
+
+void Q4SteerEngine::clear() noexcept {
+  for (auto& e : entries_) {
+    for (const auto& a : e->gpu_allocs) {
+      if (a.ptr) cudaFree(a.ptr);
+    }
+  }
+  entries_.clear();
+  if (d_all_ops_) {
+    cudaFree(d_all_ops_);
+    d_all_ops_ = nullptr;
+  }
+  d_all_ops_bytes_ = 0;
+  if (d_large_scratch_) {
+    cudaFree(d_large_scratch_);
+    d_large_scratch_ = nullptr;
+  }
+  d_large_scratch_floats_ = 0;
+  attn_off_.clear();
+  attn_cnt_.clear();
+  ffn_off_.clear();
+  ffn_cnt_.clear();
+  any_active_ = false;
+  total_vram_bytes_ = 0;
+  hidden_size_ = 0;
+  num_layers_ = 0;
+}
+
+void Q4SteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int num_layers, cudaStream_t stream) {
+  if (hidden_size <= 0 || num_layers <= 0) {
+    throw std::runtime_error("Invalid model geometry for steering");
+  }
+  if (!entries_.empty() && (hidden_size_ != hidden_size || num_layers_ != num_layers)) {
+    throw std::runtime_error("Inconsistent hidden_size/num_layers across steering specs");
+  }
+  const Q4SteerSpec spec = parse_q4_steer_spec(raw_spec);
+  MmapFile mf;
+  mf.open(spec.path);
+
+  const int L = num_layers;
+  const int D = hidden_size;
+
+  bool attn_present = false, attn_sym = true, attn_norm = false;
+  int attn_K = 0;
+  std::vector<float> attn_in, attn_out, attn_scales;
+
+  bool ffn_present = false, ffn_sym = true, ffn_norm = false;
+  int ffn_K = 0;
+  std::vector<float> ffn_in, ffn_out, ffn_scales;
+
+  bool shared_raw_f32 = false;
+  std::vector<float> raw_vecs;
+
+  const bool is_st = ends_with_ci(spec.path, ".safetensors") ||
+                     (!ends_with_ci(spec.path, ".f32") && looks_like_safetensors(mf));
+
+  if (is_st) {
+    if (mf.size < 8) {
+      throw std::runtime_error("Truncated steer_v1 safetensors file: " + spec.path);
+    }
+    uint64_t hdr_len = 0;
+    std::memcpy(&hdr_len, mf.base, sizeof(uint64_t));
+    if (hdr_len == 0 || hdr_len > 64ull * 1024ull * 1024ull || 8ull + hdr_len > mf.size) {
+      throw std::runtime_error("Invalid steer_v1 safetensors header length in: " + spec.path);
+    }
+    nlohmann::json hdr;
+    try {
+      hdr = nlohmann::json::parse(mf.base + 8, mf.base + 8 + hdr_len);
+    } catch (const std::exception& ex) {
+      throw std::runtime_error(std::string("Invalid steer_v1 safetensors JSON header: ") + ex.what());
+    }
+    if (!hdr.is_object() || !hdr.contains("__metadata__") || !hdr.at("__metadata__").is_object()) {
+      throw std::runtime_error("Missing __metadata__ in steer_v1 safetensors: " + spec.path);
+    }
+    const auto& meta = hdr.at("__metadata__");
+    if (!meta.contains("format") || !meta.at("format").is_string() ||
+        meta.at("format").get<std::string>() != "steer_v1") {
+      throw std::runtime_error("Unsupported steer metadata format (expected 'steer_v1') in: " + spec.path);
+    }
+    const int file_H = parse_meta_int(meta, "hidden_size");
+    const int file_L = parse_meta_int(meta, "num_layers");
+    if (file_H != D || file_L != L) {
+      throw std::runtime_error("Invalid steer_v1 dimensions (file L=" + std::to_string(file_L) +
+                               ", D=" + std::to_string(file_H) + "; model L=" + std::to_string(L) +
+                               ", D=" + std::to_string(D) + ")");
+    }
+    if (meta.contains("site")) {
+      if (!meta.at("site").is_string() || meta.at("site").get<std::string>() != "subblock") {
+        throw std::runtime_error("Unsupported steer_v1 site (expected 'subblock') in: " + spec.path);
+      }
+    }
+    const bool meta_norm = parse_meta_bool(meta, "preserve_norm", false);
+    const bool eff_norm = spec.has_norm ? spec.preserve_norm : meta_norm;
+    const float attn_mult = spec.scale * (spec.has_attn ? spec.attn : 1.0f);
+    const float ffn_mult = spec.scale * (spec.has_ffn ? spec.ffn : 1.0f);
+    const size_t data_base = 8 + static_cast<size_t>(hdr_len);
+
+    load_steer_v1_subblock(hdr, mf, data_base, "attn", L, D, attn_mult, eff_norm,
+                           attn_present, attn_K, attn_sym, attn_in, attn_out, attn_scales);
+    load_steer_v1_subblock(hdr, mf, data_base, "ffn", L, D, ffn_mult, eff_norm,
+                           ffn_present, ffn_K, ffn_sym, ffn_in, ffn_out, ffn_scales);
+    attn_norm = eff_norm;
+    ffn_norm = eff_norm;
+    if (!attn_present && !ffn_present) {
+      throw std::runtime_error("Invalid steer_v1 file (neither 'attn_in' nor 'ffn_in' present): " + spec.path);
+    }
+  } else {
+    const size_t want_bytes = static_cast<size_t>(L) * static_cast<size_t>(D) * sizeof(float);
+    if (mf.size != want_bytes) {
+      throw std::runtime_error("Invalid raw .f32 steering file size (expected " + std::to_string(want_bytes) +
+                               " bytes for [" + std::to_string(L) + ", " + std::to_string(D) + "], got " +
+                               std::to_string(mf.size) + "): " + spec.path);
+    }
+    raw_vecs.resize(static_cast<size_t>(L) * static_cast<size_t>(D));
+    std::memcpy(raw_vecs.data(), mf.base, want_bytes);
+    for (float v : raw_vecs) {
+      if (!std::isfinite(v)) {
+        throw std::runtime_error("Invalid non-finite float in raw .f32 steering file: " + spec.path);
+      }
+    }
+    shared_raw_f32 = true;
+    const bool eff_norm = spec.has_norm ? spec.preserve_norm : false;
+    const float attn_mult = spec.scale * (spec.has_attn ? spec.attn : 0.0f);
+    const float ffn_mult = spec.scale * (spec.has_ffn ? spec.ffn : 1.0f);
+
+    attn_present = true;
+    attn_K = 1;
+    attn_sym = true;
+    attn_norm = eff_norm;
+    attn_scales.assign(static_cast<size_t>(L), attn_mult);
+
+    ffn_present = true;
+    ffn_K = 1;
+    ffn_sym = true;
+    ffn_norm = eff_norm;
+    ffn_scales.assign(static_cast<size_t>(L), ffn_mult);
+  }
+
+  auto entry = std::make_unique<LoadedEntry>();
+  entry->spec = spec;
+  entry->attn_slices.resize(static_cast<size_t>(L));
+  entry->ffn_slices.resize(static_cast<size_t>(L));
+
+  struct CleanupGuard {
+    std::vector<GpuAlloc>& allocs;
+    bool committed = false;
+    ~CleanupGuard() {
+      if (!committed) {
+        for (const auto& a : allocs) {
+          if (a.ptr) cudaFree(a.ptr);
+        }
+      }
+    }
+  } guard{entry->gpu_allocs, false};
+
+  auto gpu_upload = [&](const float* host_ptr, size_t n_floats, const char* tag) -> const float* {
+    if (n_floats == 0) return nullptr;
+    const size_t bytes = n_floats * sizeof(float);
+    void* d_ptr = nullptr;
+    steer_cuda_chk(cudaMalloc(&d_ptr, bytes), tag);
+    entry->gpu_allocs.push_back({d_ptr, bytes});
+    steer_cuda_chk(cudaMemcpyAsync(d_ptr, host_ptr, bytes, cudaMemcpyHostToDevice, stream), tag);
+    return static_cast<const float*>(d_ptr);
+  };
+
+  auto active_layers_for = [&](bool present, int K, bool sym,
+                               const std::vector<float>& vec_in,
+                               const std::vector<float>& vec_out,
+                               const std::vector<float>& scales) -> std::vector<uint8_t> {
+    std::vector<uint8_t> act(static_cast<size_t>(L), 0u);
+    if (!present || K <= 0) return act;
+    for (int l = 0; l < L; ++l) {
+      for (int k = 0; k < K; ++k) {
+        const float sc = scales[static_cast<size_t>(l) * K + k];
+        if (sc == 0.0f) continue;
+        const size_t off = (static_cast<size_t>(l) * K + k) * static_cast<size_t>(D);
+        if (vec_is_nonzero(vec_in.data() + off, D) &&
+            (sym || vec_is_nonzero(vec_out.data() + off, D))) {
+          act[static_cast<size_t>(l)] = 1u;
+          break;
+        }
+      }
+    }
+    return act;
+  };
+
+  auto upload_subblock = [&](const std::vector<uint8_t>& act, int K, bool sym, bool norm,
+                             const std::vector<float>& vec_in, const std::vector<float>& vec_out,
+                             const std::vector<float>& scales,
+                             std::vector<LayerSlice>& dst_slices,
+                             const float* preloaded_in_base) {
+    int n_active = 0;
+    for (uint8_t a : act) n_active += (a ? 1 : 0);
+    if (n_active == 0) return;
+
+    const size_t vec_stride = static_cast<size_t>(K) * static_cast<size_t>(D);
+    if (preloaded_in_base != nullptr) {
+      // Shared raw .f32: upload scales only for active layers, reuse shared vector buffer.
+      std::vector<float> packed_sc;
+      packed_sc.reserve(static_cast<size_t>(n_active) * static_cast<size_t>(K));
+      for (int l = 0; l < L; ++l) {
+        if (!act[static_cast<size_t>(l)]) continue;
+        for (int k = 0; k < K; ++k) {
+          packed_sc.push_back(scales[static_cast<size_t>(l) * K + k]);
+        }
+      }
+      const float* d_sc_base = gpu_upload(packed_sc.data(), packed_sc.size(), "steer_scale");
+      size_t cursor = 0;
+      for (int l = 0; l < L; ++l) {
+        if (!act[static_cast<size_t>(l)]) continue;
+        LayerSlice& sl = dst_slices[static_cast<size_t>(l)];
+        sl.d_in = preloaded_in_base + static_cast<size_t>(l) * vec_stride;
+        sl.d_out = sl.d_in;
+        sl.d_scale = d_sc_base + cursor * static_cast<size_t>(K);
+        sl.K = K;
+        sl.preserve_norm = norm ? 1 : 0;
+        ++cursor;
+      }
+      return;
+    }
+
+    std::vector<float> packed_in, packed_out, packed_sc;
+    packed_in.reserve(static_cast<size_t>(n_active) * vec_stride);
+    if (!sym) packed_out.reserve(static_cast<size_t>(n_active) * vec_stride);
+    packed_sc.reserve(static_cast<size_t>(n_active) * static_cast<size_t>(K));
+    for (int l = 0; l < L; ++l) {
+      if (!act[static_cast<size_t>(l)]) continue;
+      const size_t v_off = static_cast<size_t>(l) * vec_stride;
+      packed_in.insert(packed_in.end(), vec_in.begin() + v_off, vec_in.begin() + v_off + vec_stride);
+      if (!sym) {
+        packed_out.insert(packed_out.end(), vec_out.begin() + v_off, vec_out.begin() + v_off + vec_stride);
+      }
+      const size_t s_off = static_cast<size_t>(l) * static_cast<size_t>(K);
+      packed_sc.insert(packed_sc.end(), scales.begin() + s_off, scales.begin() + s_off + K);
+    }
+
+    const float* d_in_base = gpu_upload(packed_in.data(), packed_in.size(), "steer_in");
+    const float* d_out_base = sym ? d_in_base : gpu_upload(packed_out.data(), packed_out.size(), "steer_out");
+    const float* d_sc_base = gpu_upload(packed_sc.data(), packed_sc.size(), "steer_scale");
+
+    size_t cursor = 0;
+    for (int l = 0; l < L; ++l) {
+      if (!act[static_cast<size_t>(l)]) continue;
+      LayerSlice& sl = dst_slices[static_cast<size_t>(l)];
+      sl.d_in = d_in_base + cursor * vec_stride;
+      sl.d_out = d_out_base + cursor * vec_stride;
+      sl.d_scale = d_sc_base + cursor * static_cast<size_t>(K);
+      sl.K = K;
+      sl.preserve_norm = norm ? 1 : 0;
+      ++cursor;
+    }
+  };
+
+  if (shared_raw_f32) {
+    const auto act_attn = active_layers_for(attn_present, 1, true, raw_vecs, raw_vecs, attn_scales);
+    const auto act_ffn  = active_layers_for(ffn_present, 1, true, raw_vecs, raw_vecs, ffn_scales);
+    bool any_shared = false;
+    for (int l = 0; l < L; ++l) {
+      if (act_attn[static_cast<size_t>(l)] || act_ffn[static_cast<size_t>(l)]) {
+        any_shared = true;
+        break;
+      }
+    }
+    if (any_shared) {
+      const float* d_raw = gpu_upload(raw_vecs.data(), raw_vecs.size(), "steer_raw_f32");
+      upload_subblock(act_attn, 1, true, attn_norm, raw_vecs, raw_vecs, attn_scales, entry->attn_slices, d_raw);
+      upload_subblock(act_ffn, 1, true, ffn_norm, raw_vecs, raw_vecs, ffn_scales, entry->ffn_slices, d_raw);
+    }
+  } else {
+    const auto act_attn = active_layers_for(attn_present, attn_K, attn_sym, attn_in, attn_out, attn_scales);
+    const auto act_ffn  = active_layers_for(ffn_present, ffn_K, ffn_sym, ffn_in, ffn_out, ffn_scales);
+    upload_subblock(act_attn, attn_K, attn_sym, attn_norm, attn_in, attn_out, attn_scales, entry->attn_slices, nullptr);
+    upload_subblock(act_ffn, ffn_K, ffn_sym, ffn_norm, ffn_in, ffn_out, ffn_scales, entry->ffn_slices, nullptr);
+  }
+
+  hidden_size_ = D;
+  num_layers_ = L;
+  entries_.push_back(std::move(entry));
+  guard.committed = true;
+
+  try {
+    rebuild_device_table(stream);
+    steer_cuda_chk(cudaStreamSynchronize(stream), "steer upload sync");
+  } catch (...) {
+    // Roll back failed entry addition cleanly.
+    auto popped = std::move(entries_.back());
+    entries_.pop_back();
+    for (const auto& a : popped->gpu_allocs) {
+      if (a.ptr) cudaFree(a.ptr);
+    }
+    if (entries_.empty()) {
+      hidden_size_ = 0;
+      num_layers_ = 0;
+      any_active_ = false;
+      total_vram_bytes_ = 0;
+    } else {
+      rebuild_device_table(stream);
+    }
+    throw;
+  }
+}
+
+void Q4SteerEngine::rebuild_device_table(cudaStream_t stream) {
+  const int L = num_layers_;
+  std::vector<int> next_attn_off(static_cast<size_t>(L), 0);
+  std::vector<int> next_attn_cnt(static_cast<size_t>(L), 0);
+  std::vector<int> next_ffn_off(static_cast<size_t>(L), 0);
+  std::vector<int> next_ffn_cnt(static_cast<size_t>(L), 0);
+  std::vector<Q4SteerLayerOp> host_ops;
+
+  for (int l = 0; l < L; ++l) {
+    next_attn_off[static_cast<size_t>(l)] = static_cast<int>(host_ops.size());
+    for (const auto& e : entries_) {
+      const LayerSlice& sl = e->attn_slices[static_cast<size_t>(l)];
+      if (sl.K > 0) {
+        host_ops.push_back(Q4SteerLayerOp{sl.d_in, sl.d_out, sl.d_scale, sl.K, sl.preserve_norm});
+        next_attn_cnt[static_cast<size_t>(l)]++;
+      }
+    }
+    next_ffn_off[static_cast<size_t>(l)] = static_cast<int>(host_ops.size());
+    for (const auto& e : entries_) {
+      const LayerSlice& sl = e->ffn_slices[static_cast<size_t>(l)];
+      if (sl.K > 0) {
+        host_ops.push_back(Q4SteerLayerOp{sl.d_in, sl.d_out, sl.d_scale, sl.K, sl.preserve_norm});
+        next_ffn_cnt[static_cast<size_t>(l)]++;
+      }
+    }
+  }
+
+  Q4SteerLayerOp* next_d_ops = nullptr;
+  const size_t next_ops_bytes = host_ops.size() * sizeof(Q4SteerLayerOp);
+  if (next_ops_bytes > 0) {
+    steer_cuda_chk(cudaMalloc(&next_d_ops, next_ops_bytes), "steer ops table");
+    const cudaError_t ce = cudaMemcpyAsync(
+        next_d_ops, host_ops.data(), next_ops_bytes, cudaMemcpyHostToDevice, stream);
+    if (ce != cudaSuccess) {
+      cudaFree(next_d_ops);
+      steer_cuda_chk(ce, "steer ops upload");
+    }
+  }
+
+  size_t next_scratch_floats = 0;
+  float* next_scratch = nullptr;
+  if (!host_ops.empty() && hidden_size_ > 4096) {
+    next_scratch_floats = size_t(512) * static_cast<size_t>(hidden_size_);
+    steer_cuda_chk(cudaMalloc(&next_scratch, next_scratch_floats * sizeof(float)), "steer large scratch");
+  }
+
+  if (d_all_ops_) cudaFree(d_all_ops_);
+  if (d_large_scratch_) cudaFree(d_large_scratch_);
+  d_all_ops_ = next_d_ops;
+  d_all_ops_bytes_ = next_ops_bytes;
+  d_large_scratch_ = next_scratch;
+  d_large_scratch_floats_ = next_scratch_floats;
+
+  attn_off_ = std::move(next_attn_off);
+  attn_cnt_ = std::move(next_attn_cnt);
+  ffn_off_ = std::move(next_ffn_off);
+  ffn_cnt_ = std::move(next_ffn_cnt);
+  any_active_ = !host_ops.empty();
+
+  size_t total_bytes = d_all_ops_bytes_ + d_large_scratch_floats_ * sizeof(float);
+  for (const auto& e : entries_) {
+    for (const auto& a : e->gpu_allocs) total_bytes += a.bytes;
+  }
+  total_vram_bytes_ = total_bytes;
+}
+
+void Q4SteerEngine::apply_site(
+    const std::vector<int>& offs, const std::vector<int>& cnts,
+    int layer, float* d_y, int T, cudaStream_t stream) const {
+  if (layer < 0 || layer >= num_layers_ || T <= 0 || !d_all_ops_) return;
+  const int cnt = cnts[static_cast<size_t>(layer)];
+  if (cnt <= 0) return;
+  const int off = offs[static_cast<size_t>(layer)];
+  launch_q4_steer_subblock(
+      d_y, T, hidden_size_, d_all_ops_ + off, cnt,
+      d_large_scratch_, d_large_scratch_floats_, stream);
+}
+
+void Q4SteerEngine::apply_attn(int layer, float* d_y, int T, cudaStream_t stream) const {
+  apply_site(attn_off_, attn_cnt_, layer, d_y, T, stream);
+}
+
+void Q4SteerEngine::apply_ffn(int layer, float* d_y, int T, cudaStream_t stream) const {
+  apply_site(ffn_off_, ffn_cnt_, layer, d_y, T, stream);
+}
+
+}  // namespace yskn_q4
