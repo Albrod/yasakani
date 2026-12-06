@@ -134,6 +134,10 @@ class Q4DFlash2 {
   // Accessors & diagnostic buffers (for parity verification)
   const DFlash2Config& config() const { return cfg_; }
   int kv_pos() const { return kv_pos_; }
+  // The circular KV ring of drafter layer `l` (0..kLayers-1), [kNKV, kWin, kHD] BF16 (saved conversation state).
+  uint16_t* ring_k(int l) const { return rk_[l]; }
+  uint16_t* ring_v(int l) const { return rv_[l]; }
+  static constexpr size_t kRingBytes = size_t(kNKV) * kWin * kHD * sizeof(uint16_t);
   size_t vram_bytes() const { return vram_bytes_; }
   cudaStream_t stream() const { return st_; }
 

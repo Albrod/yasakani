@@ -320,6 +320,72 @@ YSKN_Q4_API int32_t yskn_q4_set_sampling(yskn_q4_engine* e,
   return YSKN_Q4_OK;
 }
 
+// ---- saved conversation state (the conversation cache) -----------------------------------------------------------------------
+YSKN_Q4_API int32_t yskn_q4_state_bytes(const yskn_q4_engine* e, uint64_t* out_n) {
+  clear_err();
+  if (!e || !e->eng || !out_n) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_state_bytes arguments");
+  try {
+    *out_n = e->eng->state_bytes();
+    return YSKN_Q4_OK;
+  } catch (const yskn_q4::Q4StateBadCall& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_state_save(yskn_q4_engine* e, void* host, uint64_t cap, uint64_t* out_n) {
+  clear_err();
+  if (!e || !e->eng || !host || !out_n) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_state_save arguments");
+  try {
+    cudaSetDevice(e->device);
+    *out_n = e->eng->state_save(host, cap);
+    return YSKN_Q4_OK;
+  } catch (const yskn_q4::Q4StateBadCall& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_state_restore(yskn_q4_engine* e, const void* host, uint64_t n) {
+  clear_err();
+  if (!e || !e->eng || !host) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_state_restore arguments");
+  try {
+    cudaSetDevice(e->device);
+    e->eng->clear_cancel();
+    e->eng->state_restore(host, n);
+    return YSKN_Q4_OK;
+  } catch (const yskn_q4::Q4StateRefused& ex) {
+    return set_err(YSKN_Q4_ERR_FORMAT, ex.what());
+  } catch (const yskn_q4::Q4StateBadCall& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    const int32_t rc = map_exception(ex);
+    return rc == YSKN_Q4_ERR_FORMAT ? YSKN_Q4_ERR_INTERNAL : rc;  // only a refused blob leaves the live state untouched
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_host_pinned(uint64_t bytes, void** out) {
+  clear_err();
+  if (!out) return set_err(YSKN_Q4_ERR_INVALID_ARG, "yskn_q4_host_pinned: no output");
+  *out = nullptr;
+  const cudaError_t r = cudaHostAlloc(out, size_t(bytes), cudaHostAllocPortable);
+  if (r != cudaSuccess) {
+    *out = nullptr;
+    return set_err(r == cudaErrorMemoryAllocation ? YSKN_Q4_ERR_OOM_HOST : YSKN_Q4_ERR_CUDA,
+                   std::string("cudaHostAlloc: ") + cudaGetErrorString(r));
+  }
+  return YSKN_Q4_OK;
+}
+
+YSKN_Q4_API int32_t yskn_q4_host_pinned_free(void* p) {
+  clear_err();
+  if (!p) return YSKN_Q4_OK;
+  const cudaError_t r = cudaFreeHost(p);
+  return r == cudaSuccess ? YSKN_Q4_OK : set_err(YSKN_Q4_ERR_CUDA, std::string("cudaFreeHost: ") + cudaGetErrorString(r));
+}
+
 YSKN_Q4_API const char* yskn_q4_last_error(void) {
   return g_last_error.c_str();
 }

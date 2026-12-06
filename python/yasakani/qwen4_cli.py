@@ -650,6 +650,19 @@ def cmd_verify(args) -> int:
 
 
 # ---- serve -----------------------------------------------------------------------------------------------------------------------
+def setup_conv_cache(eng, mib: int, loop_passes: int = 1) -> Optional[str]:
+    """serve --conv-cache-mib for Qwen4 (one conversation in the engine at a time): when a request for another conversation
+    comes, the one in the engine is saved to pinned host memory and continued when it comes back.  Returns a line to print, or
+    None when the cache is off (0).  Off with --loop T > 1: the saved state does not carry the extra-pass state of the loop."""
+    if mib <= 0:
+        return None
+    if int(loop_passes) > 1:
+        return "note: --conv-cache-mib %d is not supported with --loop %d yet: the conversation cache is off" % (mib, int(loop_passes))
+    if not eng.supports_state:
+        return "note: this Qwen4 engine library cannot save conversations (no yskn_q4_state_*): --conv-cache-mib %d is off" % mib
+    return _hooks().cli_mod._setup_conv_cache(eng, mib)
+
+
 def cmd_serve(args) -> int:
     from . import qwen4_runner as qrun
     from .server import ServerConfig
@@ -680,6 +693,9 @@ def cmd_serve(args) -> int:
         cur_cfg.model_id = info["model_id"]
         cur_cfg.steer_specs = tuple(getattr(args, "steer_specs", ()) or ())
         li = getattr(args, "loop_info", None) or {}
+        note = setup_conv_cache(eng, c._conv_cache_mib(args), loop_passes=int(li.get("passes", 1)))
+        if note:
+            h.say(note)
         qrun.configure_server_config(
             cur_cfg,
             loop_passes=int(li.get("passes", 1)),

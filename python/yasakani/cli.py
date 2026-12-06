@@ -702,6 +702,33 @@ def _serve_default_seed(args) -> Optional[int]:
         raise YasakaniError("YASAKANI_SEED must be an integer, not %r" % env_val) from ex
 
 
+def _setup_conv_cache(eng, mib: int) -> Optional[str]:
+    """serve --conv-cache-mib for an engine that holds one conversation at a time and keeps the contract of
+    :mod:`yasakani.conv_cache` (``ENGINE_CONTRACT``): attach a cache of ``mib`` MiB.  Returns a line to print, or None when the
+    option is off (0).  A future engine gets the option by keeping that contract; nothing here names an engine."""
+    if mib <= 0:
+        return None
+    from .conv_cache import DEFAULT_MIN_TOKENS, ConvCache, contract_missing
+    missing = contract_missing(eng)
+    if missing:
+        return "note: this engine cannot keep conversations (it lacks %s): --conv-cache-mib %d is off" % (", ".join(missing), mib)
+    if not eng.supports_state:
+        return "note: this engine library cannot save conversations: --conv-cache-mib %d is off" % mib
+    if not eng.attach_conv_cache(ConvCache(int(mib) << 20)):
+        return "note: this engine library cannot save conversations: --conv-cache-mib %d is off" % mib
+    return ("conversation cache: up to %d MiB of pinned host memory (conversations of %d tokens or more)"
+            % (mib, DEFAULT_MIN_TOKENS))
+
+
+def _conv_cache_unused_note(mib: int) -> Optional[str]:
+    """A line when --conv-cache-mib is set but the engine serves one request at a time without a cache of its own (the
+    Qwen3.8 engine keeps conversations only for --parallel slots), else None."""
+    if mib <= 0:
+        return None
+    return ("note: --conv-cache-mib %d does nothing with this model served one request at a time: it keeps conversations that "
+            "lose their place with --parallel 2 or more" % mib)
+
+
 def _turn_settings(args) -> dict:
     """--keep-turn and --max-wait (or $YASAKANI_KEEP_TURN, $YASAKANI_MAX_WAIT): the arguments of the scheduler for the next turn after
     tool calls."""
@@ -1003,6 +1030,7 @@ def cmd_serve(args) -> int:
         raise YasakaniError("--max-queue must be 1 or more")
     default_seed = _serve_default_seed(args)
     _turn_settings(args)                         # a wrong value stops here, before the model loads
+    conv_mib = _conv_cache_mib(args)             # likewise
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, default_max_tokens=args.default_max_tokens,
                        max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed)
 
@@ -1014,6 +1042,8 @@ def cmd_serve(args) -> int:
             state.sched = sched
         else:
             pack, eng, fmt, runner = _open_stack(args, warm=not args.no_warmup)
+        if sched is None and _conv_cache_unused_note(conv_mib):
+            _say(_conv_cache_unused_note(conv_mib))
         cur_cfg.model_id = pack.model_id
         li = getattr(args, "loop_info", None) or {}
         cur_cfg.loop_passes = int(li.get("passes", 1))
@@ -1483,6 +1513,7 @@ _LEGACY_QWEN4_EXPORTS = {
     "_qwen4_cmd_info": "cmd_info",
     "_qwen4_cmd_verify": "cmd_verify",
     "_qwen4_cmd_serve": "cmd_serve",
+    "_qwen4_setup_conv_cache": "setup_conv_cache",
     "_qwen4_cmd_chat": "cmd_chat",
     "_qwen4_cmd_bench": "cmd_bench",
     "_qwen4_cmd_selfcheck": "cmd_selfcheck",
@@ -1572,9 +1603,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "reads it again.  auto (the default, or $YASAKANI_MAX_WAIT): as long as reading the kept conversation again "
                          "takes, and 0.25 seconds.  Only the time in which next turns alone stood in its way counts")
     sp.add_argument("--conv-cache-mib", type=int, default=None, metavar="MIB",
-                    help="with --parallel (experimental): host memory (pinned) that keeps the conversations which lose their place "
-                         "to other requests, so that their next turn continues them instead of reading them again (a conversation "
-                         "of 32K tokens takes about 0.8 GiB).  0 (the default, or $YASAKANI_CONV_CACHE_MIB): off")
+                    help="host memory (pinned) that keeps conversations of 1024 tokens or more when another request takes the "
+                         "engine, so that their next turn continues them (restored bit for bit) instead of reading them again; "
+                         "the conversation kept longest ago is dropped first.  One option for every engine: Qwen3.8 with "
+                         "--parallel 2 or more (experimental) keeps the conversations that lose their place (32K tokens: about "
+                         "0.8 GiB); Qwen4-35B-A3B, one request at a time, keeps the conversation in the engine when a request "
+                         "for another one comes (32K tokens: about 0.25 GiB).  An engine gets it by keeping the contract of "
+                         "yasakani.conv_cache.  0 (the default, or $YASAKANI_CONV_CACHE_MIB): off")
     _add_parallel_hidden(sp)
     _add_vision_args(sp)
     sp.set_defaults(func=cmd_serve)

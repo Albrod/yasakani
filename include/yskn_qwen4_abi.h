@@ -212,6 +212,25 @@ YSKN_Q4_API int32_t         yskn_q4_set_sampling(yskn_q4_engine* e,
                                                  float min_p,
                                                  uint64_t seed);
 
+/* Optional: save the whole conversation state (recurrent GDN S + conv, PLE context, QSA KV rows [0,pos) + sinks + ring +
+   indexer, drafter rings, last logits, and the host state of the hybrid n-gram lookup: token history, table size, stats,
+   guards) to host memory and restore it bit for bit (the conversation cache, --conv-cache-mib).
+   The blob is versioned ("YQ4S" v2; v1 blobs, without the lookup state, are refused), carries the engine settings, a
+   per-load instance id and a CRC32C, and only serves the engine instance (load) that wrote it.
+   - state_bytes: bytes `state_save` writes at the current position (`YSKN_Q4_ERR_INVALID_ARG` at position 0).
+   - state_save: writes them into `host` (pinned memory recommended: see yskn_q4_host_pinned); the engine keeps its state.
+     Refused while multimodal (3D MRoPE) state is live.
+   - state_restore: validates the whole blob BEFORE writing anything: a refused blob (`YSKN_Q4_ERR_FORMAT`) leaves the live
+     state untouched.  A CUDA failure part way resets the engine (position 0) and returns the error.  CUDA graphs stay valid
+     (the same device addresses are written). */
+YSKN_Q4_API int32_t         yskn_q4_state_bytes(const yskn_q4_engine* e, uint64_t* out_n);
+YSKN_Q4_API int32_t         yskn_q4_state_save(yskn_q4_engine* e, void* host, uint64_t cap, uint64_t* out_n);
+YSKN_Q4_API int32_t         yskn_q4_state_restore(yskn_q4_engine* e, const void* host, uint64_t n);
+
+/* Optional: page-locked host memory for state blobs (DMA copies). */
+YSKN_Q4_API int32_t         yskn_q4_host_pinned(uint64_t bytes, void** out);
+YSKN_Q4_API int32_t         yskn_q4_host_pinned_free(void* p);
+
 /* Thread-local human-readable description of the most recent error (never NULL; "" if none). */
 YSKN_Q4_API const char*     yskn_q4_last_error(void);
 

@@ -2641,7 +2641,7 @@ class TestQwen4PackageIntegration(unittest.TestCase):
             + list(qnat.STEER_SIGNATURES)
             + list(qnat.SUPPRESS_SIGNATURES)
         )
-        self.assertEqual(len(all_syms), 31)
+        self.assertEqual(len(all_syms), 36)              # 31 + yskn_q4_state_bytes/save/restore + yskn_q4_host_pinned/_free
         for sym in all_syms:
             self.assertIn(sym, abi_txt, f"yskn_qwen4_abi.h missing {sym}")
 

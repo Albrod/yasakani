@@ -157,7 +157,7 @@ SUPPORTED_OPTIONS: Dict[str, OptionSpec] = {
     ),
     "keep_turn": _opt("--keep-turn", "keep_turn", _F_Q35, _C_SERVE, "requires --parallel multi-stream scheduling"),
     "max_wait": _opt("--max-wait", "max_wait", _F_Q35, _C_SERVE, "requires --parallel multi-stream scheduling"),
-    "conv_cache_mib": _opt("--conv-cache-mib", "conv_cache_mib", _F_Q35, _C_SERVE, "requires --parallel multi-stream scheduling"),
+    "conv_cache_mib": _opt("--conv-cache-mib", "conv_cache_mib", ("qwen35", "qwen4"), _C_SERVE, "the engine cannot save and restore a conversation"),
     "parallel_rows": _opt("--parallel-rows", "parallel_rows", _F_Q35, _C_PAR, "requires --parallel multi-stream scheduling", default=16, neutral_values=(None, 16)),
     "no_slot_reuse": _opt("--no-slot-reuse", "no_slot_reuse", _F_Q35, _C_PAR, "requires --parallel multi-stream scheduling", default=False),
     "parallel_check": _opt("--parallel-check", "parallel_check", _F_Q35, _C_PAR, "requires --parallel multi-stream scheduling", default="auto", neutral_values=(None, "auto")),

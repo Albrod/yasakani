@@ -10,6 +10,8 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <chrono>
+#include <random>
 
 namespace yskn_q4 {
 namespace {
@@ -388,6 +390,12 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
                          int max_ctx, bool use_rotg4, const std::string& dflash2_path,
                          int ple_mode_req)
     : max_ctx_(max_ctx), use_rotg4_(use_rotg4) {
+  {  // a saved conversation state only serves this load (q4_state_blob.hpp)
+    std::random_device rd;
+    instance_id_ = (uint64_t(rd()) << 32) ^ uint64_t(rd()) ^
+                   uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) * 0x9E3779B97F4A7C15ull;
+    if (instance_id_ == 0) instance_id_ = 1;
+  }
   ck(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "streamCreate");
   ck(cudaStreamCreateWithFlags(&st_ple_, cudaStreamNonBlocking), "streamCreate PLE");
   ck(cudaEventCreateWithFlags(&ev_ple_start_, cudaEventDisableTiming), "ev_ple_start");
@@ -3119,21 +3127,24 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   return res;
 }
 
-void EngineQwen4::get_logits(std::vector<float>& out) {
-  if (logits_dirty_) {
-    const float* x_row = d_x_ + size_t(last_logits_slot_) * H_;
-    const __half* x_h_row = d_x_h_ + size_t(last_logits_slot_) * H_;
-    if (lm_head_.dtype == DT_NVFP4) {
-      ck(q4_lm_head_argmax_nvfp4(dt_ws_, as_nvfp4_view(lm_head_), x_h_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits nvfp4");
-    } else if (lm_head_.dtype == DT_Q8_32) {
-      ck(q4_lm_head_argmax_q8(dt_ws_, as_q8_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits q8");
-    } else if (lm_head_.dtype == DT_LNORD_K8) {
-      ck(q4_lm_head_argmax_lnord_k8(dt_ws_, as_lnord_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits lnord");
-    } else {
-      run_linear(lm_head_, x_row, x_h_row, d_logits_, 1, false);
-    }
-    logits_dirty_ = false;
+void EngineQwen4::materialize_logits() {
+  if (!logits_dirty_) return;
+  const float* x_row = d_x_ + size_t(last_logits_slot_) * H_;
+  const __half* x_h_row = d_x_h_ + size_t(last_logits_slot_) * H_;
+  if (lm_head_.dtype == DT_NVFP4) {
+    ck(q4_lm_head_argmax_nvfp4(dt_ws_, as_nvfp4_view(lm_head_), x_h_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits nvfp4");
+  } else if (lm_head_.dtype == DT_Q8_32) {
+    ck(q4_lm_head_argmax_q8(dt_ws_, as_q8_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits q8");
+  } else if (lm_head_.dtype == DT_LNORD_K8) {
+    ck(q4_lm_head_argmax_lnord_k8(dt_ws_, as_lnord_view(lm_head_), x_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits lnord");
+  } else {
+    run_linear(lm_head_, x_row, x_h_row, d_logits_, 1, false);
   }
+  logits_dirty_ = false;
+}
+
+void EngineQwen4::get_logits(std::vector<float>& out) {
+  materialize_logits();
   out.resize(V_);
   ck(cudaMemcpyAsync(out.data(), d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "get_logits");
   ck(cudaStreamSynchronize(st_), "get_logits sync");
@@ -4269,6 +4280,148 @@ void EngineQwen4::profile_verify_m8(int iters) {
   cudaEventDestroy(c_end);
   cudaEventDestroy(step_start);
   cudaEventDestroy(step_end);
+}
+
+// ---- saved conversation state (yskn_q4_state_*, the conversation cache) -------------------------------------------------------
+Q4StateConfig EngineQwen4::state_config() const {
+  Q4StateConfig c;
+  c.n_gdn = n_gdn_base_;   // the layers of the model; the extra-pass slots of --loop are not saved (refused below)
+  c.n_qsa = n_qsa_base_;
+  c.H = H_;
+  c.V = V_;
+  c.max_ctx = max_ctx_;
+  c.kv_rotg4 = use_rotg4_ ? 1 : 0;
+  c.ple_mode = ple_mode();
+  c.has_ple_conv = (ple_layer_idx_ >= 0 && ple_layer_idx_ < int(layers_.size()) && layers_[ple_layer_idx_].has_ple) ? 1 : 0;
+  c.has_draft = dflash_ ? 1 : 0;
+  c.tap_mode = dflash_tap_mode_;
+  c.hybrid_on = hybrid_.enabled() ? 1 : 0;
+  return c;
+}
+
+// Every device range of the blob payload, in its order (q4_state_blob.hpp); f(void* device, size_t bytes).  The sizes add up
+// to q4_state_payload_bytes(state_config(), pos_) (checked by state_save / state_restore).
+template <class F>
+void EngineQwen4::state_segments(F&& f) const {
+  const size_t P = size_t(pos_ > 0 ? pos_ : 0), M = size_t(max_ctx_);
+  if (n_gdn_base_ > 0) {
+    f(d_gdn_S_pool_, size_t(n_gdn_base_) * kQ4GdnSBytes);
+    f(d_gdn_conv_pool_, size_t(n_gdn_base_) * kQ4GdnConvBytes);
+  }
+  if (state_config().has_ple_conv) f(layers_[ple_layer_idx_].ple_conv_st, kQ4PleConvBytes);
+  f(d_ple_ctx2_, 2 * sizeof(int32_t));
+  for (const auto& lw : layers_) {
+    if (!lw.is_qsa) continue;
+    if (lw.rotg4.enabled) {
+      for (int h = 0; h < 2; ++h) f(lw.rotg4.kp + (size_t(h) * M) * 128, P * 128);
+      for (int h = 0; h < 2; ++h) f(lw.rotg4.vp + (size_t(h) * M) * 128, P * 128);
+      for (int h = 0; h < 2; ++h) f(lw.rotg4.ks + size_t(h) * M, P * 8);
+      for (int h = 0; h < 2; ++h) f(lw.rotg4.vs + size_t(h) * M, P * 8);
+      f(lw.rotg4.ksink, kQ4SinkBytes);
+      f(lw.rotg4.vsink, kQ4SinkBytes);
+      f(lw.rotg4.kring, kQ4RingBytes);
+      f(lw.rotg4.vring, kQ4RingBytes);
+      f(lw.rotg4.rtag, kQ4RtagBytes);
+    } else {
+      for (int h = 0; h < 2; ++h) f(lw.k_bf16 + (size_t(h) * M) * 256, P * 256 * 2);
+      for (int h = 0; h < 2; ++h) f(lw.v_bf16 + (size_t(h) * M) * 256, P * 256 * 2);
+    }
+    f(lw.idx_kp_fp8, (P / 4) * 128);
+    f(lw.idx_kp_sc, (P / 4) * 4);
+    f(lw.idx_tail_k, 128 * 4);
+    f(lw.idx_tail_pos0, 4);
+    f(lw.idx_tail_len, 4);
+  }
+  if (dflash_) {
+    for (int l = 0; l < Q4DFlash2::kLayers; ++l) {
+      f(dflash_->ring_k(l), Q4DFlash2::kRingBytes);
+      f(dflash_->ring_v(l), Q4DFlash2::kRingBytes);
+    }
+  }
+  f(d_logits_, size_t(V_) * sizeof(float));
+}
+
+uint64_t EngineQwen4::state_bytes() const {
+  if (loop_.on) throw Q4StateBadCall("state_bytes: not supported with Looped-Qwen4 (--loop T > 1)");
+  if (pos_ < 1) throw Q4StateBadCall("state_bytes: the engine holds no conversation (position 0)");
+  return q4_state_blob_bytes(state_config(), pos_);
+}
+
+uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
+  if (loop_.on) throw Q4StateBadCall("state_save: not supported with Looped-Qwen4 (--loop T > 1)");
+  if (pos_ < 1) throw Q4StateBadCall("state_save: the engine holds no conversation (position 0)");
+  if (rope_delta_ != 0) throw Q4StateBadCall("state_save: multimodal (3D MRoPE) state is not saved");
+  const Q4StateConfig cfg = state_config();
+  const uint64_t need = q4_state_blob_bytes(cfg, pos_);
+  const uint64_t host_n = q4_state_host_bytes(cfg, pos_);
+  if (!host || cap < need) throw Q4StateBadCall("state_save: the buffer needs " + std::to_string(need) + " bytes");
+  if (hybrid_.enabled() && hybrid_.history_size() != pos_)
+    throw Q4StateBadCall("state_save: the lookup history (" + std::to_string(hybrid_.history_size()) +
+                         " tokens) is not the conversation (" + std::to_string(pos_) + ")");
+  // quiescent point: the commit of a speculative round (st_ple_) and the PLE staging are over
+  ck(cudaStreamSynchronize(st_ple_), "state_save sync ple");
+  materialize_logits();
+  ck(cudaStreamSynchronize(st_), "state_save sync");
+  ple_stage_busy_ = false;
+  uint8_t* const base = static_cast<uint8_t*>(host);
+  uint8_t* w = base + sizeof(Q4StateHeader);
+  cudaError_t ce = cudaSuccess;  // the first failed enqueue; later copies are skipped
+  state_segments([&](const void* d, size_t bytes) {
+    if (bytes && ce == cudaSuccess) ce = cudaMemcpyAsync(w, d, bytes, cudaMemcpyDeviceToHost, st_);
+    w += bytes;
+  });
+  const cudaError_t se = cudaStreamSynchronize(st_);  // the copies queued are over before the buffer goes back
+  if (ce == cudaSuccess) ce = se;
+  if (ce == cudaSuccess) ce = cudaGetLastError();
+  if (ce != cudaSuccess) throw std::runtime_error(std::string("state_save CUDA: ") + cudaGetErrorString(ce));
+  if (uint64_t(w - base) + host_n != need) throw std::runtime_error("state_save: internal size mismatch");
+  if (!hybrid_.save_host_state(w, size_t(host_n), pos_)) throw std::runtime_error("state_save: lookup state not saved");
+  const uint32_t crc = q4_crc32c(0, base + sizeof(Q4StateHeader), size_t(need - sizeof(Q4StateHeader)));
+  const int32_t dkv = dflash_ ? dflash_->kv_pos() : 0;
+  const Q4StateHeader hd = q4_state_make_header(cfg, instance_id_, pos_, rope_delta_, dkv, ple_ctx2_h_[0], ple_ctx2_h_[1], crc);
+  std::memcpy(base, &hd, sizeof hd);
+  return need;
+}
+
+void EngineQwen4::state_restore(const void* host, uint64_t n) {
+  if (loop_.on) throw Q4StateBadCall("state_restore: not supported with Looped-Qwen4 (--loop T > 1)");
+  const Q4StateConfig cfg = state_config();
+  Q4StateHeader hd{};
+  std::string why;
+  if (!q4_state_check(host, n, cfg, instance_id_, &hd, &why)) throw Q4StateRefused("state_restore: " + why);
+  if (!dflash_ && hd.draft_kv_pos != 0) throw Q4StateRefused("state_restore: drafter position without a drafter");
+  // the host section is parsed into a new controller before anything is written; it replaces hybrid_ only at the end
+  HybridSpecController hy;
+  if (!q4_state_take_host(hybrid_, host, n, hd, &hy, &why)) throw Q4StateRefused("state_restore: " + why);
+  // from here on the live state is overwritten: wait for everything in flight on it first
+  ck(cudaStreamSynchronize(st_ple_), "state_restore sync ple");
+  ck(cudaStreamSynchronize(st_), "state_restore sync");
+  ple_stage_busy_ = false;
+  const int32_t old_pos = pos_;
+  pos_ = hd.pos;  // the segment sizes follow the saved position
+  const uint8_t* r = static_cast<const uint8_t*>(host) + sizeof(Q4StateHeader);
+  cudaError_t ce = cudaSuccess;
+  state_segments([&](void* d, size_t bytes) {
+    if (bytes && ce == cudaSuccess) ce = cudaMemcpyAsync(d, r, bytes, cudaMemcpyHostToDevice, st_);
+    r += bytes;
+  });
+  const cudaError_t se = cudaStreamSynchronize(st_);  // the copies are over before the caller may reuse the buffer
+  if (ce == cudaSuccess) ce = se;
+  if (ce == cudaSuccess) ce = cudaGetLastError();
+  const bool size_ok = uint64_t(r - static_cast<const uint8_t*>(host)) + hd.host_bytes == n;
+  if (ce != cudaSuccess || !size_ok) {
+    pos_ = old_pos;
+    try { reset(); } catch (...) {}
+    if (ce != cudaSuccess) throw std::runtime_error(std::string("state_restore CUDA: ") + cudaGetErrorString(ce) + " (engine reset)");
+    throw std::runtime_error("state_restore: internal size mismatch (engine reset)");
+  }
+  rope_delta_ = 0;
+  ple_ctx2_h_[0] = hd.ple_ctx2_0;
+  ple_ctx2_h_[1] = hd.ple_ctx2_1;
+  logits_dirty_ = false;  // d_logits_ holds the saved logits
+  last_logits_slot_ = 0;
+  if (dflash_) dflash_->set_kv_pos(hd.draft_kv_pos);
+  hybrid_ = std::move(hy);
 }
 
 }  // namespace yskn_q4

@@ -384,6 +384,20 @@ VERIFY_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     ),
 }
 
+# Saving the whole conversation state to host memory and putting it back (the conversation cache, --conv-cache-mib).
+STATE_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_state_bytes": ([P, C.POINTER(U64)], I32),
+    "yskn_q4_state_save": ([P, P, U64, C.POINTER(U64)], I32),
+    "yskn_q4_state_restore": ([P, P, U64], I32),
+}
+PINNED_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_host_pinned": ([U64, C.POINTER(P)], I32),
+    "yskn_q4_host_pinned_free": ([P], I32),
+}
+OPTIONAL_SIGNATURES.update(STATE_SIGNATURES)
+OPTIONAL_SIGNATURES.update(PINNED_SIGNATURES)
+
+
 
 MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so", "libyskn_hip.so")
 QWEN4_LIBRARY_NAME = "yskn_qwen4.dll" if sys.platform == "win32" else "libyskn_qwen4.so"
@@ -657,6 +671,15 @@ class Qwen4NativeLib:
     def supports_verify_batch_logits(self) -> bool:
         return "yskn_q4_verify_batch_logits" in self.fn
 
+    @property
+    def supports_state(self) -> bool:
+        """The library can save the conversation state to host memory and restore it (yskn_q4_state_*)."""
+        return all(name in self.fn for name in STATE_SIGNATURES)
+
+    @property
+    def supports_pinned(self) -> bool:
+        return all(name in self.fn for name in PINNED_SIGNATURES)
+
     def last_error(self) -> str:
         f = self.fn.get("yskn_q4_last_error")
         if f is None:
@@ -694,6 +717,37 @@ def _u8_ptr(arr: np.ndarray) -> Any:
 
 def _u16_ptr(arr: np.ndarray) -> Any:
     return arr.ctypes.data_as(C.POINTER(C.c_uint16))
+
+
+class Qwen4HostBuffer:
+    """Host memory for a saved conversation state: pinned (yskn_q4_host_pinned, copies run as DMA) when the library has it,
+    else ordinary memory.  Freed by :meth:`free` (or when collected)."""
+
+    def __init__(self, lib: "Qwen4NativeLib", nbytes: int):
+        if nbytes < 1:
+            raise ValueError("a host buffer needs at least one byte")
+        self._lib, self.cap, self._keep = lib, int(nbytes), None
+        if lib.supports_pinned:
+            p = C.c_void_p()
+            rc = int(lib.fn["yskn_q4_host_pinned"](C.c_uint64(self.cap), C.byref(p)))
+            if rc != STATUS_OK or not p.value:
+                raise Qwen4Error(lib.last_error() or "pinned host memory of %d bytes could not be had" % self.cap)
+            self.ptr, self.pinned = p, True
+        else:
+            self._keep = C.create_string_buffer(self.cap)
+            self.ptr, self.pinned = C.c_void_p(C.addressof(self._keep)), False
+
+    def free(self) -> None:
+        if self.ptr is not None:
+            if self.pinned:
+                self._lib.fn["yskn_q4_host_pinned_free"](self.ptr)
+            self.ptr, self.cap, self._keep = None, 0, None
+
+    def __del__(self) -> None:
+        try:
+            self.free()
+        except Exception:  # noqa: BLE001  at interpreter exit
+            pass
 
 
 class Qwen4Engine:
@@ -1332,6 +1386,80 @@ class Qwen4Engine:
                 self._last_pred = None
             return emitted, int(info.n_drafted), int(info.n_accepted), bool(info.stopped)
 
+    # ---- saved conversations (the conversation cache, --conv-cache-mib) -------------------------------------------------
+    @property
+    def supports_state(self) -> bool:
+        return self.lib.supports_state
+
+    @property
+    def conv_cache(self) -> Any:
+        return getattr(self, "_conv_cache", None)
+
+    def attach_conv_cache(self, cache: Any) -> bool:
+        """Use ``cache`` (a :class:`~yasakani.conv_cache.ConvCache`) in :meth:`read_prompt`.  False (and no cache)
+        when the library cannot save the state."""
+        with self._lock:
+            if not self.supports_state:
+                self._conv_cache = None
+                return False
+            self._conv_cache = cache
+            return True
+
+    def host_buffer(self, nbytes: int) -> Qwen4HostBuffer:
+        """Host memory (pinned when the library has it) of ``nbytes`` for :meth:`save_state`."""
+        return Qwen4HostBuffer(self.lib, int(nbytes))
+
+    def state_bytes(self) -> int:
+        """Bytes :meth:`save_state` writes for the conversation held now (they follow its position, not the context)."""
+        n = C.c_uint64(0)
+        with self._lock:
+            self._need_open()
+            self._check(int(self._f["yskn_q4_state_bytes"](self._handle, C.byref(n))), "yskn_q4_state_bytes")
+        return int(n.value)
+
+    def save_state(self, buf: Qwen4HostBuffer) -> int:
+        """Copy the conversation held now into ``buf``; the engine keeps it.  Returns the bytes written."""
+        n = C.c_uint64(0)
+        with self._lock:
+            self._need_open()
+            if self._fed_mm_sig is not None:
+                raise Qwen4Error("a conversation with images or video is not saved")
+            self._check(int(self._f["yskn_q4_state_save"](self._handle, buf.ptr, C.c_uint64(buf.cap), C.byref(n))),
+                        "yskn_q4_state_save")
+        return int(n.value)
+
+    def restore_state(self, buf: Qwen4HostBuffer, n: int, tokens: Sequence[int], last_pred: Optional[int]) -> None:
+        """Put back a conversation saved by :meth:`save_state` (``n`` bytes of ``buf``; ``tokens``: its tokens), as if it had
+        never left.  A blob the engine refuses (another load, damaged, other settings) leaves the conversation held now as it
+        was; a failure part way leaves the engine empty.  Both raise :class:`Qwen4Error`."""
+        with self._lock:
+            self._need_open()
+            rc = int(self._f["yskn_q4_state_restore"](self._handle, buf.ptr, C.c_uint64(int(n))))
+            if rc != STATUS_OK:
+                if rc != STATUS_ERR_FORMAT and rc != STATUS_ERR_INVALID_ARG:
+                    self._reset_after_error()
+                self._check(rc, "yskn_q4_state_restore")
+            self._fed_ids = [int(t) for t in tokens]
+            self._fed_mm_sig = None
+            self._last_pred = None if last_pred is None else int(last_pred)
+            self._had_cancel = False
+
+    def _read_prompt_cached(self, ids: List[int]) -> Optional[Tuple[int, int]]:
+        """Case 4 of :meth:`read_prompt` with the conversation cache: save the conversation held now, then continue a saved
+        one that is a prefix of ``ids``.  None when no saved one serves (the caller reads the prompt from scratch)."""
+        cache = self.conv_cache
+        held = self._fed_ids if self._fed_mm_sig is None else None
+        cand = cache.switch(self, held, self._last_pred, ids)
+        if cand is None:
+            return None
+        k = len(cand.tokens)
+        if k == len(ids):
+            if self._last_pred is None:                     # saved without its next token: read it again
+                return None
+            cache.stats["exact_hits"] += 1
+            return int(self._last_pred), k
+        return self.prefill(ids[k:]), k
+
     def truncate(self, pos: int) -> bool:
         """Roll engine KV/GDN state back to ``pos`` tokens (or reset if native truncate is unavailable).
 
@@ -1406,7 +1534,12 @@ class Qwen4Engine:
                         nxt = self.prefill(ids[target_pos:])
                         return nxt, target_pos
 
-            # Case 4: Full reset + fresh prefill
+            # Case 4: Full reset + fresh prefill (with the conversation cache: save the conversation held now and continue a
+            # saved one when there is one for this prompt)
+            if self.conv_cache is not None:
+                got = self._read_prompt_cached(ids)
+                if got is not None:
+                    return got
             self.reset()
             nxt = self.prefill(ids)
             return nxt, 0
@@ -1737,6 +1870,10 @@ class Qwen4Engine:
                 self._f["yskn_q4_free"](h)
             return
         with lock:
+            cache = getattr(self, "_conv_cache", None)
+            if cache is not None:
+                self._conv_cache = None
+                cache.close()
             if getattr(self, "_handle", None):
                 h = self._handle
                 self._handle = None

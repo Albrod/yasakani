@@ -83,7 +83,6 @@ class DeclarativeSupportedOptionsTests(unittest.TestCase):
             (["--parallel", "2"], "--parallel"),
             (["--keep-turn", "5"], "--keep-turn"),
             (["--max-wait", "5"], "--max-wait"),
-            (["--conv-cache-mib", "1024"], "--conv-cache-mib"),
             (["--parallel-rows", "8"], "--parallel-rows"),
             (["--no-slot-reuse"], "--no-slot-reuse"),
             (["--parallel-check", "always"], "--parallel-check"),

@@ -2,6 +2,7 @@
 // YASAKANI Qwen4-35B-A3B Standalone Engine Header (v7: DenseTurbo + Prefill TC + DFlash2 + Hybrid Lookup + Native LNORD + PLE4)
 #pragma once
 
+#include "q4_state_blob.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace yskn_q4 {
@@ -103,6 +105,31 @@ class PromptNgramLookup {
   }
 
   int size() const noexcept { return static_cast<int>(tokens_.size()); }
+  uint32_t buckets() const noexcept { return static_cast<uint32_t>(head_[kNumTables - 1].size()); }
+  // Buckets the growth policy guarantees for `n` tokens (it only grows, so a live table has at least this many).
+  static uint32_t min_buckets_for(size_t n) noexcept {
+    uint32_t c = kInitBuckets;
+    while (c < kMaxBuckets && n * 2u > c) c <<= 1;
+    return c;
+  }
+  // Rebuild from a saved history at a saved bucket count: index-order insertion at a fixed mask gives the same chains as
+  // the incremental appends (growth rebuilds in index order too, and truncate is an exact LIFO undo).
+  void rebuild(const int32_t* ids, size_t n, uint32_t n_buckets, int active_min_n) {
+    active_min_n_ = active_min_n;
+    tokens_.assign(ids, ids + n);
+    rehash(n_buckets);
+  }
+  uint64_t digest() const noexcept {
+    uint64_t h = 1469598103934665603ull ^ mask_ ^ (uint64_t(active_min_n_) << 40);
+    auto mix = [&](const std::vector<int32_t>& v) {
+      h = (h ^ v.size()) * 1099511628211ull;
+      for (int32_t x : v) h = (h ^ uint32_t(x)) * 1099511628211ull;
+    };
+    mix(tokens_);
+    // only the tables find_match reads (n >= active_min_n); the others are never read and may hold stale empty buckets
+    for (int t = active_min_n_ - kMinN; t < kNumTables; ++t) { mix(head_[t]); mix(prev_[t]); }
+    return h;
+  }
   const std::vector<int32_t>& tokens() const noexcept { return tokens_; }
 
   void append_token(int32_t tok) {
@@ -311,12 +338,97 @@ class HybridSpecController {
   }
 
   bool enabled() const noexcept { return enabled_; }
+  // A controller with these settings and nothing else (no history, stats, guards): what reset() leaves.
+  HybridSpecController fresh_like() const {
+    HybridSpecController h;
+    h.configure(enabled_, min_cand_, min_ngram_, debug_log_, min_hist_);
+    return h;
+  }
   int min_cand() const noexcept { return min_cand_; }
   int min_ngram() const noexcept { return min_ngram_; }
   int min_hist() const noexcept { return min_hist_; }
   bool debug_log() const noexcept { return debug_log_; }
   int history_size() const noexcept { return lookup_.size(); }
   const HybridLookupStats& stats() const noexcept { return stats_; }
+
+  // ---- saved host state (part of the saved conversation state; little-endian, fixed layout) ----
+  //   0 "YQ4H" | 4 enabled | 8 min_cand | 12 min_ngram | 16 min_hist | 20 active_min_n | 24 buckets (u32) |
+  //   28 n_tokens (u32) | 32 global_cooldown | 36 consec_global_zero | 40 stats: 13 u64 + 3 f64 (struct order) |
+  //   168 64 guards x (u64 key + u8 consec_zero) | 744 tokens (n_tokens x i32; n_tokens = pos if enabled, else 0)
+  static constexpr size_t kOffEnabled = 4, kOffMinCand = 8, kOffMinNgram = 12, kOffMinHist = 16, kOffActiveMinN = 20,
+                          kOffBuckets = 24, kOffTokens = 28, kOffCooldown = 32, kOffConsecZero = 36, kOffStats = 40,
+                          kOffGuards = 168, kHostFixedBytes = 744;
+  size_t host_state_bytes(int pos) const noexcept { return kHostFixedBytes + (enabled_ ? size_t(pos > 0 ? pos : 0) * 4 : 0); }
+  uint64_t tables_digest() const noexcept { return lookup_.digest(); }
+
+  // False (nothing written) when the buffer is short or the history is not the conversation of `pos` tokens.
+  bool save_host_state(void* out, size_t cap, int pos) const {
+    const size_t n_tok = enabled_ ? size_t(pos) : 0;
+    if (pos < 0 || size_t(lookup_.size()) != n_tok || !out || cap < host_state_bytes(pos)) return false;
+    uint8_t* b = static_cast<uint8_t*>(out);
+    std::memcpy(b, "YQ4H", 4);
+    const int32_t i32[] = {enabled_ ? 1 : 0, min_cand_, min_ngram_, min_hist_, lookup_.active_min_n(),
+                           int32_t(lookup_.buckets()), int32_t(n_tok), global_cooldown_, consec_global_zero_};
+    std::memcpy(b + kOffEnabled, i32, sizeof i32);
+    const uint64_t u64[] = {stats_.total_rounds, stats_.lookup_queries, stats_.lookup_hits, stats_.lookup_suppressed,
+                            stats_.lookup_n5_hits, stats_.lookup_n4_hits, stats_.lookup_n3_hits,
+                            stats_.lookup_drafted_toks, stats_.lookup_accepted_toks, stats_.lookup_zero_acc,
+                            stats_.dflash_rounds, stats_.dflash_drafted_toks, stats_.dflash_accepted_toks};
+    static_assert(sizeof(u64) == 104, "stats counters");
+    std::memcpy(b + kOffStats, u64, sizeof u64);
+    const double f64[] = {stats_.accept_ema, stats_.dflash_acc_ema, stats_.hit_rate_ema};
+    std::memcpy(b + kOffStats + 104, f64, sizeof f64);
+    for (size_t g = 0; g < kGuardSlots; ++g) {
+      std::memcpy(b + kOffGuards + g * 9, &guards_[g].key, 8);
+      b[kOffGuards + g * 9 + 8] = guards_[g].consec_zero;
+    }
+    if (n_tok) std::memcpy(b + kHostFixedBytes, lookup_.tokens().data(), n_tok * 4);
+    return true;
+  }
+
+  // Checks everything first; on false (*why says why) this controller is untouched.  The settings must equal this one's.
+  bool load_host_state(const void* in, size_t n, int pos, std::string* why) {
+    auto no = [&](const char* s) { if (why) *why = s; return false; };
+    if (why) why->clear();
+    const uint8_t* b = static_cast<const uint8_t*>(in);
+    if (!b || n < kHostFixedBytes) return no("saved lookup state shorter than its header");
+    if (std::memcmp(b, "YQ4H", 4) != 0) return no("not a saved lookup state");
+    int32_t i32[9];
+    std::memcpy(i32, b + kOffEnabled, sizeof i32);
+    if (i32[0] != (enabled_ ? 1 : 0) || i32[1] != min_cand_ || i32[2] != min_ngram_ || i32[3] != min_hist_)
+      return no("saved lookup state has other lookup settings");
+    if (i32[4] != lookup_.active_min_n()) return no("bad saved lookup n-gram order");
+    const uint32_t nb = uint32_t(i32[5]), n_tok = uint32_t(i32[6]);
+    if (pos < 0 || n_tok != (enabled_ ? uint32_t(pos) : 0u)) return no("saved lookup history is not the conversation");
+    if (n != kHostFixedBytes + size_t(n_tok) * 4) return no("saved lookup state has a wrong size");
+    if (nb < PromptNgramLookup::kInitBuckets || nb > PromptNgramLookup::kMaxBuckets || (nb & (nb - 1u)) != 0 ||
+        nb < PromptNgramLookup::min_buckets_for(n_tok))
+      return no("bad saved lookup table size");
+    if (i32[7] < 0 || i32[8] < 0) return no("bad saved lookup counters");
+    PromptNgramLookup lk;
+    lk.rebuild(reinterpret_cast<const int32_t*>(b + kHostFixedBytes), n_tok, nb, i32[4]);
+    HybridLookupStats st;
+    uint64_t u64[13];
+    std::memcpy(u64, b + kOffStats, sizeof u64);
+    uint64_t* dst[] = {&st.total_rounds, &st.lookup_queries, &st.lookup_hits, &st.lookup_suppressed, &st.lookup_n5_hits,
+                       &st.lookup_n4_hits, &st.lookup_n3_hits, &st.lookup_drafted_toks, &st.lookup_accepted_toks,
+                       &st.lookup_zero_acc, &st.dflash_rounds, &st.dflash_drafted_toks, &st.dflash_accepted_toks};
+    for (int i = 0; i < 13; ++i) *dst[i] = u64[i];
+    double f64[3];
+    std::memcpy(f64, b + kOffStats + 104, sizeof f64);
+    st.accept_ema = f64[0]; st.dflash_acc_ema = f64[1]; st.hit_rate_ema = f64[2];
+    std::array<PatternGuard, kGuardSlots> gd{};
+    for (size_t g = 0; g < kGuardSlots; ++g) {
+      std::memcpy(&gd[g].key, b + kOffGuards + g * 9, 8);
+      gd[g].consec_zero = b[kOffGuards + g * 9 + 8];
+    }
+    lookup_ = std::move(lk);
+    stats_ = st;
+    guards_ = gd;
+    global_cooldown_ = i32[7];
+    consec_global_zero_ = i32[8];
+    return true;
+  }
 
   void reset(bool keep_stats = false) {
     if (debug_log_ && !keep_stats && stats_.total_rounds > 0) {
@@ -880,6 +992,25 @@ inline Q4SpecAcceptResult q4_speculative_verify_slot(
   return Q4SpecAcceptResult{(last_other >= 0) ? last_other : scratch_dist.back().id, false};
 }
 
+// The host section of a v2 blob that passed q4_state_check (header `hd`) into *out, a controller with the settings of
+// `live`.  `live` is never touched; on false *why says why and *out is unspecified.
+inline bool q4_state_take_host(const HybridSpecController& live, const void* blob, uint64_t n, const Q4StateHeader& hd,
+                               HybridSpecController* out, std::string* why) {
+  if (!blob || !out || hd.total_bytes != n || hd.host_bytes > n) {
+    if (why) *why = "bad saved state host section";
+    return false;
+  }
+  HybridSpecController h = live.fresh_like();
+  std::string w;
+  if (!h.load_host_state(static_cast<const uint8_t*>(blob) + q4_state_host_offset(hd), hd.host_bytes, hd.pos, &w)) {
+    if (why) *why = w;
+    return false;
+  }
+  *out = std::move(h);
+  if (why) why->clear();
+  return true;
+}
+
 }  // namespace yskn_q4
 
 #ifndef YSKN_Q4_HYBRID_LOOKUP_ONLY
@@ -895,6 +1026,7 @@ inline Q4SpecAcceptResult q4_speculative_verify_slot(
 #include "q4_steer.hpp"
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
+#include "q4_state_blob.hpp"
 #include <atomic>
 #include <cuda_runtime.h>
 #include <map>
@@ -1038,6 +1170,11 @@ struct LayerChecksum {
   float head4[4] = {};
 };
 
+// state_restore refuses the blob (damaged, another load, other settings): nothing of the live state was written.
+struct Q4StateRefused : std::runtime_error { using std::runtime_error::runtime_error; };
+// save / restore asked where it cannot run (position 0, multimodal state, buffer too small).
+struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct SpecRoundResult {
   int n_tokens = 0;    // Total emitted tokens written to out_tokens (1..8)
   int n_drafted = 0;   // Draft tokens proposed (7 for DFlash2, 0 if disabled)
@@ -1097,6 +1234,15 @@ class EngineQwen4 {
                            float* top1_val_out);
   const HybridLookupStats& hybrid_lookup_stats() const { return hybrid_.stats(); }
   void print_hybrid_lookup_stats() const { hybrid_.print_stats(stdout); }
+
+  // Saved conversation state (q4_state_blob.hpp).  state_bytes: bytes of the blob at the current position.  state_save:
+  // writes it to `host` (pinned recommended) and keeps the live state.  state_restore: checks the whole blob first
+  // (Q4StateRefused, live state untouched); a CUDA failure while writing resets the engine and throws.
+  Q4StateConfig state_config() const;
+  uint64_t state_bytes() const;
+  uint64_t state_save(void* host, uint64_t cap);
+  void state_restore(const void* host, uint64_t n);
+  uint64_t instance_id() const { return instance_id_; }
 
   void request_cancel() noexcept { cancel_token_.request(); }
   void clear_cancel() noexcept { cancel_token_.clear(); }
@@ -1196,6 +1342,8 @@ class EngineQwen4 {
   void ensure_commit_graph();
   void destroy_graph();
   void stage_ple_mmap_async(const int32_t* ids, int T);
+  void materialize_logits();
+  template <class F> void state_segments(F&& f) const;
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
@@ -1227,6 +1375,7 @@ class EngineQwen4 {
   size_t vram_alloc_ = 0;
   size_t host_ple_bytes_ = 0;
   yskn::core::CancelToken cancel_token_{};
+  uint64_t instance_id_ = 0;  // random per load: a saved state only serves the load that wrote it
 
   cudaStream_t st_ = nullptr;
   cudaStream_t st_ple_ = nullptr;
