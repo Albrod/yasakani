@@ -44,7 +44,7 @@ from typing import Dict, Optional, Sequence
 
 import numpy as np
 
-from . import anthropic, grammar, responses
+from . import anthropic, grammar, responses, steer
 from ._native import YasakaniError
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
                    clean_tools, parse_num as _num, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P)
@@ -499,7 +499,7 @@ def model_json(state: "ApiState") -> dict:
         obj["loop_omega"] = state.cfg.loop_omega
         obj["loop_think_only"] = state.cfg.loop_think_only
     if getattr(state.cfg, "steer_specs", ()):
-        obj["steer"] = list(state.cfg.steer_specs)
+        obj["steer"] = [steer.sanitize_steer_spec(s) for s in state.cfg.steer_specs]
     return obj
 
 

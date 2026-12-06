@@ -2634,8 +2634,13 @@ class TestQwen4PackageIntegration(unittest.TestCase):
         abi_h = REPO_ROOT / "include" / "yskn_qwen4_abi.h"
         self.assertTrue(abi_h.is_file(), f"missing {abi_h}")
         abi_txt = abi_h.read_text(encoding="utf-8")
-        all_syms = list(qnat.REQUIRED_SIGNATURES) + list(qnat.OPTIONAL_SIGNATURES)
-        self.assertEqual(len(all_syms), 25)
+        all_syms = (
+            list(qnat.REQUIRED_SIGNATURES)
+            + list(qnat.OPTIONAL_SIGNATURES)
+            + list(qnat.LOOP_SIGNATURES)
+            + list(qnat.STEER_SIGNATURES)
+        )
+        self.assertEqual(len(all_syms), 30)
         for sym in all_syms:
             self.assertIn(sym, abi_txt, f"yskn_qwen4_abi.h missing {sym}")
 
@@ -3250,14 +3255,23 @@ class TestVisionAndMultimodal(unittest.TestCase):
         if not dll_path.is_file():
             self.skipTest(f"multi-arch DLL not built at {dll_path}")
         lib = qnat.Qwen4NativeLib(dll_path)
-        expected = sorted(list(qnat.REQUIRED_SIGNATURES) + list(qnat.OPTIONAL_SIGNATURES))
+        expected = sorted(
+            list(qnat.REQUIRED_SIGNATURES)
+            + list(qnat.OPTIONAL_SIGNATURES)
+            + list(qnat.LOOP_SIGNATURES)
+            + list(qnat.STEER_SIGNATURES)
+        )
         self.assertEqual(sorted(lib.fn.keys()), expected)
-        self.assertEqual(len(lib.fn), 25)
+        self.assertEqual(len(lib.fn), 30)
         self.assertTrue(lib.supports_vision)
+        self.assertTrue(lib.supports_loop)
+        self.assertTrue(lib.supports_steer)
         binfo = lib.build_info()
         self.assertIn("abi=1", binfo)
         self.assertIn("vision=1", binfo)
         self.assertIn("mrope3d=1", binfo)
+        self.assertIn("loop_q4=1", binfo)
+        self.assertIn("steer=1", binfo)
 
     @unittest.skipUnless(HAVE_QWEN4_TOK and _HAVE_PIL, "Qwen4 tokenizer or Pillow not installed")
     def test_v063_h2_h4_vision_tool_reorder_cache_overwrite_and_auto_unload_finally(self):

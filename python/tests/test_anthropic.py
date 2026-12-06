@@ -1106,6 +1106,34 @@ class AnthropicTranslationAndErrorTests(unittest.TestCase):
             with self.assertRaises(RequestError, msg=f"should reject {bad!r}"):
                 anthropic.parse_messages_request(bad, cfg_q38)
 
+    def test_default_seed_inheritance_and_parallel_tool_calls_unification(self):
+        tools = [
+            {
+                "name": "get_weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+            }
+        ]
+        cfg = ServerConfig(default_seed=12345)
+        body = {
+            "model": "qwen4-35b-a3b",
+            "max_tokens": 64,
+            "tools": tools,
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
+            "messages": [{"role": "user", "content": "Hi"}],
+        }
+        p, opts = anthropic.parse_messages_request(body, cfg)
+        self.assertEqual(p.seed, 12345)
+        self.assertFalse(p.parallel_tool_calls)
+        self.assertTrue(opts["disable_parallel_tool_use"])
+
+        p_override, opts_override = anthropic.parse_messages_request(
+            dict(body, seed=999, tool_choice={"type": "auto", "disable_parallel_tool_use": False}),
+            cfg,
+        )
+        self.assertEqual(p_override.seed, 999)
+        self.assertTrue(p_override.parallel_tool_calls)
+        self.assertFalse(opts_override["disable_parallel_tool_use"])
+
 
 if __name__ == "__main__":
     unittest.main()

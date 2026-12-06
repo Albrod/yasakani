@@ -451,7 +451,7 @@ def parse_messages_request(
         top_p=parse_num(body, "top_p", d.get("top_p", DEFAULT_TOP_P), 1e-6, 1.0),
         top_k=parse_num(body, "top_k", d.get("top_k", DEFAULT_TOP_K), None, None, int),
         min_p=parse_num(body, "min_p", 0.0, 0.0, 1.0),
-        seed=None if seed is None else parse_num(body, "seed", 0, None, None, int),
+        seed=getattr(cfg, "default_seed", None) if seed is None else parse_num(body, "seed", 0, None, None, int),
         stop=stops,
         ignore_eos=bool(body.get("ignore_eos", False)),
         loop_guard=body.get("loop_guard", True) is not False,
@@ -460,6 +460,7 @@ def parse_messages_request(
         tools=tools,
         tool_choice=tool_choice,
         response_format=response_format,
+        parallel_tool_calls=not disable_parallel_tool_use,
     )
     opts = {
         "stream": stream,

@@ -397,7 +397,32 @@ class SteerNativeCliAndServerTests(unittest.TestCase):
             self.assertEqual(rc, 0, err.getvalue())
             self.assertEqual(mock_dll.stats["add_steer"], 2)
             self.assertEqual(models_resp["code"], 200)
-            self.assertEqual(models_resp["body"]["data"][0]["steer"], [spec1, spec2])
+            reported = models_resp["body"]["data"][0]["steer"]
+            self.assertEqual(reported, [f"{s1.name}:scale=0.8", f"{s2.name}:scale=0.5"])
+            for entry in reported:
+                self.assertNotIn(str(s1.parent), entry)
+
+    def test_sanitize_steer_spec_strips_local_directories(self):
+        self.assertEqual(
+            ysteer.sanitize_steer_spec(r"D:\models\vectors\sample.steer.safetensors:scale=0.8,norm=1"),
+            "sample.steer.safetensors:scale=0.8,norm=1",
+        )
+        self.assertEqual(
+            ysteer.sanitize_steer_spec(r"D:\models\vectors\vec.f32"),
+            "vec.f32",
+        )
+        self.assertEqual(
+            ysteer.sanitize_steer_spec("/opt/models/vectors/v1.f32:attn=0,ffn=1.2"),
+            "v1.f32:attn=0,ffn=1.2",
+        )
+        self.assertEqual(ysteer.sanitize_steer_spec("plain.f32"), "plain.f32")
+
+        cfg = server.ServerConfig(
+            qwen4=True,
+            steer_specs=(r"D:\private\dir\a.steer.safetensors:scale=0.5", "/var/private/b.f32"),
+        )
+        st = server.ApiState(cfg)
+        self.assertEqual(server.model_json(st)["steer"], ["a.steer.safetensors:scale=0.5", "b.f32"])
 
     def test_cli_refuses_steer_on_inkling2_and_non_qwen4_and_selfcheck(self):
         class InkArgs:

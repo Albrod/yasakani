@@ -324,6 +324,9 @@ YSKN_Q4_API const char* yskn_q4_last_error(void) {
   return g_last_error.c_str();
 }
 
+#define YSKN_Q4_STR_(...) #__VA_ARGS__
+#define YSKN_Q4_STR(...) YSKN_Q4_STR_(__VA_ARGS__)
+
 YSKN_Q4_API const char* yskn_q4_build_info(void) {
 #if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
   return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1";
@@ -332,7 +335,50 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
 #elif defined(YSKN_FORCE_SM70_PATH)
   return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1";
 #else
-  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1";
+  static const std::string info = []() -> std::string {
+#ifdef CUDART_VERSION
+    const std::string cuda_ver = YSKN_Q4_STR(CUDART_VERSION);
+#else
+    const std::string cuda_ver = "0";
+#endif
+    std::string sm_str;
+#ifdef YSKN_Q4_COMPILED_ARCHS
+    {
+      const std::string raw_sm = YSKN_Q4_STR(YSKN_Q4_COMPILED_ARCHS);
+      sm_str.reserve(raw_sm.size());
+      for (char ch : raw_sm) {
+        if (ch == '"' || ch == '\\' || ch == ' ' || ch == '\t') continue;
+        sm_str.push_back(ch == ';' ? ',' : ch);
+      }
+    }
+#elif defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+    sm_str = "86,89,120a";
+#elif defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    sm_str = "70,86,89,120a";
+#else
+    sm_str = "70,86,89";
+#endif
+    if (sm_str.empty()) sm_str = "unknown";
+
+#ifdef YSKN_Q4_HAS_PDL
+    const bool has_pdl = (YSKN_Q4_HAS_PDL) != 0;
+#elif defined(YSKN_Q4_COMPILED_ARCHS)
+    const bool has_pdl =
+        (sm_str.find("90") != std::string::npos) ||
+        (sm_str.find("100") != std::string::npos) ||
+        (sm_str.find("120") != std::string::npos) ||
+        (sm_str.find("121") != std::string::npos);
+#elif defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+    const bool has_pdl = true;
+#else
+    const bool has_pdl = false;
+#endif
+    return "abi=1;arch=qwen4;cuda=" + cuda_ver +
+           ";sm=" + sm_str +
+           ";pdl=" + (has_pdl ? "1" : "0") +
+           ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1";
+  }();
+  return info.c_str();
 #endif
 }
 

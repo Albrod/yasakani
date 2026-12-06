@@ -114,6 +114,19 @@ def parse_steer_spec(raw: str) -> SteerSpec:
     )
 
 
+def sanitize_steer_spec(raw: str) -> str:
+    """Strip directory prefixes from a ``--steer`` spec while keeping basename and inline ``:opts``."""
+    try:
+        spec = parse_steer_spec(raw)
+        path = spec.path
+        suffix = raw[len(path) :] if raw.startswith(path + ":") else ""
+    except YasakaniError:
+        path, suffix = raw, ""
+    norm = path.replace("\\", "/").rstrip("/")
+    base = norm.rsplit("/", 1)[-1] if norm else path
+    return base + suffix
+
+
 def steer_specs_from_args(args: Any) -> Tuple[str, ...]:
     """Resolve repeatable ``--steer`` CLI options or ``$YASAKANI_STEER`` (separated by ``;`` or newline)."""
     given = getattr(args, "steer", None)

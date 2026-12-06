@@ -464,12 +464,14 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     q4_set_pdl_mask(0);
   }
 
-  // Keep CUDA Graphs enabled by default on native RTX 30/40/50 (sm_80+);
-  // auto-fallback to safe non-graph execution on V100 sm_70, AMD HIP, and virtual-silicon sims
-  // unless explicitly overridden with YSKN_Q4_CUDA_GRAPH=1 (or disabled anywhere via =0).
-  graph_allowed_ = !(is_amd_mode_ || is_sm70_mode_);
+  // Keep CUDA Graphs enabled by default on native CUDA GPUs (Volta sm_70 through Blackwell sm_120a);
+  // keep AMD HIP / AMD virtual-silicon default OFF unless explicitly overridden with
+  // YSKN_Q4_CUDA_GRAPH=1 (or YSKN_Q4_GRAPH=1), and allow disabling anywhere via =0.
+  graph_allowed_ = !is_amd_mode_;
   if (const char* cg = std::getenv("YSKN_Q4_CUDA_GRAPH")) {
     graph_allowed_ = (std::atoi(cg) != 0);
+  } else if (const char* cg2 = std::getenv("YSKN_Q4_GRAPH")) {
+    graph_allowed_ = (std::atoi(cg2) != 0);
   }
 
   // GDN WY chunk64 prefill requires 85 KiB dynamic SMEM (Stage 1) + sm_80+ TF32 MMA.
