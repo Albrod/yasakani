@@ -86,22 +86,15 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _load_models_catalog_module(repo_root: Path):
-    py_dir = str((repo_root / "python").resolve())
-    if py_dir not in sys.path:
-        sys.path.insert(0, py_dir)
-    import importlib
-    import yasakani.models_catalog as mc  # type: ignore[import-not-found]
-    # Reload if pointing to a different repo_root (e.g. unit tests using a temp clone)
-    expected_json = (repo_root / "python" / "yasakani" / "models_catalog.json").resolve()
-    if Path(mc.CATALOG_PATH).resolve() != expected_json:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("_yskn_mc_tmp", str(repo_root / "python" / "yasakani" / "models_catalog.py"))
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
-        return mod
-    return importlib.reload(mc)
+    """Load ``python/yasakani/models_catalog.py`` without mutating ``sys.path`` or ``sys.modules['yasakani']``."""
+    import importlib.util
+    mc_path = (repo_root / "python" / "yasakani" / "models_catalog.py").resolve()
+    spec = importlib.util.spec_from_file_location("_yskn_build_qs_models_catalog", str(mc_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _read_ink2_fast_auto_caps(repo_root: Path, fallback: Tuple[Tuple[int, int], ...]) -> Tuple[Tuple[int, int], ...]:
@@ -757,6 +750,11 @@ def verify_all(
     checks["cleanroom_ok"] = not cleanroom_hits
 
     # 7. On-disk parity check (--check)
+    # Note: `release.py build --stamp` intentionally stamps ONLY the single
+    # `ENGINE_SHA256 = "<64 hex>"` line in quickstart/quickstart.py after
+    # assembling the engine ZIP; allow that exact 1-line 64-hex stamp while
+    # still flagging any other single-byte drift.
+    _stamp_re = re.compile(rb'^ENGINE_SHA256 = "[0-9a-f]{64}"(?=\r?$)', re.M)
     parity: Dict[str, bool] = {}
     if check_on_disk_parity:
         for key, info in (("quickstart.py", qs_py_info), ("chat.html", html_info)):
@@ -767,6 +765,11 @@ def verify_all(
                 continue
             disk_bytes = disk_path.read_bytes()
             same = disk_bytes == info["bytes"]
+            if not same and key == "quickstart.py":
+                if len(_stamp_re.findall(disk_bytes)) == 1 and len(_stamp_re.findall(info["bytes"])) == 1:
+                    norm_disk = _stamp_re.sub(b'ENGINE_SHA256 = "<STAMP>"', disk_bytes, count=1)
+                    norm_exp = _stamp_re.sub(b'ENGINE_SHA256 = "<STAMP>"', info["bytes"], count=1)
+                    same = norm_disk == norm_exp
             parity[key] = same
             if not same:
                 errors.append(

@@ -555,7 +555,7 @@ class RelayDisconnectAndStreamTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t1, 1.0, "Content-Length: 0 response waited for backend EOF")
 
     def test_dsh_patch_stream_idle_timeout_accepted_by_real_dsh_schema(self):
-        self.assertEqual(H.HARNESS_VERSION, "0.6.6")
+        self.assertEqual(H.HARNESS_VERSION, "0.7.0")
         self.assertIn("streamIdleTimeoutMs: 900000", H.PATCH)
         node = shutil.which("node")
         bin_js = REAL_DSH_DIR / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
@@ -770,8 +770,8 @@ class LoopedQwen4AndQwen38Tests(unittest.TestCase):
         self.assertIn(b"\r\n", raw)
         self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), "HARNESS_README.txt must preserve CRLF")
         txt = raw.decode("utf-8")
-        self.assertIn("YASAKANI harness 0.6.6", txt)
-        self.assertIn("yasakani-quickstart-0.6.6.zip", txt)
+        self.assertIn("YASAKANI harness 0.7.0", txt)
+        self.assertIn("yasakani-quickstart-0.7.0.zip", txt)
         self.assertIn("ckpt_best.safetensors", txt)
         self.assertIn("Qwen3.8-27B / Qwen4-35B-A3B", txt)
         self.assertIn("Qwen3.8-27B and Qwen4-35B-A3B", txt)

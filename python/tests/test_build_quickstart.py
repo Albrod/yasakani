@@ -96,6 +96,21 @@ class BuildQuickstartCliTests(unittest.TestCase):
             self.assertTrue(any("drift detected" in e for e in rep_drift["errors"]))
             (tmp_repo / "quickstart" / "quickstart.py").write_bytes(sha_py_1)
 
+            # 1b. Single-line ENGINE_SHA256 64-hex stamp (release.py build --stamp) stays compatible
+            import re as _re
+            stamped = _re.sub(
+                rb'^ENGINE_SHA256 = "[0-9a-f]{64}"(?=\r?$)',
+                b'ENGINE_SHA256 = "' + b"a" * 64 + b'"',
+                sha_py_1,
+                count=1,
+                flags=_re.M,
+            )
+            self.assertNotEqual(stamped, sha_py_1)
+            (tmp_repo / "quickstart" / "quickstart.py").write_bytes(stamped)
+            rep_stamp = builder.check_all(tmp_repo)
+            self.assertTrue(rep_stamp["ok"], rep_stamp["errors"])
+            (tmp_repo / "quickstart" / "quickstart.py").write_bytes(sha_py_1)
+
             # 2. Extra file in quickstart/ breaks START_FILES 6-file contract
             extra = tmp_repo / "quickstart" / "stray.txt"
             extra.write_text("oops", encoding="utf-8")
