@@ -4285,8 +4285,8 @@ void EngineQwen4::profile_verify_m8(int iters) {
 // ---- saved conversation state (yskn_q4_state_*, the conversation cache) -------------------------------------------------------
 Q4StateConfig EngineQwen4::state_config() const {
   Q4StateConfig c;
-  c.n_gdn = n_gdn_;
-  c.n_qsa = n_qsa_;
+  c.n_gdn = n_gdn_base_;   // the layers of the model; the extra-pass slots of --loop are not saved (refused below)
+  c.n_qsa = n_qsa_base_;
   c.H = H_;
   c.V = V_;
   c.max_ctx = max_ctx_;
@@ -4304,9 +4304,9 @@ Q4StateConfig EngineQwen4::state_config() const {
 template <class F>
 void EngineQwen4::state_segments(F&& f) const {
   const size_t P = size_t(pos_ > 0 ? pos_ : 0), M = size_t(max_ctx_);
-  if (n_gdn_ > 0) {
-    f(d_gdn_S_pool_, size_t(n_gdn_) * kQ4GdnSBytes);
-    f(d_gdn_conv_pool_, size_t(n_gdn_) * kQ4GdnConvBytes);
+  if (n_gdn_base_ > 0) {
+    f(d_gdn_S_pool_, size_t(n_gdn_base_) * kQ4GdnSBytes);
+    f(d_gdn_conv_pool_, size_t(n_gdn_base_) * kQ4GdnConvBytes);
   }
   if (state_config().has_ple_conv) f(layers_[ple_layer_idx_].ple_conv_st, kQ4PleConvBytes);
   f(d_ple_ctx2_, 2 * sizeof(int32_t));
@@ -4342,11 +4342,13 @@ void EngineQwen4::state_segments(F&& f) const {
 }
 
 uint64_t EngineQwen4::state_bytes() const {
+  if (loop_.on) throw Q4StateBadCall("state_bytes: not supported with Looped-Qwen4 (--loop T > 1)");
   if (pos_ < 1) throw Q4StateBadCall("state_bytes: the engine holds no conversation (position 0)");
   return q4_state_blob_bytes(state_config(), pos_);
 }
 
 uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
+  if (loop_.on) throw Q4StateBadCall("state_save: not supported with Looped-Qwen4 (--loop T > 1)");
   if (pos_ < 1) throw Q4StateBadCall("state_save: the engine holds no conversation (position 0)");
   if (rope_delta_ != 0) throw Q4StateBadCall("state_save: multimodal (3D MRoPE) state is not saved");
   const Q4StateConfig cfg = state_config();
@@ -4382,6 +4384,7 @@ uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
 }
 
 void EngineQwen4::state_restore(const void* host, uint64_t n) {
+  if (loop_.on) throw Q4StateBadCall("state_restore: not supported with Looped-Qwen4 (--loop T > 1)");
   const Q4StateConfig cfg = state_config();
   Q4StateHeader hd{};
   std::string why;
