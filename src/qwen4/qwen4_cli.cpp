@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
   std::string model_path, ple_path, ref_json, dflash2_path, dflash_prompt_json;
   std::string loop_adapter_path, loop_passes_str, loop_omega_str, loop_ref_str;
   bool loop_zero = false;
+  std::vector<std::string> steer_specs;
   int max_ctx = 32768;
   bool use_rotg4 = true;
   bool use_graph = true;
@@ -63,9 +64,10 @@ int main(int argc, char** argv) {
     else if (a == "--loop-omega" && i + 1 < argc) loop_omega_str = argv[++i];
     else if (a == "--loop-ref" && i + 1 < argc) loop_ref_str = argv[++i];
     else if (a == "--loop-zero") loop_zero = true;
+    else if (a == "--steer" && i + 1 < argc) steer_specs.push_back(argv[++i]);
   }
   if (model_path.empty() || ple_path.empty()) {
-    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--loop-adapter <path>] [--loop-passes <1..8>] [--loop-omega <F>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
+    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--steer SPEC ...] [--loop-adapter <path>] [--loop-passes <1..8>] [--loop-omega <F>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
     return 2;
   }
   if (!loop_adapter_path.empty()) cli_set_env("YSKN_Q4_LOOP_ADAPTER", loop_adapter_path);
@@ -80,6 +82,9 @@ int main(int argc, char** argv) {
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     use_graph = use_graph && eng.graph_allowed();
     std::printf("Loaded in %.2fs (%s, graph=%d).\n", load_s, eng.backend_tag().c_str(), use_graph ? 1 : 0);
+    for (const auto& sspec : steer_specs) {
+      eng.add_steer(sspec);
+    }
 
     if (!ref_json.empty()) {
       std::ifstream f(ref_json);

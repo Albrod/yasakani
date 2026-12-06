@@ -240,12 +240,13 @@ class ServerMetrics:
 class ServerConfig:
     def __init__(self, host="127.0.0.1", port=8765, api_key=None, model_id="qwen3.8-27b", default_max_tokens=32768,
                  max_tokens_cap=None, default_thinking_budget=None, hf_inkling2=False, prefix_cache_mb=DEFAULT_PREFIX_CACHE_MB,
-                 qwen4=False, default_seed: Optional[int] = None):
+                 qwen4=False, default_seed: Optional[int] = None, steer_specs: Sequence[str] = ()):
         self.host, self.port, self.api_key, self.model_id = host, int(port), api_key, model_id
         self.default_max_tokens, self.max_tokens_cap = int(default_max_tokens), max_tokens_cap
         self.hf_inkling2 = bool(hf_inkling2)               # the Inkling-2 engine of #28 (a folder without yasakani.json)
         self.prefix_cache_mb = max(0, int(prefix_cache_mb))
         self.default_seed = None if default_seed is None else int(default_seed)
+        self.steer_specs: Tuple[str, ...] = tuple(str(x) for x in (steer_specs or ()))
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
                 default_thinking_budget = int(os.environ.get("YASAKANI_THINKING_BUDGET") or 0)
@@ -509,6 +510,8 @@ def model_json(state: "ApiState") -> dict:
         obj["loop_passes"] = state.cfg.loop_passes
         obj["loop_omega"] = state.cfg.loop_omega
         obj["loop_think_only"] = state.cfg.loop_think_only
+    if getattr(state.cfg, "steer_specs", ()):
+        obj["steer"] = list(state.cfg.steer_specs)
     return obj
 
 

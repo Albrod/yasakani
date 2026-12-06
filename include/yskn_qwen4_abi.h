@@ -276,6 +276,18 @@ YSKN_Q4_API int32_t         yskn_q4_loop_info(const yskn_q4_engine* e,
 YSKN_Q4_API int32_t         yskn_q4_set_loop_omega(yskn_q4_engine* e,
                                                    float omega);
 
+/* ---- Stackable directional steering (subblock attn_out / ffn_out) ---------------------------------------------- */
+
+/* Parse and append one directional steering spec (`FILE[:scale=S,attn=A,ffn=F,norm=0|1]`).
+   Supports `steer_v1` `.safetensors` and raw `.f32` `[num_layers, hidden_size]`. */
+YSKN_Q4_API int32_t yskn_q4_add_steer(yskn_q4_engine* e, const char* steer_spec);
+
+/* Remove all active steering specs and release any steering GPU VRAM. */
+YSKN_Q4_API int32_t yskn_q4_clear_steer(yskn_q4_engine* e);
+
+/* Return number of steering specs currently loaded on the engine (0 when unsteered). */
+YSKN_Q4_API int32_t yskn_q4_steer_count(const yskn_q4_engine* e);
+
 #ifdef __cplusplus
 }
 #endif

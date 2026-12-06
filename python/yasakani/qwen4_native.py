@@ -295,6 +295,12 @@ LOOP_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_loop_omega": ([P, F32], I32),
 }
 
+STEER_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_add_steer": ([P, C.c_char_p], I32),
+    "yskn_q4_clear_steer": ([P], I32),
+    "yskn_q4_steer_count": ([P], I32),
+}
+
 
 MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so", "libyskn_hip.so")
 QWEN4_LIBRARY_NAME = "yskn_qwen4.dll" if sys.platform == "win32" else "libyskn_qwen4.so"
@@ -502,7 +508,7 @@ class Qwen4NativeLib:
         if missing:
             raise Qwen4Error("Qwen4 library is missing required C ABI exports: " + ", ".join(missing))
 
-        for sig_map in (OPTIONAL_SIGNATURES, LOOP_SIGNATURES):
+        for sig_map in (OPTIONAL_SIGNATURES, LOOP_SIGNATURES, STEER_SIGNATURES):
             for name, (argtypes, restype) in sig_map.items():
                 f = getattr(self.dll, name, None)
                 if f is None:
@@ -544,6 +550,10 @@ class Qwen4NativeLib:
     @property
     def supports_loop(self) -> bool:
         return all(name in self.fn for name in LOOP_SIGNATURES)
+
+    @property
+    def supports_steer(self) -> bool:
+        return all(name in self.fn for name in STEER_SIGNATURES)
 
     def last_error(self) -> str:
         f = self.fn.get("yskn_q4_last_error")
@@ -741,6 +751,10 @@ class Qwen4Engine:
     @property
     def supports_loop(self) -> bool:
         return self.lib.supports_loop
+
+    @property
+    def supports_steer(self) -> bool:
+        return self.lib.supports_steer
 
     def loop_info(self) -> Tuple[int, float]:
         """Return active Looped-Qwen4 ``(passes, omega)``; gracefully returns ``(1, 0.0)`` on older DLLs."""
@@ -985,15 +999,18 @@ class Qwen4Engine:
                 return int(self._f["yskn_q4_position"](self._handle))
             return len(self._fed_ids)
 
+    def _reset_locked(self) -> None:
+        self._check(int(self._f["yskn_q4_reset"](self._handle)), "yskn_q4_reset")
+        self._fed_ids.clear()
+        self._fed_mm_sig = None
+        self._last_pred = None
+        self._cancelled = False
+        self._had_cancel = False
+
     def reset(self) -> None:
         with self._lock:
             self._need_open()
-            self._check(int(self._f["yskn_q4_reset"](self._handle)), "yskn_q4_reset")
-            self._fed_ids.clear()
-            self._fed_mm_sig = None
-            self._last_pred = None
-            self._cancelled = False
-            self._had_cancel = False
+            self._reset_locked()
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -1029,6 +1046,51 @@ class Qwen4Engine:
                 )
                 if rc not in (STATUS_OK, STATUS_ERR_UNSUPPORTED):
                     self._check(rc, "yskn_q4_set_sampling")
+
+    def steer_count(self) -> int:
+        with self._lock:
+            if not self._handle or "yskn_q4_steer_count" not in self._f:
+                return 0
+            return max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+
+    def clear_steer(self) -> None:
+        with self._lock:
+            self._need_open()
+            if not self.supports_steer:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (yskn_q4_clear_steer)")
+            rc = int(self._f["yskn_q4_clear_steer"](self._handle))
+            self._check(rc, "yskn_q4_clear_steer")
+            self._reset_locked()
+
+    def add_steer(self, spec: str) -> int:
+        if not spec:
+            raise ValueError("add_steer requires a non-empty steering spec")
+        with self._lock:
+            self._need_open()
+            if not self.supports_steer:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (yskn_q4_add_steer)")
+            rc = int(self._f["yskn_q4_add_steer"](self._handle, str(spec).encode("utf-8")))
+            self._check(rc, "yskn_q4_add_steer")
+            self._reset_locked()
+            return max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+
+    def set_steer(self, specs: Sequence[str]) -> int:
+        with self._lock:
+            self._need_open()
+            if not specs:
+                if self.supports_steer and self.steer_count() > 0:
+                    self.clear_steer()
+                return 0
+            if not self.supports_steer:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (yskn_q4_add_steer)")
+            self.clear_steer()
+            try:
+                for spec in specs:
+                    self.add_steer(spec)
+            except Exception:
+                self.clear_steer()
+                raise
+            return max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
 
     def prefill(self, ids: Sequence[int] | np.ndarray) -> int:
         """Feed ``ids`` into the engine starting from the current position; return greedy next token."""

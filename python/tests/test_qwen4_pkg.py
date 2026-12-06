@@ -121,6 +121,7 @@ class _MockEngineState:
         self.vision_loaded = False
         self.vision_path = ""
         self.vision_vram_bytes = 0
+        self.steers: List[str] = []
         self.last_mm_grids: List[Tuple[int, int, int]] = []
         self.last_mm_vis_toks = 0
         self.last_mm_vis_hash = ""
@@ -159,6 +160,7 @@ class MockQwen4CDll:
         logits_hook: Optional[Callable[[_MockEngineState, np.ndarray], int]] = None,
         support_truncate: bool = True,
         support_vision: bool = True,
+        support_steer: bool = False,
         fail_create_msg: Optional[str] = None,
         draft_chunk: int = 3,
     ):
@@ -166,6 +168,7 @@ class MockQwen4CDll:
         self.logits_hook = logits_hook
         self.support_truncate = support_truncate
         self.support_vision = support_vision
+        self.support_steer = support_steer
         self.fail_create_msg = fail_create_msg
         self.draft_chunk = max(1, int(draft_chunk))
         self.fail_prefill_code: Optional[int] = None
@@ -204,6 +207,8 @@ class MockQwen4CDll:
             "prefill_multimodal": 0,
             "prefill_mm_tokens": 0,
             "prefill_mm_vis_tokens": 0,
+            "add_steer": 0,
+            "clear_steer": 0,
         }
 
         self._bind_callbacks()
@@ -545,6 +550,32 @@ class MockQwen4CDll:
         reg("yskn_q4_set_sampling", I32, [P, F32, F32, I32, F32, U64], _set_sampling)
         reg("yskn_q4_last_error", P, [], _last_error)
         reg("yskn_q4_build_info", P, [], _build_info)
+
+        if self.support_steer:
+            def _add_steer(h: int, spec_b: bytes) -> int:
+                self.stats["add_steer"] += 1
+                st = self._get(h)
+                if st is None or not spec_b:
+                    self._set_err(b"invalid add_steer args")
+                    return qnat.STATUS_ERR_INVALID_ARG
+                st.steers.append(spec_b.decode("utf-8", "replace"))
+                return qnat.STATUS_OK
+
+            def _clear_steer(h: int) -> int:
+                self.stats["clear_steer"] += 1
+                st = self._get(h)
+                if st is None:
+                    return qnat.STATUS_ERR_INVALID_ARG
+                st.steers.clear()
+                return qnat.STATUS_OK
+
+            def _steer_count(h: int) -> int:
+                st = self._get(h)
+                return len(st.steers) if st is not None else 0
+
+            reg("yskn_q4_add_steer", I32, [P, C.c_char_p], _add_steer)
+            reg("yskn_q4_clear_steer", I32, [P], _clear_steer)
+            reg("yskn_q4_steer_count", I32, [P], _steer_count)
 
         if self.support_vision:
             def _load_vision(h: int, path_b: bytes) -> int:
@@ -2603,9 +2634,9 @@ class TestQwen4PackageIntegration(unittest.TestCase):
         abi_h = REPO_ROOT / "include" / "yskn_qwen4_abi.h"
         self.assertTrue(abi_h.is_file(), f"missing {abi_h}")
         abi_txt = abi_h.read_text(encoding="utf-8")
-        all_25_syms = list(qnat.REQUIRED_SIGNATURES) + list(qnat.OPTIONAL_SIGNATURES)
-        self.assertEqual(len(all_25_syms), 25)
-        for sym in all_25_syms:
+        all_syms = list(qnat.REQUIRED_SIGNATURES) + list(qnat.OPTIONAL_SIGNATURES)
+        self.assertEqual(len(all_syms), 25)
+        for sym in all_syms:
             self.assertIn(sym, abi_txt, f"yskn_qwen4_abi.h missing {sym}")
 
         conv_dir = REPO_ROOT / "tools" / "convert"
@@ -2654,6 +2685,8 @@ class TestQwen4PackageIntegration(unittest.TestCase):
             "q4_moe_turbo.cuh",
             "q4_qsa_rotg4.cu",
             "q4_quant_dev.cuh",
+            "q4_steer.cu",
+            "q4_steer.hpp",
             "q4_vision.cu",
             "q4_vision.hpp",
             "qwen4_capi.cpp",

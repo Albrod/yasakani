@@ -39,6 +39,7 @@ UNSUPPORTED = {
     "loop_adapter": "--loop-adapter is for Qwen3.8-27B model folders only (not for Inkling-2)",
     "loop_omega": "--loop-omega is for Qwen3.8-27B model folders only (not for Inkling-2)",
     "loop_all_tokens": "--loop-all-tokens is for Qwen3.8-27B model folders only (not for Inkling-2)",
+    "steer": "--steer is for Qwen4-35B-A3B model folders only (not for Inkling-2)",
 }
 
 
@@ -76,6 +77,9 @@ def refuse_unsupported(args, images: bool = False) -> None:
     if (os.environ.get("YASAKANI_SUPPRESS_TOKENS") or "").strip() and not getattr(args, "suppress_env_noted", False):
         args.suppress_env_noted = True           # serve and bench come here twice
         _say("note: ignoring YASAKANI_SUPPRESS_TOKENS: output token suppression is not supported for Inkling-2 models yet")
+    if (os.environ.get("YASAKANI_STEER") or "").strip() and not getattr(args, "steer_env_noted", False):
+        args.steer_env_noted = True
+        _say("note: ignoring YASAKANI_STEER: directional steering is for Qwen4-35B-A3B model folders only")
 
 
 def context_of(args, pack: ink.Ink2Pack) -> int:

@@ -26,6 +26,7 @@ from . import loop_adapter
 from . import widecheck
 from ._native import NativeLib, YasakaniError, find_library, library_loaded, pci_bus_order
 from .runtime import ModelPack, RuntimeProfile, hf_inkling2_error, is_qwen4_folder, lib_has_hf_inkling2, lib_has_loop, suppress_fingerprint
+from .steer import parse_steer_spec, steer_specs_from_args, validate_steer_specs
 from .selfcheck import FORMAT as SELFCHECK_FORMAT
 from .selfcheck import cases as _selfcheck_cases, ids_sha as _ids_sha, run as _selfcheck_run    # noqa: F401  (names of 0.1.3: bench scripts use them)
 
@@ -287,6 +288,13 @@ def _add_loop_args(sp: argparse.ArgumentParser) -> None:
                    help="apply LoopCD-Hidden on all tokens instead of gating to <think>...</think> only")
 
 
+def _add_steer_args(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--steer", action="append", default=None, metavar="SPEC",
+                    help="directional steering file and optional overrides FILE[:scale=S,attn=A,ffn=F,norm=0|1] "
+                         "(repeatable, stacked in order; or $YASAKANI_STEER separated by ';').  Supports steer_v1 "
+                         ".safetensors and raw .f32 [num_layers, hidden_size] on Qwen4-35B-A3B")
+
+
 def _add_wide_args(sp: argparse.ArgumentParser) -> None:
     g = sp.add_argument_group("wide copy passes")
     g.add_argument("--wide", choices=widecheck.MODES, default=None,
@@ -465,6 +473,14 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         suppress_paths: List[Path] = []
     else:
         suppress_paths = _suppress_paths(args)
+    has_cli_steer = bool(getattr(args, "steer", None))
+    has_env_steer = bool((os.environ.get("YASAKANI_STEER") or "").strip())
+    if cmd == "selfcheck":
+        if has_cli_steer:
+            raise YasakaniError("selfcheck does not support --steer: the reference files were made without steering")
+        if has_env_steer and not getattr(args, "steer_env_noted", False):
+            args.steer_env_noted = True
+            _say("note: ignoring YASAKANI_STEER for selfcheck (unsteered output is required)")
     yarn2 = bool(getattr(args, "yarn2", False))
     if yarn2 and (not allow_yarn2 or cmd == "selfcheck"):
         raise YasakaniError("selfcheck does not support --yarn2: the reference files were made with the native rotary table")
@@ -494,6 +510,13 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         if any(getattr(args, k, None) for k in ("mmproj", "llama_dir", "vision_model", "vision_threads", "vision_cache")):
             raise YasakaniError("Qwen3.8 vision options (--mmproj, --llama-dir, --vision-model, --vision-threads, --vision-cache) "
                                 "are not supported for Gemma 4")
+    if cmd != "selfcheck":
+        if has_cli_steer:
+            arch = "Inkling-2" if pack.is_hf_inkling2 else ("Gemma 4" if getattr(pack, "is_gemma4", False) else "Qwen3.8")
+            raise YasakaniError("--steer is for Qwen4-35B-A3B model folders only (not for %s)" % arch)
+        if has_env_steer and not getattr(args, "steer_env_noted", False):
+            args.steer_env_noted = True
+            _say("note: ignoring YASAKANI_STEER (directional steering is for Qwen4-35B-A3B model folders only)")
     fmt = ChatFormatter(pack.root)
     if pack.is_hf_inkling2:
         _validate_ink2_vision_args(args)
@@ -1862,7 +1885,7 @@ def _qwen4_plan(info: dict, args, det=None):
 
 
 def _qwen4_open_stack(args, *, warm: bool = True):
-    from .qwen4_native import DRAFT_NONE, Qwen4Engine
+    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4NativeLib
     from .qwen4_runner import Qwen4Runner, qwen4_loop_env_scope
     from .qwen4_tokenizer import Qwen4ChatFormatter
 
@@ -1906,6 +1929,20 @@ def _qwen4_open_stack(args, *, warm: bool = True):
         think_only=loop_think_only,
         adapter=str(loop_adapter_path) if loop_adapter_path else "",
     )
+
+    if cmd == "selfcheck":
+        if getattr(args, "steer", None):
+            raise YasakaniError("selfcheck does not support --steer: the reference files were made without steering")
+        if (os.environ.get("YASAKANI_STEER") or "").strip():
+            _say("note: ignoring YASAKANI_STEER for selfcheck (unsteered output is required)")
+        steer_specs = ()
+    else:
+        steer_specs = steer_specs_from_args(args)
+        if steer_specs:
+            validate_steer_specs(steer_specs)
+            if not Qwen4NativeLib(getattr(args, "dll", None)).supports_steer:
+                raise YasakaniError("this Qwen4 engine library does not support directional steering (yskn_q4_add_steer)")
+    args.steer_specs = steer_specs
 
     tok_root = root
     if not (root / "tiktoken.model").is_file() and info.get("tokenizer") is not None:
@@ -1970,6 +2007,10 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     eng.loop_adapter_path = loop_adapter_path
     allow_local = getattr(args, "vision_allow_local_files", None) or (True if getattr(args, "cmd", None) == "chat" else False)
     try:
+        if steer_specs:
+            n_st = eng.set_steer(steer_specs)
+            names = ", ".join(Path(parse_steer_spec(sp_s).path).name for sp_s in steer_specs)
+            _say("steer:   %d active layer stack(s) from %s" % (n_st, names))
         runner = Qwen4Runner(
             eng,
             fmt,
@@ -2184,6 +2225,7 @@ def _qwen4_cmd_serve(args) -> int:
     try:
         info, eng, fmt, runner, plan = _qwen4_open_stack(args, warm=not args.no_warmup)
         cfg.model_id = info["model_id"]
+        cfg.steer_specs = tuple(getattr(args, "steer_specs", ()) or ())
         li = getattr(args, "loop_info", None) or {}
         qrun.configure_server_config(
             cfg,
@@ -2554,6 +2596,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_suppress_args(sp)
     _add_yarn2_args(sp)
     _add_loop_args(sp)
+    _add_steer_args(sp)
     sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1: this computer only)")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
     sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"), help="require this key (or set YASAKANI_API_KEY); needed for any non-local --host")
@@ -2595,6 +2638,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_suppress_args(sp)
     _add_yarn2_args(sp)
     _add_loop_args(sp)
+    _add_steer_args(sp)
     sp.add_argument("--system", help="system prompt")
     sp.add_argument("--max-tokens", type=int, default=32768)
     sp.add_argument("--temperature", type=float, default=None, help="default: the model's (1.0 for Qwen3.8 and Inkling-2, 0.0 for Qwen4)")
@@ -2634,6 +2678,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_engine_args(sp)
     _add_yarn2_args(sp)
     _add_loop_args(sp)
+    _add_steer_args(sp)
     sp.add_argument("--edit", action="store_true",
                     help="run the 3 edit tasks of the speed tables in the README (code edit, JSONL edit, long JSONL edit) until the model "
                          "ends its answer; prints tokens, seconds, tok/s, tokens per pass, wide copy passes and whether each answer is "
