@@ -329,11 +329,11 @@ YSKN_Q4_API const char* yskn_q4_last_error(void) {
 
 YSKN_Q4_API const char* yskn_q4_build_info(void) {
 #if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
-  return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1";
+  return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1";
 #elif defined(YSKN_FORCE_AMD_SIM_PATH)
-  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1";
+  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1";
 #elif defined(YSKN_FORCE_SM70_PATH)
-  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1";
+  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1";
 #else
   static const std::string info = []() -> std::string {
 #ifdef CUDART_VERSION
@@ -376,7 +376,7 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
     return "abi=1;arch=qwen4;cuda=" + cuda_ver +
            ";sm=" + sm_str +
            ";pdl=" + (has_pdl ? "1" : "0") +
-           ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1";
+           ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1";
   }();
   return info.c_str();
 #endif
@@ -560,4 +560,21 @@ YSKN_Q4_API int32_t yskn_q4_steer_count(const yskn_q4_engine* e) {
   if (!e || !e->eng) return 0;
   return e->eng->steer_count();
 }
+
+YSKN_Q4_API int32_t yskn_q4_set_suppress(yskn_q4_engine* e, const int32_t* ids, int32_t n) {
+  clear_err();
+  if (!e || !e->eng || n < 0 || (n > 0 && !ids)) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_set_suppress arguments");
+  }
+  try {
+    cudaSetDevice(e->device);
+    e->eng->set_suppress(ids, static_cast<int>(n));
+    return YSKN_Q4_OK;
+  } catch (const std::invalid_argument& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
 }  // extern "C"

@@ -449,14 +449,16 @@ platform path separator) to mask output token IDs (`-inf` logits before greedy a
 * **Process-wide setting.** The mask is loaded once on the engine for the whole process and applies to every request; it is not per request.
 * **Accepted JSON formats** (UTF-8, with or without BOM): a plain array of integer token IDs (`[1001, 1002]`), an object with
   `target_token_ids` (optional `n_target` length check), `suppress_tokens`, `token_ids`, or exact single-token strings in `tokens`
-  (resolved against `tokenizer.json`). Optional `vocab_size` and `tokenizer_sha256` fields are verified against the model folder.
+  (resolved against `tokenizer.json`, or against the Qwen4 tokenizer for Qwen4-35B-A3B folders). Optional `vocab_size` and
+  `tokenizer_sha256` fields are verified against the model folder when present.
 * **Safety guards.** Special/EOS tokens and structural control tokens (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`,
   `<tool_response>`, `</tool_response>`) are refused unless `--allow-suppress-special` is passed. At least 20 unmasked token IDs must
   remain so the sampler's top-k candidate lists stay valid.
 * `yasakani selfcheck` and `yasakani bench` do not accept `--suppress-tokens` and ignore `YASAKANI_SUPPRESS_TOKENS` (with a note at
   start) so reference checks and speed measurements stay unmasked.
-* Qwen3.8 model folders only: with an Inkling-2 model folder, `--suppress-tokens` is refused and `YASAKANI_SUPPRESS_TOKENS` is
-  ignored with a note.
+* Supported model families: Qwen3.8, Gemma 4, HF Inkling-2 (`yskn_set_suppress`), and Qwen4-35B-A3B (`yskn_q4_set_suppress`,
+  `Qwen4Engine.set_suppress`). With a converted Inkling-2 model folder (`yskn_inkling2`), `--suppress-tokens` is refused and
+  `YASAKANI_SUPPRESS_TOKENS` is ignored with a note.
 
 ### Fixed replay seed (`--seed`) and directional steering (`--steer`)
 

@@ -605,16 +605,56 @@ inline void q4_build_target_distribution(const float* logits, int V,
     };
 
     std::vector<Cand> cands;
-    if (top_k <= 512) {
-      cands.resize(static_cast<size_t>(top_k));
-      for (int i = 0; i < top_k; ++i) {
-        cands[static_cast<size_t>(i)] = Cand{static_cast<int32_t>(i), score_at(i)};
+    if (all_fin) {
+      if (top_k <= 512) {
+        cands.resize(static_cast<size_t>(top_k));
+        for (int i = 0; i < top_k; ++i) {
+          cands[static_cast<size_t>(i)] = Cand{static_cast<int32_t>(i), score_at(i)};
+        }
+        std::make_heap(cands.begin(), cands.end(), is_better);
+        for (int i = top_k; i < V; ++i) {
+          const double si = score_at(i);
+          // Since i > cands[0].id always holds, a tie (si == cands[0].s) never beats cands[0].
+          if (si > cands[0].s) {
+            cands[0] = Cand{static_cast<int32_t>(i), si};
+            int idx = 0;
+            while (true) {
+              const int left = 2 * idx + 1;
+              if (left >= top_k) break;
+              const int right = left + 1;
+              const int worst_child =
+                  (right < top_k && is_better(cands[static_cast<size_t>(left)], cands[static_cast<size_t>(right)]))
+                      ? right
+                      : left;
+              if (!is_better(cands[static_cast<size_t>(idx)], cands[static_cast<size_t>(worst_child)])) break;
+              std::swap(cands[static_cast<size_t>(idx)], cands[static_cast<size_t>(worst_child)]);
+              idx = worst_child;
+            }
+          }
+        }
+      } else {
+        cands.resize(static_cast<size_t>(V));
+        for (int i = 0; i < V; ++i) {
+          cands[static_cast<size_t>(i)] = Cand{static_cast<int32_t>(i), score_at(i)};
+        }
+        std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(), is_better);
+        cands.resize(static_cast<size_t>(top_k));
       }
-      std::make_heap(cands.begin(), cands.end(), is_better);
-      for (int i = top_k; i < V; ++i) {
-        const double si = score_at(i);
-        // Since i > cands[0].id always holds, a tie (si == cands[0].s) never beats cands[0].
-        if (si > cands[0].s) {
+    } else if (none_fin) {
+      out_dist.assign(1, Q4TokenProb{0, 1.0});
+      return;
+    } else {
+      cands.reserve(static_cast<size_t>(top_k <= 512 ? top_k : V));
+      for (int i = 0; i < V; ++i) {
+        const float v = logits[i];
+        if (!std::isfinite(v)) continue;
+        const double si = static_cast<double>(v);
+        if (top_k > 512 || static_cast<int>(cands.size()) < top_k) {
+          cands.push_back(Cand{static_cast<int32_t>(i), si});
+          if (top_k <= 512 && static_cast<int>(cands.size()) == top_k) {
+            std::make_heap(cands.begin(), cands.end(), is_better);
+          }
+        } else if (si > cands[0].s) {
           cands[0] = Cand{static_cast<int32_t>(i), si};
           int idx = 0;
           while (true) {
@@ -631,13 +671,14 @@ inline void q4_build_target_distribution(const float* logits, int V,
           }
         }
       }
-    } else {
-      cands.resize(static_cast<size_t>(V));
-      for (int i = 0; i < V; ++i) {
-        cands[static_cast<size_t>(i)] = Cand{static_cast<int32_t>(i), score_at(i)};
+      if (top_k > 512 && static_cast<int>(cands.size()) > top_k) {
+        std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(), is_better);
+        cands.resize(static_cast<size_t>(top_k));
       }
-      std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(), is_better);
-      cands.resize(static_cast<size_t>(top_k));
+      if (cands.empty()) {
+        out_dist.assign(1, Q4TokenProb{best_id, 1.0});
+        return;
+      }
     }
 
     double max_c = cands[0].s;
@@ -665,6 +706,7 @@ inline void q4_build_target_distribution(const float* logits, int V,
     const double log_mp = std::log(min_p) - 1e-12;
     double w_sum = 0.0;
     for (int i = 0; i < V; ++i) {
+      if (!all_fin && !none_fin && !std::isfinite(logits[i])) continue;
       const double ds = (score_at(i) - max_score) / temp;
       if (ds < log_mp) continue;
       const double w = std::exp(ds);
@@ -687,6 +729,7 @@ inline void q4_build_target_distribution(const float* logits, int V,
     const bool use_top_p_fast = (top_p < 1.0);
     constexpr double kHiLogCut = -16.0;
     for (int i = 0; i < V; ++i) {
+      if (!all_fin && !none_fin && !std::isfinite(logits[i])) continue;
       const double ds = (score_at(i) - max_score) / temp;
       if (ds < -745.0) continue;
       const double w = std::exp(ds);
@@ -709,6 +752,7 @@ inline void q4_build_target_distribution(const float* logits, int V,
       out_dist.clear();
       out_dist.reserve(static_cast<size_t>(V));
       for (int i = 0; i < V; ++i) {
+        if (!all_fin && !none_fin && !std::isfinite(logits[i])) continue;
         const double ds = (score_at(i) - max_score) / temp;
         if (ds < -745.0) continue;
         const double w = std::exp(ds);
@@ -1061,6 +1105,10 @@ class EngineQwen4 {
   }
   const Q4SamplingParams& sampling_params() const noexcept { return samp_cfg_; }
 
+  void set_suppress(const int32_t* ids, int n);
+  const std::vector<int32_t>& suppress_ids() const noexcept { return suppress_ids_; }
+  bool suppress_active() const noexcept { return suppress_active_; }
+
   int vocab_size() const { return V_; }
   int hidden_size() const { return H_; }
   int num_layers() const { return L_; }
@@ -1132,6 +1180,9 @@ class EngineQwen4 {
                       const int32_t* d_vis_pos_idx = nullptr, int n_vis_toks = 0);
   void ensure_verify_buffers();
   void ensure_spec_sampling_host_buf();
+  void apply_suppress_host(float* logits) const noexcept;
+  int32_t argmax_unmasked_host(const float* logits) const noexcept;
+  int32_t resolve_unmasked_greedy_last_tok(int32_t gpu_tok);
   void compute_slot_logits_to_host(int slot, float* h_out);
   void ensure_commit_graph();
   void destroy_graph();
@@ -1276,6 +1327,11 @@ class EngineQwen4 {
   uint16_t* d_ver_rv8_snap_ = nullptr;    // [10, 8, 2, 256] (80 KB)
   float* d_ver_idx_k_snap_ = nullptr;     // [10, 8, 128]    (40 KB)
   int32_t* d_ver_idx_m_snap_ = nullptr;   // [10, 8, 2]      (640 B)
+
+  // Process-wide output token suppression state (applied strictly on host emission/sampling paths)
+  std::vector<int32_t> suppress_ids_;
+  std::vector<uint8_t> suppress_mask_;
+  bool suppress_active_ = false;
 
   // On-Demand Vision Tower + 3D MRoPE State (0 GiB VRAM in text-only mode!)
   Q4SteerEngine steer_{};

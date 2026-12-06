@@ -1139,6 +1139,7 @@ void EngineQwen4::compute_slot_logits_to_host(int slot, float* h_out) {
   }
   ck(cudaMemcpyAsync(h_out, src_dev, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "spec logits d2h");
   ck(cudaStreamSynchronize(st_), "spec logits sync");
+  apply_suppress_host(h_out);
 }
 
 void EngineQwen4::ensure_commit_graph() {
@@ -1206,6 +1207,79 @@ void EngineQwen4::add_steer(const std::string& steer_spec) {
 void EngineQwen4::clear_steer() {
   if (steer_.has_any()) destroy_graph();
   steer_.clear();
+}
+
+void EngineQwen4::set_suppress(const int32_t* ids, int n) {
+  if (n < 0 || (n > 0 && !ids)) {
+    throw std::invalid_argument("Invalid yskn_q4_set_suppress arguments");
+  }
+  if (n == 0) {
+    suppress_ids_.clear();
+    suppress_mask_.clear();
+    suppress_active_ = false;
+    return;
+  }
+  std::vector<uint8_t> new_mask(static_cast<size_t>(V_), 0);
+  std::vector<int32_t> uniq;
+  uniq.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    const int32_t id = ids[i];
+    if (id < 0 || id >= V_) {
+      throw std::invalid_argument("Suppress token ID out of range [0, " + std::to_string(V_) + "): " + std::to_string(id));
+    }
+    if (!new_mask[static_cast<size_t>(id)]) {
+      new_mask[static_cast<size_t>(id)] = 1;
+      uniq.push_back(id);
+    }
+  }
+  if (V_ - static_cast<int>(uniq.size()) < 20) {
+    throw std::invalid_argument("Suppression mask must leave at least 20 unmasked tokens");
+  }
+  std::sort(uniq.begin(), uniq.end());
+  suppress_mask_ = std::move(new_mask);
+  suppress_ids_ = std::move(uniq);
+  suppress_active_ = !suppress_ids_.empty();
+}
+
+void EngineQwen4::apply_suppress_host(float* logits) const noexcept {
+  if (!suppress_active_ || !logits) return;
+  for (const int32_t id : suppress_ids_) {
+    if (id >= 0 && id < V_) logits[id] = -INFINITY;
+  }
+}
+
+int32_t EngineQwen4::argmax_unmasked_host(const float* logits) const noexcept {
+  int32_t best_id = -1;
+  float best_val = 0.0f;
+  const bool check_mask = suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_;
+  for (int i = 0; i < V_; ++i) {
+    if (check_mask && suppress_mask_[static_cast<size_t>(i)]) continue;
+    const float v = logits[i];
+    if (!std::isfinite(v)) continue;
+    if (best_id < 0 || v > best_val) {
+      best_id = i;
+      best_val = v;
+    }
+  }
+  if (best_id >= 0) return best_id;
+  for (int i = 0; i < V_; ++i) {
+    if (!check_mask || !suppress_mask_[static_cast<size_t>(i)]) return i;
+  }
+  return 0;
+}
+
+int32_t EngineQwen4::resolve_unmasked_greedy_last_tok(int32_t gpu_tok) {
+  if (!suppress_active_) return gpu_tok;
+  if (gpu_tok >= 0 && gpu_tok < V_ &&
+      static_cast<int>(suppress_mask_.size()) >= V_ &&
+      !suppress_mask_[static_cast<size_t>(gpu_tok)]) {
+    return gpu_tok;
+  }
+  ensure_spec_sampling_host_buf();
+  ck(cudaMemcpyAsync(h_spec_logits_, d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "suppress last d2h");
+  ck(cudaStreamSynchronize(st_), "suppress last sync");
+  apply_suppress_host(h_spec_logits_);
+  return argmax_unmasked_host(h_spec_logits_);
 }
 
 void EngineQwen4::unload_vision() {
@@ -2545,6 +2619,7 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
   ck(cudaStreamSynchronize(st_), "prefill sync");
   ple_stage_busy_ = false;
   check_prefill_cancel();
+  next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   if (do_pf_prof) g_pf_prof.finish_and_print(N, st_);
   return next_tok;
 }
@@ -2686,6 +2761,7 @@ int32_t EngineQwen4::prefill_multimodal(
   ck(cudaStreamSynchronize(st_), "mm sync");
   ple_stage_busy_ = false;
   check_mm_cancel();
+  next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   return next_tok;
 }
 
@@ -2734,7 +2810,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "dec tok_out");
   ck(cudaStreamSynchronize(st_), "dec sync");
   ple_stage_busy_ = false;
-  return next_tok;
+  return resolve_unmasked_greedy_last_tok(next_tok);
 }
 
 SpecRoundResult EngineQwen4::decode_speculative_round(
@@ -2757,7 +2833,12 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
       ck(cudaMemcpyAsync(h_spec_logits_, d_logits_, size_t(V_) * sizeof(float),
                          cudaMemcpyDeviceToHost, st_), "spec fallback logits d2h");
       ck(cudaStreamSynchronize(st_), "spec fallback logits sync");
+      apply_suppress_host(h_spec_logits_);
       nxt = q4_sample_from_logits(h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_);
+      if (suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_ &&
+          (nxt < 0 || nxt >= V_ || suppress_mask_[static_cast<size_t>(nxt)])) {
+        nxt = argmax_unmasked_host(h_spec_logits_);
+      }
     }
     if (out_tokens && max_out > 0) out_tokens[0] = nxt;
     res.n_tokens = 1;
@@ -2881,30 +2962,48 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   bool hit_stop = false;
   int n_emit = 0;
   if (!samp_cfg_.stochastic()) {
+    auto pick_unmasked_slot = [&](int slot, int32_t gpu_tok) -> int32_t {
+      if (!suppress_active_) return gpu_tok;
+      if (gpu_tok >= 0 && gpu_tok < V_ &&
+          static_cast<int>(suppress_mask_.size()) >= V_ &&
+          !suppress_mask_[static_cast<size_t>(gpu_tok)]) {
+        return gpu_tok;
+      }
+      ensure_spec_sampling_host_buf();
+      compute_slot_logits_to_host(slot, h_spec_logits_);
+      return argmax_unmasked_host(h_spec_logits_);
+    };
     for (int k = 0; k < draft_cap; ++k) {
-      if (out_tokens) out_tokens[n_emit] = ver_toks[k];
+      const int32_t tok = pick_unmasked_slot(k, ver_toks[k]);
+      if (out_tokens) out_tokens[n_emit] = tok;
       ++n_emit;
-      if (is_stop(ver_toks[k])) {
+      if (is_stop(tok)) {
         hit_stop = true;
         break;
       }
-      if (ver_toks[k] == drafted[k]) {
+      if (tok == drafted[k]) {
         ++n_draft_acc;
       } else {
         break;
       }
     }
     if (!hit_stop && n_draft_acc == draft_cap && n_emit < max_out) {
-      if (out_tokens) out_tokens[n_emit] = ver_toks[draft_cap];
+      const int32_t bonus_tok = pick_unmasked_slot(draft_cap, ver_toks[draft_cap]);
+      if (out_tokens) out_tokens[n_emit] = bonus_tok;
       ++n_emit;
-      if (is_stop(ver_toks[draft_cap])) hit_stop = true;
+      if (is_stop(bonus_tok)) hit_stop = true;
     }
   } else {
     ensure_spec_sampling_host_buf();
     for (int k = 0; k < draft_cap; ++k) {
       compute_slot_logits_to_host(k, h_spec_logits_);
-      const Q4SpecAcceptResult vr = q4_speculative_verify_slot(
+      Q4SpecAcceptResult vr = q4_speculative_verify_slot(
           h_spec_logits_, V_, drafted[k], samp_cfg_, rng_, spec_dist_scratch_);
+      if (suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_ &&
+          (vr.token < 0 || vr.token >= V_ || suppress_mask_[static_cast<size_t>(vr.token)])) {
+        vr.token = argmax_unmasked_host(h_spec_logits_);
+        vr.accepted = (vr.token == drafted[k]);
+      }
       if (out_tokens) out_tokens[n_emit] = vr.token;
       ++n_emit;
       if (vr.accepted) {
@@ -2920,8 +3019,12 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     }
     if (!hit_stop && n_draft_acc == draft_cap && n_emit < max_out) {
       compute_slot_logits_to_host(draft_cap, h_spec_logits_);
-      const int32_t bonus_tok = q4_sample_from_logits(
+      int32_t bonus_tok = q4_sample_from_logits(
           h_spec_logits_, V_, samp_cfg_, rng_, spec_dist_scratch_);
+      if (suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_ &&
+          (bonus_tok < 0 || bonus_tok >= V_ || suppress_mask_[static_cast<size_t>(bonus_tok)])) {
+        bonus_tok = argmax_unmasked_host(h_spec_logits_);
+      }
       if (out_tokens) out_tokens[n_emit] = bonus_tok;
       ++n_emit;
       if (is_stop(bonus_tok)) hit_stop = true;
@@ -2999,6 +3102,7 @@ void EngineQwen4::get_logits(std::vector<float>& out) {
   out.resize(V_);
   ck(cudaMemcpyAsync(out.data(), d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "get_logits");
   ck(cudaStreamSynchronize(st_), "get_logits sync");
+  apply_suppress_host(out.data());
 }
 
 void EngineQwen4::profile_decode(int iters) {

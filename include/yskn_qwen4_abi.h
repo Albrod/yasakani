@@ -288,6 +288,14 @@ YSKN_Q4_API int32_t yskn_q4_clear_steer(yskn_q4_engine* e);
 /* Return number of steering specs currently loaded on the engine (0 when unsteered). */
 YSKN_Q4_API int32_t yskn_q4_steer_count(const yskn_q4_engine* e);
 
+/* =========================================================================
+ * Optional Process-Wide Output Token Suppression (`--suppress-tokens`)
+ * ========================================================================= */
+/* Set or clear process-wide output token IDs to suppress during generation (`n == 0` clears). */
+YSKN_Q4_API int32_t         yskn_q4_set_suppress(yskn_q4_engine* e,
+                                                 const int32_t* ids,
+                                                 int32_t n);
+
 #ifdef __cplusplus
 }
 #endif

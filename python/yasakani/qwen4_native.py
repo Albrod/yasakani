@@ -350,6 +350,11 @@ STEER_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_steer_count": ([P], I32),
 }
 
+# Additive process-wide token suppression C ABI extension (bound optionally so legacy DLLs keep supports_suppress=False).
+SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
+}
+
 
 MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so", "libyskn_hip.so")
 QWEN4_LIBRARY_NAME = "yskn_qwen4.dll" if sys.platform == "win32" else "libyskn_qwen4.so"
@@ -558,7 +563,7 @@ class Qwen4NativeLib:
         if missing:
             raise Qwen4Error("Qwen4 library is missing required C ABI exports: " + ", ".join(missing))
 
-        for sig_map in (OPTIONAL_SIGNATURES, LOOP_SIGNATURES, STEER_SIGNATURES):
+        for sig_map in (OPTIONAL_SIGNATURES, LOOP_SIGNATURES, STEER_SIGNATURES, SUPPRESS_SIGNATURES):
             for name, (argtypes, restype) in sig_map.items():
                 f = getattr(self.dll, name, None)
                 if f is None:
@@ -604,6 +609,10 @@ class Qwen4NativeLib:
     @property
     def supports_steer(self) -> bool:
         return all(name in self.fn for name in STEER_SIGNATURES)
+
+    @property
+    def supports_suppress(self) -> bool:
+        return all(name in self.fn for name in SUPPRESS_SIGNATURES)
 
     def last_error(self) -> str:
         f = self.fn.get("yskn_q4_last_error")
@@ -680,6 +689,9 @@ class Qwen4Engine:
         self._fed_mm_sig: Optional[Tuple[Any, ...]] = None
         self._last_pred: Optional[int] = None
         self._vision_path: Optional[str] = None
+        self._suppress_ids: Tuple[int, ...] = ()
+        self._suppress_set: frozenset[int] = frozenset()
+        self._suppress_arr: Optional[np.ndarray] = None
 
         kv_code = KV_ROTG4 if kv_mode in (KV_ROTG4, "rotg4") else (KV_BF16 if kv_mode in (KV_BF16, "bf16") else int(kv_mode))
         ple_code = PLE_MODE_BY_NAME[ple_mode] if isinstance(ple_mode, str) else int(ple_mode)
@@ -805,6 +817,50 @@ class Qwen4Engine:
     @property
     def supports_steer(self) -> bool:
         return self.lib.supports_steer
+
+    @property
+    def supports_suppress(self) -> bool:
+        return self.lib.supports_suppress
+
+    def suppressed_count(self) -> int:
+        return len(self._suppress_ids)
+
+    def suppressed_ids(self) -> Tuple[int, ...]:
+        return self._suppress_ids
+
+    def set_suppress(self, ids: Optional[Sequence[int]]) -> int:
+        """Set process-wide output token IDs to suppress (``None`` or empty sequence clears)."""
+        uniq = sorted({int(x) for x in (() if ids is None else ids)})
+        for x in uniq:
+            if x < 0 or x >= int(self.vocab_size):
+                raise Qwen4Error(f"suppress token ID {x} out of range [0, {self.vocab_size})")
+        if int(self.vocab_size) - len(uniq) < 20:
+            raise Qwen4Error(
+                f"suppression mask must leave at least 20 unmasked token IDs (got {int(self.vocab_size) - len(uniq)})"
+            )
+        with self._lock:
+            self._need_open()
+            if not uniq:
+                if self.supports_suppress and self._suppress_ids:
+                    rc = int(self._f["yskn_q4_set_suppress"](self._handle, C.POINTER(C.c_int32)(), 0))
+                    self._check(rc, "yskn_q4_set_suppress")
+                self._suppress_ids = ()
+                self._suppress_set = frozenset()
+                self._suppress_arr = None
+                self._last_pred = None
+                return 0
+            if not self.supports_suppress:
+                raise Qwen4Error(
+                    "loaded yskn_qwen4 library does not export token suppression API (yskn_q4_set_suppress)"
+                )
+            arr = np.ascontiguousarray(np.asarray(uniq, dtype=np.int32))
+            rc = int(self._f["yskn_q4_set_suppress"](self._handle, _i32_ptr(arr), int(arr.size)))
+            self._check(rc, "yskn_q4_set_suppress")
+            self._suppress_ids = tuple(uniq)
+            self._suppress_set = frozenset(uniq)
+            self._suppress_arr = arr.astype(np.intp, copy=False)
+            self._last_pred = None
+            return len(self._suppress_ids)
 
     def loop_info(self) -> Tuple[int, float]:
         """Return active Looped-Qwen4 ``(passes, omega)``; gracefully returns ``(1, 0.0)`` on older DLLs."""
@@ -1253,6 +1309,8 @@ class Qwen4Engine:
             self._need_open()
             rc = int(self._f["yskn_q4_get_logits"](self._handle, _f32_ptr(self._logits_buf), int(self.vocab_size)))
             self._check(rc, "yskn_q4_get_logits")
+            if self._suppress_arr is not None:
+                self._logits_buf[self._suppress_arr] = -np.inf
             return self._logits_buf.copy() if copy else self._logits_buf
 
     def read_prompt(self, prompt_ids: Sequence[int] | np.ndarray) -> Tuple[int, int]:
