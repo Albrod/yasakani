@@ -505,7 +505,7 @@ The last row was measured later the same day, after the wait limit was fixed to 
 
 ### Can a conversation that lost its place keep it in host memory? (`--conv-cache-mib`)
 
-With more agents than places, a finished conversation loses its place when another request needs it, and its next turn reads the whole conversation again. `--conv-cache-mib N` (or `YASAKANI_CONV_CACHE_MIB=N`) keeps such conversations in N MiB of host memory (pinned) instead (Qwen3.8 only). When a request continues one of them, it is copied back into a free place and the turn goes on from where it stopped. The default is 0: off, nothing changes.
+With more agents than places, a finished conversation loses its place when another request needs it, and its next turn reads the whole conversation again. `--conv-cache-mib N` (or `YASAKANI_CONV_CACHE_MIB=N`) keeps such conversations in N MiB of host memory (pinned) instead (Qwen3.8 with `--parallel`; for Qwen4-35B-A3B, see below). When a request continues one of them, it is copied back into a free place and the turn goes on from where it stopped. The default is 0: off, nothing changes.
 
 ```bat
 yasakani serve --model-dir ./models/qwen38-quality --parallel 2 --conv-cache-mib 8192
@@ -524,6 +524,18 @@ RTX 3090 (24 GB, Linux), quality model, 0.6.0, greedy: 3 conversations taking tu
 | | `--conv-cache-mib 8192` | 70.8 s | 0.30 to 0.60 s | 19,938 MiB |
 | 87,040 tokens (`--max-ctx 95232`) | without the option | 498.3 s | 82.4 to 82.5 s (read again) | 22,888 MiB |
 | | `--conv-cache-mib 8192` | 254.5 s | 0.44 to 1.14 s | 22,872 MiB |
+
+**Qwen4-35B-A3B.** The Qwen4 server answers one request at a time, so it has one place. With `--conv-cache-mib N`, when a request for another conversation comes, the conversation in the engine (1,024 tokens or more) is copied to host memory first, and when it comes back it is copied back bit for bit and only the new part of its prompt is read. The same option, the same policy and the same `/health` `conv_cache`:
+
+```bat
+yasakani serve --model-dir ./models/qwen4-35b-a3b --conv-cache-mib 8192
+```
+
+* A conversation takes about 73 MiB plus 5,760 bytes per token (with the drafter loaded, about 10 MiB more): about 0.25 GiB for 32,000 tokens and 0.8 GiB for 128,000. Saving or bringing back one of 2,600 tokens took 15 to 17 ms.
+* A state that does not match the loaded engine (another model, settings or load, or damaged) is refused before anything is written, and the turn is read from the start.
+* Conversations with images are not kept. With `--loop T` (more than 1), the option is off and `serve` says so.
+
+RTX 3090 (24 GB, Linux), P2 weights, drafter on, greedy: 3 conversations of about 7,400, 51,000 and 8,600 tokens, 4 turns each, sent together each turn. All 12 answers were the same as the conversations served one after the other. A turn that came back started its answer 112 ms (median) after it left the queue, against 2 to 15 s to read the conversation again without the option.
 
 ### What happens when every place is busy?
 
