@@ -108,6 +108,16 @@ PLE_CONV_BF16_BYTES = 1 * 8192 * 9 * 2             #    147,456 B =  0.141 MiB
 FIXED_GDN_PLE_MIB = FIXED_STATE_BYTES / MIB        # 61.546875 MiB (~61.55 MiB)
 ROTG4_SIDECAR_MIB = 11.8                           # Sink16 + Local512 exact BF16 ring across 10 QSA layers
 
+# Looped-Qwen4-35B-A3B (Open-Channel Pure-Recurrence Adapter v1.0, Core L12..27 = 12 GDN + 4 QSA)
+LOOP_PASSES_MIN = 1
+LOOP_PASSES_MAX = 8
+LOOP_ROTG4_EXTRA_BYTES_PER_TOK = 2308              # 4 extra QSA layers/pass (RotG4 KV + FP8 Idx + scale)
+LOOP_BF16_EXTRA_BYTES_PER_TOK = 8324               # 4 extra QSA layers/pass (BF16 KV + Idx + scale)
+LOOP_ADAPTER_MIB = 22.8                            # BF16 A/B adapter weights (Zero-LoRA)
+LOOP_SCRATCH_MIB = 32.3                            # anchor / m_prev / low-rank scratch
+LOOP_FIXED_STATE_PER_EXTRA_MIB = 29.3              # 12 extra GDN layers (S + conv) + 4 QSA RotG4 sidecars per extra pass
+LOOP_VERIFY_PER_EXTRA_MIB = 6.1                    # DFlash2 M=8 verify buffers per extra pass
+
 # Runtime scratch / CUDA graph / allocator overhead (calibrated against RTX 5090 v0.6.5 measurements:
 # EngineQwen4 scratch ~331 MiB + LNORD tau expansion 60 MiB + idx_scores 12-32 MiB = ~407 MiB;
 # fixed GDN/PLE state 61.55 MiB + RotG4 sidecar 11.8 MiB are accounted for separately in cache_vram_mib).
@@ -366,32 +376,85 @@ def detect_host_ram() -> Optional[HostRamInfo]:
 
 
 # ---- KV / State / PLE Calculation Helpers ---------------------------------------------------------------------------
-def kv_bytes_per_token(kv_mode: int | str = KV_ROTG4) -> int:
-    """Per-token KV + Indexer cache footprint: 5,760 B/tok (RotG4+FP8) or 21,120 B/tok (BF16)."""
+def normalize_loop_passes(loop_passes: int = 1) -> int:
+    """Normalize and clamp ``loop_passes`` into ``1..8`` (1 = standard non-looped 40L)."""
+    if isinstance(loop_passes, bool):
+        raise ValueError(f"loop_passes must be an integer, got {loop_passes!r}")
+    n = int(loop_passes)
+    if n <= LOOP_PASSES_MIN:
+        return LOOP_PASSES_MIN
+    return min(n, LOOP_PASSES_MAX)
+
+
+def loop_fixed_vram_mib(loop_passes: int = 1) -> float:
+    """Fixed (context-independent) GPU VRAM overhead in MiB for Looped-Qwen4 ``loop_passes > 1``.
+
+    Returns ``0.0`` when ``loop_passes <= 1``.
+    """
+    n = normalize_loop_passes(loop_passes)
+    if n <= 1:
+        return 0.0
+    extra = n - 1
+    return (
+        LOOP_ADAPTER_MIB
+        + LOOP_SCRATCH_MIB
+        + extra * LOOP_FIXED_STATE_PER_EXTRA_MIB
+        + extra * LOOP_VERIFY_PER_EXTRA_MIB
+    )
+
+
+def loop_extra_vram_mib(
+    max_ctx: int,
+    *,
+    kv_mode: int | str = KV_ROTG4,
+    loop_passes: int = 1,
+) -> float:
+    """Total additional GPU VRAM in MiB required by ``loop_passes > 1`` at ``max_ctx`` tokens.
+
+    Includes fixed adapter/scratch/GDN/verify buffers plus extra QSA KV cache across
+    ``E = loop_passes - 1`` extra passes.  Returns ``0.0`` when ``loop_passes <= 1``.
+    """
+    n = normalize_loop_passes(loop_passes)
+    if n <= 1:
+        return 0.0
+    if isinstance(max_ctx, bool) or int(max_ctx) <= 0:
+        raise ValueError(f"max_ctx must be a positive integer, got {max_ctx!r}")
+    extra_per_tok = kv_bytes_per_token(kv_mode, loop_passes=n) - kv_bytes_per_token(kv_mode, loop_passes=1)
+    return loop_fixed_vram_mib(n) + (int(max_ctx) * extra_per_tok) / MIB
+
+
+def kv_bytes_per_token(kv_mode: int | str = KV_ROTG4, *, loop_passes: int = 1) -> int:
+    """Per-token KV + Indexer cache footprint: 5,760 B/tok (RotG4+FP8) or 21,120 B/tok (BF16) at T=1.
+
+    When ``loop_passes > 1``, adds ``(loop_passes - 1) * 2,308 B/tok`` for RotG4
+    (``5,760 -> 8,068 -> 10,376 B/tok``) or ``(loop_passes - 1) * 8,324 B/tok`` for BF16.
+    """
+    n = normalize_loop_passes(loop_passes)
+    extra = n - 1
     if kv_mode in (KV_ROTG4, "rotg4"):
-        return ROTG4_TOTAL_BYTES_PER_TOK  # 5,440 + 320 = 5,760 B/tok
+        return ROTG4_TOTAL_BYTES_PER_TOK + extra * LOOP_ROTG4_EXTRA_BYTES_PER_TOK
     if kv_mode in (KV_BF16, "bf16"):
-        return BF16_TOTAL_BYTES_PER_TOK   # 20,480 + 640 = 21,120 B/tok
+        return BF16_TOTAL_BYTES_PER_TOK + extra * LOOP_BF16_EXTRA_BYTES_PER_TOK
     raise ValueError(f"unsupported kv_mode={kv_mode!r}")
 
 
-def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4) -> float:
+def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1) -> float:
     """Total cache + O(1) recurrent state VRAM in MiB for ``max_ctx`` tokens.
 
     Includes:
       * 30L GDN FP32 S + conv1d + Layer-1 PLE conv1d = ``61.55 MiB``
       * RotG4 Sink16 + Local512 BF16 sidecar = ``11.80 MiB`` (when RotG4)
-      * Variable KV + Indexer = ``max_ctx * kv_bytes_per_token(kv_mode)``
+      * Variable KV + Indexer = ``max_ctx * kv_bytes_per_token(kv_mode, loop_passes=loop_passes)``
     """
     if isinstance(max_ctx, bool) or int(max_ctx) <= 0:
         raise ValueError(f"max_ctx must be a positive integer, got {max_ctx!r}")
-    per_tok = kv_bytes_per_token(kv_mode)
+    per_tok = kv_bytes_per_token(kv_mode, loop_passes=loop_passes)
     sidecar = ROTG4_SIDECAR_MIB if kv_mode in (KV_ROTG4, "rotg4") else 0.0
     return FIXED_GDN_PLE_MIB + sidecar + (int(max_ctx) * per_tok) / MIB
 
 
-def cache_vram_gib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4) -> float:
-    return cache_vram_mib(max_ctx, kv_mode=kv_mode) / 1024.0
+def cache_vram_gib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1) -> float:
+    return cache_vram_mib(max_ctx, kv_mode=kv_mode, loop_passes=loop_passes) / 1024.0
 
 
 def addon_vram_mib(*, drafter: str = "off", vision: bool | str = False) -> float:
@@ -458,10 +521,17 @@ def estimate_total_vram_mib(
     vision: bool | str = False,
     total_vram_mib: Optional[int] = None,
     os_name: Optional[str] = None,
+    loop_passes: int = 1,
 ) -> Tuple[float, float]:
     """Return ``(allocated_vram_mib, required_free_vram_mib_with_margin)``."""
     overhead, margin, _ = _runtime_and_margin_mib(total_vram_mib, os_name=os_name)
-    alloc = float(weights_mib) + cache_vram_mib(max_ctx, kv_mode=kv_mode) + addon_vram_mib(drafter=drafter, vision=vision) + overhead
+    alloc = (
+        float(weights_mib)
+        + cache_vram_mib(max_ctx, kv_mode=kv_mode, loop_passes=loop_passes)
+        + addon_vram_mib(drafter=drafter, vision=vision)
+        + overhead
+        + loop_fixed_vram_mib(loop_passes)
+    )
     return alloc, alloc + margin
 
 
@@ -476,10 +546,11 @@ def max_context_for_vram(
     os_name: Optional[str] = None,
     max_ctx_cap: int = MAX_NATIVE_CTX,
     snap_to_tiers: bool = True,
+    loop_passes: int = 1,
 ) -> int:
     """Compute the largest context length (up to ``max_ctx_cap``) that fits ``free_vram_mib``.
 
-    Returns 0 when not even ``MIN_CONTEXT`` (16,384) tokens fit.
+    Returns 0 when not even ``MIN_CONTEXT`` (8,192) tokens fit.
     """
     if isinstance(max_ctx_cap, bool) or int(max_ctx_cap) <= 0:
         raise ValueError(f"max_ctx_cap must be a positive integer, got {max_ctx_cap!r}")
@@ -492,11 +563,12 @@ def max_context_for_vram(
         + addon_vram_mib(drafter=drafter, vision=vision)
         + overhead
         + margin
+        + loop_fixed_vram_mib(loop_passes)
     )
     room_mib = float(free_vram_mib) - fixed
     if room_mib <= 0:
         return 0
-    per_tok = kv_bytes_per_token(kv_mode)
+    per_tok = kv_bytes_per_token(kv_mode, loop_passes=loop_passes)
     raw_tok = int((room_mib * MIB) // per_tok)
     capped = min(raw_tok, int(max_ctx_cap))
     if capped < MIN_CONTEXT:
@@ -641,6 +713,11 @@ class Qwen4AutoPlan:
     ram_total_gib: Optional[float]
     tight_12gb: bool = False
     notes: List[str] = field(default_factory=list)
+    gpu_name: Optional[str] = None
+    gpu_backend: Optional[str] = None
+    gpu_arch: Optional[str] = None
+    loop_passes: int = 1
+    loop_extra_vram_mib: int = 0
 
     @property
     def ple_mode(self) -> int:
@@ -670,6 +747,8 @@ class Qwen4AutoPlan:
         }
         if self.tight_12gb:
             env["YSKN_Q4_TIGHT_12GB"] = "1"
+        if self.loop_passes > 1:
+            env["YSKN_LOOP_PASSES"] = str(self.loop_passes)
         return env
 
     def to_engine_kwargs(self) -> Dict[str, Any]:
@@ -694,10 +773,11 @@ class Qwen4AutoPlan:
             if self.ram_free_gib is not None
             else f"{self.ple.mode_name} ({self.ple.ple_host_gib:.2f} GiB)"
         )
+        loop_part = f" | loop=T{self.loop_passes} (+{self.loop_extra_vram_mib} MiB)" if self.loop_passes > 1 else ""
         return (
             f"Qwen4-35B-A3B plan: {self.profile.code} ({self.weights_gib:.2f} GiB) | "
             f"ctx={ctx_k} ({self.max_ctx:,} tok, {self.kv_mode_name} {self.kv_bytes_per_tok} B/tok, "
-            f"cache={self.cache_gib:.3f} GiB) | VRAM={vram_part} | PLE={ram_part}"
+            f"cache={self.cache_gib:.3f} GiB) | VRAM={vram_part} | PLE={ram_part}{loop_part}"
         )
 
 
@@ -752,8 +832,10 @@ def _choose_profile_and_ctx(
     weights_bytes: Optional[int],
     requested_ctx: Optional[int],
     min_ctx: int,
+    loop_passes: int = 1,
 ) -> Tuple[Qwen4WeightProfile, int, float, List[str]]:
     notes: List[str] = []
+    loop_n = normalize_loop_passes(loop_passes)
 
     if weights_bytes is not None:
         prof = infer_profile_from_weights_bytes(weights_bytes)
@@ -761,7 +843,7 @@ def _choose_profile_and_ctx(
         if requested_ctx is not None:
             alloc, req_free = estimate_total_vram_mib(
                 w_mib, requested_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
-                total_vram_mib=total_vram_mib, os_name=os_name,
+                total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             )
             if req_free > free_vram_mib:
                 notes.append(
@@ -771,12 +853,12 @@ def _choose_profile_and_ctx(
             return prof, int(requested_ctx), w_mib, notes
         ctx = max_context_for_vram(
             free_vram_mib, w_mib, kv_mode=kv_mode, drafter=drafter, vision=vision,
-            total_vram_mib=total_vram_mib, os_name=os_name,
+            total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
         )
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
                 w_mib, min_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
-                total_vram_mib=total_vram_mib, os_name=os_name,
+                total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             )
             raise Qwen4PlanError(
                 f"Qwen4 weights ({w_mib / 1024:.2f} GiB, {prof.code}) do not fit in {free_vram_mib / 1024:.2f} GiB "
@@ -791,7 +873,7 @@ def _choose_profile_and_ctx(
         if requested_ctx is not None:
             _, req_free = estimate_total_vram_mib(
                 w_mib, requested_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
-                total_vram_mib=total_vram_mib, os_name=os_name,
+                total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             )
             if req_free > free_vram_mib:
                 notes.append(
@@ -801,12 +883,12 @@ def _choose_profile_and_ctx(
             return prof, int(requested_ctx), w_mib, notes
         ctx = max_context_for_vram(
             free_vram_mib, w_mib, kv_mode=kv_mode, drafter=drafter, vision=vision,
-            total_vram_mib=total_vram_mib, os_name=os_name,
+            total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
         )
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
                 w_mib, min_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
-                total_vram_mib=total_vram_mib, os_name=os_name,
+                total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
             )
             raise Qwen4PlanError(
                 f"profile {prof.code} ({prof.weights_gib:.2f} GiB) does not fit in {free_vram_mib / 1024:.2f} GiB "
@@ -820,7 +902,7 @@ def _choose_profile_and_ctx(
         prof = PROFILES[code]
         ctx = max_context_for_vram(
             free_vram_mib, prof.weights_mib, kv_mode=kv_mode, drafter=drafter, vision=vision,
-            total_vram_mib=total_vram_mib, os_name=os_name,
+            total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
         )
         if requested_ctx is not None:
             if ctx >= requested_ctx:
@@ -833,7 +915,7 @@ def _choose_profile_and_ctx(
         need_ctx = requested_ctx or min_ctx
         _, need = estimate_total_vram_mib(
             p4.weights_mib, need_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
-            total_vram_mib=total_vram_mib, os_name=os_name,
+            total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
         )
         raise Qwen4PlanError(
             f"Qwen4-35B-A3B does not fit in {free_vram_mib / 1024:.2f} GiB free VRAM "
@@ -859,15 +941,18 @@ def _choose_profile_and_ctx(
         prof, ctx = next((p, c) for p, c in candidates if c == best_ctx)
         return prof, ctx, prof.weights_mib, notes
 
-    # Default "balanced" strategy (matches 4 production v2 LNORD profiles):
-    # - 32 GB GPU: P1 (v2_max32,   17.92 GiB) + 1M ctx (+ DFlash2 + Vision Q8)
-    # - 24 GB GPU: P2 (v2_hq24,    16.59 GiB) + 512K-1M ctx
-    # - 16 GB GPU: P3 (v2_q16,     14.59 GiB) + 16K-64K ctx (8K+ minimum)
-    # - 12 GB GPU: P4 (v2_light12, 10.84 GiB) + 8K-32K ctx
+    # Default "balanced" strategy (matches 4 production v2 LNORD profiles across NVIDIA & AMD GPUs):
+    # - 32 GB GPU (RTX 5090 / V100 32GB / R9700): P1 (v2_max32,   17.92 GiB) + 1M ctx (+ DFlash2 + Vision Q8)
+    # - 24 GB GPU (RTX 4090 / RX 7900 XTX):       P2 (v2_hq24,    16.59 GiB) + 512K-1M ctx
+    # - 20 GB GPU (RX 7900 XT):                   P2 (v2_hq24,    16.59 GiB) + 128K-256K ctx
+    # - 16 GB GPU (V100 16GB / RX 9070 XT / 5080):P3 (v2_q16,     14.59 GiB) + 16K-64K ctx (8K+ minimum)
+    # - 12 GB GPU (RTX 4070 / 3060 / 5070):       P4 (v2_light12, 10.84 GiB) + 8K-32K ctx
     by_code = {p.code: (p, c) for p, c in candidates}
-    if "P1" in by_code and by_code["P1"][1] >= 1_048_576:
+    p1_min_ctx = 1_048_576 if loop_n <= 3 else 524_288
+    p2_min_ctx = 262_144 if loop_n <= 1 else 131_072
+    if "P1" in by_code and by_code["P1"][1] >= p1_min_ctx:
         prof, ctx = by_code["P1"]
-    elif "P2" in by_code and by_code["P2"][1] >= 524_288:
+    elif "P2" in by_code and by_code["P2"][1] >= p2_min_ctx:
         prof, ctx = by_code["P2"]
     elif "P3" in by_code and by_code["P3"][1] >= MIN_CONTEXT:
         prof, ctx = by_code["P3"]
@@ -898,6 +983,10 @@ def plan_qwen4(
     min_ctx: int = MIN_CONTEXT,
     os_name: Optional[str] = None,
     available_ple_files: Optional[Sequence[str]] = None,
+    device: int = 0,
+    environ: Optional[Mapping[str, str]] = None,
+    gpu: Optional[Any] = None,
+    loop_passes: int = 1,
 ) -> Qwen4AutoPlan:
     """Build a complete GPU VRAM + Host RAM deployment plan for Qwen4-35B-A3B.
 
@@ -916,7 +1005,7 @@ def plan_qwen4(
     max_ctx:
         Optional explicit context length override (``--max-ctx``).
     kv_mode:
-        ``"rotg4"`` (default, ``5,760 B/tok``) or ``"bf16"`` (``21,120 B/tok``).
+        ``"rotg4"`` (default, ``5,760 B/tok`` at T=1) or ``"bf16"`` (``21,120 B/tok`` at T=1).
     ple_mode:
         ``"auto"`` (default), ``"fp8_pinned"``, ``"q4_pinned"``, or ``"mmap"``.
     drafter:
@@ -931,6 +1020,9 @@ def plan_qwen4(
         steady-state context budgeting, while ``plan.vision`` remains True).
     prefer:
         ``"balanced"`` (default) | ``"quality"`` | ``"context"``.
+    loop_passes:
+        Looped-Qwen4 Core passes ``1..8`` (1 = disabled, 2 = 56L, 3 = 72L).
+        Values ``<= 1`` leave all calculations 100% identical to standard Qwen4.
     """
     if max_ctx is not None:
         if isinstance(max_ctx, bool) or int(max_ctx) <= 0:
@@ -939,26 +1031,40 @@ def plan_qwen4(
     if isinstance(min_ctx, bool) or int(min_ctx) <= 0:
         raise ValueError(f"min_ctx must be a positive integer, got {min_ctx!r}")
     min_ctx = int(min_ctx)
+    loop_n = normalize_loop_passes(loop_passes)
 
     kv_code = KV_ROTG4 if kv_mode in (KV_ROTG4, "rotg4") else (KV_BF16 if kv_mode in (KV_BF16, "bf16") else int(kv_mode))
     kv_name = "rotg4" if kv_code == KV_ROTG4 else "bf16"
 
-    # Auto-detect GPU if not provided
-    if vram_total_mib is None and vram_free_mib is None:
+    # Auto-detect GPU (NVIDIA CUDA / V100 or AMD ROCm) if not provided
+    det_gpu = gpu
+    if det_gpu is None and vram_total_mib is None and vram_free_mib is None:
         try:
             try:
                 from . import gpu as _ygpu
             except ImportError:
                 from yasakani import gpu as _ygpu  # type: ignore[import-not-found]
 
-            g = _ygpu.detect(0).worst()
-            if g is not None:
-                vram_total_mib = g.total_mib
-                vram_free_mib = g.free_mib
+            det_gpu = _ygpu.detect(int(device), environ=environ).worst()
         except Exception:
-            pass
-    elif vram_free_mib is None and vram_total_mib is not None:
+            det_gpu = None
+    if det_gpu is not None:
+        if vram_total_mib is None:
+            vram_total_mib = getattr(det_gpu, "total_mib", None)
+        if vram_free_mib is None:
+            vram_free_mib = getattr(det_gpu, "free_mib", None)
+    if vram_free_mib is None and vram_total_mib is not None:
         vram_free_mib = int(round(vram_total_mib * 0.94))
+
+    gpu_name = getattr(det_gpu, "name", None) if det_gpu is not None else None
+    gpu_backend = getattr(det_gpu, "backend", None) if det_gpu is not None else None
+    gpu_arch: Optional[str] = None
+    if det_gpu is not None:
+        if getattr(det_gpu, "rocm_arch", None):
+            gpu_arch = str(det_gpu.rocm_arch)
+        elif getattr(det_gpu, "compute_cap", None):
+            cc = det_gpu.compute_cap
+            gpu_arch = f"sm_{cc[0]}{cc[1]}"
 
     # Auto-detect Host RAM if not provided
     if ram_total_mib is None and ram_avail_mib is None:
@@ -1004,26 +1110,30 @@ def plan_qwen4(
             weights_bytes=weights_bytes,
             requested_ctx=max_ctx,
             min_ctx=min_ctx,
+            loop_passes=loop_n,
         )
         notes.extend(vram_notes)
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
 
-    c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code)
+    c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n)
     a_mib = addon_vram_mib(drafter=drafter, vision=resident_vision)
-    alloc_mib = w_mib + c_mib + a_mib + overhead_mib
+    loop_fix_mib = loop_fixed_vram_mib(loop_n)
+    alloc_mib = w_mib + c_mib + a_mib + overhead_mib + loop_fix_mib
+    fixed_state_total_mib = FIXED_GDN_PLE_MIB + (loop_n - 1) * LOOP_FIXED_STATE_PER_EXTRA_MIB
+    extra_vram_mib = int(round(loop_extra_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n))) if loop_n > 1 else 0
 
     return Qwen4AutoPlan(
         profile=prof,
         max_ctx=chosen_ctx,
         kv_mode=kv_code,
         kv_mode_name=kv_name,
-        kv_bytes_per_tok=kv_bytes_per_token(kv_code),
+        kv_bytes_per_tok=kv_bytes_per_token(kv_code, loop_passes=loop_n),
         ple=ple_plan,
         drafter=drafter,
         vision=vision_on,
         weights_gib=round(w_mib / 1024.0, 2),
         cache_gib=round(c_mib / 1024.0, 3),
-        fixed_state_mib=round(FIXED_GDN_PLE_MIB, 2),
+        fixed_state_mib=round(fixed_state_total_mib, 2),
         addon_gib=round(a_mib / 1024.0, 2),
         runtime_overhead_gib=round(overhead_mib / 1024.0, 2),
         estimated_vram_gib=round(alloc_mib / 1024.0, 2),
@@ -1033,6 +1143,11 @@ def plan_qwen4(
         ram_total_gib=round(ram_total_mib / 1024.0, 2) if ram_total_mib is not None else None,
         tight_12gb=tight,
         notes=notes,
+        gpu_name=gpu_name,
+        gpu_backend=gpu_backend,
+        gpu_arch=gpu_arch,
+        loop_passes=loop_n,
+        loop_extra_vram_mib=extra_vram_mib,
     )
 
 
@@ -1042,6 +1157,7 @@ def plan_matrix_table(
     *,
     drafter: str = "off",
     prefer: str = "balanced",
+    loop_passes: int = 1,
 ) -> List[Dict[str, Any]]:
     """Generate a summary matrix across standard GPU VRAM x Host RAM hardware tiers."""
     rows: List[Dict[str, Any]] = []
@@ -1059,18 +1175,21 @@ def plan_matrix_table(
                 ram_avail_mib=r_avail,
                 drafter=drafter,
                 prefer=prefer,
+                loop_passes=loop_passes,
             )
-            rows.append(
-                {
-                    "vram_gb": v_gb,
-                    "ram_gb": r_gb,
-                    "profile": p.profile.code,
-                    "weights_gib": p.weights_gib,
-                    "max_ctx": p.max_ctx,
-                    "cache_gib": p.cache_gib,
-                    "estimated_vram_gib": p.estimated_vram_gib,
-                    "ple_mode": p.ple.mode_name,
-                    "ple_host_gib": p.ple.ple_host_gib,
-                }
-            )
+            row = {
+                "vram_gb": v_gb,
+                "ram_gb": r_gb,
+                "profile": p.profile.code,
+                "weights_gib": p.weights_gib,
+                "max_ctx": p.max_ctx,
+                "cache_gib": p.cache_gib,
+                "estimated_vram_gib": p.estimated_vram_gib,
+                "ple_mode": p.ple.mode_name,
+                "ple_host_gib": p.ple.ple_host_gib,
+            }
+            if p.loop_passes > 1:
+                row["loop_passes"] = p.loop_passes
+                row["loop_extra_vram_mib"] = p.loop_extra_vram_mib
+            rows.append(row)
     return rows

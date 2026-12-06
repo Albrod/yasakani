@@ -5,7 +5,9 @@
 // cache), rounded to BF16 into shared memory; S = Q K^T and O += P V run on the tensor cores (Q and P rounded to
 // BF16), softmax in FP32 registers. Same grid, range and split outputs as attn_flash (ink2_flash_attn.inc).
 // Needs sm_80 or newer (mma.sync bf16, ldmatrix); every architecture of the build is (8.6, 8.9, 12.0).
+#if !defined(__HIP_PLATFORM_AMD__)
 #include <cuda_bf16.h>
+#endif
 
 __device__ __forceinline__ unsigned ftc_pack(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

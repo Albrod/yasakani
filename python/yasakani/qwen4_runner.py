@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+import contextlib
+import ctypes
 import hashlib
 import io
 import json
+import locale
 import math
 import os
 from pathlib import Path
@@ -35,7 +38,7 @@ import time
 from urllib.parse import unquote, urlsplit
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -217,8 +220,14 @@ def _make_usage(**kw: Any) -> Any:
     return cls(**kw)
 
 
-def configure_server_config(cfg: Any) -> Any:
-    """Apply Qwen4 defaults onto a ``yasakani.server.ServerConfig`` instance."""
+def configure_server_config(
+    cfg: Any,
+    *,
+    loop_passes: Optional[int] = None,
+    loop_omega: Optional[float] = None,
+    loop_think_only: Optional[bool] = None,
+) -> Any:
+    """Apply Qwen4 defaults (and optional LOOPthinking metadata) onto a ``yasakani.server.ServerConfig``."""
     cfg.effort_aliases = dict(QWEN4_EFFORT_ALIASES)
     cfg.keep_tool_ids = True
     cfg.sampling_defaults = dict(QWEN4_SAMPLING_DEFAULTS)
@@ -226,7 +235,234 @@ def configure_server_config(cfg: Any) -> Any:
     cfg.vision_problem = (
         "pass --vision-file <path-to-q4_vision.yskn> or place a YQV4 vision sidecar in the model folder"
     )
+    if loop_passes is not None:
+        cfg.loop_passes = int(loop_passes)
+    if loop_omega is not None:
+        cfg.loop_omega = float(loop_omega)
+    if loop_think_only is not None:
+        cfg.loop_think_only = bool(loop_think_only)
     return cfg
+
+
+# ---- Looped-Qwen4 Environment Wiring & Engine Open Helpers ----------------------------------------------------------
+_QWEN4_LOOP_ENV_KEYS: Tuple[str, ...] = (
+    "YSKN_LOOP_ADAPTER",
+    "YSKN_LOOP_PASSES",
+    "YSKN_LOOP_OMEGA",
+    "YSKN_LOOP_THINK_ONLY",
+)
+_LOOP_ENV_LOCK = threading.RLock()
+
+
+def _sync_crt_env_win32(env_map: Mapping[str, Optional[str]]) -> None:
+    """Keep Windows UCRT narrow environment in sync for non-ASCII adapter paths."""
+    if sys.platform != "win32":
+        return
+    has_non_ascii = any(v is not None and not str(v).isascii() for v in env_map.values())
+    if has_non_ascii:
+        try:
+            locale.setlocale(locale.LC_CTYPE, ".UTF-8")
+        except locale.Error:
+            pass
+    try:
+        ucrt = ctypes.CDLL("ucrtbase")
+        putenv_s = ucrt._putenv_s
+        putenv_s.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        putenv_s.restype = ctypes.c_int
+    except OSError:
+        return
+    for k, v in env_map.items():
+        try:
+            putenv_s(k.encode("ascii"), ("" if v is None else str(v)).encode("utf-8"))
+        except Exception:
+            pass
+
+
+def prepare_qwen4_loop_env(
+    *,
+    loop_passes: Optional[int] = None,
+    loop_adapter: Optional[str | os.PathLike[str]] = None,
+    loop_omega: Optional[float] = None,
+    loop_think_only: bool = True,
+    model_dir: Optional[str | os.PathLike[str]] = None,
+    download: bool = False,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    cache_dir: Optional[Path] = None,
+    allow_env: bool = False,
+) -> Tuple[int, float, Optional[Path], Dict[str, str]]:
+    """Resolve Qwen4 LOOPthinking parameters -> ``(passes, omega, adapter_path, env_overrides)``.
+
+    When ``loop_passes > 1``, ``loop_omega`` defaults to ``0.0`` (Qwen4 optimal) and
+    ``env_overrides`` carries ``YSKN_LOOP_ADAPTER``, ``YSKN_LOOP_PASSES``,
+    ``YSKN_LOOP_OMEGA``, and ``YSKN_LOOP_THINK_ONLY``.
+    """
+    try:
+        from . import loop_adapter as _la
+    except ImportError:
+        import loop_adapter as _la  # type: ignore[no-redef]
+
+    n = _la.parse_loop_passes(loop_passes, env=allow_env)
+    om = _la.parse_loop_omega(loop_omega, n, env=allow_env, arch="qwen4")
+    if n <= 1:
+        return 1, 0.0, None, {}
+    resolved = _la.resolve_qwen4_loop_adapter(
+        explicit=loop_adapter,
+        model_dir=model_dir,
+        download=download,
+        progress_cb=progress_cb,
+        cache_dir=cache_dir,
+    )
+    env_map = _la.loop_env_overrides(n, om, resolved, think_only=loop_think_only, arch="qwen4")
+    return n, om, resolved, env_map
+
+
+@contextlib.contextmanager
+def qwen4_loop_env_scope(
+    env_overrides: Optional[Mapping[str, str]] = None,
+    *,
+    clear_when_off: bool = False,
+):
+    """Temporarily apply ``YSKN_LOOP_*`` overrides around ``yskn_q4_create()`` and restore afterwards."""
+    overrides = dict(env_overrides or {})
+    if not overrides and not clear_when_off:
+        yield
+        return
+    with _LOOP_ENV_LOCK:
+        keys = set(overrides.keys()) | (set(_QWEN4_LOOP_ENV_KEYS) if clear_when_off else set())
+        prev: Dict[str, Optional[str]] = {k: os.environ.get(k) for k in keys}
+        to_apply: Dict[str, Optional[str]] = {}
+        try:
+            for k in keys:
+                if k in overrides:
+                    os.environ[k] = str(overrides[k])
+                    to_apply[k] = str(overrides[k])
+                elif clear_when_off and k in os.environ:
+                    os.environ.pop(k, None)
+                    to_apply[k] = None
+            if to_apply:
+                _sync_crt_env_win32(to_apply)
+            yield
+        finally:
+            restore_crt: Dict[str, Optional[str]] = {}
+            for k, old_v in prev.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
+                restore_crt[k] = old_v
+            if restore_crt:
+                _sync_crt_env_win32(restore_crt)
+
+
+def open_qwen4_engine(
+    yq4_path: str | os.PathLike[str],
+    ple_path: str | os.PathLike[str],
+    *,
+    plan: Optional[Any] = None,
+    max_ctx: Optional[int] = None,
+    device: int = 0,
+    kv_mode: Optional[int | str] = None,
+    ple_mode: Optional[int | str] = None,
+    draft_path: Optional[str | os.PathLike[str]] = None,
+    draft_mode: Optional[int | str] = None,
+    drafter: str = "off",
+    vision: bool | str = False,
+    vision_auto_unload: bool = True,
+    use_graph: bool = True,
+    flags: int = 0,
+    dll: Optional[str | os.PathLike[str]] = None,
+    lib: Optional[Any] = None,
+    vram_total_mib: Optional[int] = None,
+    vram_free_mib: Optional[int] = None,
+    ram_total_mib: Optional[int] = None,
+    ram_avail_mib: Optional[int] = None,
+    profile: Optional[str] = None,
+    gpu: Optional[Any] = None,
+    loop_passes: Optional[int] = None,
+    loop_adapter: Optional[str | os.PathLike[str]] = None,
+    loop_omega: Optional[float] = None,
+    loop_think_only: bool = True,
+    model_dir: Optional[str | os.PathLike[str]] = None,
+    download_loop_adapter: bool = False,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    cache_dir: Optional[Path] = None,
+) -> Tuple[Qwen4Engine, Any]:
+    """Plan VRAM (incorporating ``loop_passes``), wire ``YSKN_LOOP_*`` env, and construct ``Qwen4Engine``.
+
+    Returns ``(engine, plan)``.
+    """
+    try:
+        from . import qwen4_gpu_plan as _qplan
+        from . import qwen4_native as _qnat
+    except ImportError:
+        import qwen4_gpu_plan as _qplan  # type: ignore[no-redef]
+        import qwen4_native as _qnat  # type: ignore[no-redef]
+
+    eff_model_dir = Path(model_dir) if model_dir is not None else Path(yq4_path).parent
+    n_passes, om, resolved_adapter, loop_env = prepare_qwen4_loop_env(
+        loop_passes=loop_passes,
+        loop_adapter=loop_adapter,
+        loop_omega=loop_omega,
+        loop_think_only=loop_think_only,
+        model_dir=eff_model_dir,
+        download=download_loop_adapter,
+        progress_cb=progress_cb,
+        cache_dir=cache_dir,
+        allow_env=False,
+    )
+
+    active_plan = plan
+    if active_plan is None:
+        w_path = Path(yq4_path)
+        w_bytes = w_path.stat().st_size if w_path.is_file() else None
+        eff_drafter = drafter
+        if eff_drafter == "off" and draft_path is not None:
+            eff_drafter = "dflash2_q8"
+        active_plan = _qplan.plan_qwen4(
+            vram_total_mib=vram_total_mib,
+            vram_free_mib=vram_free_mib,
+            ram_total_mib=ram_total_mib,
+            ram_avail_mib=ram_avail_mib,
+            profile=profile,
+            weights_bytes=w_bytes,
+            max_ctx=max_ctx,
+            kv_mode=_qnat.KV_ROTG4 if kv_mode is None else kv_mode,
+            ple_mode="auto" if ple_mode is None else ple_mode,
+            drafter=eff_drafter,
+            vision=vision,
+            vision_auto_unload=vision_auto_unload,
+            device=device,
+            gpu=gpu,
+            loop_passes=n_passes,
+        )
+
+    eff_max_ctx = int(max_ctx) if max_ctx is not None else int(active_plan.max_ctx)
+    eff_kv = active_plan.kv_mode if kv_mode is None else kv_mode
+    eff_ple = active_plan.ple_mode if ple_mode is None else ple_mode
+    eff_draft_mode = active_plan.draft_mode_code if draft_mode is None else draft_mode
+    eff_draft_path = draft_path if eff_draft_mode != _qnat.DRAFT_NONE else None
+
+    with qwen4_loop_env_scope(loop_env, clear_when_off=(n_passes <= 1)):
+        eng = _qnat.Qwen4Engine(
+            yq4_path,
+            ple_path,
+            max_ctx=eff_max_ctx,
+            device=device,
+            kv_mode=eff_kv,
+            ple_mode=eff_ple,
+            draft_path=eff_draft_path,
+            draft_mode=eff_draft_mode,
+            use_graph=use_graph,
+            flags=flags,
+            dll=dll,
+            lib=lib,
+        )
+    eng.plan = active_plan
+    eng.loop_env = dict(loop_env)
+    eng.loop_passes = n_passes
+    eng.loop_omega = om
+    eng.loop_adapter_path = resolved_adapter
+    return eng, active_plan
 
 
 # ---- Qwen4 Native Multimodal / Vision Preprocessing & 3D MRoPE Helpers ----------------------------------------------
@@ -1170,6 +1406,10 @@ class Qwen4Runner:
         vision_max_request_image_tokens: Optional[int] = None,
         vision_auto_unload: bool = False,
         model_id: str = "qwen4-35b-a3b",
+        loop_passes: Optional[int] = None,
+        loop_adapter: Optional[str | os.PathLike[str]] = None,
+        loop_omega: Optional[float] = None,
+        loop_think_only: bool = True,
     ):
         self.engine = engine
         self.fmt = formatter if isinstance(formatter, Qwen4ChatFormatter) else Qwen4ChatFormatter(formatter)
@@ -1195,6 +1435,39 @@ class Qwen4Runner:
         self._mask_cache_lock = threading.Lock()
         self.eos_ids = EOS_IDS
 
+        self.loop_think_only = bool(loop_think_only)
+        self.loop_adapter: Optional[Path] = (
+            Path(loop_adapter).expanduser().resolve()
+            if loop_adapter is not None
+            else getattr(engine, "loop_adapter_path", None)
+        )
+        if loop_passes is not None:
+            try:
+                from . import loop_adapter as _la
+            except ImportError:
+                import loop_adapter as _la  # type: ignore[no-redef]
+            self.loop_passes = _la.parse_loop_passes(loop_passes, env=False)
+            self.loop_omega = _la.parse_loop_omega(loop_omega, self.loop_passes, env=False, arch="qwen4")
+            if self.loop_passes > 1 and self.loop_adapter is not None:
+                self.loop_env: Dict[str, str] = _la.loop_env_overrides(
+                    self.loop_passes, self.loop_omega, self.loop_adapter,
+                    think_only=self.loop_think_only, arch="qwen4",
+                )
+            else:
+                self.loop_env = dict(getattr(engine, "loop_env", None) or {})
+        else:
+            lp_info = getattr(engine, "loop_info", None)
+            if callable(lp_info):
+                try:
+                    self.loop_passes, self.loop_omega = lp_info()
+                except Exception:
+                    self.loop_passes = int(getattr(engine, "loop_passes", 1) or 1)
+                    self.loop_omega = float(getattr(engine, "loop_omega", 0.0) or 0.0)
+            else:
+                self.loop_passes = int(getattr(engine, "loop_passes", 1) or 1)
+                self.loop_omega = float(getattr(engine, "loop_omega", 0.0) or 0.0)
+            self.loop_env = dict(getattr(engine, "loop_env", None) or {})
+
     def next_seed(self) -> int:
         with self._seed_lock:
             s = self._seed
@@ -1202,9 +1475,20 @@ class Qwen4Runner:
             return s
 
     @staticmethod
-    def configure_server_config(cfg: Any) -> Any:
-        """Apply Qwen4 defaults onto a ``yasakani.server.ServerConfig`` instance."""
-        return configure_server_config(cfg)
+    def configure_server_config(
+        cfg: Any,
+        *,
+        loop_passes: Optional[int] = None,
+        loop_omega: Optional[float] = None,
+        loop_think_only: Optional[bool] = None,
+    ) -> Any:
+        """Apply Qwen4 defaults (and optional LOOPthinking metadata) onto a ``yasakani.server.ServerConfig``."""
+        return configure_server_config(
+            cfg,
+            loop_passes=loop_passes,
+            loop_omega=loop_omega,
+            loop_think_only=loop_think_only,
+        )
 
     def _get_mask_cache(self) -> Any:
         with self._mask_cache_lock:

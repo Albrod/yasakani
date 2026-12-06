@@ -13,7 +13,14 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+
+// Allow headers that forward-declare `struct CUstream_st; typedef CUstream_st* cudaStream_t;`
+// (such as q4_vision.hpp) to resolve identically to `hipStream_t` (`struct ihipStream_t*`).
+#ifndef CUstream_st
+#define CUstream_st ihipStream_t
+#endif
 
 // Types
 using cudaError_t = hipError_t;
@@ -52,10 +59,15 @@ using cudaPointerAttributes = hipPointerAttribute_t;
 #define cudaEventDefault                    hipEventDefault
 #define cudaEventDisableTiming              hipEventDisableTiming
 #define cudaEventBlockingSync               hipEventBlockingSync
+#define cudaEventRecordDefault              0u
+#define cudaEventRecordExternal             hipEventRecordExternal
 #define cudaHostAllocDefault                hipHostMallocDefault
 #define cudaHostAllocPortable               hipHostMallocPortable
 #define cudaHostAllocMapped                 hipHostMallocMapped
 #define cudaHostAllocWriteCombined          hipHostMallocWriteCombined
+#define cudaMemAttachGlobal                 hipMemAttachGlobal
+#define cudaMemAttachHost                   hipMemAttachHost
+#define cudaMemAttachSingle                 hipMemAttachSingle
 #define cudaStreamCaptureModeGlobal         hipStreamCaptureModeGlobal
 #define cudaStreamCaptureModeThreadLocal    hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeRelaxed        hipStreamCaptureModeRelaxed
@@ -63,12 +75,28 @@ using cudaPointerAttributes = hipPointerAttribute_t;
 #define cudaStreamCaptureStatusActive       hipStreamCaptureStatusActive
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
+#define cudaSharedmemCarveoutDefault        0
+#define cudaSharedmemCarveoutMaxShared      100
+#define cudaSharedmemCarveoutMaxL1          0
+
+#ifndef __YSKN_CUDA_ROUND_MODE_DEFINED__
+#define __YSKN_CUDA_ROUND_MODE_DEFINED__
+enum cudaRoundMode {
+  cudaRoundNearest = 0,
+  cudaRoundZero = 1,
+  cudaRoundPosInf = 2,
+  cudaRoundMinInf = 3
+};
+#endif
 
 // Device attributes
 #define cudaDevAttrComputeCapabilityMajor   hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor   hipDeviceAttributeComputeCapabilityMinor
 #define cudaDevAttrMultiProcessorCount      hipDeviceAttributeMultiprocessorCount
+#define cudaDevAttrMaxSharedMemoryPerBlock  hipDeviceAttributeMaxSharedMemoryPerBlock
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeMaxSharedMemoryPerBlock
+#define cudaDevAttrMaxThreadsPerBlock       hipDeviceAttributeMaxThreadsPerBlock
+#define cudaDevAttrMaxRegistersPerBlock     hipDeviceAttributeMaxRegistersPerBlock
 #define cudaDevAttrCanMapHostMemory         hipDeviceAttributeCanMapHostMemory
 #define cudaDevAttrWarpSize                 hipDeviceAttributeWarpSize
 #define cudaDevAttrPciBusId                 hipDeviceAttributePciBusId
@@ -94,6 +122,10 @@ inline const char* cudaGetErrorName(cudaError_t e) { return hipGetErrorName(e); 
 
 template <typename T>
 inline cudaError_t cudaMalloc(T** p, size_t n) { return hipMalloc(reinterpret_cast<void**>(p), n); }
+template <typename T>
+inline cudaError_t cudaMallocManaged(T** p, size_t n, unsigned flags = cudaMemAttachGlobal) {
+  return hipMallocManaged(reinterpret_cast<void**>(p), n, flags);
+}
 inline cudaError_t cudaFree(void* p) { return hipFree(p); }
 template <typename T>
 inline cudaError_t cudaMallocHost(T** p, size_t n) { return hipHostMalloc(reinterpret_cast<void**>(p), n, hipHostMallocDefault); }
@@ -112,8 +144,18 @@ inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k
 inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t st = 0) {
   return hipMemcpyAsync(d, s, n, k, st);
 }
+inline cudaError_t cudaMemcpy2D(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind k) {
+  return hipMemcpy2D(d, dp, s, sp, w, h, k);
+}
 inline cudaError_t cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind k, cudaStream_t st = 0) {
   return hipMemcpy2DAsync(d, dp, s, sp, w, h, k, st);
+}
+inline cudaError_t cudaMemPrefetchAsync(const void* dev_ptr, size_t count, int dst_device, cudaStream_t st = 0) {
+  return hipMemPrefetchAsync(dev_ptr, count, dst_device, st);
+}
+inline cudaError_t cudaStreamAttachMemAsync(cudaStream_t st, void* dev_ptr, size_t length = 0,
+                                            unsigned flags = cudaMemAttachSingle) {
+  return hipStreamAttachMemAsync(st, dev_ptr, length, flags);
 }
 inline cudaError_t cudaMemcpyPeer(void* d, int dd, const void* s, int sd, size_t n) { return hipMemcpyPeer(d, dd, s, sd, n); }
 inline cudaError_t cudaMemcpyPeerAsync(void* d, int dd, const void* s, int sd, size_t n, cudaStream_t st = 0) {
@@ -143,6 +185,10 @@ inline cudaError_t cudaEventCreate(cudaEvent_t* e) { return hipEventCreate(e); }
 inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned f) { return hipEventCreateWithFlags(e, f); }
 inline cudaError_t cudaEventDestroy(cudaEvent_t e) { return hipEventDestroy(e); }
 inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s = 0) { return hipEventRecord(e, s); }
+inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t e, cudaStream_t s = 0, unsigned flags = 0) {
+  (void)flags;
+  return hipEventRecord(e, s);
+}
 inline cudaError_t cudaEventSynchronize(cudaEvent_t e) { return hipEventSynchronize(e); }
 inline cudaError_t cudaEventQuery(cudaEvent_t e) { return hipEventQuery(e); }
 inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t a, cudaEvent_t b) { return hipEventElapsedTime(ms, a, b); }
@@ -163,12 +209,64 @@ inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, F fn) {
 }
 template <typename F>
 inline cudaError_t cudaFuncSetAttribute(F fn, hipFuncAttribute attr, int val) {
+  if (attr == hipFuncAttributeMaxDynamicSharedMemorySize && val > 65536) {
+    std::fprintf(stderr,
+                 "[YASAKANI HIP LDS GUARD] ERROR: cudaFuncSetAttribute(MaxDynamicSharedMemorySize=%d B) "
+                 "exceeds AMD RDNA 64 KiB LDS limit (65536 B)!\n",
+                 val);
+    std::fflush(stderr);
+    return hipErrorInvalidValue;
+  }
+  if (attr == hipFuncAttributePreferredSharedMemoryCarveout) {
+    return hipSuccess;
+  }
   return hipFuncSetAttribute(reinterpret_cast<const void*>(fn), attr, val);
 }
 template <typename F>
 inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* n, F fn, int bs, size_t smem) {
   return hipOccupancyMaxActiveBlocksPerMultiprocessor(n, reinterpret_cast<const void*>(fn), bs, smem);
 }
+
+// CUDA 12+ Programmatic Dependent Launch (PDL) config / launch shims:
+// AMD RDNA executes kernels sequentially in-stream without Hopper/Blackwell griddepcontrol;
+// dynamicSmemBytes is strictly checked against the 64 KiB LDS limit.
+enum cudaLaunchAttributeID {
+  cudaLaunchAttributeIgnore = 0,
+  cudaLaunchAttributeProgrammaticStreamSerialization = 3
+};
+union cudaLaunchAttributeValue {
+  int programmaticStreamSerializationAllowed;
+  unsigned long long pad[8];
+};
+struct cudaLaunchAttribute {
+  cudaLaunchAttributeID id;
+  cudaLaunchAttributeValue val;
+};
+struct cudaLaunchConfig_t {
+  dim3 gridDim;
+  dim3 blockDim;
+  size_t dynamicSmemBytes;
+  cudaStream_t stream;
+  cudaLaunchAttribute* attrs;
+  unsigned int numAttrs;
+};
+
+#if defined(__HIPCC__)
+template <typename KernelFn, typename... Args>
+inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* cfg, KernelFn fn, Args... args) {
+  if (!cfg) return cudaErrorInvalidValue;
+  if (cfg->dynamicSmemBytes > 65536u) {
+    std::fprintf(stderr,
+                 "[YASAKANI HIP LDS GUARD] ERROR: cudaLaunchKernelEx(dynamicSmemBytes=%zu B) "
+                 "exceeds AMD RDNA 64 KiB LDS limit (65536 B)!\n",
+                 cfg->dynamicSmemBytes);
+    std::fflush(stderr);
+    return cudaErrorInvalidValue;
+  }
+  fn<<<cfg->gridDim, cfg->blockDim, cfg->dynamicSmemBytes, cfg->stream>>>(args...);
+  return cudaGetLastError();
+}
+#endif
 
 // Device-side CUDA -> AMD RDNA 3/4 Wave32 intrinsic mappings (visible in both host and device passes of clang -x hip)
 #if defined(__HIPCC__)
@@ -185,6 +283,9 @@ __device__ __forceinline__ T __ldcs(const T* ptr) { return *ptr; }
 template <typename T>
 __device__ __forceinline__ void __stcg(T* ptr, T val) { *ptr = val; }
 
+template <typename T>
+__device__ __forceinline__ void __stcs(T* ptr, T val) { *ptr = val; }
+
 __device__ __forceinline__ void __syncwarp(unsigned /*mask*/ = 0xffffffffu) {
 #if defined(__HIP_DEVICE_COMPILE__)
   __builtin_amdgcn_wave_barrier();
@@ -199,22 +300,90 @@ template <typename T>
 __device__ __forceinline__ T __shfl_sync(unsigned /*mask*/, T v, int srcLane, int width = 32) {
   return __shfl(v, srcLane, width);
 }
+__device__ __forceinline__ unsigned short __shfl_sync(unsigned /*mask*/, unsigned short v, int srcLane, int width = 32) {
+  return static_cast<unsigned short>(__shfl(static_cast<unsigned int>(v), srcLane, width));
+}
+__device__ __forceinline__ short __shfl_sync(unsigned /*mask*/, short v, int srcLane, int width = 32) {
+  return static_cast<short>(__shfl(static_cast<int>(v), srcLane, width));
+}
 template <typename T>
 __device__ __forceinline__ T __shfl_xor_sync(unsigned /*mask*/, T v, int laneMask, int width = 32) {
   return __shfl_xor(v, laneMask, width);
+}
+__device__ __forceinline__ unsigned short __shfl_xor_sync(unsigned /*mask*/, unsigned short v, int laneMask, int width = 32) {
+  return static_cast<unsigned short>(__shfl_xor(static_cast<unsigned int>(v), laneMask, width));
+}
+__device__ __forceinline__ short __shfl_xor_sync(unsigned /*mask*/, short v, int laneMask, int width = 32) {
+  return static_cast<short>(__shfl_xor(static_cast<int>(v), laneMask, width));
 }
 template <typename T>
 __device__ __forceinline__ T __shfl_down_sync(unsigned /*mask*/, T v, unsigned delta, int width = 32) {
   return __shfl_down(v, delta, width);
 }
+__device__ __forceinline__ unsigned short __shfl_down_sync(unsigned /*mask*/, unsigned short v, unsigned delta, int width = 32) {
+  return static_cast<unsigned short>(__shfl_down(static_cast<unsigned int>(v), delta, width));
+}
+__device__ __forceinline__ short __shfl_down_sync(unsigned /*mask*/, short v, unsigned delta, int width = 32) {
+  return static_cast<short>(__shfl_down(static_cast<int>(v), delta, width));
+}
 template <typename T>
 __device__ __forceinline__ T __shfl_up_sync(unsigned /*mask*/, T v, unsigned delta, int width = 32) {
   return __shfl_up(v, delta, width);
+}
+__device__ __forceinline__ unsigned short __shfl_up_sync(unsigned /*mask*/, unsigned short v, unsigned delta, int width = 32) {
+  return static_cast<unsigned short>(__shfl_up(static_cast<unsigned int>(v), delta, width));
+}
+__device__ __forceinline__ short __shfl_up_sync(unsigned /*mask*/, short v, unsigned delta, int width = 32) {
+  return static_cast<short>(__shfl_up(static_cast<int>(v), delta, width));
 }
 __device__ __forceinline__ int __any_sync(unsigned /*mask*/, int pred) { return __any(pred); }
 __device__ __forceinline__ int __all_sync(unsigned /*mask*/, int pred) { return __all(pred); }
 __device__ __forceinline__ unsigned __ballot_sync(unsigned /*mask*/, int pred) {
   return static_cast<unsigned>(__ballot(pred));
+}
+
+// Warp-wide integer reductions (CUDA sm_80+ __reduce_*_sync -> portable Wave32 butterfly)
+__device__ __forceinline__ unsigned int __reduce_max_sync(unsigned /*mask*/, unsigned int v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const unsigned int other = __shfl_xor(v, o, 32);
+    v = (other > v) ? other : v;
+  }
+  return v;
+}
+__device__ __forceinline__ int __reduce_max_sync(unsigned /*mask*/, int v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const int other = __shfl_xor(v, o, 32);
+    v = (other > v) ? other : v;
+  }
+  return v;
+}
+__device__ __forceinline__ unsigned int __reduce_min_sync(unsigned /*mask*/, unsigned int v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const unsigned int other = __shfl_xor(v, o, 32);
+    v = (other < v) ? other : v;
+  }
+  return v;
+}
+__device__ __forceinline__ int __reduce_min_sync(unsigned /*mask*/, int v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const int other = __shfl_xor(v, o, 32);
+    v = (other < v) ? other : v;
+  }
+  return v;
+}
+__device__ __forceinline__ unsigned int __reduce_add_sync(unsigned /*mask*/, unsigned int v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+  return v;
+}
+__device__ __forceinline__ int __reduce_add_sync(unsigned /*mask*/, int v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+  return v;
 }
 
 // Native AMD RDNA 3/4 INT8x4 signed dot-product (v_dot4_i32_iu8)

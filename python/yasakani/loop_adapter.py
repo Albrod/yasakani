@@ -1,22 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 the YASAKANI authors
-"""Optional Looped Qwen3.8-27B adapter resolution, SHA-256 verification and environment wiring.
+"""Optional Looped Qwen3.8-27B & Looped Qwen4-35B-A3B adapter resolution, SHA-256 verification and environment wiring.
 
-The adapter checkpoint (``v3.1/ckpt_200.safetensors``, 251 MB, MIT license, by
-``jasontitus/loopedqwen`` / ``sliderforthewin/Looped-Qwen3.8-27B``) is not
-redistributed with YASAKANI and the core package never performs network
-downloads.  Place the downloaded checkpoint in the model folder
-(``<model-dir>/loop_adapter/ckpt_200.safetensors``), in the local cache
-(``~/.cache/yasakani/loop_adapters/v3.1/ckpt_200.safetensors``), or pass
-``--loop-adapter PATH`` (or ``$YASAKANI_LOOP_ADAPTER``).
+* **Qwen3.8-27B** (``v3.1/ckpt_200.safetensors``, 251 MB, MIT license, by
+  ``jasontitus/loopedqwen`` / ``sliderforthewin/Looped-Qwen3.8-27B``):
+  offline-only resolution via :func:`resolve_loop_adapter`.
+* **Qwen4-35B-A3B** (``ckpt_best.safetensors`` + ``ckpt_best.json``, 99.77 MiB,
+  MIT license, by ``sliderforthewin/Looped-Qwen4-35B-A3B``):
+  offline resolution, SHA-256 verification, and caller-supplied ``fetcher``
+  verification hook via :func:`resolve_qwen4_loop_adapter` (zero network code
+  in the inference package; 1-click downloads live strictly in Quickstart).
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from ._native import YasakaniError
 
@@ -34,14 +36,79 @@ DEFAULT_LOOP_META_URL = (
     % (DEFAULT_LOOP_REPO, DEFAULT_LOOP_VERSION, DEFAULT_LOOP_META_FILENAME)
 )
 
+# Looped Qwen4-35B-A3B (Open-Channel Pure-Recurrence Adapter v1.0, MIT license)
+QWEN4_LOOP_REPO_ID = "sliderforthewin/Looped-Qwen4-35B-A3B"
+QWEN4_LOOP_REPO = QWEN4_LOOP_REPO_ID
+QWEN4_LOOP_VERSION = "qwen4_v1.0"
+QWEN4_LOOP_FILENAME = "ckpt_best.safetensors"
+QWEN4_LOOP_META_FILENAME = "ckpt_best.json"
+QWEN4_LOOP_SIZE_BYTES = 104613120
+QWEN4_LOOP_SHA256 = "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f"
+QWEN4_LOOP_LICENSE = "MIT"
+QWEN4_LOOP_URL = "https://huggingface.co/%s/resolve/main/%s" % (QWEN4_LOOP_REPO_ID, QWEN4_LOOP_FILENAME)
+QWEN4_LOOP_META_URL = "https://huggingface.co/%s/resolve/main/%s" % (QWEN4_LOOP_REPO_ID, QWEN4_LOOP_META_FILENAME)
+
+LOOP_ADAPTER_SPECS: Dict[str, Dict[str, Any]] = {
+    "qwen35": {
+        "arch": "qwen35",
+        "repo_id": DEFAULT_LOOP_REPO,
+        "repo": DEFAULT_LOOP_REPO,
+        "version": DEFAULT_LOOP_VERSION,
+        "filename": DEFAULT_LOOP_FILENAME,
+        "meta_filename": DEFAULT_LOOP_META_FILENAME,
+        "sha256": DEFAULT_LOOP_SHA256,
+        "url": DEFAULT_LOOP_URL,
+        "meta_url": DEFAULT_LOOP_META_URL,
+        "license": "MIT",
+        "default_passes": 3,
+    },
+    "qwen4": {
+        "arch": "qwen4",
+        "repo_id": QWEN4_LOOP_REPO_ID,
+        "repo": QWEN4_LOOP_REPO_ID,
+        "version": QWEN4_LOOP_VERSION,
+        "filename": QWEN4_LOOP_FILENAME,
+        "meta_filename": QWEN4_LOOP_META_FILENAME,
+        "size_bytes": QWEN4_LOOP_SIZE_BYTES,
+        "sha256": QWEN4_LOOP_SHA256,
+        "url": QWEN4_LOOP_URL,
+        "meta_url": QWEN4_LOOP_META_URL,
+        "license": QWEN4_LOOP_LICENSE,
+        "default_passes": 3,
+        "default_omega": 0.0,
+        "base_layers": 40,
+        "core_layers": (12, 28),
+    },
+}
+
 LOOP_PASSES_MIN = 1
 LOOP_PASSES_MAX = 8
 LOOP_OMEGA_MIN = -1.0
 LOOP_OMEGA_MAX = 1.0
 
+_QWEN4_DIR_CANDIDATES = (
+    QWEN4_LOOP_FILENAME,
+    "ckpt_best_alesha_v3.safetensors",
+    "loop_adapter_mlx.safetensors",
+)
 
-def default_loop_omega(passes: int) -> float:
-    """Recommended default LoopCD-Hidden weight for ``passes``."""
+
+def _norm_loop_arch(arch: str) -> str:
+    s = str(arch or "qwen35").strip().lower()
+    if s in ("qwen4", "qwen4_moe", "qwen4_moe_text") or s.startswith("qwen4"):
+        return "qwen4"
+    return "qwen35"
+
+
+def default_loop_omega(passes: int, *, arch: str = "qwen35") -> float:
+    """Recommended default LoopCD-Hidden weight for ``passes``.
+
+    For Qwen4-35B-A3B (``arch="qwen4"``), the official highest 8-suite Macro
+    (81.08%) uses ``omega = 0.0``.  For Qwen3.8-27B (default ``arch="qwen35"``),
+    returns ``0.15`` for ``passes >= 3`` and ``0.0`` otherwise.
+    """
+    if _norm_loop_arch(arch) == "qwen4":
+        return 0.0
     return 0.15 if int(passes) >= 3 else 0.0
 
 
@@ -63,7 +130,7 @@ def parse_loop_passes(raw, *, env: bool = True) -> int:
     return n
 
 
-def parse_loop_omega(raw, passes: int, *, env: bool = True) -> float:
+def parse_loop_omega(raw, passes: int, *, env: bool = True, arch: str = "qwen35") -> float:
     """Parse ``--loop-omega`` / ``$YASAKANI_LOOP_OMEGA`` into a validated float."""
     val = raw
     if val is None and env:
@@ -71,7 +138,7 @@ def parse_loop_omega(raw, passes: int, *, env: bool = True) -> float:
         if s:
             val = s
     if val is None:
-        return default_loop_omega(passes)
+        return default_loop_omega(passes, arch=arch)
     try:
         om = float(val)
     except (TypeError, ValueError) as ex:
@@ -92,11 +159,215 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def default_cache_dir() -> Path:
+def _cache_root() -> Path:
     base = (os.environ.get("YASAKANI_CACHE_DIR") or "").strip()
     if base:
-        return Path(base).expanduser() / "loop_adapters" / DEFAULT_LOOP_VERSION
-    return Path.home() / ".cache" / "yasakani" / "loop_adapters" / DEFAULT_LOOP_VERSION
+        return Path(base).expanduser() / "loop_adapters"
+    return Path.home() / ".cache" / "yasakani" / "loop_adapters"
+
+
+def default_cache_dir() -> Path:
+    return _cache_root() / DEFAULT_LOOP_VERSION
+
+
+def qwen4_default_cache_dir(cache_dir: Optional[Path] = None) -> Path:
+    """Return the local cache directory for the Qwen4-35B-A3B loop adapter."""
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    return _cache_root() / QWEN4_LOOP_VERSION
+
+
+def qwen4_loop_cache_path(
+    model_dir: Optional[str | os.PathLike[str]] = None,
+    *,
+    cache_dir: Optional[Path] = None,
+) -> Path:
+    """Return the canonical cache path for Qwen4's ``ckpt_best.safetensors``.
+
+    When ``model_dir`` is provided, returns
+    ``<model_dir>/loop_adapter/ckpt_best.safetensors``; otherwise returns
+    ``~/.cache/yasakani/loop_adapters/qwen4_v1.0/ckpt_best.safetensors``
+    (respecting ``$YASAKANI_CACHE_DIR`` or explicit ``cache_dir``).
+    """
+    if model_dir is not None:
+        return Path(model_dir).expanduser() / "loop_adapter" / QWEN4_LOOP_FILENAME
+    return qwen4_default_cache_dir(cache_dir) / QWEN4_LOOP_FILENAME
+
+
+def is_qwen4_loop_cached(
+    model_dir: Optional[str | os.PathLike[str]] = None,
+    *,
+    cache_dir: Optional[Path] = None,
+    verify_sha256: bool = False,
+) -> bool:
+    """True when the Qwen4 loop adapter exists at its cache path with the expected byte size."""
+    p = qwen4_loop_cache_path(model_dir, cache_dir=cache_dir)
+    if not p.is_file():
+        return False
+    try:
+        sz = p.stat().st_size
+    except OSError:
+        return False
+    if QWEN4_LOOP_SIZE_BYTES > 0 and sz != QWEN4_LOOP_SIZE_BYTES:
+        return False
+    if verify_sha256:
+        try:
+            return sha256_file(p).lower() == QWEN4_LOOP_SHA256.lower()
+        except OSError:
+            return False
+    return True
+
+
+def _resolve_qwen4_explicit_path(raw: str | os.PathLike[str]) -> Path:
+    p = Path(raw).expanduser()
+    if p.is_dir():
+        for name in _QWEN4_DIR_CANDIDATES:
+            cand = p / name
+            if cand.is_file():
+                return cand.resolve()
+        sub = p / "loop_adapter" / QWEN4_LOOP_FILENAME
+        if sub.is_file():
+            return sub.resolve()
+        st_files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() == ".safetensors")
+        if len(st_files) == 1:
+            return st_files[0].resolve()
+        if len(st_files) > 1:
+            names = ", ".join(f.name for f in st_files[:5])
+            raise YasakaniError(
+                "multiple .safetensors files found in Qwen4 loop adapter folder %s (%s); "
+                "pass the exact .safetensors file with --loop-adapter PATH" % (p, names)
+            )
+        raise YasakaniError(
+            "no Qwen4 loop adapter .safetensors found in folder %s (expected %s or loop_adapter_mlx.safetensors)"
+            % (p, QWEN4_LOOP_FILENAME)
+        )
+    if not p.is_file():
+        raise YasakaniError("Qwen4 loop adapter file not found: %s" % p)
+    if p.suffix.lower() != ".safetensors":
+        raise YasakaniError("Qwen4 loop adapter must be a .safetensors file: %s" % p)
+    return p.resolve()
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def resolve_qwen4_loop_adapter(
+    explicit: Optional[str | os.PathLike[str]] = None,
+    model_dir: Optional[str | os.PathLike[str]] = None,
+    download: bool = False,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    *,
+    verify_sha256: bool = True,
+    cache_dir: Optional[Path] = None,
+    fetcher: Optional[Callable[[str, Path, Optional[Callable[[int, int], None]]], None]] = None,
+) -> Path:
+    """Locate (and optionally download + SHA-256 verify) the Looped-Qwen4-35B-A3B adapter.
+
+    Resolution order:
+      1. Explicit ``explicit`` path/folder (or ``$YASAKANI_Q4_LOOP_ADAPTER`` / ``$YASAKANI_LOOP_ADAPTER``).
+         Supports canonical ``ckpt_best.safetensors``, ``ckpt_best_alesha_v3.safetensors``,
+         and pre-folded ``mlx`` / ``sushi`` ``loop_adapter_mlx.safetensors`` files or folders.
+      2. ``<model_dir>/loop_adapter/ckpt_best.safetensors`` and ``<model_dir>/ckpt_best.safetensors``.
+      3. Local cache ``~/.cache/yasakani/loop_adapters/qwen4_v1.0/ckpt_best.safetensors``.
+      4. When ``download=True``, downloads ``ckpt_best.safetensors`` + ``ckpt_best.json`` from
+         ``sliderforthewin/Looped-Qwen4-35B-A3B`` (MIT license), verifies SHA-256 strictly,
+         and cleans up partial/corrupt files on any failure.
+    """
+    explicit_raw = explicit
+    if explicit_raw is None:
+        env_val = (
+            (os.environ.get("YASAKANI_Q4_LOOP_ADAPTER") or "").strip()
+            or (os.environ.get("YASAKANI_LOOP_ADAPTER") or "").strip()
+        )
+        if env_val:
+            explicit_raw = env_val
+    if explicit_raw is not None and str(explicit_raw).strip():
+        return _resolve_qwen4_explicit_path(explicit_raw)
+
+    candidates = []
+    if model_dir is not None:
+        md = Path(model_dir).expanduser()
+        candidates.append(md / "loop_adapter" / QWEN4_LOOP_FILENAME)
+        candidates.append(md / QWEN4_LOOP_FILENAME)
+    global_cached = qwen4_loop_cache_path(None, cache_dir=cache_dir)
+    if global_cached not in candidates:
+        candidates.append(global_cached)
+
+    for cand in candidates:
+        if cand.is_file():
+            if verify_sha256:
+                got = sha256_file(cand)
+                if got.lower() != QWEN4_LOOP_SHA256.lower():
+                    raise YasakaniError(
+                        "cached Qwen4 loop adapter %s failed SHA-256 verification (got %s, expected %s); "
+                        "delete the corrupt file and re-download %s (and %s)"
+                        % (cand, got, QWEN4_LOOP_SHA256, QWEN4_LOOP_URL, QWEN4_LOOP_META_URL)
+                    )
+            return cand.resolve()
+
+    dest = qwen4_loop_cache_path(model_dir, cache_dir=cache_dir)
+    if not download:
+        raise YasakaniError(
+            "Looped Qwen4-35B-A3B adapter (%s, %s license, ~99.8 MiB, SHA-256 %s) not found locally.  "
+            "Download %s (and sibling %s) into %s, pass --loop-adapter PATH, or run with download enabled."
+            % (
+                QWEN4_LOOP_REPO_ID,
+                QWEN4_LOOP_LICENSE,
+                QWEN4_LOOP_SHA256[:16],
+                QWEN4_LOOP_URL,
+                QWEN4_LOOP_META_FILENAME,
+                dest.parent,
+            )
+        )
+
+    if fetcher is None:
+        raise YasakaniError(
+            "yasakani inference package is strictly offline (no built-in downloader).  "
+            "Pass fetcher=... (e.g. from Quickstart), or download %s and %s (MIT license, ~99.8 MiB, SHA-256 %s) "
+            "into %s."
+            % (QWEN4_LOOP_URL, QWEN4_LOOP_META_FILENAME, QWEN4_LOOP_SHA256[:16], dest.parent)
+        )
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    meta_dest = dest.with_name(QWEN4_LOOP_META_FILENAME)
+    tmp_weights = dest.with_name(dest.name + ".part")
+    tmp_meta = meta_dest.with_name(meta_dest.name + ".part")
+    dl = fetcher
+
+    try:
+        dl(QWEN4_LOOP_URL, tmp_weights, progress_cb)
+        if not tmp_weights.is_file():
+            raise YasakaniError("Qwen4 loop adapter download did not produce file: %s" % tmp_weights)
+        if verify_sha256:
+            got = sha256_file(tmp_weights)
+            if got.lower() != QWEN4_LOOP_SHA256.lower():
+                raise YasakaniError(
+                    "downloaded Qwen4 loop adapter failed SHA-256 verification (got %s, expected %s); "
+                    "corrupt download removed.  Source: %s"
+                    % (got, QWEN4_LOOP_SHA256, QWEN4_LOOP_URL)
+                )
+        dl(QWEN4_LOOP_META_URL, tmp_meta, None)
+        if not tmp_meta.is_file():
+            raise YasakaniError("Qwen4 loop adapter metadata download did not produce file: %s" % tmp_meta)
+        try:
+            meta_obj = json.loads(tmp_meta.read_text(encoding="utf-8"))
+            if not isinstance(meta_obj, dict):
+                raise ValueError("metadata JSON root is not an object")
+        except (OSError, UnicodeDecodeError, ValueError) as ex:
+            raise YasakaniError("downloaded %s is not valid JSON: %s" % (QWEN4_LOOP_META_FILENAME, ex)) from ex
+
+        os.replace(tmp_meta, meta_dest)
+        os.replace(tmp_weights, dest)
+        return dest.resolve()
+    except BaseException:
+        _safe_unlink(tmp_weights)
+        _safe_unlink(tmp_meta)
+        raise
 
 
 def resolve_loop_adapter(
@@ -150,14 +421,15 @@ def loop_env_overrides(
     adapter_path: Optional[Path],
     *,
     think_only: bool = True,
+    arch: str = "qwen35",
 ) -> Dict[str, str]:
-    """Build ``YSKN_LOOP_*`` overrides for :meth:`RuntimeProfile.default`."""
+    """Build ``YSKN_LOOP_*`` overrides for :meth:`RuntimeProfile.default` and Qwen4."""
     n = parse_loop_passes(passes, env=False)
     if n <= 1:
         return {}
     if adapter_path is None:
         raise YasakaniError("--loop %d requires an adapter checkpoint path" % n)
-    om = parse_loop_omega(omega, n, env=False)
+    om = parse_loop_omega(omega, n, env=False, arch=arch)
     return {
         "YSKN_LOOP_ADAPTER": str(Path(adapter_path).resolve()),
         "YSKN_LOOP_PASSES": str(n),

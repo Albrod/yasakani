@@ -152,27 +152,28 @@ endif()
 
 # Qwen4-35B-A3B MoE engine library (`yskn_qwen4.dll` / `libyskn_qwen4.so`) + native Vision Tower (`q4_vision.cu`).
 # Off by default so standard `yskn` builds are unchanged; enable with -DYSKN_WITH_QWEN4=ON.
+# Supports NVIDIA CUDA (V100 sm_70 on CUDA 12.x, RTX 30/40/50 sm_86/89/120a) and AMD ROCm HIP (-DYSKN_HIP=ON).
 option(YSKN_WITH_QWEN4 "Build the Qwen4-35B-A3B engine library (yskn_qwen4.dll / libyskn_qwen4.so)" OFF)
 option(YSKN_QWEN4_CLI "Build the standalone qwen4_cli binary when YSKN_WITH_QWEN4=ON" OFF)
-set(YSKN_Q4_CUDA_ARCHITECTURES "86;89;120a" CACHE STRING "CUDA SM architectures for yskn_qwen4 (86=RTX 30, 89=RTX 40, 120a=RTX 50 Blackwell)")
-if(YSKN_WITH_QWEN4)
-  if(YSKN_HIP)
-    message(FATAL_ERROR "YSKN_WITH_QWEN4 requires NVIDIA CUDA (YSKN_HIP=OFF).")
-  endif()
-  set(YSKN_Q4_GENCODE_FLAGS "")
-  foreach(_q4_arch IN LISTS YSKN_Q4_CUDA_ARCHITECTURES)
-    string(REGEX REPLACE "-real$" "" _q4_clean "${_q4_arch}")
-    if(_q4_clean STREQUAL "120")
-      # Blackwell mma.sync.aligned.kind::mxf4nvf4 requires architecture-accelerated sm_120a.
-      set(_q4_clean "120a")
+option(YSKN_Q4_FORCE_SM70_SIM "Force V100 sm_70 execution path for virtual-silicon verification" OFF)
+option(YSKN_Q4_FORCE_AMD_SIM "Force AMD RDNA Wave32/64KiB-LDS portable execution path for virtual-silicon verification" OFF)
+if(NOT YSKN_HIP)
+  if(CUDAToolkit_VERSION_MAJOR LESS 13)
+    if(CUDAToolkit_VERSION VERSION_LESS "12.8")
+      set(_yskn_q4_default_archs "70;86;89")
+    else()
+      set(_yskn_q4_default_archs "70;86;89;120a")
     endif()
-    list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_${_q4_clean},code=sm_${_q4_clean}")
-  endforeach()
-  # Embed compute_89 PTX for forward JIT compatibility on Hopper (sm_90) and Spark (sm_121).
-  if("89" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES OR "89-real" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES)
-    list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_89,code=compute_89")
+  else()
+    # CUDA 13+ removed sm_70 (Volta) code generation; keep sm_86/89/120a default.
+    set(_yskn_q4_default_archs "86;89;120a")
   endif()
-  set(YSKN_Q4_CORE_SRCS
+  set(YSKN_Q4_CUDA_ARCHITECTURES "${_yskn_q4_default_archs}" CACHE STRING
+      "CUDA SM architectures for yskn_qwen4 (70=Volta V100 on CUDA 12.x, 86=RTX 30, 89=RTX 40, 120a=RTX 50 Blackwell)")
+endif()
+
+if(YSKN_WITH_QWEN4)
+  set(YSKN_Q4_GPU_SRCS
     src/qwen4/q4_linear_moe.cu
     src/qwen4/q4_hc_ple.cu
     src/qwen4/q4_gdn.cu
@@ -183,50 +184,129 @@ if(YSKN_WITH_QWEN4)
     src/qwen4/q4_lnord_dense.cu
     src/qwen4/q4_dflash2.cu
     src/qwen4/q4_vision.cu
+    src/qwen4/q4_loop.cu
+  )
+  set(YSKN_Q4_HOST_SRCS
     src/qwen4/engine_qwen4.cpp
   )
-  add_library(q4_core OBJECT ${YSKN_Q4_CORE_SRCS})
-  set_target_properties(q4_core PROPERTIES
-    CUDA_ARCHITECTURES OFF
-    POSITION_INDEPENDENT_CODE ON
-  )
-  target_include_directories(q4_core PUBLIC src/qwen4 include third_party)
-  target_compile_definitions(q4_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
-  if(MSVC)
-    target_compile_options(q4_core PRIVATE
-      $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/O2;/bigobj;/d1trimfile:${CMAKE_SOURCE_DIR}/>
-      $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS};-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/;-O3;--use_fast_math>)
-  else()
-    target_compile_options(q4_core PRIVATE
-      $<$<COMPILE_LANGUAGE:CXX>:-O3>
-      $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS};-O3;--use_fast_math>)
+  set(YSKN_Q4_CORE_SRCS ${YSKN_Q4_GPU_SRCS} ${YSKN_Q4_HOST_SRCS})
+
+  set(_YSKN_Q4_SIM_DEFS "")
+  if(YSKN_Q4_FORCE_SM70_SIM AND YSKN_Q4_FORCE_AMD_SIM)
+    message(WARNING "Both YSKN_Q4_FORCE_SM70_SIM and YSKN_Q4_FORCE_AMD_SIM are ON; AMD 64 KiB LDS guard takes precedence.")
   endif()
-  target_link_libraries(q4_core PUBLIC CUDA::cudart)
+  if(YSKN_Q4_FORCE_SM70_SIM)
+    list(APPEND _YSKN_Q4_SIM_DEFS YSKN_FORCE_SM70_PATH=1)
+    message(STATUS "YSKN_WITH_QWEN4: Virtual-silicon V100 sm_70 path forced (YSKN_FORCE_SM70_PATH=1)")
+  endif()
+  if(YSKN_Q4_FORCE_AMD_SIM)
+    list(APPEND _YSKN_Q4_SIM_DEFS YSKN_FORCE_AMD_SIM_PATH=1)
+    message(STATUS "YSKN_WITH_QWEN4: Virtual-silicon AMD RDNA Wave32/64KiB-LDS path forced (YSKN_FORCE_AMD_SIM_PATH=1)")
+  endif()
+
+  add_library(q4_core OBJECT ${YSKN_Q4_CORE_SRCS})
+  set_target_properties(q4_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(q4_core PUBLIC src/qwen4 include third_party)
+  target_compile_definitions(q4_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS ${_YSKN_Q4_SIM_DEFS})
+
+  if(YSKN_HIP)
+    target_include_directories(q4_core BEFORE PUBLIC src/hip/compat)
+    target_include_directories(q4_core PUBLIC "${ROCM_ROOT}/include")
+    target_compile_definitions(q4_core PUBLIC __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+    if(_YSKN_HIP_ALL_GFX12)
+      target_compile_definitions(q4_core PUBLIC YSKN_HIP_RDNA4=1)
+    endif()
+    set_source_files_properties(${YSKN_Q4_GPU_SRCS} PROPERTIES
+      LANGUAGE CXX
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+    )
+    set_source_files_properties(${YSKN_Q4_HOST_SRCS} PROPERTIES
+      COMPILE_OPTIONS "-O3;-Wno-unused-result"
+    )
+    message(STATUS "YSKN_WITH_QWEN4: AMD ROCm HIP build (${YSKN_HIP_ARCHITECTURES})")
+  else()
+    set(YSKN_Q4_GENCODE_FLAGS "")
+    foreach(_q4_arch IN LISTS YSKN_Q4_CUDA_ARCHITECTURES)
+      string(REGEX REPLACE "-real$" "" _q4_clean "${_q4_arch}")
+      if(_q4_clean MATCHES "^([0-9]+)" AND CMAKE_MATCH_1 LESS 70)
+        message(FATAL_ERROR
+          "YSKN_Q4_CUDA_ARCHITECTURES contains '${_q4_arch}': yskn_qwen4 requires compute capability 7.0 (Volta V100) or newer.")
+      endif()
+      if(_q4_clean MATCHES "^70" AND CUDAToolkit_VERSION_MAJOR GREATER_EQUAL 13)
+        message(FATAL_ERROR
+          "YSKN_Q4_CUDA_ARCHITECTURES contains '${_q4_arch}' (Volta V100 sm_70), but CUDA ${CUDAToolkit_VERSION} "
+          "(CUDA 13+) removed sm_70 code generation.\n"
+          "  - For native V100 sm_70 builds, configure with CUDA 12.x (e.g. -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc -DYSKN_Q4_CUDA_ARCHITECTURES=\"70\").\n"
+          "  - For virtual-silicon V100 testing on CUDA 13+, keep -DYSKN_Q4_CUDA_ARCHITECTURES=\"86;89;120a\" and pass -DYSKN_Q4_FORCE_SM70_SIM=ON.")
+      endif()
+      if(_q4_clean STREQUAL "120")
+        # Blackwell mma.sync.aligned.kind::mxf4nvf4 requires architecture-accelerated sm_120a.
+        set(_q4_clean "120a")
+      endif()
+      list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_${_q4_clean},code=sm_${_q4_clean}")
+    endforeach()
+    # Embed compute_89 PTX for forward JIT compatibility on Hopper (sm_90) and Spark (sm_121).
+    if("89" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES OR "89-real" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES)
+      list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_89,code=compute_89")
+    endif()
+    set_target_properties(q4_core PROPERTIES CUDA_ARCHITECTURES OFF)
+    if(MSVC)
+      target_compile_options(q4_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/O2;/bigobj;/d1trimfile:${CMAKE_SOURCE_DIR}/>
+        $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS};-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/;-O3;--use_fast_math>)
+    else()
+      target_compile_options(q4_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-O3>
+        $<$<COMPILE_LANGUAGE:CUDA>:${YSKN_Q4_GENCODE_FLAGS};-O3;--use_fast_math>)
+    endif()
+    target_link_libraries(q4_core PUBLIC CUDA::cudart)
+    message(STATUS "YSKN_WITH_QWEN4: NVIDIA CUDA ${CUDAToolkit_VERSION} build (archs=${YSKN_Q4_CUDA_ARCHITECTURES})")
+  endif()
 
   add_library(yskn_qwen4 SHARED src/qwen4/qwen4_capi.cpp $<TARGET_OBJECTS:q4_core>)
-  target_compile_definitions(yskn_qwen4 PRIVATE YSKN_Q4_BUILD NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_compile_definitions(yskn_qwen4 PRIVATE YSKN_Q4_BUILD NOMINMAX _CRT_SECURE_NO_WARNINGS ${_YSKN_Q4_SIM_DEFS})
   target_include_directories(yskn_qwen4 PRIVATE src/qwen4 include third_party)
-  if(MSVC)
-    target_compile_options(yskn_qwen4 PRIVATE /utf-8 /O2 /bigobj /d1trimfile:${CMAKE_SOURCE_DIR}/)
-  else()
-    target_compile_options(yskn_qwen4 PRIVATE -O3)
-  endif()
   set_target_properties(yskn_qwen4 PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
   )
-  target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
+  if(YSKN_HIP)
+    target_include_directories(yskn_qwen4 BEFORE PRIVATE src/hip/compat)
+    target_include_directories(yskn_qwen4 PRIVATE "${ROCM_ROOT}/include")
+    target_compile_definitions(yskn_qwen4 PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+    target_compile_options(yskn_qwen4 PRIVATE -O3 -Wno-unused-result)
+    target_link_directories(yskn_qwen4 PRIVATE "${ROCM_ROOT}/lib")
+    target_link_libraries(yskn_qwen4 PRIVATE amdhip64)
+    target_link_options(yskn_qwen4 PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
+  elseif(MSVC)
+    target_compile_options(yskn_qwen4 PRIVATE /utf-8 /O2 /bigobj /d1trimfile:${CMAKE_SOURCE_DIR}/)
+    target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
+  else()
+    target_compile_options(yskn_qwen4 PRIVATE -O3)
+    target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
+  endif()
 
   if(YSKN_QWEN4_CLI)
     add_executable(qwen4_cli src/qwen4/qwen4_cli.cpp $<TARGET_OBJECTS:q4_core>)
-    target_compile_definitions(qwen4_cli PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(qwen4_cli PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS ${_YSKN_Q4_SIM_DEFS})
     target_include_directories(qwen4_cli PRIVATE src/qwen4 include third_party)
-    if(MSVC)
-      target_compile_options(qwen4_cli PRIVATE /utf-8 /O2 /bigobj)
-    endif()
     set_target_properties(qwen4_cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-    target_link_libraries(qwen4_cli PRIVATE CUDA::cudart)
+    if(YSKN_HIP)
+      target_include_directories(qwen4_cli BEFORE PRIVATE src/hip/compat)
+      target_include_directories(qwen4_cli PRIVATE "${ROCM_ROOT}/include")
+      target_compile_definitions(qwen4_cli PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+      target_compile_options(qwen4_cli PRIVATE -O3 -Wno-unused-result)
+      target_link_directories(qwen4_cli PRIVATE "${ROCM_ROOT}/lib")
+      target_link_libraries(qwen4_cli PRIVATE amdhip64)
+      target_link_options(qwen4_cli PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
+    elseif(MSVC)
+      target_compile_options(qwen4_cli PRIVATE /utf-8 /O2 /bigobj)
+      target_link_libraries(qwen4_cli PRIVATE CUDA::cudart)
+    else()
+      target_compile_options(qwen4_cli PRIVATE -O3)
+      target_link_libraries(qwen4_cli PRIVATE CUDA::cudart)
+    endif()
   endif()
 endif()

@@ -7,7 +7,9 @@
 //      arbitrary nrhs > 32.
 //   2. prompt_packed (packed_prefill = 2): legacy scalar FP32 FMA path kept as
 //      fallback / A-B baseline.
+#if !defined(__HIP_PLATFORM_AMD__)
 #include <cuda_bf16.h>
+#endif
 
 namespace {
 constexpr int prompt_out = 16;

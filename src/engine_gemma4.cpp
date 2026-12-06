@@ -376,7 +376,8 @@ int EngineGemma4::xw_pick(const GemvLaunch& P, int cols_per_cta, int slots) {
 
 void EngineGemma4::gemv_xsm(std::initializer_list<DevTensor*> ts, int M) {
   const int in_cols = (*ts.begin())->dev.Kc;
-  // Width-invariant exact-sum execution: M <= 16 uses launch_lnord (with LO when M <= 8), M = 17..64 uses launch_pfa_xw!
+  // Width-invariant exact-sum execution: M <= 16 uses launch_lnord (with LO when M <= 8 and !gpu_volta_path()),
+  // M = 17..64 uses launch_lnord_xw on Volta/AMD HIP and launch_pfa_xw on Ampere+.
   for (int r0 = 0; r0 < M; r0 += 64) {
     const int mr = std::min(64, M - r0);
     GemvLaunch P{};
@@ -405,7 +406,8 @@ void EngineGemma4::gemv_xsm(std::initializer_list<DevTensor*> ts, int M) {
         P.seg[s].t.n_workers = std::min(nw, P.seg[s].t.Kc / 512);
         P.max_workers = std::max(P.max_workers, P.seg[s].t.n_workers);
       }
-      launch_pfa_xw(P, 4, st_);
+      if (gpu_volta_path()) launch_lnord_xw(P, st_);
+      else launch_pfa_xw(P, 4, st_);
     }
   }
 }
@@ -450,7 +452,7 @@ void EngineGemma4::head_rows(int row0, int rows, bool advance, bool topk, bool n
 
 void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool topk, bool nll) {
   g_pdl_rows = M;
-  lo_now_ = (M >= 1 && M <= 8 && M <= max_co_m_);
+  lo_now_ = !gpu_volta_path() && (M >= 1 && M <= 8 && M <= max_co_m_);
   const int lo = lo_now_ ? 1 : 0;
   const uint8_t* wk = wk_now_ ? d_wk_ : nullptr;
   const uint16_t* ln0 = (upto > 0) ? L_[0].ln1 : (head_mode != G4_HEAD_NONE ? fnorm_ : nullptr);
@@ -522,7 +524,8 @@ void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool 
         P.alpha = alpha_ + (size_t)c0 * (H_ / 512);
         P.xsum = 1;
         P.us_out = us_ + c0;
-        launch_pfa_xw(P, 4, st_);
+        if (gpu_volta_path()) launch_lnord_xw(P, st_);
+        else launch_pfa_xw(P, 4, st_);
 
         for (int s = 0; s < mc; s += HM_) {
           const int rows = std::min(HM_, mc - s);
@@ -1134,13 +1137,13 @@ void EngineGemma4::bdr_gemv(std::initializer_list<DevTensor*> ts, int M) {
     P.n_seg++; P.n_ctas += ctas;
   }
   P.qx = bdr_.qx; P.alpha = bdr_.alpha; P.xsum = 1; P.us_out = bdr_.us;
-  P.lo = (M <= 8) ? 1 : 0;
+  P.lo = (!gpu_volta_path() && M <= 8) ? 1 : 0;
   launch_lnord(P, st_);
 }
 
 void EngineGemma4::bdr_ctx_rows(const float*, int row0, int m) {
   auto acc = [](DevTensor& t) { return reinterpret_cast<long long*>(t.part); };
-  const int lo = (m <= 8) ? 1 : 0;
+  const int lo = (!gpu_volta_path() && m <= 8) ? 1 : 0;
   launch_g4_bdr_a8_cap(cap_, Pmax_, row0, bdr_.signs, bdr_.qx, bdr_.alpha, lo, m, st_);
   bdr_gemv({&bdr_.fc}, m);
   launch_g4_bdr_post(acc(bdr_.fc), bdr_.us, bdr_.fc.tau, G4_H, bdr_.yfc, G4_H, m, st_);
@@ -1164,7 +1167,7 @@ void EngineGemma4::bdraft_ctx(int row0, int n, int pos0) {
 void EngineGemma4::bdr_block(int rows) {
   if (rows < 2 || rows > BDR_B) throw std::runtime_error("g4_bdraft: rows must be 2..BDR_B");
   const int R = rows, J = rows - 1;
-  const int lo_r = (R <= 8) ? 1 : 0, lo_j = (J <= 8) ? 1 : 0;
+  const int lo_r = (!gpu_volta_path() && R <= 8) ? 1 : 0, lo_j = (!gpu_volta_path() && J <= 8) ? 1 : 0;
   auto acc = [](DevTensor& t) { return reinterpret_cast<long long*>(t.part); };
 
   launch_bdr_block_ids(d_toks_, bdr_.mask_id, bdr_.ids, R, st_);

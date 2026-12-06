@@ -29,6 +29,7 @@
 // ============================================================================
 #pragma once
 
+#include "q4_quant_dev.cuh"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
@@ -75,9 +76,9 @@ struct Q4GdnChunkWorkspace {
   }
 
   void free_all() {
-    if (wy_w) { cudaFree(wy_w); wy_w = nullptr; }
-    if (wy_u) { cudaFree(wy_u); wy_u = nullptr; }
-    if (wy_a) { cudaFree(wy_a); wy_a = nullptr; }
+    if (wy_w) { (void)cudaFree(wy_w); wy_w = nullptr; }
+    if (wy_u) { (void)cudaFree(wy_u); wy_u = nullptr; }
+    if (wy_a) { (void)cudaFree(wy_a); wy_a = nullptr; }
     max_chunks = 0;
   }
 };
@@ -90,7 +91,7 @@ constexpr size_t Q4_GDN_S2_SMEM =
     sizeof(float) * (Q4_GDN_C * 40 + Q4_GDN_GD * 40 + Q4_GDN_C * 68 + Q4_GDN_C); // 48,384 B (47.25 KB -> 2 CTAs/SM!)
 
 __device__ __forceinline__ unsigned gdn_f2tf32(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   unsigned r;
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
   return r;
@@ -100,7 +101,7 @@ __device__ __forceinline__ unsigned gdn_f2tf32(float x) {
 }
 
 __device__ __forceinline__ void gdn_mma_tf32(float* d, const unsigned* a, unsigned b0, unsigned b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   asm volatile(
       "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -131,6 +132,7 @@ k_q4_gdn_wy_stage1(
     float* __restrict__ wy_w,         // [n_chunks, 32, 64, 128]
     float* __restrict__ wy_u,         // [n_chunks, 32, 64, 128]
     float* __restrict__ wy_a) {       // [n_chunks, 32, 64,  64]
+#if Q4_HAS_SM80
   static_assert(Q4_GDN_S1_SMEM + 3 * Q4_GDN_C * sizeof(float) <= 101376,
                 "Q4 GDN Stage 1 SMEM exceeds 99 KB");
   extern __shared__ __align__(16) float sm_s1[];
@@ -387,6 +389,9 @@ k_q4_gdn_wy_stage1(
   __syncthreads();
 
   gemm_T_mul(wy_u + (static_cast<size_t>(c) * Q4_GDN_GV + h) * Q4_GDN_C * Q4_GDN_GD);
+#else
+  (void)q; (void)k; (void)v; (void)beta; (void)g; (void)wy_w; (void)wy_u; (void)wy_a;
+#endif
 }
 
 // ============================================================================
@@ -405,6 +410,7 @@ k_q4_gdn_wy_stage2(
     float* __restrict__ S,            // [32, 128, 128]
     float* __restrict__ core,         // [T, 32, 128]
     int n_chunks) {
+#if Q4_HAS_SM80
   static_assert(Q4_GDN_S2_SMEM <= 50688, "Q4 GDN Stage 2 SMEM exceeds 2-CTA/SM 49.5 KB budget");
   extern __shared__ __align__(16) float sm_s2[];
 
@@ -687,6 +693,9 @@ k_q4_gdn_wy_stage2(
           make_float2(s_reg[r][qi][2], s_reg[r][qi][3]);
     }
   }
+#else
+  (void)q; (void)k; (void)g; (void)wy_w; (void)wy_u; (void)wy_a; (void)S; (void)core; (void)n_chunks;
+#endif
 }
 
 // ============================================================================
@@ -911,23 +920,41 @@ inline void launch_q4_gdn_state_chunk64(
     float* S_state, float* core_out,
     int T, const Q4GdnChunkWorkspace& ws, cudaStream_t s,
     int force_min_chunk_T = 128, int max_l2_chunks = 8) {
-  if (T < force_min_chunk_T || T < Q4_GDN_C || ws.max_chunks <= 0 || !ws.wy_w || !ws.wy_u || !ws.wy_a) {
+  // TF32 WY Chunk-64 requires sm_80+ and > 64 KiB dynamic SMEM (Stage 1 = 85 KB);
+  // on V100 (sm_70), AMD HIP (gfx1100/gfx1201, 64 KiB LDS), or forced simulation paths,
+  // route cleanly to exact FP32 register-resident recurrence (2,176 B SMEM/LDS).
+  bool use_wy = (T >= force_min_chunk_T && T >= Q4_GDN_C &&
+                 ws.max_chunks > 0 && ws.wy_w && ws.wy_u && ws.wy_a &&
+                 q4_runtime_has_sm80(q4_gdn_detail::k_q4_gdn_wy_stage1));
+  if (use_wy) {
+    static int s_attr_ready = -1;
+    if (s_attr_ready < 0) {
+      int occ1 = 0, occ2 = 0;
+      const bool ok1 =
+          (cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage1,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                static_cast<int>(q4_gdn_detail::Q4_GDN_S1_SMEM)) == cudaSuccess) &&
+          (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+               &occ1, q4_gdn_detail::k_q4_gdn_wy_stage1, 256, q4_gdn_detail::Q4_GDN_S1_SMEM) == cudaSuccess) &&
+          (occ1 >= 1);
+      const bool ok2 =
+          (cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage2,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                static_cast<int>(q4_gdn_detail::Q4_GDN_S2_SMEM)) == cudaSuccess) &&
+          (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+               &occ2, q4_gdn_detail::k_q4_gdn_wy_stage2, 128, q4_gdn_detail::Q4_GDN_S2_SMEM) == cudaSuccess) &&
+          (occ2 >= 1);
+      if (!ok1 || !ok2) (void)cudaGetLastError();
+      s_attr_ready = (ok1 && ok2) ? 1 : 0;
+    }
+    use_wy = (s_attr_ready == 1);
+  }
+  if (!use_wy) {
     if (T > 0) {
       q4_gdn_detail::k_q4_gdn_state_reg_tail<<<dim3(Q4_GDN_GV, 4), 128, 0, s>>>(
           q, k, v, beta, g, S_state, core_out, T);
     }
     return;
-  }
-
-  static bool s_attr_init = false;
-  if (!s_attr_init) {
-    cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage1,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         static_cast<int>(q4_gdn_detail::Q4_GDN_S1_SMEM));
-    cudaFuncSetAttribute(q4_gdn_detail::k_q4_gdn_wy_stage2,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         static_cast<int>(q4_gdn_detail::Q4_GDN_S2_SMEM));
-    s_attr_init = true;
   }
 
   // Cap super-chunk size to `max_l2_chunks` (default 8 = 512 tokens = 20 MiB WY scratch)

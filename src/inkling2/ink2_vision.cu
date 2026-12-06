@@ -16,7 +16,9 @@
 //   k_attn      bidirectional flash attention, 16 heads of 64, FP32 online softmax, BF16 P and V products
 // Every reduction runs in a fixed order (no atomics, no split sums), so one image always gives the same bits.
 #include <cuda_runtime.h>
+#if !defined(__HIP_PLATFORM_AMD__)
 #include <cuda_bf16.h>
+#endif
 #include <cuda_fp16.h>
 #include <mma.h>
 
@@ -864,8 +866,12 @@ Ink2Vis* ink2v_create(const Ink2VisionConfig* c, CUstream_st* stream, char* err)
   v->cfg = *c;
   v->stream = reinterpret_cast<cudaStream_t>(stream);
   v->device_id = dev;
+#if defined(__HIP_PLATFORM_AMD__)
+  v->use_volta = true;
+#else
   const char* venv = getenv("YSKN_VOLTA_PATH");
   v->use_volta = (venv && venv[0] && venv[0] != '0') || (major < 8) || (fa.ptxVersion > 0 && fa.ptxVersion < 80);
+#endif
   build_table(v->table);
   for (int k = 0; k < (int)v->table.size(); ++k) v->index[v->table[k].name] = k;
   v->have.assign(v->table.size(), 0);

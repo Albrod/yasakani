@@ -499,14 +499,76 @@ class HybridSpecController {
 #include "q4_lnord_dense.cuh"
 #include "q4_dflash2.hpp"
 #include "q4_vision.hpp"
+#include "q4_loop.hpp"
 #include <atomic>
 #include <cuda_runtime.h>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace yskn_q4 {
+
+// Compile-time backend / virtual-silicon simulation predicates.
+constexpr bool q4_is_hip_build() noexcept {
+#if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
+  return true;
+#else
+  return false;
+#endif
+}
+
+constexpr bool q4_is_amd_sim_build() noexcept {
+#if defined(YSKN_FORCE_AMD_SIM_PATH)
+  return true;
+#else
+  return false;
+#endif
+}
+
+constexpr bool q4_is_sm70_sim_build() noexcept {
+#if defined(YSKN_FORCE_SM70_PATH)
+  return true;
+#else
+  return false;
+#endif
+}
+
+constexpr size_t kQ4AmdLdsLimitBytes   = 65536u;  // 64 KiB AMD RDNA LDS hard cap
+constexpr size_t kQ4Sm70SmemLimitBytes = 98304u;  // 96 KiB NVIDIA Volta V100 SMEM hard cap
+
+// Runtime dynamic shared-memory guard (100% catches >64 KiB LDS violations on HIP & AMD-SIM,
+// and >96 KiB SMEM violations on V100 / SM70-SIM).
+inline bool q4_validate_dynamic_smem(size_t smem_bytes, size_t max_allowed_bytes,
+                                     const char* site, bool fatal_throw = true) {
+  if (smem_bytes <= max_allowed_bytes) return true;
+  const char* reason = (max_allowed_bytes <= kQ4AmdLdsLimitBytes)
+                           ? "AMD RDNA 64 KiB LDS limit (65536 B)"
+                           : "Volta V100 96 KiB SMEM limit (98304 B)";
+  std::fprintf(stderr,
+               "[EngineQwen4][LDS/SMEM GUARD] ERROR: %s requested %zu B dynamic shared memory, "
+               "exceeding %s (max=%zu B)!\n",
+               site ? site : "(unknown)", smem_bytes, reason, max_allowed_bytes);
+  std::fflush(stderr);
+  if (fatal_throw) {
+    throw std::runtime_error(
+        std::string("LDS/SMEM limit exceeded at ") + (site ? site : "(unknown)") + ": requested " +
+        std::to_string(smem_bytes) + " B > limit " + std::to_string(max_allowed_bytes) + " B (" +
+        reason + ")");
+  }
+  return false;
+}
+
+template <typename Fn>
+inline cudaError_t q4_set_max_dynamic_smem_checked(Fn fn, size_t smem_bytes,
+                                                   size_t max_allowed_bytes, const char* site) {
+  if (!q4_validate_dynamic_smem(smem_bytes, max_allowed_bytes, site, /*fatal_throw=*/false)) {
+    return cudaErrorInvalidValue;
+  }
+  return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              static_cast<int>(smem_bytes));
+}
 
 struct Q4LayerWeights {
   bool is_qsa = false;
@@ -552,6 +614,26 @@ struct Q4LayerWeights {
   float* idx_kp_sc = nullptr;
   float* idx_tail_k = nullptr;
   int32_t *idx_tail_pos0 = nullptr, *idx_tail_len = nullptr;
+};
+
+// Lightweight per-pass state-only view for looped Extra Passes (0 B weight duplication;
+// base layer weights are 100% shared from `layers_[layer_id]`).
+struct Q4LoopLayerSlot {
+  int layer_id = -1;
+  bool is_qsa = false;
+  int gdn_slot_idx = -1;  // [n_gdn_base_ .. n_gdn_total_-1]
+  int qsa_slot_idx = -1;  // [n_qsa_base_ .. n_qsa_total_-1]
+
+  float* gdn_conv_st = nullptr;
+  float* gdn_S = nullptr;
+  uint16_t* k_bf16 = nullptr;
+  uint16_t* v_bf16 = nullptr;
+  Q4RotG4Layer rotg4{};
+  uint8_t* idx_kp_fp8 = nullptr;
+  float* idx_kp_sc = nullptr;
+  float* idx_tail_k = nullptr;
+  int32_t* idx_tail_pos0 = nullptr;
+  int32_t* idx_tail_len = nullptr;
 };
 
 struct LayerChecksum {
@@ -625,11 +707,37 @@ class EngineQwen4 {
   bool has_dflash2() const { return dflash_ != nullptr; }
   bool is_lnord() const { return has_lnord_; }
   int ple_mode() const { return ple_is_mmap_ ? 3 : (ple_meta_.is_ple4 ? 2 : 1); }  // 1=FP8 pinned, 2=Q4 pinned, 3=mmap
-  int64_t kv_bytes_per_tok() const { return use_rotg4_ ? 5760LL : 21120LL; }
+  bool has_loop() const { return loop_.on; }
+  int loop_passes() const { return loop_.on ? loop_.cfg.num_passes : 1; }
+  float loop_omega() const { return loop_.on ? loop_.cfg.cd_omega : 0.0f; }
+  void set_loop_omega(float omega);
+  const Q4LoopConfig& loop_config() const { return loop_.cfg; }
+  int64_t kv_bytes_per_tok() const {
+    const int64_t nq = (n_qsa_total_ > 0) ? int64_t(n_qsa_total_) : 10LL;
+    return nq * (use_rotg4_ ? 576LL : 2112LL);
+  }
   size_t vram_bytes() const {
-    return vram_alloc_ + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes();
+    return vram_alloc_ + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
+           loop_.adapter_bytes + loop_.scratch_bytes;
+  }
+  size_t fixed_state_bytes() const {
+    const size_t extra_gdn = (n_gdn_total_ > n_gdn_base_) ? size_t(n_gdn_total_ - n_gdn_base_) : 0u;
+    const size_t extra_gdn_bytes = extra_gdn * (32ull * 128 * 128 + 8192ull * 3) * sizeof(float);
+    return 64536576ULL + extra_gdn_bytes;
   }
   size_t host_ple_bytes() const { return host_ple_bytes_; }
+  int sm_major() const { return sm_major_; }
+  int sm_minor() const { return sm_minor_; }
+  size_t max_smem_per_block() const { return max_smem_per_block_; }
+  bool graph_allowed() const { return graph_allowed_; }
+  bool use_gdn_chunk64() const { return use_gdn_chunk64_; }
+  bool is_hip() const { return is_hip_; }
+  bool is_sm70_mode() const { return is_sm70_mode_; }
+  bool is_amd_mode() const { return is_amd_mode_; }
+  const std::string& backend_tag() const { return backend_tag_; }
+  void validate_dynamic_smem(size_t smem_bytes, const char* site) const {
+    q4_validate_dynamic_smem(smem_bytes, max_smem_per_block_, site, /*fatal_throw=*/true);
+  }
 
  private:
   void* alloc_gpu(size_t bytes);
@@ -645,6 +753,13 @@ class EngineQwen4 {
                   float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl);
   void run_out_hc_combine(const Q4Weight& w_out, const float* act_f32, const __half* act_h,
                           const Q4HcCombineNormDesc& hc_desc, int T, bool use_pdl, bool act_prepped = false);
+  void run_decoder_layer(int lid, const Q4LoopLayerSlot* extra_slot,
+                         int T, bool verify_m8, bool sparse_now, int max_groups_cap,
+                         bool use_pdl_hc, bool use_pdl_lin, bool pf_prof,
+                         bool capture_dflash_tap,
+                         const float* next_norm, float* next_Hn,
+                         const int32_t* d_mrope_pos3,
+                         std::vector<LayerChecksum>* out_chk);
   void forward_tokens(int T, bool need_logits, std::vector<LayerChecksum>* out_chk,
                       int sparse_gcap_override = -1, bool verify_m8 = false,
                       const int32_t* d_mrope_pos3 = nullptr,
@@ -658,7 +773,19 @@ class EngineQwen4 {
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
   int num_sms_ = 128;
-  int n_gdn_ = 0, n_qsa_ = 0, ple_layer_idx_ = -1;
+  int sm_major_ = 0, sm_minor_ = 0, warp_size_ = 32;
+  size_t max_smem_per_block_ = 98304u;
+  bool is_hip_ = false;
+  bool sim_sm70_ = false;
+  bool sim_amd_ = false;
+  bool is_sm70_mode_ = false;
+  bool is_amd_mode_ = false;
+  bool graph_allowed_ = true;
+  bool use_gdn_chunk64_ = true;
+  std::string backend_tag_;
+  int n_gdn_base_ = 0, n_qsa_base_ = 0;
+  int n_gdn_total_ = 0, n_qsa_total_ = 0;
+  int ple_layer_idx_ = -1;
   float eps_ = 1e-6f, rope_theta_ = 1e7f;
   bool use_rotg4_ = true;
   bool hc_is_q8_ = false;
@@ -703,8 +830,12 @@ class EngineQwen4 {
   float* final_hc_norm_ = nullptr;
   Q4Weight final_hc_down_, final_hc_up_;
   std::vector<Q4LayerWeights> layers_;
-  float* d_gdn_S_pool_ = nullptr;     // Contiguous [30, 32, 128, 128] FP32 (60 MiB)
-  float* d_gdn_conv_pool_ = nullptr;  // Contiguous [30, 8192, 3] FP32 (2.81 MiB)
+  float* d_gdn_S_pool_ = nullptr;     // Contiguous [n_gdn_total_, 32, 128, 128] FP32
+  float* d_gdn_conv_pool_ = nullptr;  // Contiguous [n_gdn_total_, 8192, 3] FP32
+
+  // Optional Open-Channel Pure-Recurrence Loop Adapter (`Looped-Qwen4-35B-A3B`)
+  Q4LoopState loop_{};
+  std::vector<std::vector<Q4LoopLayerSlot>> loop_slots_;  // [E][core_len], empty when !loop_.on
 
   static constexpr int kTmax = 512;
   int32_t *d_ids_ = nullptr, *d_pos0_ = nullptr, *d_tok_out_ = nullptr;
@@ -751,7 +882,7 @@ class EngineQwen4 {
   int32_t* h_ver_pin_ = nullptr;          // [16] pinned host buffer [verify_ids[0..7], ver_toks[0..7]]
   bool logits_dirty_ = false;             // true after speculative round -> lazy 1-row lm_head in get_logits()
   int last_logits_slot_ = 0;              // row index [0..7] inside d_x_/d_x_h_ for lazy get_logits()
-  Q4QsaVerifyMeta* d_qsa_metas_ = nullptr;  // [n_qsa_] device metadata for 1-kernel all-10 QSA snap/restore
+  Q4QsaVerifyMeta* d_qsa_metas_ = nullptr;  // [n_qsa_total_] device metadata for 1-kernel all-QSA snap/restore
   float* d_ver_gdn_qkvz8_ = nullptr;      // [30, 8, 8192] (7.50 MiB)
   float* d_ver_gdn_q8_ = nullptr;         // [30, 8, 2048] (1.88 MiB)
   float* d_ver_gdn_k8_ = nullptr;         // [30, 8, 2048] (1.88 MiB)

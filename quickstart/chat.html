@@ -400,8 +400,15 @@
   #m_list .m-item.vision-hi { border-color: var(--info); box-shadow: 0 0 0 1px var(--info-bg); }
   #m_list .m-item.unfit { border-color: rgba(248, 113, 113, 0.28); }
   #m_list .m-item-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  #m_list .m-item-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   #m_list .m-item-sub { font-size: 11.5px; color: var(--ink2); line-height: 1.45; }
   #m_list .m-item-unfit { font-size: 11.5px; color: var(--err); line-height: 1.45; }
+  .mcard-v2-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+  .btn2.v2-upg-btn {
+    border-color: var(--accent); background: var(--accent-dim); color: var(--ink);
+    font-weight: 700; font-size: 12px; padding: 4px 10px;
+  }
+  .btn2.v2-upg-btn:hover:not([disabled]) { background: var(--accent-fill); color: var(--on-accent); border-color: var(--accent-fill); }
   .mcard.info-only { cursor: default; }
   .mcard.info-only:hover { transform: none; border-color: var(--line); background: var(--panel2); }
   .mcard.info-only.selected:hover { border-color: var(--focus-line); background: linear-gradient(180deg, var(--accent-dim) 0%, var(--panel) 56%); }
@@ -1635,6 +1642,8 @@ const TEXT = {
     wiz_rec: '推奨', wiz_fits: '対応', wiz_nofit: 'VRAM 不足', wiz_inst: '導入済',
     wiz_loop_lbl: 'LOOPthinkingモード用アダプター（Looped Qwen3.8・約 251 MB・MIT）も一緒に導入する',
     wiz_loop_done: 'LOOPthinking アダプター導入済（T=1〜3）',
+    wiz_loop_lbl_q4: 'LOOPthinkingモード用アダプター（+99.8 MB · MIT: sliderforthewin/Looped-Qwen4-35B-A3B）も一緒に導入する',
+    wiz_loop_done_q4: 'Qwen4 LOOPthinking アダプター導入済（T=1: 40L / T=2: 56L / T=3: 72L）',
     wiz_start: 'ダウンロード・検証して起動', wiz_switch_now: 'このモデルに切り替える', wiz_dl_switch: 'ダウンロードして切り替える',
     wiz_prog_title: 'ステップ 3: セットアップ進行状況', wiz_cancel: '一時停止 / 中断',
     wiz_go_chat: 'チャットを始める',
@@ -1653,7 +1662,15 @@ const TEXT = {
     q4_desc_p3_lnord3: 'v2：非対称 MoE（W13 K=6 / W2 後半 K=8）+ 全トランク Q8_32 + Indexer/PLE BF16（14.6 GiB）。16 GB GPU 推奨・32K〜64K 文脈＋Vision 対応。',
     q4_desc_p4_lnord2: 'v2：非対称 MoE（W13 K=4 / W2 後半 K=6）+ 全トランク Q8_32 + Indexer/PLE BF16（10.8 GiB）。12 GB GPU 向け・16K〜32K 文脈（空き VRAM に応じて DFlash2 自動調整）。',
     md_ram: 'ホスト RAM / PLE',
-    wiz_drv_ok: 'ドライバー 580+ OK', wiz_drv_old: 'ドライバー更新が必要', wiz_drv_unk: 'ドライバー未確認',
+    wiz_drv_ok: 'ドライバー 580+ OK', wiz_drv_rocm: 'ROCm OK', wiz_drv_old: 'ドライバー更新が必要', wiz_drv_unk: 'ドライバー未確認',
+    v2_badge_cur: '現在 v1 使用中（そのまま起動可）',
+    v2_badge_ready: 'v2',
+    v2_upgrade_btn: 'v2 に更新（+{g} GB）',
+    v2_upgrade_btn_plain: 'v2 に更新',
+    v2_upgrade_tip: '共通サイドカーは 0 B 再利用・旧 v1 は非破壊温存して新しい v2 重みのみ追加取得します',
+    wiz_v2_start: 'v2 に更新・検証して起動（+{g} GB）',
+    ld_v2_upg: '{m} を v2 に更新しています… {n} 秒',
+    ld_v2_upg_hint: '共通ファイルは 0 B 再利用し、新しい v2 重みのみ取得→SHA-256 検証→v2 で自動起動します。',
     /* Diagnostics & Speed */
     dk_vram: 'ライブ VRAM', dk_spd: '最新生成速度', dk_acc: '先読み受容率', dk_tau: '平均 τ (tok/pass)', dk_cache: 'キャッシュヒット率',
     spark_title: 'ライブ VRAM 推移（直近 60 サンプル・2 秒更新）',
@@ -1709,10 +1726,19 @@ const TEXT = {
     md_sw_fail: '切り替えできませんでした（{m}）。', md_sw_back: '切り替えに失敗したため前のモデルに戻しました。',
     md_quit: '終了', md_quit_go: 'YASAKANI を終了', md_quit_hint: 'サーバーを停止して GPU メモリを解放します。',
     loop_l: 'LOOPthinking', md_loop: 'LOOPthinkingモード', lp_1: '標準 (T=1)', lp_2: 'LOOPthinking (T=2)', lp_3: 'LOOPthinking+ (T=3)',
+    lp_lbl_1: '標準 (T=1 / {l}L)', lp_lbl_2: 'LOOPthinking (T=2 / {l}L)', lp_lbl_3: 'LOOPthinking+ (T=3 / {l}L)',
     lp_pop_title: 'LOOPthinkingモード (Qwen3.8)',
     lp_pop_note: 'T=1（標準 64L）/ T=2（80L）/ T=3（96L）を 1 クリックで切り替えられます。',
     lp_hint_dl: 'Qwen3.8 LOOPthinking アダプター（MIT・約 251 MB）。T=2 / T=3 を選ぶと初回のみ自動取得・検証します。',
     lp_hint_ok: 'LOOPthinking アダプター導入済み。T=1（標準 64L）/ T=2（80L）/ T=3（96L）を切り替えられます。',
+    lp_pop_title_q4: 'LOOPthinkingモード (Qwen4-35B-A3B)',
+    lp_pop_note_q4: 'T=1（標準 40L）/ T=2（56L）/ T=3（72L）を 1 クリックで切り替えられます。',
+    lp_pop_note_q4_dl: '未取得時は +99.8 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B) を 1 クリックで自動取得・SHA-256 検証して再起動します。',
+    lp_hint_dl_q4: 'Qwen4 LOOPthinking アダプター: +99.8 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)。T=2 (56L) / T=3 (72L) を選ぶと初回のみ自動取得・SHA-256 検証して自動再起動します。',
+    lp_hint_ok_q4: 'Qwen4 LOOPthinking アダプター導入済み (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)。T=1（標準 40L）/ T=2（56L）/ T=3（72L）を 1 クリックで切り替えられます。',
+    ld_loop_dl_q4: 'Qwen4 LOOPthinking アダプター（+99.8 MB · MIT）を取得・検証しています… {n} 秒',
+    ld_loop_dl_hint_q4: 'sliderforthewin/Looped-Qwen4-35B-A3B から ckpt_best.safetensors を自動取得し、SHA-256 検証後に安全コンテキストで再起動します。',
+    wiz_phase_loop_dl: 'LOOPthinking アダプター取得中',
     chk: '更新を確認', chk_run: '確認中…', chk_tip: 'github.com に最新バージョンを 1 回だけ問い合わせます',
     chk_latest: '最新の版です（{v}）', chk_fail: '確認できませんでした（{m}）。', chk_busy: '確認中です。少し待って再試行してください。',
     theme_dark: 'Dark', theme_light: 'Light', theme_hc: 'High Contrast',
@@ -1848,6 +1874,8 @@ const TEXT = {
     wiz_rec: 'Recommended', wiz_fits: 'Fits GPU', wiz_nofit: 'Needs more VRAM', wiz_inst: 'Installed',
     wiz_loop_lbl: 'Also install LOOPthinking adapter (Looped Qwen3.8, ~251 MB, MIT)',
     wiz_loop_done: 'LOOPthinking Adapter Installed (T=1..3)',
+    wiz_loop_lbl_q4: 'Also install LOOPthinking adapter (+99.8 MB, MIT: sliderforthewin/Looped-Qwen4-35B-A3B)',
+    wiz_loop_done_q4: 'Qwen4 LOOPthinking Adapter Installed (T=1: 40L / T=2: 56L / T=3: 72L)',
     wiz_start: 'Install, Verify & Launch', wiz_switch_now: 'Switch to Model', wiz_dl_switch: 'Download & Switch',
     wiz_prog_title: 'Step 3: Live Progress', wiz_cancel: 'Pause / Cancel',
     wiz_go_chat: 'Start Chatting',
@@ -1866,7 +1894,15 @@ const TEXT = {
     q4_desc_p3_lnord3: 'v2: Asymmetric MoE (W13 K=6, W2 L16-39 K=8) + Q8_32 Core + BF16 Indexer/PLE (14.6 GiB). Recommended 16 GB tier (32K-64K ctx + Vision).',
     q4_desc_p4_lnord2: 'v2: Asymmetric MoE (W13 K=4, W2 L16-39 K=6) + Q8_32 Core + BF16 Indexer/PLE (10.8 GiB). 12 GB tier (16K-32K ctx; DFlash2 auto-scales with free VRAM).',
     md_ram: 'Host RAM / PLE',
-    wiz_drv_ok: 'Driver 580+ OK', wiz_drv_old: 'Driver Update Needed', wiz_drv_unk: 'Driver Unverified',
+    wiz_drv_ok: 'Driver 580+ OK', wiz_drv_rocm: 'ROCm OK', wiz_drv_old: 'Driver Update Needed', wiz_drv_unk: 'Driver Unverified',
+    v2_badge_cur: 'Using v1 (ready as-is)',
+    v2_badge_ready: 'v2',
+    v2_upgrade_btn: 'Upgrade to v2 (+{g} GB)',
+    v2_upgrade_btn_plain: 'Upgrade to v2',
+    v2_upgrade_tip: 'Reuses shared sidecars (0 B) and preserves legacy v1 while fetching v2 weights only',
+    wiz_v2_start: 'Upgrade to v2, Verify & Launch (+{g} GB)',
+    ld_v2_upg: 'Upgrading {m} to v2… {n}s',
+    ld_v2_upg_hint: 'Reusing shared sidecars (0 B), fetching v2 weights only, verifying SHA-256, then launching v2 automatically.',
     dk_vram: 'Live VRAM', dk_spd: 'Latest Speed', dk_acc: 'Draft Acceptance', dk_tau: 'Avg τ (tok/pass)', dk_cache: 'Prompt Cache Hit',
     spark_title: 'Live VRAM Timeline (last 60 samples, 2s interval)',
     diag_run_title: '1-Click System Diagnostics (Health, GPU, Driver, Security)',
@@ -1919,10 +1955,19 @@ const TEXT = {
     md_sw_fail: 'Switch failed ({m}).', md_sw_back: 'Switch failed; reverted to previous model.',
     md_quit: 'Quit', md_quit_go: 'Quit YASAKANI', md_quit_hint: 'Stops the engine and releases GPU memory.',
     loop_l: 'LOOPthinking', md_loop: 'LOOPthinking Mode', lp_1: 'Standard (T=1)', lp_2: 'LOOPthinking (T=2)', lp_3: 'LOOPthinking+ (T=3)',
+    lp_lbl_1: 'Standard (T=1 / {l}L)', lp_lbl_2: 'LOOPthinking (T=2 / {l}L)', lp_lbl_3: 'LOOPthinking+ (T=3 / {l}L)',
     lp_pop_title: 'LOOPthinking Mode (Qwen3.8)',
     lp_pop_note: 'Switch across T=1 (Standard 64L), T=2 (80L), and T=3 (96L) in one click.',
     lp_hint_dl: 'LOOPthinking adapter for Qwen3.8 (MIT, ~251 MB). Selecting T=2 or T=3 downloads and verifies it automatically.',
     lp_hint_ok: 'LOOPthinking adapter installed. Switch across T=1 (64L), T=2 (80L), and T=3 (96L) in one click.',
+    lp_pop_title_q4: 'LOOPthinking Mode (Qwen4-35B-A3B)',
+    lp_pop_note_q4: 'Switch across T=1 (Standard 40L), T=2 (56L), and T=3 (72L) in one click.',
+    lp_pop_note_q4_dl: 'First switch auto-downloads +99.8 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B), verifies SHA-256, and restarts automatically.',
+    lp_hint_dl_q4: 'Qwen4 LOOPthinking adapter: +99.8 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B). Selecting T=2 (56L) or T=3 (72L) auto-downloads, verifies SHA-256, and restarts.',
+    lp_hint_ok_q4: 'Qwen4 LOOPthinking adapter installed (MIT: sliderforthewin/Looped-Qwen4-35B-A3B). Switch across T=1 (40L), T=2 (56L), and T=3 (72L) in one click.',
+    ld_loop_dl_q4: 'Downloading & verifying Qwen4 LOOPthinking adapter (+99.8 MB, MIT)… {n}s',
+    ld_loop_dl_hint_q4: 'Auto-downloading ckpt_best.safetensors from sliderforthewin/Looped-Qwen4-35B-A3B, verifying SHA-256, and restarting with safe context sizing.',
+    wiz_phase_loop_dl: 'Downloading LOOPthinking adapter',
     chk: 'Check for updates', chk_run: 'Checking…', chk_tip: 'Asks github.com once for a newer release (no telemetry sent)',
     chk_latest: 'You have the latest version ({v})', chk_fail: 'Update check failed ({m}).', chk_busy: 'Still checking; try again shortly.',
     theme_dark: 'Dark', theme_light: 'Light', theme_hc: 'High Contrast',
@@ -2037,7 +2082,7 @@ const FILE_MAX = 512 * 1024, FILE_COUNT = 6;
 let vision = false, attached = [], attachedFiles = [];
 let busy = null, bench = null, ready = false;
 let phase = 'loading', statusApi = true, controls = false, health = null;
-let loadBase = 0, loadAt = performance.now(), switchAt = 0, switchTo = '', switchLoop = 0;
+let loadBase = 0, loadAt = performance.now(), switchAt = 0, switchTo = '', switchLoop = 0, switchUpgradeV2 = false;
 let checking = false, downloading = false, ran = false, lostAt = 0, lostTries = 0, endText = '', wasSetupFlow = false;
 let tab = 'chat', said = '', updOff = false, benchDone = false;
 let pollTimer = null, gpuTimer = null, clockTimer = null, diagTimer = null, wizTimer = null, dshTimer = null, ticking = false, gap = false, pending = false;
@@ -3907,6 +3952,56 @@ function modelSharedNote(m) {
 function isModelInstalled(m) {
   return !!(m && (m.installed === true || m.downloaded === true));
 }
+function v2UpgradeLabel(m) {
+  const g = (m && typeof m.v2_upgrade_gib === 'number' && m.v2_upgrade_gib > 0) ? m.v2_upgrade_gib : null;
+  return g !== null ? t('v2_upgrade_btn', { g: g.toFixed(1) }) : L.v2_upgrade_btn_plain;
+}
+async function startV2Upgrade(modelKey, errId) {
+  if (!modelKey || !controls || pending || busy || bench) return;
+  const setErr = msg => {
+    if (errId === 'm_note') { $('m_note').textContent = msg; }
+    else if (errId) { put(errId, msg); }
+  };
+  setErr('');
+  resetSpeedWindow();
+  if (phase === 'setup' || (wizData && wizData.needs_setup)) {
+    pending = true; paintModel(); paintSetup();
+    try {
+      const r = await fetchWithControlToken('/webchat/setup/start', {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: modelKey, install_loop: false, upgrade_v2: true }),
+      });
+      const j = r ? await r.json().catch(() => ({})) : {};
+      if (!r || !r.ok) {
+        setErr((j && j.error && j.error.message) || (r ? ('HTTP ' + r.status) : L.c_later));
+      } else {
+        wizSelected = modelKey;
+        closeDrawers();
+        showTab('setup');
+        await fetchSetupState();
+        scheduleWizPoll();
+      }
+    } catch (e) { setErr(L.gone); }
+    pending = false;
+    refresh();
+    paintSetup();
+    return;
+  }
+  pending = true; paintModel(); paintSetup();
+  const res = await control('/webchat/switch_model', { model: modelKey, download: true, upgrade_v2: true }, setErr);
+  pending = false;
+  if (res.ok && !quiet()) {
+    phase = 'switching'; ready = false; ran = false; checking = false; downloading = true; switchUpgradeV2 = true; health = null;
+    switchAt = performance.now(); switchTo = modelKey; switchLoop = 0; lostAt = 0; lostTries = 0;
+    closeDrawers();
+    showTab('chat');
+    pollIn(800);
+  } else if (!res.dropped) {
+    setErr(res.later ? L.c_later : res.retry ? L.c_retry : t('md_sw_fail', { m: res.message || '' }));
+  }
+  refresh();
+  paintSetup();
+}
 function paintStorageReadout() {
   const dir = (wizData && wizData.storage_dir) || cfg.storage_dir || '';
   const freeRaw = (wizData && typeof wizData.free_gib === 'number') ? wizData.free_gib
@@ -4044,8 +4139,9 @@ function paintSetup() {
   const hw = wizData.hardware || {}, g = hw.gpu || {};
   const drvBadge = $('wiz_drv_badge');
   const dv = hw.driver_verdict || 'unknown';
+  const isRocmGpu = g.backend === 'rocm' || /^rocm/i.test(String(g.driver || ''));
   drvBadge.className = 'badge ' + (dv === 'ok' ? 'green' : dv === 'old' ? 'red' : 'yellow');
-  drvBadge.textContent = dv === 'ok' ? L.wiz_drv_ok : dv === 'old' ? L.wiz_drv_old : L.wiz_drv_unk;
+  drvBadge.textContent = dv === 'ok' ? (isRocmGpu ? L.wiz_drv_rocm : L.wiz_drv_ok) : dv === 'old' ? L.wiz_drv_old : L.wiz_drv_unk;
 
   const hgrid = $('wiz_hw_grid'); hgrid.textContent = '';
   const ram = hw.ram && typeof hw.ram === 'object' ? hw.ram : null;
@@ -4053,9 +4149,10 @@ function paintSetup() {
     ? ((ram.available_gb != null ? ram.available_gb.toFixed(1) + ' / ' : '') + (ram.total_gb != null ? ram.total_gb.toFixed(1) : (ram.total_mib / 1024).toFixed(1)) + ' GB' + (ram.ple_mode ? ' · ' + ram.ple_mode : ''))
     : L.unknown;
   const freeDisk = typeof wizData.free_gib === 'number' ? wizData.free_gib : hw.disk_free_gb;
+  const gpuArchSuffix = g.cc ? ' (CC ' + g.cc + ')' : (g.rocm_arch ? ' (ROCm ' + g.rocm_arch + ')' : (isRocmGpu ? ' (ROCm)' : ''));
   const items = [
     [L.wiz_hw_os, (hw.os === 'linux' ? 'Linux' : 'Windows') + ' · Python ' + (hw.python_version || '?')],
-    [L.wiz_hw_gpu, (g.name || L.unknown) + (g.cc ? ' (CC ' + g.cc + ')' : '')],
+    [L.wiz_hw_gpu, (g.name || L.unknown) + gpuArchSuffix],
     [L.wiz_hw_vram, g.total_mib ? ((g.used_mib != null ? (g.used_mib / 1024).toFixed(1) + ' / ' : '') + (g.total_mib / 1024).toFixed(1) + ' GB') : L.unknown],
     [L.wiz_hw_ram, ramText],
     [L.wiz_hw_disk, freeDisk != null ? Number(freeDisk).toFixed(1) + ' GB' : L.unknown],
@@ -4074,9 +4171,12 @@ function paintSetup() {
   const prog = normProgress(task);
   const running = ['engine', 'venv', 'model_download', 'downloading', 'loop_download', 'verifying', 'linking', 'starting'].includes(task.phase);
 
+  const drawerUnlocked = cfg.model_drawer_unlocked !== false && wizData.model_drawer_unlocked !== false;
+  const canSwitchFromSetup = !!(controls && cfg.setup_available && (drawerUnlocked || isKnownModel(cfg.model)));
   for (const m of models) {
     const fits = m.fits !== false;
     const inst = isModelInstalled(m);
+    const hasV2Upg = m.v2_upgrade_available === true;
     const card = el('div', 'mcard' + (m.key === wizSelected ? ' selected' : '') + (!fits ? ' disabled' : ''));
     const top = el('div', 'mcard-top');
     top.appendChild(el('div', 'mcard-name', modelName(m.key, m)));
@@ -4086,6 +4186,8 @@ function paintSetup() {
     else if (inst) bwrap.appendChild(el('span', 'badge green', L.wiz_inst));
     else if (!fits) bwrap.appendChild(el('span', 'badge red', L.wiz_nofit));
     else bwrap.appendChild(el('span', 'badge blue', L.wiz_fits));
+    if (hasV2Upg) bwrap.appendChild(el('span', 'badge yellow', L.v2_badge_cur));
+    else if ((isQwen4Key(m.key) || m.is_qwen4) && inst && m.weights_generation === 'v2') bwrap.appendChild(el('span', 'badge green', L.v2_badge_ready));
     top.appendChild(bwrap);
     card.appendChild(top);
     card.appendChild(el('div', 'mcard-desc', modelDesc(m)));
@@ -4099,6 +4201,20 @@ function paintSetup() {
     const shNote = modelSharedNote(m);
     if (shNote) card.appendChild(el('div', 'mcard-note', shNote));
     if (!fits) card.appendChild(el('div', 'mcard-unfit', modelUnfitText(m)));
+    if (hasV2Upg && fits) {
+      const urow = el('div', 'mcard-v2-row');
+      const ubtn = el('button', 'btn2 v2-upg-btn', v2UpgradeLabel(m));
+      ubtn.type = 'button';
+      ubtn.title = L.v2_upgrade_tip;
+      ubtn.dataset.upgradeV2 = m.key;
+      ubtn.disabled = running || pending || !!busy || !!bench || !controls || !cfg.setup_available || (!wizData.needs_setup && !canSwitchFromSetup);
+      ubtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        startV2Upgrade(m.key, 'wiz_err');
+      });
+      urow.appendChild(ubtn);
+      card.appendChild(urow);
+    }
     const stats = el('div', 'mcard-stats');
     const netDl = (typeof m.net_download_gib === 'number' && !inst) ? m.net_download_gib : null;
     const szVal = typeof m.size_gb === 'number' ? m.size_gb : (typeof m.weights_gib === 'number' ? m.weights_gib : null);
@@ -4169,15 +4285,22 @@ function paintSetup() {
 
   const selObj = models.find(m => m.key === wizSelected);
   const loopSupp = !!(selObj && selObj.loop_supported);
-  $('wiz_loop_wrap').hidden = !loopSupp || !!wizData.loop_installed;
-  $('wiz_loop_done').hidden = !loopSupp || !wizData.loop_installed;
-  put('wiz_loop_done', L.wiz_loop_done);
+  const selIsQ4 = !!(selObj && (isQwen4Key(selObj.key) || selObj.is_qwen4 || selObj.loop_arch === 'qwen4'));
+  const selLoopInst = (selObj && typeof selObj.loop_installed === 'boolean')
+    ? selObj.loop_installed
+    : (selIsQ4 ? !!wizData.loop_installed_qwen4 : !!wizData.loop_installed);
+  $('wiz_loop_wrap').hidden = !loopSupp || selLoopInst;
+  $('wiz_loop_done').hidden = !loopSupp || !selLoopInst;
+  put('wiz_loop_lbl', selIsQ4 ? L.wiz_loop_lbl_q4 : L.wiz_loop_lbl);
+  put('wiz_loop_done', selIsQ4 ? L.wiz_loop_done_q4 : L.wiz_loop_done);
   const startBtn = $('wiz_start_btn');
-  const drawerUnlocked = cfg.model_drawer_unlocked !== false && wizData.model_drawer_unlocked !== false;
-  const canSwitchFromSetup = !!(controls && cfg.setup_available && (drawerUnlocked || isKnownModel(cfg.model)));
   if (wizData.needs_setup) {
     startBtn.textContent = L.wiz_start;
     startBtn.disabled = running || !selObj || selObj.fits === false || !controls || !cfg.setup_available;
+  } else if (selObj && selObj.current && selObj.v2_upgrade_available) {
+    startBtn.textContent = (typeof selObj.v2_upgrade_gib === 'number' && selObj.v2_upgrade_gib > 0)
+      ? t('wiz_v2_start', { g: selObj.v2_upgrade_gib.toFixed(1) }) : L.v2_upgrade_btn_plain;
+    startBtn.disabled = running || selObj.fits === false || !canSwitchFromSetup || !!busy || !!bench || pending;
   } else {
     startBtn.textContent = selObj && isModelInstalled(selObj) ? L.wiz_switch_now : L.wiz_dl_switch;
     startBtn.disabled = running || !selObj || selObj.fits === false || !canSwitchFromSetup || (selObj && selObj.current) || !!busy || !!bench;
@@ -4200,10 +4323,12 @@ function paintSetup() {
     const pctVal = Math.max(0, Math.min(100, prog.percent != null ? prog.percent : 0));
     $('wiz_pbar').style.width = pctVal.toFixed(1) + '%';
     const phaseLabel = task.phase === 'verifying' ? L.wiz_phase_verify : task.phase === 'linking' ? L.wiz_phase_link
+      : task.phase === 'loop_download' ? L.wiz_phase_loop_dl
       : (task.phase === 'downloading' || task.phase === 'model_download') ? L.wiz_phase_dl : task.phase === 'ready' ? L.wiz_phase_ready : '';
     put('wiz_prog_msg', prog.message || phaseLabel || task.phase);
     if (prog.bytesTotal > 0) {
-      put('wiz_prog_bytes', (prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB (' + pctVal.toFixed(1) + '%)');
+      if (prog.bytesTotal < 5e8) put('wiz_prog_bytes', (prog.bytesDone / 1048576).toFixed(1) + ' / ' + (prog.bytesTotal / 1048576).toFixed(1) + ' MiB (' + pctVal.toFixed(1) + '%)');
+      else put('wiz_prog_bytes', (prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB (' + pctVal.toFixed(1) + '%)');
     } else put('wiz_prog_bytes', pctVal.toFixed(0) + '%');
     let sp = '';
     const avgMbps = prog.mbps > 0 ? smoothMbps(prog.mbps) : 0;
@@ -4242,14 +4367,22 @@ $('wiz_start_btn').addEventListener('click', async () => {
   if (!wizData.needs_setup && phase !== 'setup') {
     const drawerUnlocked = cfg.model_drawer_unlocked !== false && wizData.model_drawer_unlocked !== false;
     if (!cfg.setup_available || (!drawerUnlocked && !isKnownModel(cfg.model))) { put('wiz_err', L.md_custom); return; }
+    if (selObj.current && selObj.v2_upgrade_available) {
+      await startV2Upgrade(wizSelected, 'wiz_err');
+      return;
+    }
     const inst = isModelInstalled(selObj);
     const reqBody = inst ? { model: wizSelected } : { model: wizSelected, download: true };
     const wantLoop = !!(selObj.loop_supported && !$('wiz_loop_wrap').hidden && $('wiz_loop_chk').checked);
+    const selIsQ4Now = !!(isQwen4Key(selObj.key) || selObj.is_qwen4 || selObj.loop_arch === 'qwen4');
+    const selLoopInstNow = typeof selObj.loop_installed === 'boolean'
+      ? selObj.loop_installed
+      : (selIsQ4Now ? !!wizData.loop_installed_qwen4 : !!wizData.loop_installed);
     if (wantLoop) reqBody.loop = 2;
     resetSpeedWindow();
     const res = await control('/webchat/switch_model', reqBody, text => put('wiz_err', text));
     if (res.ok) {
-      phase = 'switching'; ready = false; downloading = !inst || (wantLoop && !wizData.loop_installed);
+      phase = 'switching'; ready = false; downloading = !inst || (wantLoop && !selLoopInstNow);
       switchAt = performance.now(); switchTo = wizSelected; switchLoop = wantLoop ? 2 : 0;
       showTab('chat'); pollIn(800); refresh();
     } else if (!res.dropped) put('wiz_err', res.message || L.c_later);
@@ -4822,7 +4955,10 @@ function paintApi() {
 
 // ---- LOOPthinking Depth (T=1..3) & Model Drawer
 let modelsShown = null, loopShown = null;
-function loopLayers(T) { return 64 + 16 * Math.max(0, T - 1); }
+function isLoopQwen4() { return cfg.loop_arch === 'qwen4' || qwen4(); }
+function loopLayers(T) { return ((typeof isLoopQwen4 === 'function' && isLoopQwen4()) ? 40 : 64) + 16 * Math.max(0, Number(T) - 1); }
+function loopLayersFor(T, forQwen4) { return (forQwen4 ? 40 : 64) + 16 * Math.max(0, Number(T) - 1); }
+function loopModeLabel(T, forQwen4) { const q4 = forQwen4 === undefined ? isLoopQwen4() : !!forQwen4; return t('lp_lbl_' + T, { l: loopLayersFor(T, q4) }); }
 $('loop_pill').addEventListener('click', () => {
   const open = $('loop_pop').hidden;
   $('loop_pop').hidden = !open;
@@ -4830,34 +4966,43 @@ $('loop_pill').addEventListener('click', () => {
 });
 
 function paintLoop(can, custom) {
-  const show = !custom && cfg.loop_supported === true;
+  const q4 = isLoopQwen4();
+  const show = cfg.loop_supported === true && (!custom || q4);
   const lp = Number(cfg.loop_passes) || 1;
   const shownLp = phase === 'switching' && switchLoop ? switchLoop : lp;
   $('loop_pill_wrap').hidden = !show;
-  put('loop_pill_txt', 'T=' + shownLp + ' · ' + loopLayers(shownLp) + 'L');
+  put('loop_pill_txt', 'T=' + shownLp + ' · ' + loopLayersFor(shownLp, q4) + 'L');
   $('loop_pill').classList.toggle('active', shownLp > 1);
 
   $('wrap_loop').hidden = !(show && controls);
   const sel = $('loop_sel');
+  for (const o of sel.options) o.textContent = loopModeLabel(Number(o.value), q4);
   sel.disabled = !can;
   if (sel.value !== String(shownLp) && shownLp <= 3) sel.value = String(shownLp);
   $('row_loop').hidden = !show;
   if (!show) return;
-  put('loop_hint', cfg.loop_installed ? L.lp_hint_ok : L.lp_hint_dl);
-  const key = JSON.stringify([shownLp, can, !!cfg.loop_installed, langCode]);
+  put('lp_pop_title', q4 ? L.lp_pop_title_q4 : L.lp_pop_title);
+  put('lp_pop_note', q4 ? (cfg.loop_installed ? L.lp_pop_note_q4 : (L.lp_pop_note_q4 + ' ' + L.lp_pop_note_q4_dl)) : L.lp_pop_note);
+  put('loop_hint', q4 ? (cfg.loop_installed ? L.lp_hint_ok_q4 : L.lp_hint_dl_q4) : (cfg.loop_installed ? L.lp_hint_ok : L.lp_hint_dl));
+  const key = JSON.stringify([shownLp, can, !!cfg.loop_installed, q4, langCode]);
   if (key === loopShown) return;
   loopShown = key;
+  const dlTip = !cfg.loop_installed
+    ? (q4 ? '+99.8 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)' : '+251 MB (MIT: sliderforthewin/Looped-Qwen3.8-27B)')
+    : '';
   const qbox = $('lp_quick'); qbox.textContent = '';
   const box = $('loop_btns'); box.textContent = '';
   for (const n of [1, 2, 3]) {
-    const b = el('button', 'btn2' + (n === shownLp ? ' on' : ''), L['lp_' + n]);
+    const b = el('button', 'btn2' + (n === shownLp ? ' on' : ''), loopModeLabel(n, q4));
     b.type = 'button'; b.dataset.loop = String(n);
     b.setAttribute('aria-pressed', n === shownLp ? 'true' : 'false');
+    if (n > 1 && dlTip) b.title = dlTip;
     b.disabled = n === shownLp ? false : !can;
     box.appendChild(b);
 
-    const qb = el('button', n === shownLp ? 'on' : '', 'T=' + n + '\n' + loopLayers(n) + 'L');
+    const qb = el('button', n === shownLp ? 'on' : '', 'T=' + n + '\n' + loopLayersFor(n, q4) + 'L');
     qb.type = 'button'; qb.disabled = n === shownLp ? false : !can;
+    if (n > 1 && dlTip) qb.title = dlTip;
     qb.addEventListener('click', () => { $('loop_pop').hidden = true; switchLoopMode(n); });
     qbox.appendChild(qb);
   }
@@ -4886,6 +5031,9 @@ function buildDrawerModels() {
       fits,
       gb,
       vision: !!(raw.vision || prev.vision),
+      weights_generation: raw.weights_generation !== undefined ? raw.weights_generation : prev.weights_generation,
+      v2_upgrade_available: raw.v2_upgrade_available !== undefined ? !!raw.v2_upgrade_available : !!prev.v2_upgrade_available,
+      v2_upgrade_gib: typeof raw.v2_upgrade_gib === 'number' ? raw.v2_upgrade_gib : (typeof prev.v2_upgrade_gib === 'number' ? prev.v2_upgrade_gib : null),
     }));
   };
   if (wizData && Array.isArray(wizData.models)) {
@@ -4916,6 +5064,7 @@ function paintSwitchProgressInto(boxEl, msgId, barId, metaId, cancelBtnId, prog)
   if (!show) return;
   const stageLbl = prog.phase === 'verifying' ? L.wiz_phase_verify
     : prog.phase === 'linking' ? L.wiz_phase_link
+    : prog.phase === 'loop_download' ? L.wiz_phase_loop_dl
     : (prog.phase === 'downloading' || prog.phase === 'model_download') ? L.wiz_phase_dl
     : prog.phase === 'ready' ? L.wiz_phase_ready : (prog.switchStage || prog.phase || '');
   put(msgId, prog.message || stageLbl);
@@ -4925,8 +5074,10 @@ function paintSwitchProgressInto(boxEl, msgId, barId, metaId, cancelBtnId, prog)
   if (prog.phase === 'verifying' && (prog.verifyFile || prog.verifyPct != null)) {
     parts.push((prog.verifyFile ? prog.verifyFile + ' ' : '') + (prog.verifyPct != null ? prog.verifyPct.toFixed(1) + '%' : ''));
   } else {
-    if (prog.bytesTotal > 0) parts.push((prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB (' + pctVal.toFixed(1) + '%)');
-    else if (prog.percent != null) parts.push(pctVal.toFixed(0) + '%');
+    if (prog.bytesTotal > 0) {
+      if (prog.bytesTotal < 5e8) parts.push((prog.bytesDone / 1048576).toFixed(1) + ' / ' + (prog.bytesTotal / 1048576).toFixed(1) + ' MiB (' + pctVal.toFixed(1) + '%)');
+      else parts.push((prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB (' + pctVal.toFixed(1) + '%)');
+    } else if (prog.percent != null) parts.push(pctVal.toFixed(0) + '%');
     const avg = prog.mbps > 0 ? smoothMbps(prog.mbps) : 0;
     if (avg > 0) parts.push(avg.toFixed(1) + ' MB/s');
     const eta = fmtEta(prog.etaSec);
@@ -4980,10 +5131,10 @@ function paintModel() {
            : phase === 'switching' ? (m.key === switchTo ? coming : '') : '';
   }
   const can = controls && !lockedByCustom && (phase === 'ready' || phase === 'loading' || phase === 'setup') && !busy && !bench && !pending;
-  paintLoop(can && !custom, custom);
+  paintLoop(can && (!custom || qwen4()), custom);
   const hasUninstalled = rows.some(r => !r.installed) || rows.length < Object.keys(KNOWN).length;
   put('m_hint', lockedByCustom ? L.md_custom : !controls ? L.md_old : busy || bench ? L.md_busy : custom && drawerUnlocked ? L.md_unlocked_hint : hasUninstalled && !dead ? L.md_hint : '');
-  const key = JSON.stringify([rows.map(r => [r.key, r.current, r.installed, r.fits, r.gb, r.mark, r.vision, modelUnfitText(r), modelSharedNote(r)]), can, langCode, highlightVisionInDrawer]);
+  const key = JSON.stringify([rows.map(r => [r.key, r.current, r.installed, r.fits, r.gb, r.mark, r.vision, r.v2_upgrade_available, r.v2_upgrade_gib, r.weights_generation, modelUnfitText(r), modelSharedNote(r)]), can, langCode, highlightVisionInDrawer]);
   if (key === modelsShown) return;
   modelsShown = key;
   const list = $('m_list'); list.textContent = '';
@@ -4994,17 +5145,27 @@ function paintModel() {
     left.appendChild(el('span', 'nm', modelName(m.key, m)));
     if (m.vision) left.appendChild(el('span', 'badge blue', 'Vision'));
     if (m.installed && !m.current) left.appendChild(el('span', 'badge green', L.wiz_inst));
+    if (m.v2_upgrade_available) left.appendChild(el('span', 'badge yellow', L.v2_badge_cur));
+    else if ((isQwen4Key(m.key) || m.is_qwen4) && m.installed && m.weights_generation === 'v2') left.appendChild(el('span', 'badge green', L.v2_badge_ready));
     if (!m.fits) left.appendChild(el('span', 'badge red', L.wiz_nofit));
     if (m.gb) left.appendChild(el('span', 'sz', typeof m.net_download_gib === 'number' && !m.installed ? t('wiz_dl_net', { g: m.net_download_gib.toFixed(1) }) : t('md_size', { g: m.gb })));
     row.appendChild(left);
-    if (m.mark) row.appendChild(el('span', 'cur', m.mark));
+    const acts = el('div', 'm-item-acts');
+    if (m.v2_upgrade_available && m.fits && phase !== 'switching') {
+      const ub = el('button', 'btn2 v2-upg-btn', v2UpgradeLabel(m));
+      ub.type = 'button'; ub.dataset.upgradeV2 = m.key; ub.title = L.v2_upgrade_tip;
+      ub.disabled = !can;
+      acts.appendChild(ub);
+    }
+    if (m.mark) acts.appendChild(el('span', 'cur', m.mark));
     else if (!m.current) {
       const b = el('button', 'btn2', m.installed ? L.md_switch : L.md_dl_switch);
       b.type = 'button'; b.dataset.model = m.key;
       if (!m.installed) b.dataset.download = '1';
       b.disabled = !can || !m.fits;
-      row.appendChild(b);
+      acts.appendChild(b);
     }
+    if (acts.childNodes.length) row.appendChild(acts);
     item.appendChild(row);
     const shNote = modelSharedNote(m);
     if (shNote) item.appendChild(el('div', 'm-item-sub', shNote));
@@ -5036,11 +5197,14 @@ function paintStatus() {
     cls = 'wait';
     const isVerifying = prog && prog.phase === 'verifying';
     const isLinking = prog && prog.phase === 'linking';
+    const isLoopDlQ4 = isLoopQwen4() && ((prog && prog.phase === 'loop_download') || (switchLoop > 1 && downloading));
     st = isVerifying ? L.wiz_phase_verify : isLinking ? L.wiz_phase_link : t(downloading ? 'st_dl' : checking ? 'st_check' : 'st_switch', { n });
     text = (prog && prog.message) || (isVerifying ? (L.wiz_phase_verify + (prog.verifyFile ? ': ' + prog.verifyFile : ''))
       : isLinking ? L.wiz_phase_link
+      : isLoopDlQ4 ? t('ld_loop_dl_q4', { n })
+      : (switchUpgradeV2 && m) ? t('ld_v2_upg', { m, n })
       : t((downloading ? 'ld_dl' : checking ? 'ld_check' : 'ld_switch') + (m ? '' : '0'), { m, n }));
-    hint = downloading ? L.ld_dl_hint : (checking || isVerifying) ? L.ld_check_hint : L.ld_sw_hint;
+    hint = isLoopDlQ4 ? L.ld_loop_dl_hint_q4 : switchUpgradeV2 ? L.ld_v2_upg_hint : (downloading ? L.ld_dl_hint : (checking || isVerifying) ? L.ld_check_hint : L.ld_sw_hint);
   } else if (phase === 'failed') { cls = 'bad'; st = ran ? L.st_died : L.st_failed; text = ran ? L.ld_died : L.ld_failed; bad = true; }
   else if (phase === 'stopped') { st = L.st_stopped; text = L[endText] || L.ld_stopped; }
   else if (phase === 'ended') { bad = endText !== 'ld_ended'; cls = bad ? 'bad' : ''; st = L.st_ended; text = L[endText] || L.ld_ended; }
@@ -5063,7 +5227,10 @@ function paintStatus() {
     } else if (prog.phase === 'linking') {
       metaParts.push(L.wiz_phase_link);
     } else {
-      if (prog.bytesTotal > 0) metaParts.push((prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB');
+      if (prog.bytesTotal > 0) {
+        if (prog.bytesTotal < 5e8) metaParts.push((prog.bytesDone / 1048576).toFixed(1) + ' / ' + (prog.bytesTotal / 1048576).toFixed(1) + ' MiB');
+        else metaParts.push((prog.bytesDone / 1e9).toFixed(2) + ' / ' + (prog.bytesTotal / 1e9).toFixed(2) + ' GB');
+      }
       const avg = prog.mbps > 0 ? smoothMbps(prog.mbps) : 0;
       if (avg > 0) metaParts.push(avg.toFixed(1) + ' MB/s');
       const eta = fmtEta(prog.etaSec);
@@ -5246,7 +5413,7 @@ function applyLanguage() {
   const agp = $('ag_prompt').value.trim();
   if (!agp || agp === TEXT.ja.ag_prompt_def || agp === TEXT.en.ag_prompt_def) $('ag_prompt').value = L.ag_prompt_def;
   for (const o of $('effort').options) o.textContent = L['ef_' + o.value];
-  for (const o of $('loop_sel').options) o.textContent = L['lp_' + o.value];
+  for (const o of $('loop_sel').options) o.textContent = loopModeLabel(Number(o.value));
   $('sp_cond').textContent = t('sp_cond', { n: fmt(BENCH_MAX) });
   put('lang_btn', langCode === 'ja' ? 'EN' : '日本語');
   applyTheme();
@@ -5374,7 +5541,7 @@ async function onStatus(s) {
   if (s.state === 'stopping') { endNow('stopped', 'ld_stopped'); return; }
   if (s.state === 'failed') { endNow('failed'); return; }
   checking = s.phase === 'checking' || s.phase === 'verifying';
-  downloading = s.phase === 'downloading' || s.phase === 'model_download';
+  downloading = s.phase === 'downloading' || s.phase === 'model_download' || s.phase === 'loop_download';
   const hasProgFields = s.state === 'switching' || s.switching === true || checking || downloading || s.phase === 'linking' || s.mbps > 0 || s.speed_mbps > 0 || !!s.verify_file;
   liveStatusProgress = hasProgFields ? normProgress(s) : null;
   if (s.state === 'switching' || s.switching === true) {
@@ -5397,9 +5564,11 @@ async function onStatus(s) {
   else if (!up && was !== 'loading') { loadBase = 0; loadAt = now; }
   phase = up ? 'ready' : 'loading'; ready = up;
   if ((switchTo && typeof s.model === 'string' && s.model !== switchTo) || (switchLoop && sLoop !== switchLoop)) { $('m_note').textContent = L.md_sw_back; if (tab === 'chat') imgNote(L.md_sw_back); }
+  const finishedUpgrade = switchUpgradeV2 && up;
   switchAt = 0; switchTo = ''; switchLoop = 0;
   if (up) {
-    ran = true; checking = false; downloading = false; liveStatusProgress = null; resetSpeedWindow();
+    ran = true; checking = false; downloading = false; switchUpgradeV2 = false; liveStatusProgress = null; resetSpeedWindow();
+    if (finishedUpgrade || was === 'switching') { fetchSetupState(); }
     if ((was === 'setup' || wasSetupFlow) && tab === 'setup') { wasSetupFlow = false; showTab('chat'); }
     else if (wasSetupFlow) { wasSetupFlow = false; }
   }
@@ -5455,7 +5624,7 @@ async function control(path, body, say, wanted) {
   return { ok: false, message, retry: r.status === 403 && !!cfg.control_token };
 }
 function endNow(state, why) {
-  phase = state; ready = false; checking = false; downloading = false; liveStatusProgress = null; endText = why || '';
+  phase = state; ready = false; checking = false; downloading = false; switchUpgradeV2 = false; liveStatusProgress = null; endText = why || '';
   if (state === 'stopped') { if (busy) busy.abort(); if (bench) bench.abort(); if (agAbort) agAbort.abort(); }
   clearTimeout(pollTimer); clearTimeout(gpuTimer); clearTimeout(diagTimer); clearTimeout(wizTimer); clearTimeout(dshTimer); clearInterval(clockTimer);
   $('ask').hidden = true; $('upd').hidden = true; $('upd_pill').hidden = true; updOff = true;
@@ -5483,6 +5652,11 @@ $('ask_yes').addEventListener('click', async () => {
 });
 
 $('m_list').addEventListener('click', async e => {
+  const up = e.target instanceof Element ? e.target.closest('button[data-upgrade-v2]') : null;
+  if (up && !up.disabled && !pending && !busy && !bench) {
+    await startV2Upgrade(up.dataset.upgradeV2, 'm_note');
+    return;
+  }
   const b = e.target instanceof Element ? e.target.closest('button[data-model]') : null;
   if (!b || b.disabled || pending || busy || bench) return;
   const name = b.dataset.model, wantDl = b.dataset.download === '1';

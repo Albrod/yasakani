@@ -108,22 +108,35 @@ def _gpu_lines() -> List[str]:
 
 def _gpu_memory_warning(device: Optional[int] = 0, os_name: Optional[str] = None) -> Optional[str]:
     """After loading: is the GPU's memory (almost) full?  When the model does not fit, Windows keeps part of it in ordinary memory
-    and generation becomes several times slower, without any error; on Linux, allocations or CUDA graph setup may fail.  None when all
+    and generation becomes several times slower, without any error; on Linux, allocations or CUDA/HIP graph setup may fail.  None when all
     is well or when it cannot be told.  ``device`` is nvidia-smi's row of the GPU (None: not known which)."""
+    if device is None:
+        return None
+    total = used = 0.0
+    is_rocm = False
     exe = gpus.smi_path()                       # nvidia-smi, or the one YASAKANI_NVIDIA_SMI names
-    if not exe or device is None:
-        return None
-    try:
-        r = subprocess.run([exe, "--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=15)
-        rows = [[float(x) for x in ln.split(",")] for ln in r.stdout.splitlines() if ln.strip()]
-        total, used = rows[0] if len(rows) == 1 else rows[device]
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        return None
+    if exe:
+        try:
+            r = subprocess.run([exe, "--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=15)
+            rows = [[float(x) for x in ln.split(",")] for ln in r.stdout.splitlines() if ln.strip()]
+            total, used = rows[0] if len(rows) == 1 else rows[device]
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            return None
+    else:
+        found = gpus.query() or []
+        if not found:
+            return None
+        g = found[0] if len(found) == 1 else next((x for x in found if x.index == device), None)
+        if g is None or g.total_mib is None or g.used_mib is None:
+            return None
+        total, used = float(g.total_mib), float(g.used_mib)
+        is_rocm = bool(getattr(g, "is_rocm", False))
     if total > 0 and used >= 0.95 * total:
+        graph_kind = "HIP graph" if is_rocm else "CUDA graph"
         detail = ("When the model does not fit, Windows keeps part of it in ordinary memory and generation becomes several times "
                   "slower, without an error." if (os.name if os_name is None else os_name) == "nt"
-                  else "When the model does not fit, allocations or CUDA graph setup may fail, or paging may slow generation down.")
+                  else "When the model does not fit, allocations or %s setup may fail, or paging may slow generation down." % graph_kind)
         return ("warning: the GPU memory is almost full (%d of %d MiB in use).  %s  Close other programs that use "
                 "the GPU, or lower --max-ctx." % (used, total, detail))
     return None
@@ -144,7 +157,7 @@ def _visible_gpu(det, device: int, environ=None, cuda_started: Optional[bool] = 
     g = gpus.visible_only(det, env)
     if g is None:
         k = det.gpu
-        if (k is not None and len(det.gpus) > 1 and det.numbered
+        if (k is not None and not getattr(k, "is_rocm", False) and len(det.gpus) > 1 and det.numbered
                 and "CUDA_VISIBLE_DEVICES" not in env and not gpus.has_uuid(k)):
             _say("gpu: GPU %d of nvidia-smi (%s); nvidia-smi gave no UUID for it, so the engine also sees the other GPUs" % (k.index, k.name))
         return device
@@ -259,15 +272,16 @@ def _add_yarn2_args(sp: argparse.ArgumentParser) -> None:
 
 
 def _add_loop_args(sp: argparse.ArgumentParser) -> None:
-    g = sp.add_argument_group("LOOPthinking mode (optional Qwen3.8-27B add-on)")
+    g = sp.add_argument_group("LOOPthinking mode (optional Qwen3.8-27B / Qwen4-35B-A3B add-on)")
     g.add_argument("--loop", type=int, default=None, metavar="T",
-                   help="repeat the middle 16 layers T times (1..8) with the optional 251 MB Looped Qwen3.8 adapter "
+                   help="repeat the middle 16 core layers T times (1..8) with the optional Looped adapter "
                         "(1 = off, 2 = balanced, 3 = accurate; default: $YASAKANI_LOOP or 1)")
     g.add_argument("--loop-omega", type=float, default=None, metavar="W",
                    help="LoopCD-Hidden extrapolation weight in [-1, 1] applied inside <think>...</think> "
-                        "(default: 0.15 for T>=3, 0.0 for T=2, or $YASAKANI_LOOP_OMEGA)")
+                        "(default: 0.0 for Qwen4, 0.15 for Qwen3.8 T>=3 / 0.0 for T=2, or $YASAKANI_LOOP_OMEGA)")
     g.add_argument("--loop-adapter", default=None, metavar="PATH",
-                   help="local path to ckpt_200.safetensors (default: $YASAKANI_LOOP_ADAPTER, <model-dir>/loop_adapter/, or local cache)")
+                   help="local path (or folder) to the loop adapter .safetensors "
+                        "(Qwen4: auto-downloads ckpt_best.safetensors if missing; Qwen3.8: local cache/path)")
     g.add_argument("--loop-all-tokens", action="store_true",
                    help="apply LoopCD-Hidden on all tokens instead of gating to <think>...</think> only")
 
@@ -863,7 +877,7 @@ def cmd_info(args) -> int:
         print("gpu      " + ln)
     found = gpus.query() or []
     for g in found:
-        print("         GPU %d: compute capability %s - %s" % (g.index, g.cc_text, gpus.describe(g)))
+        print("         GPU %d: %s - %s" % (g.index, g.arch_label, gpus.describe(g)))
     if len(found) > 1:
         print("         " + gpus.numbering(gpus=found))
     for line in _wide_info_lines(found):
@@ -1747,12 +1761,25 @@ def _qwen4_vision_key(vision_path: Optional[Path]) -> str:
     return "q8"
 
 
+def _qwen4_loop_options(args, *, allow_env: bool = True):
+    """Resolve Qwen4 ``--loop`` / ``--loop-omega`` / ``--loop-adapter`` (default omega = 0.0 for Qwen4)."""
+    passes = loop_adapter.parse_loop_passes(getattr(args, "loop", None), env=allow_env)
+    omega = loop_adapter.parse_loop_omega(getattr(args, "loop_omega", None), passes, env=allow_env, arch="qwen4")
+    think_only = not bool(getattr(args, "loop_all_tokens", False))
+    adapter_arg = getattr(args, "loop_adapter", None)
+    return passes, omega, think_only, adapter_arg
+
+
 def _qwen4_plan(info: dict, args, det=None):
     from . import qwen4_gpu_plan as qplan
     ple_mode = _qwen4_ple_mode(args)
     kv_mode = _qwen4_kv_mode(args)
+    loop_passes, _, _, _ = _qwen4_loop_options(args, allow_env=(getattr(args, "cmd", None) != "info"))
     if det is None:
-        det = gpus.detect(getattr(args, "device", 0) or 0)
+        req_dev = getattr(args, "device", 0) or 0
+        tp_pair = gpus.tp_multi_gpu()
+        det_dev = tp_pair[0] if (tp_pair is not None and req_dev == 0) else req_dev
+        det = gpus.detect(det_dev)
     g = det.worst()
     vram_total = g.total_mib if g is not None else None
     vram_free = g.free_mib if g is not None else None
@@ -1775,6 +1802,8 @@ def _qwen4_plan(info: dict, args, det=None):
             vision=_qwen4_vision_key(info["vision"]),
             vision_auto_unload=True,
             available_ple_files=avail_ple,
+            gpu=g,
+            loop_passes=loop_passes,
         )
     except qplan.Qwen4PlanError:
         # On tight 12/16 GB GPUs with v2 weights, auto-disable DFlash2 (+0.43 GiB) before failing when --draft is auto/omitted.
@@ -1792,6 +1821,8 @@ def _qwen4_plan(info: dict, args, det=None):
             vision=_qwen4_vision_key(info["vision"]),
             vision_auto_unload=True,
             available_ple_files=avail_ple,
+            gpu=g,
+            loop_passes=loop_passes,
         )
         free_s = f"{vram_free / 1024.0:.2f} GiB" if vram_free is not None else "available"
         df_name = info["draft"].name if info.get("draft") is not None else df_key
@@ -1799,18 +1830,27 @@ def _qwen4_plan(info: dict, args, det=None):
             f"note: disabled auto DFlash2 drafter ({df_name}) to fit in {free_s} free VRAM (pass --draft on to force)."
         )
     if req_ctx is None and info["max_ctx"] > 0 and plan.max_ctx > info["max_ctx"]:
-        old_c_mib = qplan.cache_vram_mib(plan.max_ctx, kv_mode=plan.kv_mode)
-        new_c_mib = qplan.cache_vram_mib(info["max_ctx"], kv_mode=plan.kv_mode)
+        old_c_mib = qplan.cache_vram_mib(plan.max_ctx, kv_mode=plan.kv_mode, loop_passes=plan.loop_passes)
+        new_c_mib = qplan.cache_vram_mib(info["max_ctx"], kv_mode=plan.kv_mode, loop_passes=plan.loop_passes)
         plan.max_ctx = info["max_ctx"]
         plan.cache_gib = round(new_c_mib / 1024.0, 3)
         plan.estimated_vram_gib = round(max(0.0, plan.estimated_vram_gib - (old_c_mib - new_c_mib) / 1024.0), 2)
+        if plan.loop_passes > 1:
+            plan.loop_extra_vram_mib = int(
+                round(qplan.loop_extra_vram_mib(plan.max_ctx, kv_mode=plan.kv_mode, loop_passes=plan.loop_passes))
+            )
     return plan, ple_mode, kv_mode, det
 
 
 def _qwen4_open_stack(args, *, warm: bool = True):
     from .qwen4_native import DRAFT_NONE, Qwen4Engine
-    from .qwen4_runner import Qwen4Runner
+    from .qwen4_runner import Qwen4Runner, qwen4_loop_env_scope
     from .qwen4_tokenizer import Qwen4ChatFormatter
+
+    cmd = getattr(args, "cmd", None)
+    loop_passes, loop_omega, loop_think_only, loop_adapter_arg = _qwen4_loop_options(args, allow_env=True)
+    if loop_passes > 1 and cmd == "selfcheck":
+        raise YasakaniError("selfcheck does not support --loop: the reference files were made with T=1")
 
     root = Path(args.qwen4_model_dir)
     meta = _qwen4_folder_meta(root)
@@ -1830,10 +1870,29 @@ def _qwen4_open_stack(args, *, warm: bool = True):
             raise YasakaniError("Qwen4 --ple-mode %s requires a %s file in %s" % (ple_mode, plan.ple.file_suffix, root))
         ple_path = next(iter(info["ple_by_suffix"].values()))
 
+    loop_adapter_path: Optional[Path] = None
+    loop_env: dict = {}
+    if loop_passes > 1:
+        loop_adapter_path = loop_adapter.resolve_qwen4_loop_adapter(
+            loop_adapter_arg, model_dir=root, download=True
+        )
+        loop_env = loop_adapter.loop_env_overrides(
+            loop_passes, loop_omega, loop_adapter_path, think_only=loop_think_only, arch="qwen4"
+        )
+    args.loop_info = dict(
+        passes=loop_passes,
+        omega=loop_omega,
+        think_only=loop_think_only,
+        adapter=str(loop_adapter_path) if loop_adapter_path else "",
+    )
+
     tok_root = root
     if not (root / "tiktoken.model").is_file() and info.get("tokenizer") is not None:
         tok_root = info["tokenizer"].parent
     fmt = Qwen4ChatFormatter(tok_root)
+    note = gpus.untested_note(det)
+    if note:
+        _say(note)
     device = _visible_gpu(det, getattr(args, "device", 0) or 0)
     _say(plan.summary())
     for line in plan.notes:
@@ -1843,28 +1902,43 @@ def _qwen4_open_stack(args, *, warm: bool = True):
         _say("drafter: DFlash2 (%s, %s)" % (active_draft.name, _human(active_draft.stat().st_size)))
     if info["vision"] is not None:
         _say("vision:  YQV4 sidecar %s (%s)" % (info["vision"].name, _human(info["vision"].stat().st_size)))
+    if loop_passes > 1 and loop_adapter_path is not None:
+        _say("LOOPthinking mode (Qwen4): T=%d, omega=%.2f (%s), adapter %s" % (
+            loop_passes, loop_omega, "<think> only" if loop_think_only else "all tokens", loop_adapter_path.name))
 
     _say("loading Qwen4-35B-A3B (%s weights, %s PLE) ..." % (
         _human(info["weights"].stat().st_size), _human(ple_path.stat().st_size)))
     t0 = time.time()
-    eng = Qwen4Engine(
-        info["weights"],
-        ple_path,
-        max_ctx=plan.max_ctx,
-        device=device,
-        kv_mode=plan.kv_mode,
-        ple_mode=plan.ple_mode,
-        draft_path=active_draft,
-        draft_mode=plan.draft_mode_code,
-        use_graph=True,
-        dll=getattr(args, "dll", None),
-    )
+    q4_dll = getattr(args, "dll", None)
+    if not q4_dll and det.gpus and all(getattr(x, "is_rocm", False) for x in det.gpus):
+        from .qwen4_native import find_qwen4_library
+        try:
+            q4_dll = str(find_qwen4_library(None, prefer_hip=True))
+        except YasakaniError:
+            q4_dll = None
+    with qwen4_loop_env_scope(loop_env, clear_when_off=(loop_passes <= 1)):
+        eng = Qwen4Engine(
+            info["weights"],
+            ple_path,
+            max_ctx=plan.max_ctx,
+            device=device,
+            kv_mode=plan.kv_mode,
+            ple_mode=plan.ple_mode,
+            draft_path=active_draft,
+            draft_mode=plan.draft_mode_code,
+            use_graph=True,
+            dll=q4_dll,
+        )
     vision_path = info["vision"]
     if vision_path is not None and not getattr(eng, "supports_vision", False):
         _say("warning: this Qwen4 engine library does not support vision; disabling vision sidecar %s" % vision_path.name)
         vision_path = None
     eng.vision_file = vision_path
     eng.plan = plan
+    eng.loop_env = dict(loop_env)
+    eng.loop_passes = loop_passes
+    eng.loop_omega = loop_omega
+    eng.loop_adapter_path = loop_adapter_path
     allow_local = getattr(args, "vision_allow_local_files", None) or (True if getattr(args, "cmd", None) == "chat" else False)
     try:
         runner = Qwen4Runner(
@@ -1877,14 +1951,19 @@ def _qwen4_open_stack(args, *, warm: bool = True):
             vision_max_request_image_tokens=getattr(args, "vision_max_request_image_tokens", None),
             vision_auto_unload=True,
             model_id=info["model_id"],
+            loop_passes=loop_passes,
+            loop_adapter=loop_adapter_path,
+            loop_omega=loop_omega,
+            loop_think_only=loop_think_only,
         )
         if warm:
             runner.warmup(say=_say)
     except BaseException:
         eng.close()
         raise
-    _say("model ready in %.1f s (context %d tokens, KV=%s %d B/tok, PLE=%s)" % (
-        time.time() - t0, eng.max_ctx, plan.kv_mode_name, eng.kv_bytes_per_tok, eng.ple_mode_name))
+    _say("model ready in %.1f s (context %d tokens, KV=%s %d B/tok, PLE=%s%s)" % (
+        time.time() - t0, eng.max_ctx, plan.kv_mode_name, eng.kv_bytes_per_tok, eng.ple_mode_name,
+        ", loop=T%d" % loop_passes if loop_passes > 1 else ""))
     return info, eng, fmt, runner, plan
 
 
@@ -1902,8 +1981,10 @@ def _qwen4_cmd_info(args) -> int:
         except ImportError:
             print("%-8s MISSING  (pip install %s)" % (mod, mod))
             ok = False
+    found = gpus.query() or []
+    prefer_hip = bool(found and all(g.is_rocm for g in found))
     try:
-        dll = find_qwen4_library(getattr(args, "dll", None))
+        dll = find_qwen4_library(getattr(args, "dll", None), prefer_hip=prefer_hip or None)
         h = hashlib.sha256(dll.read_bytes()).hexdigest()
         binfo = ""
         try:
@@ -1917,6 +1998,8 @@ def _qwen4_cmd_info(args) -> int:
         ok = False
     for ln in _gpu_lines():
         print("gpu      " + ln)
+    for g in found:
+        print("         GPU %d: %s - %s" % (g.index, g.arch_label, gpus.describe(g)))
     try:
         root = Path(args.qwen4_model_dir)
         meta = _qwen4_folder_meta(root)
@@ -2070,12 +2153,19 @@ def _qwen4_cmd_serve(args) -> int:
     try:
         info, eng, fmt, runner, plan = _qwen4_open_stack(args, warm=not args.no_warmup)
         cfg.model_id = info["model_id"]
-        qrun.configure_server_config(cfg)
+        li = getattr(args, "loop_info", None) or {}
+        qrun.configure_server_config(
+            cfg,
+            loop_passes=int(li.get("passes", 1)),
+            loop_omega=float(li.get("omega", 0.0)),
+            loop_think_only=bool(li.get("think_only", True)),
+        )
         state.runner = runner
-        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s, KV=%s, PLE=%s)" % (
+        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s, KV=%s, PLE=%s%s)" % (
             base, cfg.model_id,
             ", API key required" if cfg.api_key else "",
             plan.kv_mode_name, eng.ple_mode_name,
+            ", loop T=%d" % cfg.loop_passes if cfg.loop_passes > 1 else "",
         ))
         _say("stop with Ctrl+C")
         while True:
@@ -2291,7 +2381,7 @@ def _qwen4_cmd_bench(args) -> int:
         eng.close()
     mean = sum(r["tokens_per_s"] for r in rows) / len(rows)
     if args.json:
-        print(json.dumps(dict(
+        payload = dict(
             version=__version__,
             model=info["model_id"],
             architecture="qwen4_moe",
@@ -2303,7 +2393,10 @@ def _qwen4_cmd_bench(args) -> int:
             tokens_per_test=n_tokens,
             runs=rows,
             mean_tokens_per_s=round(mean, 1),
-        ), indent=1))
+        )
+        if plan.loop_passes > 1:
+            payload["loop_passes"] = plan.loop_passes
+        print(json.dumps(payload, indent=1))
     else:
         print("mean over %d run(s): %.1f tokens/s   (Qwen4-35B-A3B %s, greedy, thinking %s, %d tokens each)" % (
             len(rows), mean, plan.profile.code, "on" if args.think else "off", n_tokens))

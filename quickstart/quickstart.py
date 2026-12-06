@@ -38,6 +38,7 @@ import argparse
 import hashlib
 import hmac
 import http.client
+import inspect
 import io
 import json
 import os
@@ -72,7 +73,8 @@ REPO_URL = "https://github.com/yasakani-dev/yasakani"
 SUPPORT_URL = "https://camp-fire.jp/projects/992233/view"
 ENGINE_PORT, WEB_PORT = 8765, 8766      # `yasakani serve` and the browser chat; the next free ports are used if these are taken
 MAX_BODY = 16 << 20
-LOOP_MODELS = ("quality", "speed", "max", "light")
+QWEN38_LOOP_MODELS = ("quality", "speed", "max", "light")
+LOOP_MODELS = QWEN38_LOOP_MODELS        # extended with QWEN4_MODEL_ORDER once QWEN4_MODEL_ORDER is defined below
 LOOP_MAX = 3
 LOOP_REPO = "sliderforthewin/Looped-Qwen3.8-27B"
 LOOP_VERSION = "v3.1"
@@ -81,6 +83,39 @@ LOOP_META = "ckpt_200.json"
 LOOP_SHA256 = "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6"
 LOOP_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VERSION, LOOP_FILE)
 LOOP_META_URL = "https://huggingface.co/%s/resolve/main/%s/%s" % (LOOP_REPO, LOOP_VERSION, LOOP_META)
+
+# Optional Looped-Qwen4-35B-A3B Open-Channel Pure-Recurrence adapter (MIT license, synced with yasakani.loop_adapter when present).
+try:
+    from yasakani import loop_adapter as _yasakani_loop_adapter
+except Exception:  # noqa: BLE001
+    _yasakani_loop_adapter = None
+
+QWEN4_LOOP_REPO_ID = str(getattr(_yasakani_loop_adapter, "QWEN4_LOOP_REPO_ID", "sliderforthewin/Looped-Qwen4-35B-A3B"))
+QWEN4_LOOP_VERSION = str(getattr(_yasakani_loop_adapter, "QWEN4_LOOP_VERSION", "qwen4_v1.0"))
+QWEN4_LOOP_FILENAME = str(getattr(_yasakani_loop_adapter, "QWEN4_LOOP_FILENAME", "ckpt_best.safetensors"))
+QWEN4_LOOP_META_FILENAME = str(getattr(_yasakani_loop_adapter, "QWEN4_LOOP_META_FILENAME", "ckpt_best.json"))
+QWEN4_LOOP_BYTES = int(getattr(_yasakani_loop_adapter, "QWEN4_LOOP_BYTES", 104613120))
+QWEN4_LOOP_SIZE_MB = round(QWEN4_LOOP_BYTES / float(1 << 20), 1)
+QWEN4_LOOP_SHA256 = str(getattr(
+    _yasakani_loop_adapter, "QWEN4_LOOP_SHA256",
+    "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f",
+)).lower()
+QWEN4_LOOP_LICENSE = "MIT"
+QWEN4_LOOP_DEFAULT_OMEGA = float(getattr(_yasakani_loop_adapter, "QWEN4_LOOP_DEFAULT_OMEGA", 0.0))
+QWEN4_LOOP_URL = str(getattr(
+    _yasakani_loop_adapter, "QWEN4_LOOP_URL",
+    "https://huggingface.co/%s/resolve/main/%s" % (QWEN4_LOOP_REPO_ID, QWEN4_LOOP_FILENAME),
+))
+QWEN4_LOOP_META_URL = str(getattr(
+    _yasakani_loop_adapter, "QWEN4_LOOP_META_URL",
+    "https://huggingface.co/%s/resolve/main/%s" % (QWEN4_LOOP_REPO_ID, QWEN4_LOOP_META_FILENAME),
+))
+QWEN4_LOOP_ADAPTER_VRAM_MIB = 22.8
+QWEN4_LOOP_SCRATCH_VRAM_MIB = 32.3
+QWEN4_LOOP_FIXED_PER_PASS_MIB = 29.3
+QWEN4_LOOP_VERIFY_PER_PASS_MIB = 6.1
+QWEN4_LOOP_ROTG4_EXTRA_B_PER_TOK = 2308
+QWEN4_LOOP_BF16_EXTRA_B_PER_TOK = 8324
 
 # ---- Integrated DeepSeek Harness (zero-telemetry local agent workspace)
 HARNESS_VERSION = "0.6.4"
@@ -223,6 +258,8 @@ QWEN4_MODEL_ORDER = (
     "qwen4-35b-a3b-balanced-16gb",
     "qwen4-35b-a3b-compact-12gb",
 )
+QWEN4_LOOP_MODELS = QWEN4_MODEL_ORDER
+LOOP_MODELS = QWEN38_LOOP_MODELS + QWEN4_LOOP_MODELS
 QWEN4_MODEL_TO_PROFILE = {
     "qwen4-35b-a3b-max-quality-32gb": "p1_max32",
     "qwen4-35b-a3b-quality-24gb": "p2_lnord4",
@@ -259,7 +296,7 @@ MODELS = {
         "legacy_weights_file": "qwen4-35b-a3b-high-quality-24gb.yskn",
         "weights_bytes": QWEN4_HF_FILES["qwen4-35b-a3b-high-quality-24gb-v2.yskn"][0],
         "weights_sha256": QWEN4_HF_FILES["qwen4-35b-a3b-high-quality-24gb-v2.yskn"][1],
-        "min_vram_mib": 23000, "target_vram_gb": 24,
+        "min_vram_mib": 19000, "target_vram_gb": 24,
         "need_gb": 31, "get_gb": "17.8", "model_id": "qwen4-35b-a3b-quality-24gb",
     },
     "qwen4-35b-a3b-balanced-16gb": {
@@ -353,7 +390,7 @@ QWEN4_PROFILES = {
                   "legacy_file": "qwen4-35b-a3b-high-quality-24gb.yskn",
                   "model_key": "qwen4-35b-a3b-quality-24gb",
                   "weights_gib": 16.59, "base_vram_gib": 17.07, "vram_1m_df_gib": 23.13,
-                  "target_vram_gb": 24, "min_vram_mib": 23000, "target_ctx": 1048576,
+                  "target_vram_gb": 24, "min_vram_mib": 19000, "target_ctx": 1048576,
                   "moe": "Asym LNORD 3.73b", "core": "Q8_32 + BF16 Idx/PLE"},
     "p3_lnord3": {"code": "P3", "repo": QWEN4_HF_REPO,
                   "file": "qwen4-35b-a3b-quality-16gb-v2.yskn",
@@ -410,8 +447,8 @@ T = {
         "en": "Like it? A star on GitHub helps: {r}\n  (The crowdfunding at {u} is open to residents of Japan.)",
     },
     "not_windows": {
-        "ja": "このソフトは Windows 11 および Linux（NVIDIA RTX GPU）専用です。",
-        "en": "This software runs on Windows 11 and Linux (NVIDIA RTX GPU) only.",
+        "ja": "このソフトは Windows 11 および Linux（NVIDIA GPU / AMD ROCm GPU）専用です。",
+        "en": "This software runs on Windows 11 and Linux (NVIDIA / AMD ROCm GPUs) only.",
     },
     "linux_engine_missing": {
         "ja": "Linux 用エンジン（libyskn.so）が見つかりません。BUILDING.md の手順でビルドするか、YASAKANI_DLL 環境変数でパスを指定してください:\n  {p}",
@@ -446,16 +483,16 @@ T = {
     "s_verify": {"ja": "点検（info・verify・selfcheck）", "en": "Checks (info, verify, selfcheck)"},
     "s_menu": {"ja": "準備ができました", "en": "Ready"},
     "no_smi": {
-        "ja": "nvidia-smi が見つかりません。NVIDIA の GPU とドライバーが要ります。ドライバーを入れてから、もう一度試してください。\n"
-              "AMD・Intel の GPU と Mac には対応していません。",
-        "en": "nvidia-smi was not found. YASAKANI needs an NVIDIA GPU and its driver; install the driver and try again.\n"
-              "AMD and Intel GPUs and Macs are not supported.",
+        "ja": "nvidia-smi / rocm-smi が見つかりません。NVIDIA GPU または Linux の AMD ROCm GPU とドライバーが要ります。ドライバーを入れてから、もう一度試してください。\n"
+              "Intel の GPU と Mac（および Windows 上の AMD GPU）には対応していません。",
+        "en": "nvidia-smi / rocm-smi was not found. YASAKANI needs an NVIDIA GPU or Linux AMD ROCm GPU and its driver; install the driver and try again.\n"
+              "Intel GPUs and Macs are not supported.",
     },
     "no_gpu": {
-        "ja": "NVIDIA の GPU が見つかりません。YASAKANI は NVIDIA の RTX 30・40・50 シリーズ（GPU のメモリ 12 GB 以上）向けに作ってあります（確かめたのは RTX 5090 だけ）。\n"
-              "AMD・Intel の GPU と Mac には対応していません。",
-        "en": "No NVIDIA GPU was found. YASAKANI is built for NVIDIA RTX 30, 40 and 50 series cards with 12 GB or more (tested on the RTX 5090 only).\n"
-              "AMD and Intel GPUs and Macs are not supported.",
+        "ja": "対応 GPU が見つかりません。YASAKANI は NVIDIA GPU（V100・RTX 30・40・50 シリーズ、12 GB 以上）および Linux の AMD Radeon ROCm GPU（12 GB 以上）向けです（確かめたのは RTX 5090 だけ）。\n"
+              "Intel の GPU と Mac には対応していません。",
+        "en": "No supported GPU was found. YASAKANI supports NVIDIA GPUs (V100, RTX 30/40/50 series, 12 GB+) and Linux AMD Radeon ROCm GPUs (12 GB+; tested on the RTX 5090 only).\n"
+              "Intel GPUs and Macs are not supported.",
     },
     "gpu_is": {
         "ja": "GPU: {g}（計算能力 {c}、メモリ {t} MiB）",
@@ -474,15 +511,15 @@ T = {
         "en": "This GPU's memory ({t} MiB) is too small. YASAKANI needs a GPU with 12 GB or more.",
     },
     "gpu_old": {
-        "ja": "この GPU（計算能力 {c}）では動きません。動くように作ってあるのは RTX 30・40・50 シリーズ（計算能力 8.6 以上）で、メモリが 12 GB 以上のカードです。",
-        "en": "YASAKANI does not run on this GPU (compute capability {c}). It is built for RTX 30, 40 and 50 series cards "
+        "ja": "この GPU（計算能力 {c}）では動きません。動くように作ってあるのは V100（7.0）・RTX 30・40・50 シリーズ（計算能力 8.6 以上）で、メモリが 12 GB 以上のカードです。",
+        "en": "YASAKANI does not run on this GPU (compute capability {c}). It is built for V100 (7.0) and RTX 30, 40 and 50 series cards "
               "(compute capability 8.6 or higher) with 12 GB or more.",
     },
     "gpu_nocode": {
-        "ja": "この GPU（計算能力 {c}）用のコードは、この版のエンジンに入っていません。動くのは RTX 30・40・50 シリーズ"
-              "（計算能力 8.6・8.9・12.x）です。",
-        "en": "The engine of this version has no code for this GPU (compute capability {c}). It runs on RTX 30, 40 and 50 series "
-              "cards (compute capability 8.6, 8.9 and 12.x).",
+        "ja": "この GPU（計算能力 {c}）用のコードは、この版のエンジンに入っていません。動くのは V100（7.0）・RTX 30・40・50 シリーズ"
+              "（計算能力 7.0・8.6・8.9・12.x）です。",
+        "en": "The engine of this version has no code for this GPU (compute capability {c}). It runs on V100 (7.0) and RTX 30, 40 and 50 series "
+              "cards (compute capability 7.0, 8.6, 8.9 and 12.x).",
     },
     "driver_ok": {
         "ja": "ドライバー: {d}（580 以上なので使えます）",
@@ -816,6 +853,10 @@ T = {
         "ja": "LOOPthinkingモード用アダプター（Looped Qwen3.8-27B・約 251 MB・MIT）を取得しています…",
         "en": "Downloading optional LOOPthinking adapter (Looped Qwen3.8-27B, ~251 MB, MIT)...",
     },
+    "loop_dl_qwen4": {
+        "ja": "LOOPthinkingモード用アダプター（Looped-Qwen4-35B-A3B・約 99.8 MB・MIT・sliderforthewin/Looped-Qwen4-35B-A3B）を取得しています…",
+        "en": "Downloading optional LOOPthinking adapter (Looped-Qwen4-35B-A3B, ~99.8 MB, MIT, sliderforthewin/Looped-Qwen4-35B-A3B)...",
+    },
     "loop_dl_fail": {
         "ja": "LOOPthinkingモード用アダプターを取得できませんでした（{e}）。標準モード（T=1）のまま続けます。",
         "en": "Could not download the LOOPthinking adapter ({e}). Keeping standard mode (T=1).",
@@ -988,9 +1029,10 @@ def qwen4_engine_lib_name(plat=None):
     return "yskn_qwen4.dll" if is_windows(plat) else "libyskn_qwen4.so"
 
 
-def find_linux_engine_lib(home, qs_dir=None, environ=None):
-    """Locate libyskn.so on Linux: YASAKANI_DLL, engine/, repo build/, or system lib dirs."""
+def find_linux_engine_lib(home, qs_dir=None, environ=None, prefer_hip=None):
+    """Locate libyskn.so on Linux: YASAKANI_DLL, engine/, repo build/ or build_hip/, or system lib dirs."""
     env = os.environ if environ is None else environ
+    hip_first = _is_rocm_env(env) if prefer_hip is None else bool(prefer_hip)
     cands = []
     if env.get("YASAKANI_DLL"):
         cands.append(env["YASAKANI_DLL"])
@@ -998,50 +1040,77 @@ def find_linux_engine_lib(home, qs_dir=None, environ=None):
     cands.append(os.path.join(home, "libyskn.so"))
     base = qs_dir or os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.abspath(os.path.join(base, ".."))
-    cands.extend([
+    hip_cands = [
+        os.path.join(repo_root, "build_hip", "bin", "libyskn.so"),
+        os.path.join(repo_root, "build_hip", "libyskn.so"),
+        os.path.join(repo_root, "build_rocm", "bin", "libyskn.so"),
+        os.path.join(repo_root, "build_hip", "bin", "libyskn_hip.so"),
+    ]
+    std_cands = [
         os.path.join(repo_root, "build", "bin", "libyskn.so"),   # where CMake writes it (CMakeLists.txt: build/bin)
         os.path.join(repo_root, "build", "bin", "Release", "libyskn.so"),
-        os.path.join(repo_root, "build_hip", "bin", "libyskn.so"),
         os.path.join(repo_root, "build", "libyskn.so"),
         os.path.join(repo_root, "build", "release", "libyskn.so"),
         os.path.join(repo_root, "libyskn.so"),
-        "/usr/local/lib/libyskn.so",
-        "/usr/lib/libyskn.so",
-    ])
+    ]
+    cands.extend((hip_cands + std_cands) if hip_first else (std_cands + hip_cands))
+    cands.extend(["/usr/local/lib/libyskn.so", "/usr/lib/libyskn.so"])
     for p in cands:
         if p and os.path.isfile(p):
             return os.path.abspath(p)
     return os.path.join(home, "engine", "libyskn.so")
 
 
-def find_qwen4_engine_lib(home=None, dll=None, qs_dir=None, environ=None, plat=None):
-    """Locate yskn_qwen4.dll / libyskn_qwen4.so via YASAKANI_QWEN4_DLL, sibling of dll, engine/, or repo build dirs."""
+def find_qwen4_engine_lib(home=None, dll=None, qs_dir=None, environ=None, plat=None, prefer_hip=None):
+    """Locate yskn_qwen4.dll / libyskn_qwen4.so (CUDA or ROCm HIP) via YASAKANI_QWEN4_DLL, sibling of dll, engine/, or repo build dirs."""
     env = os.environ if environ is None else environ
+    is_lin = is_linux(plat)
+    hip_first = (is_lin and _is_rocm_env(env)) if prefer_hip is None else bool(prefer_hip and is_lin)
     lib_name = qwen4_engine_lib_name(plat)
+    lib_names = ("libyskn_qwen4_hip.so", "libyskn_qwen4.so") if hip_first else ((lib_name, "libyskn_qwen4_hip.so") if is_lin else (lib_name,))
     cands = []
     q4_env = (env.get("YASAKANI_QWEN4_DLL") or "").strip()
     if q4_env:
-        cands.append(os.path.join(q4_env, lib_name) if os.path.isdir(q4_env) else q4_env)
+        if os.path.isdir(q4_env):
+            for ln in lib_names:
+                cands.append(os.path.join(q4_env, ln))
+        else:
+            cands.append(q4_env)
     if dll:
         dp = os.path.abspath(dll)
-        cands.append(os.path.join(dp if os.path.isdir(dp) else os.path.dirname(dp), lib_name))
+        ddir = dp if os.path.isdir(dp) else os.path.dirname(dp)
+        for ln in lib_names:
+            cands.append(os.path.join(ddir, ln))
     if home:
-        cands.append(os.path.join(home, "engine", lib_name))
-        cands.append(os.path.join(home, lib_name))
+        for ln in lib_names:
+            cands.append(os.path.join(home, "engine", ln))
+            cands.append(os.path.join(home, ln))
     base = qs_dir or os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.abspath(os.path.join(base, ".."))
-    cands.extend([
-        os.path.join(repo_root, "build", "bin", lib_name),
-        os.path.join(repo_root, "build", "bin", "Release", lib_name),
-        os.path.join(repo_root, "build", "Release", lib_name),
-        os.path.join(repo_root, "build", lib_name),
-        os.path.join(repo_root, "build_hip", "bin", lib_name),
-        os.path.join(repo_root, "build_qwen4", "bin", lib_name),
-        os.path.join(repo_root, "build_qwen4", "Release", lib_name),
-        os.path.join(repo_root, lib_name),
-    ])
-    if is_linux(plat):
-        cands.extend(["/usr/local/lib/libyskn_qwen4.so", "/usr/lib/libyskn_qwen4.so"])
+    hip_dirs = [
+        os.path.join(repo_root, "build_qwen4_hip", "bin"),
+        os.path.join(repo_root, "build_qwen4_hip"),
+        os.path.join(repo_root, "build_hip", "bin"),
+        os.path.join(repo_root, "build_hip", "Release"),
+        os.path.join(repo_root, "build_hip"),
+        os.path.join(repo_root, "build_rocm", "bin"),
+    ]
+    std_dirs = [
+        os.path.join(repo_root, "build", "bin"),
+        os.path.join(repo_root, "build", "bin", "Release"),
+        os.path.join(repo_root, "build", "Release"),
+        os.path.join(repo_root, "build"),
+        os.path.join(repo_root, "build_qwen4", "bin"),
+        os.path.join(repo_root, "build_qwen4", "Release"),
+        repo_root,
+    ]
+    dirs = (hip_dirs + std_dirs) if hip_first else (std_dirs + (hip_dirs if is_lin else []))
+    for d in dirs:
+        for ln in lib_names:
+            cands.append(os.path.join(d, ln))
+    if is_lin:
+        for ln in lib_names:
+            cands.extend(["/usr/local/lib/" + ln, "/usr/lib/" + ln])
     for p in cands:
         if p and os.path.isfile(p):
             return os.path.abspath(p)
@@ -1479,6 +1548,100 @@ def download(url, dst, progress=None, cancel_event=None):
     os.replace(tmp, dst)
 
 
+def loop_arch_for_model(model=None, is_qwen4=False, mdir=None):
+    """Return 'qwen4', 'qwen3.8', or None depending on whether LOOPthinking is supported for ``model``."""
+    if is_qwen4 or is_qwen4_model_key(model) or (mdir and is_qwen4_model_dir(mdir)):
+        return "qwen4"
+    if isinstance(model, str) and model.lower().startswith("qwen4"):
+        return "qwen4"
+    if model in QWEN38_LOOP_MODELS:
+        return "qwen3.8"
+    return None
+
+
+def is_loop_supported_model(model=None, is_qwen4=False, mdir=None):
+    """True when LOOPthinking (T=1..3) is supported for ``model`` (all 4 Qwen4 tiers + legacy v1 folders + Qwen3.8)."""
+    return loop_arch_for_model(model=model, is_qwen4=is_qwen4, mdir=mdir) is not None
+
+
+def loop_default_omega(passes, model=None, is_qwen4=False, mdir=None):
+    """Recommended default LoopCD-Hidden weight: 0.0 for Qwen4-35B-A3B, 0.15 (T>=3) / 0.0 (T<=2) for Qwen3.8-27B."""
+    arch = loop_arch_for_model(model=model, is_qwen4=is_qwen4, mdir=mdir)
+    if arch == "qwen4":
+        return float(QWEN4_LOOP_DEFAULT_OMEGA)
+    return 0.15 if int(passes or 1) >= 3 else 0.0
+
+
+def loop_spec_for_model(model=None, is_qwen4=False, mdir=None):
+    """Model-specific LOOPthinking metadata (effective layer labels, adapter repo/size/license, default omega)."""
+    arch = loop_arch_for_model(model=model, is_qwen4=is_qwen4, mdir=mdir)
+    if arch == "qwen4":
+        return {
+            "arch": "qwen4",
+            "supported": True,
+            "repo": QWEN4_LOOP_REPO_ID,
+            "version": QWEN4_LOOP_VERSION,
+            "filename": QWEN4_LOOP_FILENAME,
+            "meta_filename": QWEN4_LOOP_META_FILENAME,
+            "sha256": QWEN4_LOOP_SHA256,
+            "bytes": QWEN4_LOOP_BYTES,
+            "size_mb": QWEN4_LOOP_SIZE_MB,
+            "license": QWEN4_LOOP_LICENSE,
+            "url": QWEN4_LOOP_URL,
+            "meta_url": QWEN4_LOOP_META_URL,
+            "base_layers": 40,
+            "core_layers": 16,
+            "default_omega": float(QWEN4_LOOP_DEFAULT_OMEGA),
+            "layer_labels": {"1": "40L", "2": "56L", "3": "72L"},
+            "mode_labels": {
+                "ja": {"1": "標準 (T=1 / 40L)", "2": "LOOPthinking (T=2 / 56L)", "3": "LOOPthinking+ (T=3 / 72L)"},
+                "en": {"1": "Standard (T=1 / 40L)", "2": "LOOPthinking (T=2 / 56L)", "3": "LOOPthinking+ (T=3 / 72L)"},
+            },
+        }
+    if arch == "qwen3.8":
+        return {
+            "arch": "qwen3.8",
+            "supported": True,
+            "repo": LOOP_REPO,
+            "version": LOOP_VERSION,
+            "filename": LOOP_FILE,
+            "meta_filename": LOOP_META,
+            "sha256": LOOP_SHA256,
+            "bytes": 251 * 1024 * 1024,
+            "size_mb": 251.0,
+            "license": "MIT",
+            "url": LOOP_URL,
+            "meta_url": LOOP_META_URL,
+            "base_layers": 64,
+            "core_layers": 16,
+            "default_omega": 0.15,
+            "layer_labels": {"1": "64L", "2": "80L", "3": "96L"},
+            "mode_labels": {
+                "ja": {"1": "標準 (T=1 / 64L)", "2": "LOOPthinking (T=2 / 80L)", "3": "LOOPthinking+ (T=3 / 96L)"},
+                "en": {"1": "Standard (T=1 / 64L)", "2": "LOOPthinking (T=2 / 80L)", "3": "LOOPthinking+ (T=3 / 96L)"},
+            },
+        }
+    return {
+        "arch": None,
+        "supported": False,
+        "repo": None,
+        "version": None,
+        "filename": None,
+        "meta_filename": None,
+        "sha256": None,
+        "bytes": 0,
+        "size_mb": None,
+        "license": None,
+        "url": None,
+        "meta_url": None,
+        "base_layers": None,
+        "core_layers": None,
+        "default_omega": None,
+        "layer_labels": None,
+        "mode_labels": None,
+    }
+
+
 def loop_adapter_path(home):
     return os.path.join(home, "loop_adapter", LOOP_VERSION, LOOP_FILE)
 
@@ -1488,34 +1651,307 @@ def loop_adapter_ready(home):
     return os.path.isfile(p) and os.path.getsize(p) > 0
 
 
-def ensure_loop_adapter(ui, home, fetch=download):
-    """Ensure the optional Looped Qwen3.8-27B adapter exists locally with verified SHA-256."""
+def qwen4_loop_cache_dir(cache_dir=None):
+    """Local cache directory for the Qwen4 LOOPthinking adapter (~/.cache/yasakani/loop_adapters/qwen4_v1.0)."""
+    if cache_dir:
+        return os.path.abspath(os.path.expanduser(str(cache_dir)))
+    base = (os.environ.get("YASAKANI_CACHE_DIR") or "").strip()
+    if base:
+        return os.path.abspath(os.path.join(os.path.expanduser(base), "loop_adapters", QWEN4_LOOP_VERSION))
+    return os.path.abspath(os.path.join(os.path.expanduser("~"), ".cache", "yasakani", "loop_adapters", QWEN4_LOOP_VERSION))
+
+
+def find_qwen4_loop_adapter(model_dir=None, home=None, cache_dir=None):
+    """Search local paths for ``ckpt_best.safetensors`` (<model_dir>/loop_adapter/ then ~/.cache/yasakani/loop_adapters/qwen4_v1.0/)."""
+    cands = []
+    if model_dir:
+        cands.append(os.path.join(model_dir, "loop_adapter", QWEN4_LOOP_FILENAME))
+        cands.append(os.path.join(model_dir, QWEN4_LOOP_FILENAME))
+    cands.append(os.path.join(qwen4_loop_cache_dir(cache_dir), QWEN4_LOOP_FILENAME))
+    if home:
+        cands.append(os.path.join(home, "loop_adapter", QWEN4_LOOP_VERSION, QWEN4_LOOP_FILENAME))
+    for p in cands:
+        if p and os.path.isfile(p) and os.path.getsize(p) > 0:
+            return os.path.abspath(p)
+    return None
+
+
+def qwen4_loop_adapter_path(home=None, model_dir=None, cache_dir=None):
+    found = find_qwen4_loop_adapter(model_dir=model_dir, home=home, cache_dir=cache_dir)
+    if found:
+        return found
+    return os.path.join(qwen4_loop_cache_dir(cache_dir), QWEN4_LOOP_FILENAME)
+
+
+def qwen4_loop_adapter_ready(home=None, model_dir=None, cache_dir=None):
+    return find_qwen4_loop_adapter(model_dir=model_dir, home=home, cache_dir=cache_dir) is not None
+
+
+def find_loop_adapter_for_model(home, model=None, model_dir=None, is_qwen4=False, cache_dir=None):
+    """Locate the architecture-appropriate local LOOPthinking adapter for ``model`` (or None if not installed)."""
+    arch = loop_arch_for_model(model=model, is_qwen4=is_qwen4, mdir=model_dir)
+    if arch == "qwen4":
+        return find_qwen4_loop_adapter(model_dir=model_dir, home=home, cache_dir=cache_dir)
+    if arch == "qwen3.8":
+        cands = []
+        if model_dir:
+            cands.append(os.path.join(model_dir, "loop_adapter", LOOP_FILE))
+        if home:
+            cands.append(loop_adapter_path(home))
+        for p in cands:
+            if p and os.path.isfile(p) and os.path.getsize(p) > 0:
+                return os.path.abspath(p)
+    return None
+
+
+def loop_adapter_ready_for_model(home, model=None, model_dir=None, is_qwen4=False, cache_dir=None):
+    return find_loop_adapter_for_model(home, model=model, model_dir=model_dir, is_qwen4=is_qwen4, cache_dir=cache_dir) is not None
+
+
+def _invoke_fetch(fetch, url, dst, progress=None, cancel_event=None):
+    """Call ``fetch(url, dst, ...)`` while tolerating test mocks that accept only ``(url, dst)``."""
+    kw = {}
+    try:
+        sig = inspect.signature(fetch)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if progress is not None and (has_varkw or "progress" in sig.parameters):
+            kw["progress"] = progress
+        if cancel_event is not None and (has_varkw or "cancel_event" in sig.parameters):
+            kw["cancel_event"] = cancel_event
+    except (TypeError, ValueError):
+        pass
+    if kw:
+        try:
+            return fetch(url, dst, **kw)
+        except TypeError:
+            pass
+    return fetch(url, dst)
+
+
+def _safe_unlink(path):
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def ensure_qwen4_loop_adapter(ui, home=None, model_dir=None, fetch=download,
+                              progress_cb=None, cancel_event=None, cache_dir=None):
+    """Ensure the MIT-licensed Looped-Qwen4-35B-A3B adapter exists locally with strict SHA-256 verification.
+
+    Search order:
+      1. ``<model_dir>/loop_adapter/ckpt_best.safetensors`` (and ``<model_dir>/ckpt_best.safetensors``)
+      2. ``~/.cache/yasakani/loop_adapters/qwen4_v1.0/ckpt_best.safetensors`` (respects ``YASAKANI_CACHE_DIR``)
+      3. ``<home>/loop_adapter/qwen4_v1.0/ckpt_best.safetensors``
+
+    When missing, downloads ``ckpt_best.json`` and ``ckpt_best.safetensors`` (~99.8 MiB) from
+    ``sliderforthewin/Looped-Qwen4-35B-A3B`` into temporary files, verifies SHA-256 strictly, removes
+    temporary files on mismatch, and returns ``(path, True, None)`` or ``(None, False, error_message)``.
+    """
+    want_sha = str(QWEN4_LOOP_SHA256 or "").strip().lower()
+    if model_dir:
+        for cand in (
+            os.path.join(model_dir, "loop_adapter", QWEN4_LOOP_FILENAME),
+            os.path.join(model_dir, QWEN4_LOOP_FILENAME),
+        ):
+            if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                return os.path.abspath(cand), True, None
+
+    cache_root = qwen4_loop_cache_dir(cache_dir)
+    cache_cands = [os.path.join(cache_root, QWEN4_LOOP_FILENAME)]
+    if home:
+        home_cand = os.path.join(home, "loop_adapter", QWEN4_LOOP_VERSION, QWEN4_LOOP_FILENAME)
+        if os.path.abspath(home_cand) != os.path.abspath(cache_cands[0]):
+            cache_cands.append(home_cand)
+
+    for cand in cache_cands:
+        if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+            got = sha256_of(cand).lower()
+            if got == want_sha:
+                meta_sib = os.path.join(os.path.dirname(cand), QWEN4_LOOP_META_FILENAME)
+                if not os.path.isfile(meta_sib):
+                    tmp_m = meta_sib + ".tmp"
+                    try:
+                        _invoke_fetch(fetch, QWEN4_LOOP_META_URL, tmp_m, cancel_event=cancel_event)
+                        if os.path.isfile(tmp_m):
+                            os.replace(tmp_m, meta_sib)
+                    except Exception:  # noqa: BLE001
+                        _safe_unlink(tmp_m)
+                return os.path.abspath(cand), True, None
+            # Cached file is corrupt: remove before re-downloading cleanly.
+            _safe_unlink(cand)
+
+    target_dir = cache_root
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+    except OSError:
+        if home:
+            target_dir = os.path.abspath(os.path.join(home, "loop_adapter", QWEN4_LOOP_VERSION))
+            os.makedirs(target_dir, exist_ok=True)
+        else:
+            raise
+
+    dst = os.path.join(target_dir, QWEN4_LOOP_FILENAME)
+    meta = os.path.join(target_dir, QWEN4_LOOP_META_FILENAME)
+    tmp_dst = dst + ".tmp"
+    tmp_meta = meta + ".tmp"
+    if ui is not None:
+        ui.say("loop_dl_qwen4")
+    if progress_cb is not None:
+        progress_cb(
+            phase="loop_download",
+            current_file=QWEN4_LOOP_FILENAME,
+            bytes_done=0,
+            bytes_total=QWEN4_LOOP_BYTES,
+            percent=0.0,
+            speed_mbps=0.0,
+            mbps=0.0,
+            eta_s=None,
+            eta_sec=None,
+            message="Downloading Qwen4 LOOPthinking adapter (+%.1f MB, MIT: %s)..." % (QWEN4_LOOP_SIZE_MB, QWEN4_LOOP_REPO_ID),
+        )
+
+    def _on_prog(done, total, mbps, eta):
+        if progress_cb is None:
+            return
+        eff_total = total or QWEN4_LOOP_BYTES
+        pct = min(100.0, (done / float(eff_total) * 100.0)) if eff_total else 0.0
+        progress_cb(
+            phase="loop_download",
+            current_file=QWEN4_LOOP_FILENAME,
+            bytes_done=int(done),
+            bytes_total=int(eff_total),
+            percent=round(pct, 1),
+            speed_mbps=round(float(mbps or 0.0), 2),
+            mbps=round(float(mbps or 0.0), 2),
+            eta_s=(round(float(eta), 1) if eta is not None else None),
+            eta_sec=(round(float(eta), 1) if eta is not None else None),
+        )
+
+    try:
+        _invoke_fetch(fetch, QWEN4_LOOP_META_URL, tmp_meta, cancel_event=cancel_event)
+        _invoke_fetch(fetch, QWEN4_LOOP_URL, tmp_dst, progress=_on_prog, cancel_event=cancel_event)
+        if not os.path.isfile(tmp_dst):
+            raise RuntimeError("downloaded adapter file missing: %s" % QWEN4_LOOP_FILENAME)
+        if progress_cb is not None:
+            progress_cb(
+                phase="verifying",
+                verify_file=QWEN4_LOOP_FILENAME,
+                verify_pct=0.0,
+                message="Verifying SHA-256: %s..." % QWEN4_LOOP_FILENAME,
+            )
+        got = sha256_of(tmp_dst).lower()
+        if got != want_sha:
+            _safe_unlink(tmp_dst)
+            _safe_unlink(tmp_dst + ".part")
+            _safe_unlink(tmp_meta)
+            _safe_unlink(tmp_meta + ".part")
+            err = "SHA-256 mismatch for %s (got %s, expected %s)" % (QWEN4_LOOP_FILENAME, got[:16], want_sha[:16])
+            if ui is not None:
+                ui.say("loop_dl_fail", e=err)
+            return None, False, err
+        os.replace(tmp_dst, dst)
+        if os.path.isfile(tmp_meta):
+            os.replace(tmp_meta, meta)
+        if progress_cb is not None:
+            progress_cb(
+                phase="verifying",
+                verify_file=QWEN4_LOOP_FILENAME,
+                verify_pct=100.0,
+                percent=100.0,
+                message="Verified %s" % QWEN4_LOOP_FILENAME,
+            )
+        return os.path.abspath(dst), True, None
+    except SetupCancelled:
+        _safe_unlink(tmp_dst)
+        _safe_unlink(tmp_dst + ".part")
+        _safe_unlink(tmp_meta)
+        _safe_unlink(tmp_meta + ".part")
+        raise
+    except Exception as ex:  # noqa: BLE001
+        _safe_unlink(tmp_dst)
+        _safe_unlink(tmp_dst + ".part")
+        _safe_unlink(tmp_meta)
+        _safe_unlink(tmp_meta + ".part")
+        err = str(ex) or type(ex).__name__
+        if ui is not None:
+            ui.say("loop_dl_fail", e=err)
+        return None, False, err
+
+
+def ensure_loop_adapter(ui, home, fetch=download, model=None, model_dir=None, is_qwen4=False,
+                        progress_cb=None, cancel_event=None, cache_dir=None):
+    """Ensure the optional LOOPthinking adapter (Qwen3.8-27B or Qwen4-35B-A3B) exists locally with verified SHA-256."""
+    if loop_arch_for_model(model=model, is_qwen4=is_qwen4, mdir=model_dir) == "qwen4":
+        p, ok, _err = ensure_qwen4_loop_adapter(
+            ui, home=home, model_dir=model_dir, fetch=fetch,
+            progress_cb=progress_cb, cancel_event=cancel_event, cache_dir=cache_dir,
+        )
+        return p, ok
     dst = loop_adapter_path(home)
     meta = os.path.join(os.path.dirname(dst), LOOP_META)
     if os.path.isfile(dst) and sha256_of(dst).lower() == LOOP_SHA256:
         if not os.path.isfile(meta):
             try:
                 os.makedirs(os.path.dirname(meta), exist_ok=True)
-                fetch(LOOP_META_URL, meta)
+                _invoke_fetch(fetch, LOOP_META_URL, meta, cancel_event=cancel_event)
             except Exception:
                 pass
         return dst, True
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     ui.say("loop_dl")
     try:
-        fetch(LOOP_META_URL, meta)
-        fetch(LOOP_URL, dst)
+        _invoke_fetch(fetch, LOOP_META_URL, meta, cancel_event=cancel_event)
+        _invoke_fetch(fetch, LOOP_URL, dst, cancel_event=cancel_event)
         got = sha256_of(dst)
         if got.lower() != LOOP_SHA256:
-            try:
-                os.remove(dst)
-            except OSError:
-                pass
+            _safe_unlink(dst)
             raise RuntimeError("SHA-256 mismatch: %s" % got[:16])
         return dst, True
     except Exception as ex:  # noqa: BLE001
         ui.say("loop_dl_fail", e=str(ex) or type(ex).__name__)
         return None, False
+
+
+def apply_loop_env(env, model, loop_passes, loop_adapter=None, is_qwen4=False, mdir=None, omega=None, max_ctx=None):
+    """Return a copy of ``env`` with LOOPthinking variables applied for T>1 or cleanly cleared for T=1."""
+    out = dict(env or {})
+    arch = loop_arch_for_model(model=model, is_qwen4=is_qwen4, mdir=mdir)
+    try:
+        eff_loop = int(loop_passes or 1)
+    except (TypeError, ValueError):
+        eff_loop = 1
+    if eff_loop <= 1 or not loop_adapter or arch is None:
+        for k in (
+            "YSKN_LOOP_ADAPTER",
+            "YSKN_Q4_LOOP_ADAPTER",
+            "YSKN_LOOP_PASSES",
+            "YSKN_LOOP_OMEGA",
+            "YSKN_LOOP_THINK_ONLY",
+            "YASAKANI_LOOP",
+            "YASAKANI_LOOP_ADAPTER",
+            "YASAKANI_LOOP_OMEGA",
+        ):
+            out.pop(k, None)
+        if arch == "qwen4":
+            out.pop("YSKN_Q4_MAX_CTX", None)
+        return out
+    abs_adapter = os.path.abspath(str(loop_adapter))
+    eff_omega = float(omega) if omega is not None else loop_default_omega(eff_loop, model=model, is_qwen4=(arch == "qwen4"), mdir=mdir)
+    omega_str = "0.0" if eff_omega == 0.0 else ("%g" % eff_omega)
+    out["YSKN_LOOP_ADAPTER"] = abs_adapter
+    out["YSKN_LOOP_PASSES"] = str(eff_loop)
+    out["YSKN_LOOP_OMEGA"] = omega_str
+    out["YASAKANI_LOOP"] = str(eff_loop)
+    out["YASAKANI_LOOP_ADAPTER"] = abs_adapter
+    out["YASAKANI_LOOP_OMEGA"] = omega_str
+    if arch == "qwen4":
+        if max_ctx is not None and int(max_ctx) > 0:
+            out["YSKN_Q4_MAX_CTX"] = str(int(max_ctx))
+    else:
+        out["YSKN_LOOP_THINK_ONLY"] = "1"
+    return out
 
 
 def safe_extract(zip_path, dst):
@@ -1750,12 +2186,37 @@ def model_fits_vram(model, total_mib=None, quality_fits=None, speed_fits=None, m
             return total_mib >= req
         if req >= FULL_CONTEXT_MIN_TOTAL_MIB:
             return bool(max32_fits and quality_fits)
-        if req >= QUALITY_MIN_TOTAL_MIB:
+        if req >= 19000:
             return bool(quality_fits)
         if req >= MIN_TOTAL_MIB:
             return bool(speed_fits)
         return True
     return bool(quality_fits or (speed_fits and model == "speed") or model == "light")
+
+
+def qwen4_v2_upgrade_gib(model_key):
+    """Exact GiB of the standalone v2 weights file (*-v2.yskn) required to upgrade a legacy v1 Qwen4 tier."""
+    if not is_qwen4_model_key(model_key):
+        return None
+    m = MODELS[model_key]
+    wb = m.get("weights_bytes")
+    if isinstance(wb, (int, float)) and wb > 0:
+        return round(float(wb) / float(1 << 30), 2)
+    prof = QWEN4_PROFILES.get(m.get("profile") or "")
+    return round(float(prof["weights_gib"]), 2) if prof else None
+
+
+def _qwen4_v2_weights_ready(mdir, model_key):
+    """True when ``mdir`` already contains the target tier's v2 weights file (``*-v2.yskn``)."""
+    if not mdir or not is_qwen4_model_key(model_key):
+        return False
+    wf = MODELS[model_key].get("weights_file")
+    if not wf:
+        return False
+    dst = os.path.join(mdir, wf)
+    if _qwen4_file_size_ok(dst, wf):
+        return True
+    return os.path.isfile(dst) and _read_magic4(dst) in QWEN4_CONTAINER_MAGICS
 
 
 def qwen4_shared_dir(storage_dir):
@@ -1864,14 +2325,39 @@ def _find_reverse_seed_candidate(storage_dir, filename):
     return None
 
 
-def plan_qwen4_download(storage_dir, model_key, ram=None, include_dflash2=True, include_vision=True):
-    """Compute exact files to download, reverse-seed, or reuse from ``qwen4_shared/`` for a Qwen4 tier."""
+def _existing_qwen4_sidecar_present(storage_dir, mdir, filename):
+    """True when ``filename`` already exists in ``qwen4_shared/``, ``mdir``, or any local ``models/*`` folder."""
+    shared = qwen4_shared_dir(storage_dir)
+    if _qwen4_file_size_ok(os.path.join(shared, filename), filename):
+        return True
+    if mdir and _qwen4_file_size_ok(os.path.join(mdir, filename), filename):
+        return True
+    return _find_reverse_seed_candidate(storage_dir, filename) is not None
+
+
+def plan_qwen4_download(storage_dir, model_key, ram=None, include_dflash2=True, include_vision=True, upgrade_v2=False):
+    """Compute exact files to download, reverse-seed, or reuse from ``qwen4_shared/`` for a Qwen4 tier.
+
+    When ``upgrade_v2=True``, existing PLE / DFlash2 / Vision sidecars in ``mdir`` or ``qwen4_shared/``
+    are preserved and reused with 0 B re-download so only the new ``*-v2.yskn`` weights file is fetched.
+    """
     m = MODELS[model_key]
     profile_key = m["profile"]
     weights_file = m["weights_file"]
     ple_file = select_qwen4_ple_file(ram=ram)
     shared = qwen4_shared_dir(storage_dir)
     mdir = os.path.join(os.path.abspath(storage_dir), "models", model_key)
+
+    if upgrade_v2:
+        # Preserve whichever PLE table is already on disk locally (0 B sidecar re-download during v1 -> v2 upgrade).
+        if not _existing_qwen4_sidecar_present(storage_dir, mdir, ple_file):
+            alt_ple = QWEN4_ADDON_FILES["ple4"] if ple_file == QWEN4_ADDON_FILES["ple8"] else QWEN4_ADDON_FILES["ple8"]
+            if _existing_qwen4_sidecar_present(storage_dir, mdir, alt_ple):
+                ple_file = alt_ple
+        if include_dflash2 and not _existing_qwen4_sidecar_present(storage_dir, mdir, QWEN4_ADDON_FILES["dflash2"]):
+            include_dflash2 = False
+        if include_vision and not _existing_qwen4_sidecar_present(storage_dir, mdir, QWEN4_ADDON_FILES["vision"]):
+            include_vision = False
 
     shared_needed = list(QWEN4_SHARED_BASE_FILES) + [ple_file]
     if include_dflash2:
@@ -2124,9 +2610,10 @@ def qwen4_hf_file_url(filename, repo=QWEN4_HF_REPO):
 
 
 def fetch_qwen4_model(ui, storage_dir, model, mdir, ram=None, include_dflash2=True, include_vision=True,
-                      fetch=download, progress_cb=None, cancel_event=None, link_fn=os.link, verify_sha=True,
-                      environ=None):
+                      fetch=None, progress_cb=None, cancel_event=None, link_fn=os.link, verify_sha=True,
+                      environ=None, upgrade_v2=False):
     """Download a Qwen4-35B-A3B tier with zero-duplicate shared sidecars, reverse-seeding, disk check, and SHA-256 verification."""
+    fetch_fn = download if fetch is None else fetch
     env_map = os.environ if environ is None else environ
     var_exact = TEST_MODEL_SRC + model.upper()
     var_norm = TEST_MODEL_SRC + re.sub(r"[^A-Z0-9]+", "_", model.upper())
@@ -2135,7 +2622,7 @@ def fetch_qwen4_model(ui, storage_dir, model, mdir, ram=None, include_dflash2=Tr
         used_var = var_exact if env_map.get(var_exact) else var_norm
         ui.say("model_test_src", p=src, v=used_var)
         copy_model_files(src, mdir)
-        if not os.path.isfile(os.path.join(mdir, "yasakani.json")):
+        if not os.path.isfile(os.path.join(mdir, "yasakani.json")) or upgrade_v2:
             write_qwen4_manifest(mdir, model, storage_dir=storage_dir)
         return 0
 
@@ -2156,7 +2643,8 @@ def fetch_qwen4_model(ui, storage_dir, model, mdir, ram=None, include_dflash2=Tr
 
     # 2. Plan net download & check free disk space BEFORE downloading anything
     plan = plan_qwen4_download(storage_dir, model, ram=ram,
-                               include_dflash2=include_dflash2, include_vision=include_vision)
+                               include_dflash2=include_dflash2, include_vision=include_vision,
+                               upgrade_v2=upgrade_v2)
     to_dl = plan["files_to_download"]
     net_total = plan["net_download_bytes"]
     try:
@@ -2212,7 +2700,7 @@ def fetch_qwen4_model(ui, storage_dir, model, mdir, ram=None, include_dflash2=Tr
              bytes_done=completed_bytes, bytes_total=net_total,
              percent=round((completed_bytes * 100.0 / net_total) if net_total > 0 else 0.0, 1),
              message="Downloading %s (%d/%d)..." % (fn, idx + 1, files_total))
-        fetch(url, dst, progress=on_file_prog, cancel_event=cancel_event)
+        fetch_fn(url, dst, progress=on_file_prog, cancel_event=cancel_event)
         completed_bytes += os.path.getsize(dst) if os.path.isfile(dst) else item["size_bytes"]
         downloaded_items.append(item)
 
@@ -2254,7 +2742,7 @@ def self_or_ui_disk_msg(ui, need_gb, free_bytes, req_bytes):
 
 
 def fetch_model(ui, vpy, env, model, mdir, call=subprocess.call, environ=None, storage_dir=None, ram=None,
-                progress_cb=None, cancel_event=None, fetch=download):
+                progress_cb=None, cancel_event=None, fetch=None, upgrade_v2=False):
     """Step 5: downloads ``model`` into ``mdir`` (once more without Xet when the first try fails).  -> 0, or the exit code of the
     download.  Tests only: when the environment has TEST_MODEL_SRC + the model's name in capitals, the files of that folder are
     linked or copied instead and Hugging Face is not asked."""
@@ -2262,8 +2750,9 @@ def fetch_model(ui, vpy, env, model, mdir, call=subprocess.call, environ=None, s
         sdir = storage_dir or os.path.dirname(os.path.dirname(os.path.abspath(mdir)))
         try:
             return fetch_qwen4_model(
-                ui, sdir, model, mdir, ram=ram, fetch=fetch,
+                ui, sdir, model, mdir, ram=ram, fetch=(download if fetch is None else fetch),
                 progress_cb=progress_cb, cancel_event=cancel_event, environ=environ,
+                upgrade_v2=upgrade_v2,
             )
         except SetupCancelled:
             raise
@@ -2608,19 +3097,19 @@ def offer_image_part(ui, st, save, vpy, env, home, mdir, ask_now, forced, image=
     return True
 
 
-def installed_models(home, downloaded, quality_fits, isfile=os.path.isfile, speed_fits=True, max32_fits=True):
+def installed_models(home, downloaded, quality_fits, isfile=os.path.isfile, speed_fits=True, max32_fits=True, total_mib=None):
     """The models the page can switch between: those the quickstart downloaded into this home (models_downloaded of the state, and
     the folder is still there) that fit this GPU, in the order of the model question."""
     return [name for name in MODEL_ORDER
             if (downloaded or {}).get(name)
-            and model_fits_vram(name, quality_fits=quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
+            and model_fits_vram(name, total_mib=total_mib, quality_fits=quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
             and isfile(os.path.join(home, "models", name, "yasakani.json"))]
 
 
-def compatible_models(quality_fits, speed_fits=True, max32_fits=True):
+def compatible_models(quality_fits, speed_fits=True, max32_fits=True, total_mib=None):
     """The models of MODEL_ORDER that fit this GPU (whether downloaded already or not)."""
     return [name for name in MODEL_ORDER
-            if model_fits_vram(name, quality_fits=quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)]
+            if model_fits_vram(name, total_mib=total_mib, quality_fits=quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)]
 
 
 def parse_gpus(text, fields=GPU_FIELDS):
@@ -2656,15 +3145,321 @@ def parse_gpus(text, fields=GPU_FIELDS):
     return out
 
 
-def query_gpus(run=subprocess.run):
-    """Every GPU nvidia-smi lists ([] for none).  Raises OSError when nvidia-smi cannot be run.  Drivers that do not know
-    compute_cap are asked without it."""
-    fallback = tuple(f for f in GPU_FIELDS if f != "compute_cap")
-    for fields in (GPU_FIELDS, fallback):
-        out = run(["nvidia-smi", "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"],
-                  capture_output=True, text=True, timeout=60)
-        if out.returncode == 0:
-            return parse_gpus(out.stdout or "", fields)
+_ROCM_GFX_RE = re.compile(r"\b(gfx[0-9a-f]{3,5})\b", re.IGNORECASE)
+
+
+def _is_rocm_gpu(g):
+    if not isinstance(g, dict):
+        return False
+    drv = g.get("driver")
+    return bool(
+        g.get("backend") == "rocm"
+        or g.get("rocm_arch")
+        or (isinstance(drv, str) and drv.strip().lower().startswith("rocm"))
+    )
+
+
+def _is_rocm_env(environ=None):
+    env = os.environ if environ is None else environ
+    for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        if var in env and (env.get(var) or "").strip():
+            return True
+    for var in ("YASAKANI_ROCM_SMI", "YASAKANI_AMD_SMI"):
+        v = (env.get(var) or "").strip()
+        if v and v.lower() != "none":
+            return True
+    if not shutil.which("nvidia-smi") and (shutil.which("rocm-smi") or shutil.which("amd-smi") or os.path.isdir("/opt/rocm")):
+        return True
+    return False
+
+
+def infer_rocm_arch(name, hint=None):
+    for raw in (hint, name):
+        if not raw:
+            continue
+        m = _ROCM_GFX_RE.search(str(raw))
+        if m:
+            return m.group(1).lower()
+    low = (name or "").lower()
+    if any(k in low for k in ("rx 9070", "rx 9060", "r9700", "rdna 4", "rdna4", "navi 48")):
+        return "gfx1201"
+    if any(k in low for k in ("rx 7900", "w7900", "navi 31", "rdna 3", "rdna3")):
+        return "gfx1100"
+    if any(k in low for k in ("rx 7800", "rx 7700", "w7800", "navi 32")):
+        return "gfx1101"
+    if any(k in low for k in ("rx 7600", "w7600", "navi 33")):
+        return "gfx1102"
+    if any(k in low for k in ("mi300", "mi308", "mi325")):
+        return "gfx942"
+    if any(k in low for k in ("mi250", "mi210", "mi200")):
+        return "gfx90a"
+    return None
+
+
+def rocm_smi_path(environ=None):
+    env = os.environ if environ is None else environ
+    if "YASAKANI_ROCM_SMI" in env:
+        p = (env.get("YASAKANI_ROCM_SMI") or "").strip()
+        return p if p and p.lower() != "none" else None
+    p = shutil.which("rocm-smi")
+    if p:
+        return p
+    if os.path.isfile("/opt/rocm/bin/rocm-smi"):
+        return "/opt/rocm/bin/rocm-smi"
+    return None
+
+
+def amd_smi_path(environ=None):
+    env = os.environ if environ is None else environ
+    if "YASAKANI_AMD_SMI" in env:
+        p = (env.get("YASAKANI_AMD_SMI") or "").strip()
+        return p if p and p.lower() != "none" else None
+    p = shutil.which("amd-smi")
+    if p:
+        return p
+    if os.path.isfile("/opt/rocm/bin/amd-smi"):
+        return "/opt/rocm/bin/amd-smi"
+    return None
+
+
+def _rocm_mem_mib(val, unit=None):
+    if isinstance(val, dict):
+        return _rocm_mem_mib(val.get("value"), val.get("unit"))
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip()
+    if not s or s.startswith("[") or s.upper() == "N/A":
+        return None
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)", s)
+    if not m:
+        return None
+    num = float(m.group(1))
+    u = (unit or m.group(2) or "").strip().lower()
+    if u in ("", "mb", "mib"):
+        return int(round(num))
+    if u in ("b", "byte", "bytes"):
+        return int(num // (1 << 20))
+    if u in ("kb", "kib"):
+        return int(round(num / 1024.0))
+    if u in ("gb", "gib"):
+        return int(round(num * 1024.0))
+    return int(round(num))
+
+
+def parse_rocm_smi_json(text):
+    """Parse ``rocm-smi --showproductname --showmeminfo vram --json`` -> list of GPU dicts."""
+    try:
+        raw = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    cards = []
+    for k, v in raw.items():
+        if not isinstance(v, dict):
+            continue
+        m = re.fullmatch(r"card(\d+)", str(k).strip().lower())
+        if m:
+            cards.append((int(m.group(1)), v))
+    cards.sort(key=lambda item: item[0])
+    out = []
+    for idx, info in cards:
+        def _v(s):
+            s = str(s or "").strip()
+            return None if (not s or s.startswith("[") or s.upper() == "N/A") else s
+
+        name = (
+            _v(info.get("Card Series"))
+            or _v(info.get("Card Model"))
+            or _v(info.get("Card series"))
+            or _v(info.get("Market Name"))
+            or ("AMD Radeon GPU %d" % idx)
+        )
+        total = _rocm_mem_mib(info.get("VRAM Total Memory (B)"), "B")
+        used = _rocm_mem_mib(info.get("VRAM Total Used Memory (B)"), "B")
+        if total is None:
+            for k_t in ("VRAM Total Memory (MiB)", "VRAM Total Memory (MB)", "VRAM Total"):
+                if info.get(k_t) is not None:
+                    total = _rocm_mem_mib(info.get(k_t), "MiB")
+                    if total is not None:
+                        break
+        if used is None:
+            for k_u in ("VRAM Total Used Memory (MiB)", "VRAM Total Used Memory (MB)", "VRAM Used"):
+                if info.get(k_u) is not None:
+                    used = _rocm_mem_mib(info.get(k_u), "MiB")
+                    if used is not None:
+                        break
+        if total is not None and total <= 0:
+            total = None
+        if used is not None and used < 0:
+            used = None
+        arch_hint = (
+            _v(info.get("GFX Version"))
+            or _v(info.get("Target Graphics Version"))
+            or _v(info.get("gfx_version"))
+            or _v(info.get("Architecture"))
+            or _v(info.get("Card SKU"))
+        )
+        out.append(dict(
+            index=idx,
+            uuid=_v(info.get("Unique ID") or info.get("UUID")),
+            name=name,
+            cc=None,
+            rocm_arch=infer_rocm_arch(name, arch_hint),
+            total=total,
+            used=used,
+            driver="ROCm",
+            backend="rocm",
+        ))
+    return out
+
+
+def parse_amd_smi_json(text):
+    """Parse ``amd-smi static --asic --vram --json`` / ``amd-smi list --json`` -> list of GPU dicts."""
+    try:
+        raw = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    entries = []
+    if isinstance(raw, list):
+        entries = [e for e in raw if isinstance(e, dict)]
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("gpu_data"), list):
+            entries = [e for e in raw["gpu_data"] if isinstance(e, dict)]
+        elif isinstance(raw.get("gpus"), list):
+            entries = [e for e in raw["gpus"] if isinstance(e, dict)]
+        else:
+            for k, v in sorted(raw.items()):
+                if isinstance(v, dict) and re.fullmatch(r"(?:gpu|card)\d+", str(k).strip().lower()):
+                    item = dict(v)
+                    if "gpu" not in item:
+                        item["gpu"] = int(re.sub(r"[^0-9]", "", str(k)) or "0")
+                    entries.append(item)
+    out = []
+    for n, item in enumerate(entries):
+        def _v(s):
+            s = str(s or "").strip()
+            return None if (not s or s.startswith("[") or s.upper() == "N/A") else s
+
+        try:
+            idx = int(item.get("gpu") if item.get("gpu") is not None else item.get("index", n))
+        except (TypeError, ValueError):
+            idx = n
+        asic = item.get("asic") if isinstance(item.get("asic"), dict) else {}
+        vram = item.get("vram") if isinstance(item.get("vram"), dict) else {}
+        mem = item.get("mem_usage") if isinstance(item.get("mem_usage"), dict) else {}
+        name = (
+            _v(asic.get("market_name"))
+            or _v(asic.get("asic_name"))
+            or _v(item.get("market_name"))
+            or _v(item.get("name"))
+            or ("AMD Radeon GPU %d" % idx)
+        )
+        arch_hint = (
+            _v(asic.get("target_graphics_version"))
+            or _v(asic.get("gfx_target_version"))
+            or _v(item.get("target_graphics_version"))
+            or _v(item.get("gfx_target_version"))
+            or _v(item.get("gfx_version"))
+        )
+        total = (
+            _rocm_mem_mib(vram.get("size"))
+            or _rocm_mem_mib(mem.get("total_vram"))
+            or _rocm_mem_mib(item.get("vram_total_mb"), "MiB")
+            or _rocm_mem_mib(item.get("vram_total_bytes"), "B")
+        )
+        used = _rocm_mem_mib(vram.get("used"))
+        if used is None:
+            used = _rocm_mem_mib(mem.get("used_vram"))
+        if used is None:
+            used = _rocm_mem_mib(item.get("vram_used_mb"), "MiB")
+        if used is None:
+            used = _rocm_mem_mib(item.get("vram_used_bytes"), "B")
+        if total is not None and total <= 0:
+            total = None
+        if used is not None and used < 0:
+            used = None
+        out.append(dict(
+            index=idx,
+            uuid=_v(item.get("uuid") or asic.get("asic_serial")),
+            name=name,
+            cc=None,
+            rocm_arch=infer_rocm_arch(name, arch_hint),
+            total=total,
+            used=used,
+            driver="ROCm",
+            backend="rocm",
+        ))
+    out.sort(key=lambda g: g["index"])
+    return out
+
+
+def query_rocm_gpus(run=subprocess.run, environ=None):
+    """Query AMD ROCm GPUs via rocm-smi or amd-smi ([] when none found)."""
+    exe = rocm_smi_path(environ)
+    if exe:
+        try:
+            out = run([exe, "--showproductname", "--showmeminfo", "vram", "--json"],
+                      capture_output=True, text=True, timeout=60)
+            if out.returncode == 0:
+                gs = parse_rocm_smi_json(out.stdout or "")
+                if gs:
+                    return gs
+        except (OSError, subprocess.SubprocessError):
+            pass
+    aexe = amd_smi_path(environ)
+    if aexe:
+        for args in ([aexe, "static", "--asic", "--vram", "--json"], [aexe, "list", "--json"]):
+            try:
+                out = run(args, capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                break
+            if out.returncode == 0:
+                gs = parse_amd_smi_json(out.stdout or "")
+                if gs:
+                    return gs
+    return []
+
+
+def query_gpus(run=subprocess.run, environ=None):
+    """Every GPU nvidia-smi (or rocm-smi / amd-smi on AMD ROCm) lists ([] for none).  Raises OSError when no SMI tool can be run."""
+    env = os.environ if environ is None else environ
+    # When a caller passes a custom ``run`` without ``environ`` (e.g. unit tests mocking nvidia-smi),
+    # ignore ambient YASAKANI_NVIDIA_SMI=none so mocked nvidia-smi tests always exercise the fallback path.
+    honor_nv_env = (environ is not None) or (run is subprocess.run)
+    nv_disabled = bool(
+        honor_nv_env
+        and "YASAKANI_NVIDIA_SMI" in env
+        and (env.get("YASAKANI_NVIDIA_SMI") or "").strip().lower() in ("", "none")
+    )
+    nv_exe = (
+        (env.get("YASAKANI_NVIDIA_SMI") or "").strip()
+        if (honor_nv_env and "YASAKANI_NVIDIA_SMI" in env and not nv_disabled)
+        else "nvidia-smi"
+    )
+    nv_err = None
+    if not nv_disabled:
+        fallback = tuple(f for f in GPU_FIELDS if f != "compute_cap")
+        for fields in (GPU_FIELDS, fallback):
+            try:
+                out = run([nv_exe, "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"],
+                          capture_output=True, text=True, timeout=60)
+            except OSError as ex:
+                nv_err = ex
+                break
+            if out.returncode == 0:
+                gs = parse_gpus(out.stdout or "", fields)
+                if gs:
+                    return gs
+                break
+    # Honor YASAKANI_NVIDIA_SMI=none test isolation unless ROCm SMI is explicitly enabled.
+    if nv_disabled and "YASAKANI_ROCM_SMI" not in env and "YASAKANI_AMD_SMI" not in env:
+        return []
+    rocm_gs = query_rocm_gpus(run=run, environ=env)
+    if rocm_gs:
+        return rocm_gs
+    if nv_err is not None:
+        raise nv_err
     return []
 
 
@@ -2684,11 +3479,31 @@ def gpu_verdict(g):
 
 
 def pick_gpu(gpus, environ=None):
-    """The GPU to use: the one CUDA_VISIBLE_DEVICES names first, else the best usable one (the RTX 5090 first, then the one with the
-    most memory).  -> (gpu, verdict, pin): ``pin`` is the GPU's UUID to put in CUDA_VISIBLE_DEVICES when the PC has more than one
-    GPU, so that the engine runs on the GPU checked here (None: nothing to set)."""
+    """The GPU to use: the one CUDA_VISIBLE_DEVICES (or ROCR/HIP_VISIBLE_DEVICES on AMD ROCm) names first, else the best usable one
+    (the RTX 5090 first, then the one with the most memory).  -> (gpu, verdict, pin): ``pin`` is the GPU's UUID to put in
+    CUDA_VISIBLE_DEVICES when the PC has more than one NVIDIA GPU (None for single GPU or AMD ROCm)."""
     env = os.environ if environ is None else environ
     rank = {"tested": 0, "other": 1, "small": 2, "nocode": 3, "old": 4}
+    if gpus and all(_is_rocm_gpu(g) for g in gpus):
+        vis = list(gpus)
+        for var in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+            if var not in env:
+                continue
+            entries = [e.strip() for e in (env.get(var) or "").split(",") if e.strip()]
+            nxt = []
+            for e in entries:
+                if e.isdigit():
+                    idx = int(e)
+                    if 0 <= idx < len(vis):
+                        nxt.append(vis[idx])
+                    else:
+                        m = [g for g in vis if g["index"] == idx]
+                        if len(m) == 1:
+                            nxt.append(m[0])
+            if nxt:
+                vis = nxt
+        best = min(vis, key=lambda g: (rank[gpu_verdict(g)], -(g.get("total") or 0), -((g.get("total") or 0) - (g.get("used") or 0))))
+        return best, gpu_verdict(best), None
     if "CUDA_VISIBLE_DEVICES" in env:
         first = (env.get("CUDA_VISIBLE_DEVICES") or "").split(",")[0].strip()
         pci = env.get("CUDA_DEVICE_ORDER", "PCI_BUS_ID").strip().upper() == "PCI_BUS_ID"   # the package sets it when not set (0.1.5)
@@ -2860,7 +3675,20 @@ def plan_qwen4_ple(ram=None, available_ple_files=None):
     return {"mode": "mmap", "file": ".ple4" if has_ple4 else ".ple8", "host_gib": QWEN4_PLE_MMAP_GIB, "pinned": False}
 
 
-def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False, vision_q8=False, kv_mode="rotg4"):
+def qwen4_loop_vram_overhead_mib(loop_passes=1):
+    """Fixed GPU VRAM overhead (MiB) for Qwen4 LOOPthinking extra passes (adapter + scratch + GDN state + verify)."""
+    extra = max(0, int(loop_passes or 1) - 1)
+    if extra <= 0:
+        return 0.0
+    return (
+        QWEN4_LOOP_ADAPTER_VRAM_MIB
+        + QWEN4_LOOP_SCRATCH_VRAM_MIB
+        + extra * (QWEN4_LOOP_FIXED_PER_PASS_MIB + QWEN4_LOOP_VERIFY_PER_PASS_MIB)
+    )
+
+
+def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False, vision_q8=False,
+                           kv_mode="rotg4", loop_passes=1):
     """Estimate largest Qwen4 RotG4/BF16 context tier fitting ``free_mib`` (mirrors yasakani/qwen4_gpu_plan.py)."""
     prof = QWEN4_PROFILES.get(profile_key)
     if prof is None:
@@ -2876,11 +3704,17 @@ def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False,
     else:
         overhead = QWEN4_OVERHEAD_MIB
         margin = MARGIN_MIB
+    extra_passes = max(0, int(loop_passes or 1) - 1)
     is_rotg4 = str(kv_mode or "rotg4").strip().lower() != "bf16"
-    per_tok = QWEN4_ROTG4_BYTES_PER_TOKEN if is_rotg4 else QWEN4_BF16_BYTES_PER_TOKEN
+    per_tok = (
+        (QWEN4_ROTG4_BYTES_PER_TOKEN + extra_passes * QWEN4_LOOP_ROTG4_EXTRA_B_PER_TOK)
+        if is_rotg4
+        else (QWEN4_BF16_BYTES_PER_TOKEN + extra_passes * QWEN4_LOOP_BF16_EXTRA_B_PER_TOK)
+    )
     sidecar = QWEN4_ROTG4_SIDECAR_MIB if is_rotg4 else 0.0
     addon_mib = ((QWEN4_DFLASH2_GIB if dflash2 else 0.0) + (QWEN4_VISION_Q8_GIB if vision_q8 else 0.0)) * 1024.0
-    fixed = prof["weights_gib"] * 1024.0 + QWEN4_FIXED_STATE_MIB + sidecar + addon_mib + overhead + margin
+    loop_fixed_mib = qwen4_loop_vram_overhead_mib(loop_passes)
+    fixed = prof["weights_gib"] * 1024.0 + QWEN4_FIXED_STATE_MIB + sidecar + addon_mib + loop_fixed_mib + overhead + margin
     room_mib = float(free_mib) - fixed
     if room_mib <= 0:
         return 0
@@ -2893,6 +3727,137 @@ def estimate_qwen4_context(free_mib, profile_key, total_mib=None, dflash2=False,
     return (raw // QWEN4_CONTEXT_STEP) * QWEN4_CONTEXT_STEP
 
 
+def plan_qwen4_safe_context(model=None, gpu=None, mdir=None, loop_passes=1, kv_mode="rotg4",
+                            dflash2=None, vision_q8=False, ram=None, planner=None):
+    """Recalculate safe Qwen4 max_ctx with ``loop_passes=T``.
+
+    Uses ``yasakani.qwen4_gpu_plan.plan_qwen4(..., loop_passes=T)`` when available and accepting
+    ``loop_passes``, falling back safely to local ``estimate_qwen4_context(..., loop_passes=T)``
+    on standalone branches where ``plan_qwen4`` does not yet expose ``loop_passes``.
+    """
+    t_passes = max(1, min(LOOP_MAX, int(loop_passes or 1)))
+    extra_passes = max(0, t_passes - 1)
+    is_rotg4 = str(kv_mode or "rotg4").strip().lower() != "bf16"
+    per_tok = (
+        (QWEN4_ROTG4_BYTES_PER_TOKEN + extra_passes * QWEN4_LOOP_ROTG4_EXTRA_B_PER_TOK)
+        if is_rotg4
+        else (QWEN4_BF16_BYTES_PER_TOKEN + extra_passes * QWEN4_LOOP_BF16_EXTRA_B_PER_TOK)
+    )
+    q4_info = inspect_qwen4_folder(mdir) if mdir else None
+    prof_key = None
+    if isinstance(model, str) and model in QWEN4_PROFILES:
+        prof_key = model
+    elif is_qwen4_model_key(model):
+        prof_key = MODELS[model]["profile"]
+    elif q4_info and q4_info.get("profile"):
+        prof_key = q4_info["profile"]
+
+    g = dict(gpu or {})
+    total = g.get("total") if g.get("total") is not None else g.get("total_mib")
+    used = g.get("used") if g.get("used") is not None else g.get("used_mib")
+    default_used = min(800, int(int(total) * 0.04)) if total is not None else 800
+    free = max(0, int(total) - (int(used) if used is not None else default_used)) if total is not None else None
+    if prof_key is None:
+        prof_key = recommend_qwen4_profile(total, free) or "p1_max32"
+
+    weights_bytes = None
+    if mdir:
+        w_path, _gen = qwen4_installed_weights(mdir, model if is_qwen4_model_key(model) else None)
+        if w_path and os.path.isfile(w_path):
+            try:
+                sz = os.path.getsize(w_path)
+                if sz >= (1 << 30):
+                    weights_bytes = sz
+            except OSError:
+                pass
+
+    if dflash2 is None:
+        want_df = bool(q4_info and q4_info.get("draft"))
+    else:
+        want_df = bool(dflash2)
+    df_key = "dflash2_q8" if want_df else "off"
+    vis_key = "q8" if vision_q8 else "off"
+
+    r = ram if isinstance(ram, dict) else detect_host_ram()
+    ram_total = r.get("total_mib") if isinstance(r, dict) else None
+    ram_avail = r.get("available_mib") if isinstance(r, dict) else None
+
+    if planner is None:
+        try:
+            from yasakani.qwen4_gpu_plan import plan_qwen4 as _pkg_plan_qwen4
+            planner = _pkg_plan_qwen4
+        except Exception:  # noqa: BLE001
+            planner = None
+
+    if planner is not None and free is not None:
+        supports_lp = False
+        try:
+            sig = inspect.signature(planner)
+            supports_lp = (
+                "loop_passes" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            supports_lp = True
+        if supports_lp:
+            for try_df in ((df_key, "off") if df_key != "off" else ("off",)):
+                try:
+                    plan = planner(
+                        vram_total_mib=int(total) if total is not None else None,
+                        vram_free_mib=float(free),
+                        profile=prof_key,
+                        weights_bytes=weights_bytes,
+                        kv_mode=kv_mode,
+                        drafter=try_df,
+                        vision=vis_key,
+                        ram_total_mib=ram_total,
+                        ram_avail_mib=ram_avail,
+                        loop_passes=t_passes,
+                    )
+                    return {
+                        "profile": prof_key,
+                        "loop_passes": t_passes,
+                        "max_ctx": int(getattr(plan, "max_ctx", 0) or 0),
+                        "drafter": try_df,
+                        "kv_mode": kv_mode,
+                        "kv_bytes_per_tok": int(getattr(plan, "kv_bytes_per_tok", per_tok) or per_tok),
+                        "loop_vram_overhead_mib": round(qwen4_loop_vram_overhead_mib(t_passes), 2),
+                        "used_planner": True,
+                    }
+                except TypeError:
+                    break
+                except Exception:  # noqa: BLE001
+                    if try_df == "off":
+                        break
+
+    # Standalone-branch safe fallback VRAM context planner (mirrors design_looped_qwen4_ja.md Sec 6.3).
+    if free is None:
+        ctx = QWEN4_PROFILES.get(prof_key, {}).get("target_ctx", 65536)
+        eff_df = df_key
+    else:
+        eff_df = df_key
+        ctx = estimate_qwen4_context(
+            free, prof_key, total_mib=total, dflash2=want_df, vision_q8=bool(vision_q8),
+            kv_mode=kv_mode, loop_passes=t_passes,
+        )
+        if ctx < QWEN4_MIN_CONTEXT and want_df:
+            eff_df = "off"
+            ctx = estimate_qwen4_context(
+                free, prof_key, total_mib=total, dflash2=False, vision_q8=bool(vision_q8),
+                kv_mode=kv_mode, loop_passes=t_passes,
+            )
+    return {
+        "profile": prof_key,
+        "loop_passes": t_passes,
+        "max_ctx": int(ctx),
+        "drafter": eff_df,
+        "kv_mode": kv_mode,
+        "kv_bytes_per_tok": int(per_tok),
+        "loop_vram_overhead_mib": round(qwen4_loop_vram_overhead_mib(t_passes), 2),
+        "used_planner": False,
+    }
+
+
 def recommend_qwen4_profile(total_mib, free_mib=None, dflash2=False, vision_q8=False):
     """Auto-select best Qwen4 production profile (p1_max32 / p2_lnord4 / p3_lnord3 / p4_lnord2) for this GPU."""
     if total_mib is None and free_mib is None:
@@ -2902,7 +3867,7 @@ def recommend_qwen4_profile(total_mib, free_mib=None, dflash2=False, vision_q8=F
             for k in QWEN4_PROFILE_ORDER}
     if ctxs["p1_max32"] >= 1048576:
         return "p1_max32"
-    if ctxs["p2_lnord4"] >= 524288:
+    if ctxs["p2_lnord4"] >= 262144:
         return "p2_lnord4"
     if ctxs["p3_lnord3"] >= QWEN4_MIN_CONTEXT:
         return "p3_lnord3"
@@ -3280,9 +4245,19 @@ def build_qwen4_profiles(home=None, gpu=None, ram=None):
             "vision_q8_disk_gib": QWEN4_VISION_Q8_DISK_GIB,
             "vision_q8_gib": QWEN4_VISION_Q8_GIB,
             "installed": local is not None,
+            "weights_generation": local.get("weights_generation") if local is not None else None,
+            "v2_upgrade_available": bool(local is not None and local.get("weights_generation") == "v1"),
+            "v2_upgrade_gib": qwen4_v2_upgrade_gib(mkey) if (local is not None and local.get("weights_generation") == "v1") else None,
             "local_dir": local["name"] if local is not None else None,
             "has_dflash2": bool(local and local.get("draft")),
             "has_vision": bool(local and local.get("vision")),
+            "loop_supported": True,
+            "loop_arch": "qwen4",
+            "loop_layer_labels": {"1": "40L", "2": "56L", "3": "72L"},
+            "loop_size_mb": QWEN4_LOOP_SIZE_MB,
+            "loop_repo": QWEN4_LOOP_REPO_ID,
+            "loop_license": QWEN4_LOOP_LICENSE,
+            "loop_default_omega": float(QWEN4_LOOP_DEFAULT_OMEGA),
         })
     return out
 
@@ -3326,7 +4301,9 @@ def cuda_driver_version(load=None):
 
 def driver_label(driver, cuda, lang="en"):
     """What the messages show: the driver version and the newest CUDA version the driver supports (not the engine's), e.g.
-    "616.92, supports up to CUDA 13.4" / "616.92、CUDA 13.4 まで対応", "616.92", "supports up to CUDA 12.8" or "?"."""
+    "616.92, supports up to CUDA 13.4" / "616.92、CUDA 13.4 まで対応", "ROCm", "supports up to CUDA 12.8" or "?"."""
+    if isinstance(driver, str) and driver.strip().lower().startswith("rocm"):
+        return driver.strip()
     parts = [driver] if driver else []
     if cuda:
         v = "%d.%d" % (cuda // 1000, (cuda % 1000) // 10)
@@ -3336,7 +4313,9 @@ def driver_label(driver, cuda, lang="en"):
 
 def driver_verdict(driver, cuda=None):
     """"ok", "old" (older than the R580 branch, or a driver for CUDA 12 or older: the engine cannot start on it) or "unknown" (neither
-    nvidia-smi's driver_version nor cuDriverGetVersion() gave a number).  Each number that is known must be new enough."""
+    nvidia-smi's driver_version nor cuDriverGetVersion() gave a number).  AMD ROCm drivers always return "ok"."""
+    if isinstance(driver, str) and driver.strip().lower().startswith("rocm"):
+        return "ok"
     checks = []
     major = driver_major(driver)
     if major is not None:
@@ -3824,14 +4803,15 @@ class ControlRequest:
     def __init__(self):
         self.token = hashlib.sha256(os.urandom(32)).hexdigest()
         self.event = threading.Event()                  # set when the answer to the accepted request has been written
-        self.action, self.model, self.download, self.loop_passes = None, None, False, None
+        self.action, self.model, self.download, self.loop_passes, self.upgrade_v2 = None, None, False, None, False
         self._lock = threading.Lock()
 
-    def take(self, token, action, model=None, download=False, loop_passes=None):
+    def take(self, token, action, model=None, download=False, loop_passes=None, upgrade_v2=False):
         with self._lock:
             if not self.token or not token or not hmac.compare_digest(self.token.encode(), token.encode("utf-8", "replace")):
                 return False
-            self.token, self.action, self.model, self.download, self.loop_passes = None, action, model, bool(download), loop_passes
+            self.token, self.action, self.model = None, action, model
+            self.download, self.loop_passes, self.upgrade_v2 = bool(download), loop_passes, bool(upgrade_v2)
             return True
 
     def valid(self, token):
@@ -4188,6 +5168,8 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en", baseline_used
         "gpu": {
             "name": g.get("name"),
             "cc": ("%d.%d" % cc) if isinstance(cc, tuple) and len(cc) == 2 else (str(cc) if cc else None),
+            "rocm_arch": g.get("rocm_arch"),
+            "backend": "rocm" if _is_rocm_gpu(g) else "cuda",
             "total_mib": total,
             "used_mib": used,
             "baseline_used_mib": baseline_used_mib if baseline_used_mib is not None else used,
@@ -4269,6 +5251,7 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
         shared_note = ""
         shared_note_ja = ""
         v2_upgrade_available = False
+        v2_upgrade_gib = None
         if is_q4:
             prof_key = info["profile"]
             if home:
@@ -4283,10 +5266,23 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
                 shared_note = "Shared sidecars (PLE/DFlash2/Vision) stored once in qwen4_shared/ and reused across all Qwen4 tiers."
                 shared_note_ja = "共通ファイル（PLE・DFlash2・Vision）は qwen4_shared/ に 1 回だけ保存され、他の Qwen4 ティアでも再利用されます。"
             v2_upgrade_available = bool(inst and w_gen == "v1")
+            if v2_upgrade_available:
+                v2_upgrade_gib = qwen4_v2_upgrade_gib(key)
+                if v2_upgrade_gib is not None:
+                    shared_note = (
+                        "Legacy v1 installed (ready as-is). Upgrading to v2 downloads only the new weights (+%.2f GiB), "
+                        "reusing qwen4_shared/ (0 B) and keeping v1 untouched." % v2_upgrade_gib
+                    )
+                    shared_note_ja = (
+                        "現在 v1 が導入済み（そのまま起動可）。v2 更新は qwen4_shared/ を 0 B 再利用し、"
+                        "旧 v1 を温存したまま新しい v2 重み（+%.2f GiB）のみ追加取得します。" % v2_upgrade_gib
+                    )
         else:
             net_gib = 0.0 if inst else round(size_gb / 1.073741824, 2)
         lbl_ja = T.get("m_" + key, {}).get("ja", key)
         lbl_en = T.get("m_" + key, {}).get("en", key)
+        lp_spec = loop_spec_for_model(key, is_qwen4=is_q4)
+        lp_inst = loop_adapter_ready_for_model(home, key, model_dir=mdir_key, is_qwen4=is_q4) if lp_spec["supported"] else False
         out.append({
             "key": key,
             "repo": info["repo"],
@@ -4296,6 +5292,7 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
             "profile": info.get("profile") if is_q4 else None,
             "weights_generation": w_gen if is_q4 else None,
             "v2_upgrade_available": v2_upgrade_available,
+            "v2_upgrade_gib": v2_upgrade_gib,
             "label": lbl_en,
             "label_ja": lbl_ja,
             "size_gb": size_gb,
@@ -4313,7 +5310,14 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
             "current": (key == cur),
             "est_context": est_ctx if fits else 0,
             "vision": bool(is_q4 or (key == "inkling2" and bool(INK2_IMAGE and ENGINE_IMAGE))),
-            "loop_supported": (key in LOOP_MODELS),
+            "loop_supported": lp_spec["supported"],
+            "loop_arch": lp_spec["arch"],
+            "loop_layer_labels": lp_spec["layer_labels"],
+            "loop_size_mb": lp_spec["size_mb"],
+            "loop_repo": lp_spec["repo"],
+            "loop_license": lp_spec["license"],
+            "loop_default_omega": lp_spec["default_omega"],
+            "loop_installed": lp_inst,
             "experimental": (key in ("inkling2", "gemma4")),
             "ple_mode": ple["mode"] if is_q4 else None,
             "ple_file": ple["file"] if is_q4 else None,
@@ -4370,6 +5374,7 @@ class SetupManager:
             "phase": "idle",
             "model": None,
             "install_loop": False,
+            "upgrade_v2": False,
             "percent": 0.0,
             "bytes_done": 0,
             "bytes_total": 0,
@@ -4498,6 +5503,9 @@ class SetupManager:
         pil_status = check_vision_pillow(vpy=vpy if os.path.isfile(vpy) else None, vision_enabled=vision_on)
         is_switching = bool(session is not None and session.state() == "switching")
         switch_stage = (getattr(session, "switch_stage", None) or getattr(session, "phase", None)) if is_switching else None
+        q38_lp_inst = loop_adapter_ready(self.home)
+        q4_lp_inst = qwen4_loop_adapter_ready(self.home)
+        cur_lp_spec = loop_spec_for_model(cur_model, is_qwen4=is_q4_active)
         return {
             "ok": True,
             "needs_setup": self.needs_setup(),
@@ -4516,15 +5524,24 @@ class SetupManager:
             "models": build_setup_models(storage_root, plan_gpu, self.st, session=session, ram=ram_arg),
             "qwen4_profiles": build_qwen4_profiles(storage_root, plan_gpu, ram_arg),
             "qwen4_detected": discover_qwen4_folders(storage_root),
-            "loop_installed": loop_adapter_ready(self.home),
-            "loop_size_mb": 251,
+            "loop_installed": q4_lp_inst if is_q4_active else q38_lp_inst,
+            "loop_installed_qwen38": q38_lp_inst,
+            "loop_installed_qwen4": q4_lp_inst,
+            "loop_size_mb": cur_lp_spec["size_mb"] if cur_lp_spec["supported"] else 251,
             "loop_max": LOOP_MAX,
+            "loop_specs": {
+                "qwen3.8": loop_spec_for_model("quality"),
+                "qwen4": loop_spec_for_model(QWEN4_MODEL_ORDER[0]),
+            },
             "task": task,
         }
 
-    def start(self, model, install_loop=False):
+    def start(self, model, install_loop=False, upgrade_v2=False):
         if not isinstance(model, str) or model not in MODELS:
             return 400, {"error": {"message": "invalid model: must be one of " + ", ".join(MODEL_ORDER), "type": "invalid_request_error"}}
+        want_upg = bool(upgrade_v2)
+        if want_upg and not is_qwen4_model_key(model):
+            return 400, {"error": {"message": "v2 upgrade is supported for Qwen4-35B-A3B models only", "type": "invalid_request_error"}}
         total = self.gpu.get("total")
         if total is not None and not model_fits_vram(model, total_mib=total):
             req_gb = MODELS[model].get("target_vram_gb") if is_qwen4_model_key(model) else (24 if model in ("quality", "max", "inkling2", "gemma4") else 16)
@@ -4535,11 +5552,12 @@ class SetupManager:
             self._cancel.clear()
             self._task = self._empty_task()
             self._task.update(phase="engine", model=model, install_loop=bool(install_loop and model in LOOP_MODELS),
-                              message="Preparing engine...")
-            self._thread = threading.Thread(target=self._run, args=(model, bool(install_loop and model in LOOP_MODELS)),
+                              upgrade_v2=want_upg,
+                              message="Preparing v2 upgrade..." if want_upg else "Preparing engine...")
+            self._thread = threading.Thread(target=self._run, args=(model, bool(install_loop and model in LOOP_MODELS), want_upg),
                                             daemon=True)
             self._thread.start()
-        return 202, {"status": "started", "model": model, "install_loop": bool(install_loop and model in LOOP_MODELS)}
+        return 202, {"status": "started", "model": model, "install_loop": bool(install_loop and model in LOOP_MODELS), "upgrade_v2": want_upg}
 
     def cancel(self):
         self._cancel.set()
@@ -4565,12 +5583,21 @@ class SetupManager:
         if self._cancel.is_set():
             raise SetupCancelled("cancelled by user")
 
-    def _run(self, model, install_loop):
+    def _run(self, model, install_loop, upgrade_v2=False):
         try:
             if self._custom_worker is not None:
+                if upgrade_v2:
+                    import inspect as _inspect
+                    try:
+                        n_params = len(_inspect.signature(self._custom_worker).parameters)
+                    except (TypeError, ValueError):
+                        n_params = 3
+                    if n_params >= 4:
+                        self._custom_worker(self, model, install_loop, upgrade_v2)
+                        return
                 self._custom_worker(self, model, install_loop)
                 return
-            self._run_real(model, install_loop)
+            self._run_real(model, install_loop, upgrade_v2=upgrade_v2)
         except SetupCancelled:
             self._update(phase="cancelled", speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
                          message="Paused/cancelled. Partial files are kept and can be resumed.")
@@ -4578,7 +5605,7 @@ class SetupManager:
             self._update(phase="error", speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
                          error=str(ex) or type(ex).__name__, message=str(ex) or type(ex).__name__)
 
-    def _run_real(self, model, install_loop):
+    def _run_real(self, model, install_loop, upgrade_v2=False):
         home = self.home
         storage_root = self.storage_dir
         mdir = os.path.join(storage_root, "models", model)
@@ -4586,15 +5613,16 @@ class SetupManager:
         vdir = os.path.join(home, "venv")
         vpy = venv_python(vdir)
         dl_env = prepare_download_env(os.environ, storage_root)
+        prefer_hip = _is_rocm_gpu(self.gpu)
 
         # 1. Engine
         self._check_cancel()
         self._update(phase="engine", percent=5.0, message="Checking engine...")
         if is_linux():
-            dll = find_linux_engine_lib(home, self.qs_dir)
+            dll = find_linux_engine_lib(home, self.qs_dir, prefer_hip=prefer_hip)
             pkg_dir = find_linux_package_dir(home, self.qs_dir)
             if not os.path.isfile(dll):
-                q4_so = find_qwen4_engine_lib(home, qs_dir=self.qs_dir) if is_qwen4_model_key(model) else None
+                q4_so = find_qwen4_engine_lib(home, qs_dir=self.qs_dir, prefer_hip=prefer_hip) if is_qwen4_model_key(model) else None
                 if q4_so and os.path.isfile(q4_so):
                     dll = q4_so
                 else:
@@ -4670,18 +5698,25 @@ class SetupManager:
         if self.pin:
             env["CUDA_VISIBLE_DEVICES"] = self.pin
 
-        # 3. Model download
+        # 3. Model download (also handles 1-click v1 -> v2 weights-only upgrade)
         self._check_cancel()
         got_models = self.st.setdefault("models_downloaded", {})
         have_model = os.path.isfile(os.path.join(mdir, "yasakani.json"))
+        did_v2_upgrade = False
         if is_qwen4_model_key(model):
-            if not ((got_models.get(model) and have_model) or qwen4_folder_bootable(mdir, model)):
+            need_v2_upgrade = bool(upgrade_v2 and not _qwen4_v2_weights_ready(mdir, model))
+            if need_v2_upgrade or not ((got_models.get(model) and have_model) or qwen4_folder_bootable(mdir, model)):
                 fetch_qwen4_model(
                     self.ui, storage_root, model, mdir,
                     progress_cb=self._update, cancel_event=self._cancel,
+                    upgrade_v2=need_v2_upgrade,
                 )
+                did_v2_upgrade = need_v2_upgrade
             if not got_models.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json")):
                 got_models[model] = True
+                self.save()
+            if did_v2_upgrade:
+                self.st.setdefault("models_ok", {}).pop(model, None)
                 self.save()
             # Ensure Pillow if Vision sidecar is present (non-fatal if offline)
             q4_info = inspect_qwen4_folder(mdir)
@@ -4718,29 +5753,35 @@ class SetupManager:
                 self.save()
 
         if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
-            q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=self.qs_dir, environ=env)
+            q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=self.qs_dir, environ=env, prefer_hip=prefer_hip)
             if q4_lib:
                 env["YASAKANI_QWEN4_DLL"] = q4_lib
 
-        # 4. Optional Loop adapter
+        # 4. Optional Loop adapter (Qwen3.8-27B or Qwen4-35B-A3B)
         loop_passes = 1
-        if install_loop and model in LOOP_MODELS:
+        if install_loop and is_loop_supported_model(model, is_qwen4=is_qwen4_model_key(model), mdir=mdir):
             self._check_cancel()
-            self._update(phase="loop_download", percent=0.0, bytes_done=0, bytes_total=251 * 1024 * 1024,
-                         speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
-                         message="Downloading Looped reasoning adapter (~251 MB)...")
+            if is_qwen4_model_key(model) or is_qwen4_model_dir(mdir):
+                _lp, ok_lp, _lp_err = ensure_qwen4_loop_adapter(
+                    self.ui, home=home, model_dir=mdir, fetch=download,
+                    progress_cb=self._update, cancel_event=self._cancel,
+                )
+            else:
+                self._update(phase="loop_download", percent=0.0, bytes_done=0, bytes_total=251 * 1024 * 1024,
+                             speed_mbps=0.0, mbps=0.0, eta_s=None, eta_sec=None,
+                             message="Downloading Looped reasoning adapter (~251 MB)...")
 
-            def fetch_loop(url, dst):
-                def on_lp(done, total, mbps, eta):
-                    pct = (done / total * 100.0) if total else 0.0
-                    self._update(bytes_done=done, bytes_total=total, percent=round(pct, 1),
-                                 speed_mbps=round(mbps, 2), mbps=round(mbps, 2),
-                                 eta_s=(round(eta, 1) if eta is not None else None),
-                                 eta_sec=(round(eta, 1) if eta is not None else None))
+                def fetch_loop(url, dst):
+                    def on_lp(done, total, mbps, eta):
+                        pct = (done / total * 100.0) if total else 0.0
+                        self._update(bytes_done=done, bytes_total=total, percent=round(pct, 1),
+                                     speed_mbps=round(mbps, 2), mbps=round(mbps, 2),
+                                     eta_s=(round(eta, 1) if eta is not None else None),
+                                     eta_sec=(round(eta, 1) if eta is not None else None))
 
-                download(url, dst, progress=on_lp, cancel_event=self._cancel)
+                    download(url, dst, progress=on_lp, cancel_event=self._cancel)
 
-            _lp, ok_lp = ensure_loop_adapter(self.ui, home, fetch=fetch_loop)
+                _lp, ok_lp = ensure_loop_adapter(self.ui, home, fetch=fetch_loop)
             if ok_lp:
                 loop_passes = 2
 
@@ -5924,12 +6965,23 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
             eff_mid = session.model_id
             if not session.ready and eff_mid == DEFAULT_MODEL_ID and initial_mid != DEFAULT_MODEL_ID:
                 eff_mid = initial_mid
+            lp_spec = loop_spec_for_model(session.model, is_qwen4=is_q4)
             c.update(model_id=eff_mid, max_context_tokens=session.max_context,
                      models_installed=[{"name": m, "current": m == session.model} for m in session.installed],
                      loop_passes=session.loop_passes,
                      loop_installed=session.loop_installed,
-                     loop_supported=(session.model in LOOP_MODELS),
-                     loop_max=LOOP_MAX)
+                     loop_supported=lp_spec["supported"],
+                     loop_max=LOOP_MAX,
+                     loop_arch=lp_spec["arch"],
+                     loop_base_layers=lp_spec["base_layers"],
+                     loop_core_layers=lp_spec["core_layers"],
+                     loop_layer_labels=lp_spec["layer_labels"],
+                     loop_mode_labels=lp_spec["mode_labels"],
+                     loop_size_mb=lp_spec["size_mb"],
+                     loop_repo=lp_spec["repo"],
+                     loop_filename=lp_spec["filename"],
+                     loop_license=lp_spec["license"],
+                     loop_default_omega=lp_spec["default_omega"])
             if session.available:
                 inst = set(session.installed)
                 c["models_available"] = [{"name": m, "installed": m in inst, "current": m == session.model,
@@ -5963,6 +7015,8 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
         )
         is_switching = bool(session is not None and session.state() == "switching")
         sw_stage = (getattr(session, "switch_stage", None) or getattr(session, "phase", None)) if is_switching else None
+        lp_spec_fb = loop_spec_for_model(cur_m, is_qwen4=is_q4)
+        lp_inst_fb = bool(session.loop_installed) if session is not None else False
         return {
             "ok": True,
             "needs_setup": False,
@@ -5980,9 +7034,15 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
             "models": build_setup_models(None, plan_gpu, None, session=session, ram=ram_arg),
             "qwen4_profiles": build_qwen4_profiles(None, plan_gpu, ram_arg),
             "qwen4_detected": [],
-            "loop_installed": bool(session.loop_installed) if session is not None else False,
-            "loop_size_mb": 251,
+            "loop_installed": lp_inst_fb,
+            "loop_installed_qwen38": lp_inst_fb if not is_q4 else False,
+            "loop_installed_qwen4": lp_inst_fb if is_q4 else False,
+            "loop_size_mb": lp_spec_fb["size_mb"] if lp_spec_fb["supported"] else 251,
             "loop_max": LOOP_MAX,
+            "loop_specs": {
+                "qwen3.8": loop_spec_for_model("quality"),
+                "qwen4": loop_spec_for_model(QWEN4_MODEL_ORDER[0]),
+            },
             "task": {"phase": "idle", "model": None, "install_loop": False, "percent": 0.0,
                      "bytes_done": 0, "bytes_total": 0, "speed_mbps": 0.0, "mbps": 0.0,
                      "eta_s": None, "eta_sec": None, "verify_file": None, "verify_pct": 0.0,
@@ -6139,6 +7199,8 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                 return self._dsh_start()
             if control is not None and dsh is not None and path == "/webchat/dsh/stop":
                 return self._dsh_stop()
+            if control is not None and path == "/webchat/loop":
+                return self._control_loop()
             if control is not None and path in ("/webchat/shutdown", "/webchat/switch_model"):
                 return self._control(path == "/webchat/switch_model")
             if path != "/v1/chat/completions":
@@ -6212,7 +7274,8 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                 return self._error(400, "body must be JSON object with \"model\"", "invalid_request_error", close=True)
             model = j.get("model")
             install_loop = bool(j.get("install_loop") is True)
-            code, payload = setup.start(model, install_loop=install_loop)
+            upgrade_v2 = bool(j.get("upgrade_v2") is True)
+            code, payload = setup.start(model, install_loop=install_loop, upgrade_v2=upgrade_v2)
             self._send(code, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
 
         def _setup_cancel(self):
@@ -6295,12 +7358,53 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                 return self._error(403, "forbidden: token", "forbidden", close=True)
             self._send(200, "application/json; charset=utf-8", json.dumps(dsh.stop()).encode("utf-8"))
 
+        def _control_loop(self):
+            body = self._read_control_body()
+            if body is None:
+                return
+            try:
+                j = json.loads(body.decode("utf-8")) if body else None
+            except (ValueError, RecursionError):
+                j = None
+            raw_loop = j.get("loop") if isinstance(j, dict) else None
+            if isinstance(raw_loop, bool) or not isinstance(raw_loop, int) or not (1 <= raw_loop <= LOOP_MAX):
+                return self._error(400, "\"loop\" must be an integer between 1 and %d" % LOOP_MAX,
+                                   "invalid_request_error", close=True)
+            name = j.get("model") if isinstance(j, dict) and j.get("model") is not None else session.model
+            is_custom_q4 = bool(name == "custom" and session.model == "custom" and getattr(session, "is_qwen4", False))
+            if not is_custom_q4 and (not isinstance(name, str) or name not in MODELS):
+                return self._error(400, "the body must be JSON with a supported \"model\" or active session",
+                                   "invalid_request_error", close=True)
+            target_is_q4 = bool(is_qwen4_model_key(name) or (name == session.model and getattr(session, "is_qwen4", False)))
+            spec = loop_spec_for_model(name, is_qwen4=target_is_q4)
+            if raw_loop > 1 and not spec["supported"]:
+                return self._error(400, "looped reasoning is supported for Qwen4-35B-A3B and Qwen3.8 models only",
+                                   "invalid_request_error", close=True)
+            if name == session.model and raw_loop == session.loop_passes:
+                return self._error(409, "that LOOPthinking mode is in use already", "conflict", close=True)
+            if not control.take(self.headers.get(ControlRequest.HEADER), "switch", name, False, raw_loop, upgrade_v2=False):
+                return self._error(403, "forbidden: token", "forbidden", close=True)
+            session.leave("switching")
+            answer = {
+                "status": "switching",
+                "model": name,
+                "loop": raw_loop,
+                "arch": spec["arch"],
+                "layer_label": (spec["layer_labels"] or {}).get(str(raw_loop)),
+                "default_omega": loop_default_omega(raw_loop, model=name, is_qwen4=target_is_q4) if spec["supported"] else 0.0,
+            }
+            try:
+                self._send(202, "application/json; charset=utf-8", json.dumps(answer).encode("utf-8"), close=True)
+                self.wfile.flush()
+            finally:
+                control.event.set()
+
         def _control(self, switch):
             # the order: Origin, the size, the request itself (a refused request leaves the token valid), then the token
             body = self._read_control_body()
             if body is None:
                 return
-            name, want_dl, want_loop = None, False, None
+            name, want_dl, want_loop, want_upgrade_v2 = None, False, None, False
             if switch:
                 try:
                     j = json.loads(body.decode("utf-8"))
@@ -6308,33 +7412,47 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                     j = None
                 name = j.get("model") if isinstance(j, dict) else None
                 want_dl = bool(isinstance(j, dict) and j.get("download") is True)
+                want_upgrade_v2 = bool(isinstance(j, dict) and j.get("upgrade_v2") is True)
                 raw_loop = j.get("loop") if isinstance(j, dict) else None
                 if raw_loop is not None:
                     if isinstance(raw_loop, bool) or not isinstance(raw_loop, int) or not (1 <= raw_loop <= LOOP_MAX):
                         return self._error(400, "\"loop\" must be an integer between 1 and %d" % LOOP_MAX,
                                            "invalid_request_error", close=True)
                     want_loop = raw_loop
-                if not isinstance(name, str) or name not in MODELS:
+                is_custom_q4_loop = bool(
+                    name == "custom" and session.model == "custom" and getattr(session, "is_qwen4", False)
+                    and want_loop is not None and not want_dl and not want_upgrade_v2
+                )
+                if not is_custom_q4_loop and (not isinstance(name, str) or name not in MODELS):
                     return self._error(400, "the body must be JSON with \"model\": one of " + ", ".join(MODEL_ORDER),
                                        "invalid_request_error", close=True)
-                if want_loop is not None and want_loop > 1 and name not in LOOP_MODELS:
-                    return self._error(400, "looped reasoning is supported for Qwen3.8 models only",
+                if want_upgrade_v2 and not is_qwen4_model_key(name):
+                    return self._error(400, "v2 upgrade is supported for Qwen4-35B-A3B models only",
                                        "invalid_request_error", close=True)
-                if name == session.model and (want_loop is None or want_loop == session.loop_passes):
+                target_is_q4 = bool(is_qwen4_model_key(name) or (name == session.model and getattr(session, "is_qwen4", False)))
+                if want_loop is not None and want_loop > 1 and not is_loop_supported_model(name, is_qwen4=target_is_q4):
+                    return self._error(400, "looped reasoning is supported for Qwen4-35B-A3B and Qwen3.8 models only",
+                                       "invalid_request_error", close=True)
+                if name == session.model and not want_upgrade_v2 and (want_loop is None or want_loop == session.loop_passes):
                     return self._error(409, "that model is in use already", "conflict", close=True)
                 drawer_allowed = False
-                if setup is not None and session.model == "custom":
+                if setup is not None and (session.model == "custom" or want_upgrade_v2):
                     has_local = os.path.isfile(os.path.join(setup.storage_dir, "models", name, "yasakani.json"))
                     fits_gpu = model_fits_vram(name, total_mib=setup.gpu.get("total"))
-                    drawer_allowed = bool(fits_gpu and (has_local or want_dl))
-                if name != session.model and name not in session.installed and not (want_dl and name in session.available) and not drawer_allowed:
+                    drawer_allowed = bool(fits_gpu and (has_local or want_dl or want_upgrade_v2))
+                if (name != session.model and name not in session.installed
+                        and not ((want_dl or want_upgrade_v2) and name in session.available)
+                        and not drawer_allowed):
                     return self._error(409, "that model is not downloaded on this computer", "conflict", close=True)
-            if not control.take(self.headers.get(ControlRequest.HEADER), "switch" if switch else "shutdown", name, want_dl, want_loop):
+            if not control.take(self.headers.get(ControlRequest.HEADER), "switch" if switch else "shutdown",
+                                name, want_dl or want_upgrade_v2, want_loop, upgrade_v2=want_upgrade_v2):
                 return self._error(403, "forbidden: token", "forbidden", close=True)
             session.leave("switching" if switch else "stopping")       # /webchat/status says so from now on
             answer = {"status": "switching", "model": name} if switch else {"status": "stopping"}
             if switch and want_loop is not None:
                 answer["loop"] = want_loop
+            if switch and want_upgrade_v2:
+                answer["upgrade_v2"] = True
             try:
                 self._send(202, "application/json; charset=utf-8", json.dumps(answer).encode("utf-8"), close=True)
                 self.wfile.flush()
@@ -6648,7 +7766,7 @@ def page_settings(ui, name):
 
 
 def open_check_server(ui, port, model, installed=(), gpu=None, phase="checking", available=(),
-                      cancel_event=None, setup=None):
+                      cancel_event=None, setup=None, is_qwen4=False):
     """A model switch to a model that is being downloaded or never passed the checks runs those steps first.  No `yasakani serve`
     runs during that time, and a page that waits at its address could not know why nothing answers.  This minimal server takes the
     page's port for that time: GET /webchat/status answers state "switching" with "phase" ("downloading" or "checking"), the seconds
@@ -6658,13 +7776,16 @@ def open_check_server(ui, port, model, installed=(), gpu=None, phase="checking",
     page = read_page()[0]
     if page is None or not port:
         return None
-    session = WebSession(model, installed=installed, available=available, switch_stage=phase)
+    eff_q4 = bool(is_qwen4 or is_qwen4_model_key(model))
+    session = WebSession(model, installed=installed, available=available, switch_stage=phase, is_qwen4=eff_q4)
     session.leave("switching")
     session.phase = phase
     ctrl = ControlRequest() if cancel_event is not None else None
     cb = cancel_event.set if cancel_event is not None else None
+    conf_p = page_settings(ui, model)
+    conf_p["is_qwen4"] = eff_q4
     httpd = open_page_server(
-        lambda p: make_web_handler(page, page_settings(ui, model), None, p, None, ctrl, session, gpu,
+        lambda p: make_web_handler(page, conf_p, None, p, None, ctrl, session, gpu,
                                    setup=setup, switch_cancel_cb=cb),
         port, REOPEN_SECONDS,
     )
@@ -6751,6 +7872,43 @@ def run_setup_wizard(ui, a, setup, gpu=None):
         close_page_server(httpd)
 
 
+def build_serve_command_and_env(vpy, env, mdir, dll, model, eport, home=None, qs_dir=None,
+                                loop_passes=1, loop_adapter=None, gpu=None, planner=None):
+    """Build ``(serve_cmd, serve_env, eff_loop, q4_info, is_q4, ctx_plan)`` for ``yasakani serve``.
+
+    For Qwen4 models with ``loop_passes > 1``, recalculates safe max context via ``plan_qwen4_safe_context``
+    and exports ``YSKN_LOOP_ADAPTER``, ``YSKN_LOOP_PASSES`` and ``YSKN_LOOP_OMEGA="0.0"``.
+    When ``loop_passes == 1``, clears ``YSKN_LOOP_*`` cleanly to return to standard 40L / 64L mode.
+    """
+    q4_info = inspect_qwen4_folder(mdir) if mdir else None
+    is_q4 = bool(q4_info is not None or is_qwen4_model_key(model))
+    eff_dll = resolve_command_dll(mdir, dll, home=home, qs_dir=qs_dir, environ=env)
+    serve_cmd = [vpy, "-m", "yasakani", "serve", "--model-dir", mdir]
+    if eff_dll:
+        serve_cmd += ["--dll", eff_dll]
+    serve_cmd += ["--port", str(eport)]
+    if q4_info is not None:
+        serve_cmd += qwen4_ple_cli_args(mdir, environ=env)
+    loop_ok = is_loop_supported_model(model, is_qwen4=is_q4, mdir=mdir)
+    eff_loop = int(loop_passes or 1) if (loop_ok and loop_adapter) else 1
+    ctx_plan = None
+    safe_ctx = None
+    if is_q4 and eff_loop > 1:
+        ctx_plan = plan_qwen4_safe_context(model, gpu=gpu, mdir=mdir, loop_passes=eff_loop, planner=planner)
+        if ctx_plan and ctx_plan.get("max_ctx", 0) >= QWEN4_MIN_CONTEXT:
+            safe_ctx = int(ctx_plan["max_ctx"])
+            serve_cmd += ["--max-ctx", str(safe_ctx)]
+    serve_env = apply_loop_env(
+        env, model, eff_loop, loop_adapter=loop_adapter, is_qwen4=is_q4, mdir=mdir, max_ctx=safe_ctx,
+    )
+    if eff_loop > 1:
+        abs_lp = os.path.abspath(str(loop_adapter))
+        serve_cmd += ["--loop", str(eff_loop), "--loop-adapter", abs_lp]
+        if is_q4:
+            serve_cmd += ["--loop-omega", serve_env["YSKN_LOOP_OMEGA"]]
+    return serve_cmd, serve_env, eff_loop, q4_info, is_q4, ctx_plan
+
+
 def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, installed=(), reopen=None, check_now=None, available=(),
             loop_passes=1, loop_adapter=None, loop_installed=False, setup=None):
     """The page in the browser.  Starts `yasakani serve`, opens the page at once (it shows the loading and goes on when the model
@@ -6772,27 +7930,25 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
     control = None if a.web_test else ControlRequest()  # --web-test only looks: no quit button, no model switch
     update = UpdateRequest(update_rel) if update_rel or (check_now and control) else None
     checknow = UpdateCheckNow(check_now, update) if check_now and control else None
-    before = gpu.get(fresh=True)["used_mib"] if gpu is not None else None     # the GPU memory in use before this model is loaded
+    gpu_live = gpu.get(fresh=True) if gpu is not None else None
+    before = gpu_live["used_mib"] if isinstance(gpu_live, dict) else None     # the GPU memory in use before this model is loaded
     if setup is not None and before is not None:
         setup.baseline_used_mib = before
     ui.say("web_boot")
     qs_dir = os.path.dirname(os.path.abspath(__file__))
     dsh_home = os.path.abspath(a.home) if getattr(a, "home", None) else qs_dir
-    q4_info = inspect_qwen4_folder(mdir) if mdir else None
+    plan_gpu_snap = dict(gpu_live) if isinstance(gpu_live, dict) else None
+    if plan_gpu_snap is not None and before is not None:
+        plan_gpu_snap["used"] = before
+        plan_gpu_snap["used_mib"] = before
     eff_dll = resolve_command_dll(mdir, dll, home=dsh_home, qs_dir=qs_dir, environ=env)
-    serve_cmd = [vpy, "-m", "yasakani", "serve", "--model-dir", mdir]
-    if eff_dll:
-        serve_cmd += ["--dll", eff_dll]
-    serve_cmd += ["--port", str(eport)]
-    if q4_info is not None:
-        serve_cmd += qwen4_ple_cli_args(mdir, environ=env)
-    eff_loop = int(loop_passes or 1) if (model in LOOP_MODELS and loop_adapter and q4_info is None) else 1
-    if eff_loop > 1:
-        serve_cmd += ["--loop", str(eff_loop), "--loop-adapter", loop_adapter]
-    proc = subprocess.Popen(serve_cmd, env=env)
+    serve_cmd, serve_env, eff_loop, q4_info, is_q4, _ctx_plan = build_serve_command_and_env(
+        vpy, env, mdir, dll, model, eport, home=dsh_home, qs_dir=qs_dir,
+        loop_passes=loop_passes, loop_adapter=loop_adapter, gpu=plan_gpu_snap,
+    )
+    proc = subprocess.Popen(serve_cmd, env=serve_env)
     name = "custom" if a.model_dir else model
     q4_mid = q4_info["model_id"] if (q4_info is not None and MODEL_ID_OK.fullmatch(q4_info["model_id"])) else None
-    is_q4 = bool(q4_info is not None or is_qwen4_model_key(model))
     vis_on = bool(
         (q4_info is not None and q4_info.get("vision"))
         or (model == "inkling2" and ink2_has_image(mdir))
@@ -6870,7 +8026,8 @@ def run_web(ui, a, vpy, env, mdir, dll, model, update_rel=None, gpu=None, instal
             a.web_switch = control.model
             a.web_switch_dl = control.download
             a.web_switch_loop = control.loop_passes
-            if control.model == name and control.loop_passes is not None:
+            a.web_switch_upgrade_v2 = bool(getattr(control, "upgrade_v2", False))
+            if control.model == name and control.loop_passes is not None and not a.web_switch_upgrade_v2:
                 ui.say("web_loop_switch", t=control.loop_passes)
             else:
                 ui.say("web_dl_switch" if control.download else "web_switch", m=ui.t("m_" + control.model))
@@ -6949,7 +8106,7 @@ def parse_args(argv=None):
     ap.add_argument("--skip-driver-check", action="store_true",
                     help="do not stop when the NVIDIA driver is older than 580 (the engine will most likely not start)")
     ap.add_argument("--loop", type=int, choices=tuple(range(1, LOOP_MAX + 1)), metavar="1..3", default=None,
-                    help="Qwen3.8 LOOPthinking mode passes: 1 (standard, default), 2 (balanced), or 3 (accurate)")
+                    help="LOOPthinking mode passes (Qwen4 40L/56L/72L & Qwen3.8 64L/80L/96L): 1 (standard, default), 2 (balanced), or 3 (accurate)")
     if INK2_IMAGE:                                      # only while the switch is on: the help of 0.3.4 stays as it was
         ap.add_argument("--image-file", action="store_true",
                         help="Inkling-2 Mini: download the one more file for image input now (also after a no to the question)")
@@ -7048,8 +8205,10 @@ def main(argv=None):
         ui.say("no_gpu")
         return 2
     for g in gpus:
-        ui.say("gpu_is", g=g["name"], c="%d.%d" % g["cc"] if g["cc"] else "?", t=g["total"] if g["total"] is not None else "?")
+        arch_s = ("%d.%d" % g["cc"]) if g.get("cc") else (g.get("rocm_arch") or ("ROCm" if _is_rocm_gpu(g) else "?"))
+        ui.say("gpu_is", g=g["name"], c=arch_s, t=g["total"] if g["total"] is not None else "?")
     gpu, verdict, pin = pick_gpu(gpus)
+    is_rocm = _is_rocm_gpu(gpu)
     if len(gpus) > 1:
         ui.say("gpu_pick", n=len(gpus), g=gpu["name"])
     if verdict == "old":
@@ -7062,7 +8221,7 @@ def main(argv=None):
         ui.say("gpu_small", t=gpu["total"])
         return 2
     ui.say("gpu_tested" if verdict == "tested" else "gpu_other")
-    cuda = cuda_driver_version()
+    cuda = None if is_rocm else cuda_driver_version()
     dv, dlabel = driver_verdict(gpu["driver"], cuda), driver_label(gpu["driver"], cuda, ui.lang)
     if dv == "old":                                     # before anything is downloaded: the engine cannot start on this driver
         if not a.skip_driver_check:
@@ -7209,12 +8368,12 @@ def main(argv=None):
     ui.step(3, n, "s_engine")
     edir = os.path.join(home, "engine")
     if is_linux():
-        dll = find_linux_engine_lib(home, qs_dir)
+        dll = find_linux_engine_lib(home, qs_dir, prefer_hip=is_rocm)
         pkg_dir = find_linux_package_dir(home, qs_dir)
         if os.path.isfile(dll):
             ui.say("engine_have")
-        elif is_qwen4_model_dir(mdir):
-            q4_so = find_qwen4_engine_lib(home, qs_dir=qs_dir)
+        elif is_qwen4_model_dir(mdir) or is_qwen4_model_key(model):
+            q4_so = find_qwen4_engine_lib(home, qs_dir=qs_dir, prefer_hip=is_rocm)
             if q4_so and os.path.isfile(q4_so):
                 dll = q4_so
                 ui.say("engine_have")
@@ -7288,7 +8447,7 @@ def main(argv=None):
     env["YASAKANI_DLL"] = dll
     env["YASAKANI_MODEL_DIR"] = mdir
     if (is_qwen4_model_dir(mdir) or is_qwen4_model_key(model)) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
-        q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env)
+        q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env, prefer_hip=is_rocm)
         if q4_lib:
             env["YASAKANI_QWEN4_DLL"] = q4_lib
     if pin:
@@ -7315,7 +8474,7 @@ def main(argv=None):
         got[model] = True
         save_state(state_path, st)
     if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
-        q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env)
+        q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env, prefer_hip=is_rocm)
         if q4_lib:
             env["YASAKANI_QWEN4_DLL"] = q4_lib
     asked = False                       # the image file was asked for and is there (offer_image_part, or --image-file)
@@ -7402,20 +8561,25 @@ def main(argv=None):
     envfile = os.path.join(home, "yasakani_env.sh" if is_linux() else "yasakani_env.cmd")
 
     def write_env():
+        q4_env = is_qwen4_model_dir(mdir) or is_qwen4_model_key(model)
+        lp_ok_env = is_loop_supported_model(model, is_qwen4=q4_env, mdir=mdir)
         if is_linux():
             with open(envfile, "w", encoding="utf-8", newline="\n") as f:
                 f.write("#!/usr/bin/env bash\n# Source this in a shell, then run: yasakani chat   (or serve, bench, info ...)\n")
                 f.write('export YASAKANI_DLL="%s"\nexport YASAKANI_MODEL_DIR="%s"\nexport PATH="%s:$PATH"\n'
                         % (dll, mdir, venv_bin_dir(vdir)))
-                if is_qwen4_model_dir(mdir):
+                if q4_env:
                     if env.get("YASAKANI_QWEN4_DLL"):
                         f.write('export YASAKANI_QWEN4_DLL="%s"\n' % env["YASAKANI_QWEN4_DLL"])
                     if qwen4_ple_cli_args(mdir, environ=env):
                         f.write('export YASAKANI_Q4_PLE_MODE="mmap"\n')
                 if pin:
                     f.write('export CUDA_VISIBLE_DEVICES="%s"\n' % pin)
-                if loop_passes > 1 and loop_path and model in LOOP_MODELS:
+                if loop_passes > 1 and loop_path and lp_ok_env:
                     f.write('export YASAKANI_LOOP="%d"\nexport YASAKANI_LOOP_ADAPTER="%s"\n' % (loop_passes, loop_path))
+                    if q4_env:
+                        f.write('export YASAKANI_LOOP_OMEGA="0.0"\nexport YSKN_LOOP_ADAPTER="%s"\nexport YSKN_LOOP_PASSES="%d"\nexport YSKN_LOOP_OMEGA="0.0"\n'
+                                % (loop_path, loop_passes))
             try:
                 os.chmod(envfile, 0o755)
             except OSError:
@@ -7425,22 +8589,27 @@ def main(argv=None):
             f.write("@echo off\nrem Run this in a command prompt, then type: yasakani chat   (or serve, bench, info ...)\n")
             f.write('set "YASAKANI_DLL=%s"\nset "YASAKANI_MODEL_DIR=%s"\nset "PATH=%s;%%PATH%%"\n'
                     % (dll, mdir, os.path.join(vdir, "Scripts")))
-            if is_qwen4_model_dir(mdir):
+            if q4_env:
                 if env.get("YASAKANI_QWEN4_DLL"):
                     f.write('set "YASAKANI_QWEN4_DLL=%s"\n' % env["YASAKANI_QWEN4_DLL"])
                 if qwen4_ple_cli_args(mdir, environ=env):
                     f.write('set "YASAKANI_Q4_PLE_MODE=mmap"\n')
             if pin:
                 f.write('set "CUDA_VISIBLE_DEVICES=%s"\n' % pin)
-            if loop_passes > 1 and loop_path and model in LOOP_MODELS:
+            if loop_passes > 1 and loop_path and lp_ok_env:
                 f.write('set "YASAKANI_LOOP=%d"\nset "YASAKANI_LOOP_ADAPTER=%s"\n' % (loop_passes, loop_path))
+                if q4_env:
+                    f.write('set "YASAKANI_LOOP_OMEGA=0.0"\nset "YSKN_LOOP_ADAPTER=%s"\nset "YSKN_LOOP_PASSES=%d"\nset "YSKN_LOOP_OMEGA=0.0"\n'
+                            % (loop_path, loop_passes))
 
+    cur_is_q4 = bool(is_qwen4_model_key(model) or is_qwen4_model_dir(mdir))
+    cur_loop_ok = is_loop_supported_model(model, is_qwen4=cur_is_q4, mdir=mdir) and (not a.model_dir or cur_is_q4)
     loop_passes = int(a.loop if a.loop is not None else (st.get("loop_passes") or 1))
-    if not (1 <= loop_passes <= LOOP_MAX) or a.model_dir or model not in LOOP_MODELS:
+    if not (1 <= loop_passes <= LOOP_MAX) or not cur_loop_ok:
         loop_passes = 1
-    loop_path = loop_adapter_path(home) if loop_adapter_ready(home) else None
+    loop_path = find_loop_adapter_for_model(home, model=model, model_dir=mdir, is_qwen4=cur_is_q4) if cur_loop_ok else None
     if loop_passes > 1 and not loop_path:
-        loop_path, ok_lp = ensure_loop_adapter(ui, home)
+        loop_path, ok_lp = ensure_loop_adapter(ui, home, model=model, model_dir=mdir, is_qwen4=cur_is_q4)
         if not ok_lp:
             loop_passes = 1
 
@@ -7493,9 +8662,12 @@ def main(argv=None):
             setup_reopen = None
             while True:                                 # once more for every model or loop mode the page switches to
                 storage_dir = get_storage_dir(home, st)
-                inst = [] if a.model_dir else installed_models(storage_dir, got, quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
-                avail = [] if a.model_dir else compatible_models(quality_fits, speed_fits=speed_fits, max32_fits=max32_fits)
-                eff_lp = loop_passes if (not a.model_dir and model in LOOP_MODELS and loop_path) else 1
+                inst = [] if a.model_dir else installed_models(storage_dir, got, quality_fits, speed_fits=speed_fits, max32_fits=max32_fits, total_mib=gpu["total"])
+                avail = [] if a.model_dir else compatible_models(quality_fits, speed_fits=speed_fits, max32_fits=max32_fits, total_mib=gpu["total"])
+                cur_is_q4 = bool(is_qwen4_model_key(model) or is_qwen4_model_dir(mdir))
+                cur_lp_ok = is_loop_supported_model(model, is_qwen4=cur_is_q4, mdir=mdir) and (not a.model_dir or cur_is_q4)
+                loop_path = find_loop_adapter_for_model(home, model=model, model_dir=mdir, is_qwen4=cur_is_q4) if cur_lp_ok else None
+                eff_lp = loop_passes if (cur_lp_ok and loop_path) else 1
                 live_setup = SetupManager(ui, a, home, state_path, st, save, gpu, gpu_watch, verdict, cuda, pin, qs_dir,
                                           baseline_used_mib=gpu.get("used"))
                 rc = run_web(ui, a, vpy, env, mdir, dll, model, pending, gpu_watch, inst, reopen, check_now, available=avail,
@@ -7510,20 +8682,41 @@ def main(argv=None):
                 storage_dir = get_storage_dir(home, st)
                 next_model = a.web_switch
                 req_loop = getattr(a, "web_switch_loop", None)
-                same_model = (not a.model_dir and next_model == model)
+                want_upgrade_v2 = bool(getattr(a, "web_switch_upgrade_v2", False))
+                same_custom_q4 = bool(a.model_dir and next_model == "custom" and is_qwen4_model_dir(mdir) and not want_upgrade_v2)
+                same_model = same_custom_q4 or (not a.model_dir and next_model == model and not want_upgrade_v2)
+                if not same_custom_q4:
+                    a.model_dir = None
+                    model = next_model
+                    mdir = os.path.join(storage_dir, "models", model)
+                next_is_q4 = bool(is_qwen4_model_key(model) or is_qwen4_model_dir(mdir))
+                next_lp_ok = is_loop_supported_model(model, is_qwen4=next_is_q4, mdir=mdir)
                 if req_loop is not None:
-                    next_loop = int(req_loop) if next_model in LOOP_MODELS else 1
+                    next_loop = int(req_loop) if next_lp_ok else 1
                 else:
-                    next_loop = loop_passes if next_model in LOOP_MODELS else 1
-                a.model_dir = None
-                model = next_model
-                mdir = os.path.join(storage_dir, "models", model)
+                    next_loop = loop_passes if next_lp_ok else 1
                 env = prepare_download_env(env, storage_dir)
                 env["YASAKANI_MODEL_DIR"] = mdir
-                if next_loop > 1 and not loop_adapter_ready(home):
-                    told_lp = open_check_server(ui, reopen, model, inst, gpu_watch, phase="downloading", available=avail)
+                next_lp_path = find_loop_adapter_for_model(home, model=model, model_dir=mdir, is_qwen4=next_is_q4) if next_lp_ok else None
+                if next_loop > 1 and not next_lp_path:
+                    lp_cancel = threading.Event()
+                    told_lp = open_check_server(ui, reopen, next_model, inst, gpu_watch, phase="loop_download", available=avail,
+                                                cancel_event=lp_cancel, setup=live_setup, is_qwen4=next_is_q4)
+                    lp_sess = getattr(told_lp, "_web_session", None) if told_lp is not None else None
+
+                    def _lp_prog(**kw):
+                        live_setup._update(**kw)
+                        if lp_sess is not None:
+                            lp_sess.set_progress(**kw)
+
+                    ok_lp = False
                     try:
-                        loop_path, ok_lp = ensure_loop_adapter(ui, home)
+                        loop_path, ok_lp = ensure_loop_adapter(
+                            ui, home, model=model, model_dir=mdir, is_qwen4=next_is_q4,
+                            progress_cb=_lp_prog, cancel_event=lp_cancel,
+                        )
+                    except SetupCancelled:
+                        loop_path, ok_lp = None, False
                     finally:
                         if told_lp is not None:
                             close_page_server(told_lp)
@@ -7531,8 +8724,8 @@ def main(argv=None):
                         model, mdir, loop_passes, a.model_dir = back
                         env["YASAKANI_MODEL_DIR"] = mdir
                         continue
-                elif next_loop > 1:
-                    loop_path = loop_adapter_path(home)
+                else:
+                    loop_path = next_lp_path
                 if same_model:
                     loop_passes = next_loop
                     st["loop_passes"] = loop_passes
@@ -7542,13 +8735,16 @@ def main(argv=None):
                 loop_passes = next_loop
                 print()
                 ui.say("picked", m=ui.t("m_" + model))
-                already_have = (
-                    (got.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json")))
-                    or (is_qwen4_model_key(model) and qwen4_folder_bootable(mdir, model))
-                )
+                if want_upgrade_v2 and is_qwen4_model_key(model):
+                    already_have = _qwen4_v2_weights_ready(mdir, model)
+                else:
+                    already_have = (
+                        (got.get(model) and os.path.isfile(os.path.join(mdir, "yasakani.json")))
+                        or (is_qwen4_model_key(model) and qwen4_folder_bootable(mdir, model))
+                    )
                 if not already_have:
                     if is_qwen4_model_key(model):
-                        q4_plan = plan_qwen4_download(storage_dir, model)
+                        q4_plan = plan_qwen4_download(storage_dir, model, upgrade_v2=want_upgrade_v2)
                         need_gb = max(1, int(round(q4_plan["required_free_bytes"] / 1e9)))
                     else:
                         need_gb = MODELS[model]["need_gb"]
@@ -7573,7 +8769,8 @@ def main(argv=None):
                     dl_cancelled = False
                     try:
                         dl_rc = fetch_model(ui, vpy, env, model, mdir, storage_dir=storage_dir,
-                                            progress_cb=_sw_prog, cancel_event=sw_cancel)
+                                            progress_cb=_sw_prog, cancel_event=sw_cancel,
+                                            upgrade_v2=want_upgrade_v2)
                         if dl_rc == 0 and model == "inkling2" and INK2_IMAGE and ink2_has_image(mdir) and not pillow_ok(vpy):
                             ui.say("pillow_add")
                             add_pillow(vpy)
@@ -7596,9 +8793,11 @@ def main(argv=None):
                         env["YASAKANI_MODEL_DIR"] = mdir
                         continue
                     got[model] = True
+                    if want_upgrade_v2:
+                        ok.pop(model, None)
                     save_state(state_path, st)
                 if is_qwen4_model_dir(mdir) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
-                    q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env)
+                    q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env, prefer_hip=is_rocm)
                     if q4_lib:
                         env["YASAKANI_QWEN4_DLL"] = q4_lib
                 context_note(gpu_watch.get(fresh=True)["used_mib"])
@@ -7650,8 +8849,19 @@ def main(argv=None):
                 return rc
         else:
             ui.say("load_note")
-            extra_lp = ("--loop", str(loop_passes), "--loop-adapter", loop_path) if (
-                cmd in ("serve", "chat", "bench") and loop_passes > 1 and loop_path and model in LOOP_MODELS) else ()
+            cli_is_q4 = bool(is_qwen4_model_key(model) or is_qwen4_model_dir(mdir))
+            cli_lp_ok = is_loop_supported_model(model, is_qwen4=cli_is_q4, mdir=mdir)
+            extra_lp = ()
+            if cmd in ("serve", "chat", "bench") and loop_passes > 1 and loop_path and cli_lp_ok:
+                extra_lp = ("--loop", str(loop_passes), "--loop-adapter", loop_path)
+                if cli_is_q4:
+                    extra_lp += ("--loop-omega", "0.0")
+                    ctx_p = plan_qwen4_safe_context(model, gpu=gpu, mdir=mdir, loop_passes=loop_passes)
+                    if ctx_p and ctx_p.get("max_ctx", 0) >= QWEN4_MIN_CONTEXT:
+                        extra_lp += ("--max-ctx", str(int(ctx_p["max_ctx"])))
+                env = apply_loop_env(env, model, loop_passes, loop_adapter=loop_path, is_qwen4=cli_is_q4, mdir=mdir)
+            else:
+                env = apply_loop_env(env, model, 1, is_qwen4=cli_is_q4, mdir=mdir)
             yk(cmd, *extra_lp)
         if action != "menu":
             break

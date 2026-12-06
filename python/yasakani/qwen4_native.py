@@ -8,6 +8,7 @@ Matches ``qwen4_capi.h`` byte-for-byte. Supports both real shared libraries
 from __future__ import annotations
 
 import ctypes as C
+import math
 import os
 import sys
 import threading
@@ -287,15 +288,59 @@ OPTIONAL_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     **VISION_SIGNATURES,
 }
 
+# Additive Looped-Qwen4 C ABI extensions (bound optionally so older DLLs keep supports_loop=False
+# and legacy ABI v1 25-symbol tables remain 100% unchanged).
+LOOP_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_loop_info": ([P, C.POINTER(I32), C.POINTER(F32)], I32),
+    "yskn_q4_set_loop_omega": ([P, F32], I32),
+}
 
-MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so")
+
+MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so", "libyskn_hip.so")
 QWEN4_LIBRARY_NAME = "yskn_qwen4.dll" if sys.platform == "win32" else "libyskn_qwen4.so"
 MAIN_LIBRARY_NAME = "yskn.dll" if sys.platform == "win32" else "libyskn.so"
+QWEN4_HIP_LIBRARY_NAME = "libyskn_qwen4_hip.so"
 
 
-def _candidate_paths(explicit: Optional[str]) -> List[Path]:
+def _is_rocm_environment(environ: Optional[Dict[str, str]] = None, plat: Optional[str] = None) -> bool:
+    """Best-effort detection of an AMD ROCm/HIP Linux environment without initializing HIP/CUDA."""
+    p = sys.platform if plat is None else plat
+    if p == "win32":
+        return False
+    env = os.environ if environ is None else environ
+    for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        if var in env and (env.get(var) or "").strip():
+            return True
+    for var in ("YASAKANI_ROCM_SMI", "YASAKANI_AMD_SMI"):
+        v = (env.get(var) or "").strip()
+        if v and v.lower() != "none":
+            return True
+    import shutil as _shutil
+    if not _shutil.which("nvidia-smi"):
+        if _shutil.which("rocm-smi") or _shutil.which("amd-smi") or os.path.isdir("/opt/rocm"):
+            return True
+    return False
+
+
+def _candidate_paths(
+    explicit: Optional[str],
+    *,
+    plat: Optional[str] = None,
+    prefer_hip: Optional[bool] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> List[Path]:
     out: List[Path] = []
     seen: set[str] = set()
+    p_sys = sys.platform if plat is None else plat
+    is_win = (p_sys == "win32")
+    env = os.environ if environ is None else environ
+    hip_first = _is_rocm_environment(env, plat=p_sys) if prefer_hip is None else bool(prefer_hip)
+    q4_names = (
+        ("yskn_qwen4.dll",)
+        if is_win
+        else ((QWEN4_HIP_LIBRARY_NAME, "libyskn_qwen4.so") if hip_first else ("libyskn_qwen4.so", QWEN4_HIP_LIBRARY_NAME))
+    )
+    main_names = ("yskn.dll",) if is_win else (("libyskn_hip.so", "libyskn.so") if hip_first else ("libyskn.so", "libyskn_hip.so"))
 
     def _add(p: Path) -> None:
         key = os.path.normcase(os.path.abspath(str(p)))
@@ -306,11 +351,14 @@ def _candidate_paths(explicit: Optional[str]) -> List[Path]:
     def _add_hint(raw: str) -> None:
         p = Path(raw)
         if p.is_dir():
-            _add(p / QWEN4_LIBRARY_NAME)
-            _add(p / MAIN_LIBRARY_NAME)
+            for n in q4_names:
+                _add(p / n)
+            for n in main_names:
+                _add(p / n)
         elif p.name.lower() in MAIN_LIBRARY_NAMES:
-            # Launcher/CLI often passes --dll engine/yskn.dll; prefer sibling yskn_qwen4.dll first!
-            _add(p.parent / QWEN4_LIBRARY_NAME)
+            # Launcher/CLI often passes --dll engine/yskn.dll or libyskn.so; prefer sibling yskn_qwen4 first!
+            for n in q4_names:
+                _add(p.parent / n)
             _add(p)
         else:
             _add(p)
@@ -319,10 +367,10 @@ def _candidate_paths(explicit: Optional[str]) -> List[Path]:
         _add_hint(explicit)
         return out
 
-    q4_env = (os.environ.get("YASAKANI_QWEN4_DLL") or "").strip()
+    q4_env = (env.get("YASAKANI_QWEN4_DLL") or "").strip()
     if q4_env:
         _add_hint(q4_env)
-    main_env = (os.environ.get("YASAKANI_DLL") or "").strip()
+    main_env = (env.get("YASAKANI_DLL") or "").strip()
     if main_env:
         _add_hint(main_env)
 
@@ -337,17 +385,31 @@ def _candidate_paths(explicit: Optional[str]) -> List[Path]:
     ]
     if len(here.parents) >= 2:
         root = here.parents[1]
-        search_dirs.extend(
-            [
-                root / "engine",
-                root / "bin",
-                root / "build" / "bin",
-                root / "build" / "bin" / "Release",
-                root / "build" / "Release",
-                root / "build_qwen4" / "bin",
-                root / "build_qwen4" / "Release",
-            ]
-        )
+        hip_dirs = [
+            root / "build_qwen4_hip" / "bin",
+            root / "build_qwen4_hip",
+            root / "build_hip" / "bin",
+            root / "build_hip" / "Release",
+            root / "build_hip",
+            root / "build_rocm" / "bin",
+            root / "build_rocm",
+        ]
+        std_dirs = [
+            root / "engine",
+            root / "bin",
+            root / "build" / "bin",
+            root / "build" / "bin" / "Release",
+            root / "build" / "Release",
+            root / "build_qwen4" / "bin",
+            root / "build_qwen4" / "Release",
+        ]
+        if hip_first and not is_win:
+            search_dirs.extend(hip_dirs)
+            search_dirs.extend(std_dirs)
+        else:
+            search_dirs.extend(std_dirs)
+            if not is_win:
+                search_dirs.extend(hip_dirs)
     # Also walk up ancestor folders (e.g. quickstart <home>/venv/Lib/site-packages/yasakani -> <home>/engine/)
     for anc in list(here.parents)[:5]:
         search_dirs.append(anc / "engine")
@@ -359,19 +421,29 @@ def _candidate_paths(explicit: Optional[str]) -> List[Path]:
             Path.cwd() / "bin",
         ]
     )
+    if not is_win:
+        search_dirs.extend([Path("/usr/local/lib"), Path("/usr/lib")])
 
-    # Prefer dedicated yskn_qwen4.{dll,so} across all search dirs before falling back to yskn.{dll,so}.
+    # Prefer dedicated yskn_qwen4.{dll,so} (and HIP builds on ROCm) across all search dirs before falling back to yskn.{dll,so}.
     for d in search_dirs:
-        _add(d / QWEN4_LIBRARY_NAME)
+        for n in q4_names:
+            _add(d / n)
     for d in search_dirs:
-        _add(d / MAIN_LIBRARY_NAME)
+        for n in main_names:
+            _add(d / n)
     return out
 
 
-def find_qwen4_library(explicit: Optional[str] = None) -> Path:
-    """Locate ``yskn_qwen4.dll`` (or ``yskn.dll`` carrying Qwen4 exports)."""
+def find_qwen4_library(
+    explicit: Optional[str] = None,
+    *,
+    plat: Optional[str] = None,
+    prefer_hip: Optional[bool] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> Path:
+    """Locate ``yskn_qwen4.dll`` / ``libyskn_qwen4.so`` (CUDA or ROCm HIP build, or ``yskn`` carrying Qwen4 exports)."""
     tried: List[str] = []
-    for p in _candidate_paths(explicit):
+    for p in _candidate_paths(explicit, plat=plat, prefer_hip=prefer_hip, environ=environ):
         tried.append(str(p))
         if p.is_file():
             return p.resolve()
@@ -430,20 +502,21 @@ class Qwen4NativeLib:
         if missing:
             raise Qwen4Error("Qwen4 library is missing required C ABI exports: " + ", ".join(missing))
 
-        for name, (argtypes, restype) in OPTIONAL_SIGNATURES.items():
-            f = getattr(self.dll, name, None)
-            if f is None:
-                continue
-            if hasattr(f, "argtypes") and not isinstance(f, C._CFuncPtr):
-                f.argtypes = argtypes
-                f.restype = restype
-            elif isinstance(f, C._CFuncPtr) and not getattr(f, "_mock_fixed_sig", False):
-                try:
+        for sig_map in (OPTIONAL_SIGNATURES, LOOP_SIGNATURES):
+            for name, (argtypes, restype) in sig_map.items():
+                f = getattr(self.dll, name, None)
+                if f is None:
+                    continue
+                if hasattr(f, "argtypes") and not isinstance(f, C._CFuncPtr):
                     f.argtypes = argtypes
                     f.restype = restype
-                except (AttributeError, TypeError):
-                    pass
-            self.fn[name] = f
+                elif isinstance(f, C._CFuncPtr) and not getattr(f, "_mock_fixed_sig", False):
+                    try:
+                        f.argtypes = argtypes
+                        f.restype = restype
+                    except (AttributeError, TypeError):
+                        pass
+                self.fn[name] = f
 
     @property
     def supports_truncate(self) -> bool:
@@ -460,6 +533,10 @@ class Qwen4NativeLib:
     @property
     def supports_vision(self) -> bool:
         return all(name in self.fn for name in VISION_SIGNATURES)
+
+    @property
+    def supports_loop(self) -> bool:
+        return all(name in self.fn for name in LOOP_SIGNATURES)
 
     def last_error(self) -> str:
         f = self.fn.get("yskn_q4_last_error")
@@ -649,6 +726,36 @@ class Qwen4Engine:
     @property
     def supports_vision(self) -> bool:
         return self.lib.supports_vision
+
+    @property
+    def supports_loop(self) -> bool:
+        return self.lib.supports_loop
+
+    def loop_info(self) -> Tuple[int, float]:
+        """Return active Looped-Qwen4 ``(passes, omega)``; gracefully returns ``(1, 0.0)`` on older DLLs."""
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_loop_info" not in self._f:
+                return (1, 0.0)
+            passes = C.c_int32(1)
+            omega = C.c_float(0.0)
+            rc = int(self._f["yskn_q4_loop_info"](self._handle, C.byref(passes), C.byref(omega)))
+            if rc == STATUS_ERR_UNSUPPORTED:
+                return (1, 0.0)
+            self._check(rc, "yskn_q4_loop_info")
+            return (int(passes.value), float(omega.value))
+
+    def set_loop_omega(self, omega: float) -> None:
+        """Dynamically update LoopCD-Hidden extrapolation weight ``omega`` in ``[-1.0, 1.0]``."""
+        om = float(omega)
+        if not math.isfinite(om) or om < -1.0 or om > 1.0:
+            raise ValueError(f"loop omega must be finite and in [-1.0, 1.0], got {omega!r}")
+        with self._lock:
+            self._need_open()
+            if "yskn_q4_set_loop_omega" not in self._f:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export yskn_q4_set_loop_omega")
+            rc = int(self._f["yskn_q4_set_loop_omega"](self._handle, C.c_float(om)))
+            self._check(rc, "yskn_q4_set_loop_omega")
 
     @property
     def vision_loaded(self) -> bool:

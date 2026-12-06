@@ -28,6 +28,71 @@
 #include <cstddef>
 #include <cstdint>
 
+// ---- Self-contained V100 (sm_70) + AMD ROCm HIP (gfx1100/gfx1201) portability macros ----
+#ifndef Q4_IS_HIP
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(YSKN_HIP)
+#define Q4_IS_HIP 1
+#else
+#define Q4_IS_HIP 0
+#endif
+#endif
+
+#ifndef Q4_FORCE_SM70
+#if defined(YSKN_FORCE_SM70_PATH) && (YSKN_FORCE_SM70_PATH + 0)
+#define Q4_FORCE_SM70 1
+#else
+#define Q4_FORCE_SM70 0
+#endif
+#endif
+
+#ifndef Q4_FORCE_AMD_SIM
+#if defined(YSKN_FORCE_AMD_SIM_PATH) && (YSKN_FORCE_AMD_SIM_PATH + 0)
+#define Q4_FORCE_AMD_SIM 1
+#else
+#define Q4_FORCE_AMD_SIM 0
+#endif
+#endif
+
+#ifndef Q4_NO_PTX
+#if Q4_IS_HIP || Q4_FORCE_AMD_SIM
+#define Q4_NO_PTX 1
+#else
+#define Q4_NO_PTX 0
+#endif
+#endif
+
+#ifndef Q4_HAS_SM80
+#if !Q4_NO_PTX && !Q4_FORCE_SM70 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#define Q4_HAS_SM80 1
+#else
+#define Q4_HAS_SM80 0
+#endif
+#endif
+
+#ifndef Q4_HAS_SM90
+#if !Q4_NO_PTX && !Q4_FORCE_SM70 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#define Q4_HAS_SM90 1
+#else
+#define Q4_HAS_SM90 0
+#endif
+#endif
+
+#ifndef Q4_HAS_SM120
+#if !Q4_NO_PTX && !Q4_FORCE_SM70 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#define Q4_HAS_SM120 1
+#else
+#define Q4_HAS_SM120 0
+#endif
+#endif
+
+#ifndef Q4_PORTABLE_BF16
+#if !Q4_HAS_SM80
+#define Q4_PORTABLE_BF16 1
+#else
+#define Q4_PORTABLE_BF16 0
+#endif
+#endif
+
 namespace yskn_q4 {
 
 // Optional LNORD Shared Expert (slot 8) fused directly into MoE W13 / SwiGLU / W2 / Combine!

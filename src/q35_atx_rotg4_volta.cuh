@@ -405,6 +405,12 @@ constexpr size_t r4_volta_wmma_smem() {
        + (size_t)4 * 48 * sizeof(float);        // s_m,s_l,s_c,s_pm =  768 B
 } // = 53,504 B (52.25 KB)
 
+#if defined(__HIP_PLATFORM_AMD__)
+static_assert(r4_volta_wmma_smem() + 16 <= 65536, "Volta WMMA RotG4 LDS exceeds AMD 64 KiB limit");
+#else
+static_assert(r4_volta_wmma_smem() + 16 <= 98304, "Volta WMMA RotG4 SMEM exceeds V100 96 KiB limit");
+#endif
+
 template <bool WITH_WK>
 __global__ void __launch_bounds__(192, 1)
 q35_atx_rotg4_volta_wmma_kernel(Q35AtxKvxArgs U) {
@@ -909,26 +915,49 @@ q35_atx_rotg4_volta_wmma_kernel(Q35AtxKvxArgs U) {
 
 // ============================================================================
 // Kernel 3: Volta Prefill FA2 RotG4 Attention (`M >= 128`, Fused Epilogue!)
-//   Grid:  ((M + 15) / 16, 1, kvh_n)  [reverse Q-block schedule]
-//   Block: 384 threads = 12 warps (6 M-tiles of 16 Q-rows x 2 D-halves of 128 dims)
-//   SMEM:  88,064 B (86.0 KB <= 96 KB on V100) — 0 B static SMEM!
+//   CUDA V100: Grid ((M+15)/16, 1, kvh_n), Block 384 (12 warps), 88,080 B SMEM (<= 96 KiB)
+//   AMD HIP:   Grid ((M+ 7)/ 8, 1, kvh_n), Block 192 ( 6 warps), 53,520 B LDS  (<= 64 KiB)
 // ============================================================================
-constexpr size_t r4_volta_fa2_smem() {
-  return (size_t)R4_FA2_BM * R4_D * sizeof(half)       // sQ   [96][256] = 49,152 B
-       + (size_t)R4_FA2_BN16 * R4_D * sizeof(half)     // sKV  [32][256] = 16,384 B
-       + (size_t)R4_FA2_BM * R4_FA2_BN16 * sizeof(float) // sS_f [96][32] = 12,288 B (aliases s_ep[12][256]!)
-       + (size_t)R4_FA2_BM * R4_FA2_BN16 * sizeof(half)  // sP_h [96][32] =  6,144 B
-       + (size_t)512 * sizeof(uint32_t)                // plut [512]     =  2,048 B
-       + (size_t)64 * sizeof(__half2)                  // s_rg [64]      =    256 B
-       + (size_t)2 * R4_FA2_BN16 * sizeof(float)       // s_ksc, s_vsc   =    256 B
-       + (size_t)4 * R4_FA2_BM * sizeof(float)         // s_m,s_l,s_c,s_pm = 1,536 B
-       + (size_t)4 * sizeof(int);                      // s_meta [4]     =     16 B
-} // = 88,080 B (86.02 KB <= 98,304 B V100 limit!)
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr int R4_VFA2_BQ      = 8;              // 8 tokens/CTA -> 48 Q-rows
+constexpr int R4_VFA2_BM      = R4_VFA2_BQ * 6; // 48 (3 M-tiles x 2 D-halves = 6 Wave32 waves)
+constexpr int R4_VFA2_NT      = 192;
+constexpr int R4_VFA2_EP_TOKS = 2;              // 4 epilogue passes x 2 tokens = 8 tokens
+#else
+constexpr int R4_VFA2_BQ      = R4_FA2_BQ;      // 16 tokens/CTA -> 96 Q-rows
+constexpr int R4_VFA2_BM      = R4_FA2_BM;      // 96 (6 M-tiles x 2 D-halves = 12 warps)
+constexpr int R4_VFA2_NT      = 384;
+constexpr int R4_VFA2_EP_TOKS = 4;              // 4 epilogue passes x 4 tokens = 16 tokens
+#endif
+constexpr int R4_VFA2_EP_ROWS = R4_VFA2_EP_TOKS * 6; // 12 (AMD) / 24 (CUDA)
 
-__global__ void __launch_bounds__(384, 1)
+constexpr size_t r4_volta_fa2_smem() {
+  return (size_t)R4_VFA2_BM * R4_D * sizeof(half)        // sQ   [48|96][256] = 24,576 | 49,152 B
+       + (size_t)R4_FA2_BN16 * R4_D * sizeof(half)       // sKV  [32][256]    = 16,384 B
+       + (size_t)R4_VFA2_BM * R4_FA2_BN16 * sizeof(float) // sS_f [48|96][32] =  6,144 | 12,288 B (aliases s_ep!)
+       + (size_t)R4_VFA2_BM * R4_FA2_BN16 * sizeof(half)  // sP_h [48|96][32] =  3,072 |  6,144 B
+       + (size_t)512 * sizeof(uint32_t)                  // plut [512]        =  2,048 B
+       + (size_t)64 * sizeof(__half2)                    // s_rg [64]         =    256 B
+       + (size_t)2 * R4_FA2_BN16 * sizeof(float)         // s_ksc, s_vsc      =    256 B
+       + (size_t)4 * R4_VFA2_BM * sizeof(float)          // s_m,s_l,s_c,s_pm  =    768 |  1,536 B
+       + (size_t)4 * sizeof(int);                        // s_meta [4]        =     16 B
+} // = 53,520 B (52.27 KiB <= 64 KiB AMD LDS) | 88,080 B (86.02 KiB <= 96 KiB V100 SMEM)
+
+#if defined(__HIP_PLATFORM_AMD__)
+static_assert(r4_volta_fa2_smem() <= 65536, "Volta FA2 RotG4 LDS exceeds AMD 64 KiB limit");
+#else
+static_assert(r4_volta_fa2_smem() <= 98304, "Volta FA2 RotG4 SMEM exceeds V100 96 KiB limit");
+#endif
+static_assert((size_t)(R4_VFA2_NT / 32) * 256 == (size_t)R4_VFA2_BM * R4_FA2_BN16,
+              "Volta FA2 s_ep does not match sS_f");
+static_assert((size_t)R4_VFA2_EP_ROWS * R4_D * sizeof(float) <=
+              r4_volta_fa2_smem() - (size_t)3 * R4_VFA2_BM * sizeof(float) - (size_t)4 * sizeof(int),
+              "Volta FA2 s_out overlaps s_l");
+
+__global__ void __launch_bounds__(R4_VFA2_NT, 1)
 q35_fa_volta_rotg4_kernel(Q35PfFa2Args A) {
   using namespace nvcuda;
-  constexpr int BM = R4_FA2_BM;   // 96 (16 tokens x 6 GQA heads)
+  constexpr int BM = R4_VFA2_BM;  // 48 (AMD) / 96 (CUDA)
   constexpr int BN = R4_FA2_BN16; // 32
   constexpr int G  = Q35_NH / Q35_KVH; // 6
   constexpr int D  = R4_D;             // 256
@@ -947,15 +976,15 @@ q35_fa_volta_rotg4_kernel(Q35PfFa2Args A) {
   float*    const s_c     = s_l + BM;
   float*    const s_pm    = s_c + BM;
   int*      const s_meta  = reinterpret_cast<int*>(s_pm + BM);
-  float*    const s_ep    = sS_f; // 12 * 256 floats = 12,288 B
+  float*    const s_ep    = sS_f; // 6*256 (AMD) / 12*256 (CUDA) floats
 
   const int tid   = (int)threadIdx.x;
-  const int warp  = tid >> 5;   // 0..11
+  const int warp  = tid >> 5;   // 0..5 (AMD) / 0..11 (CUDA)
   const int lane  = tid & 31;   // 0..31
-  const int tile  = warp >> 1;  // 0..5 (M-tile of 16 Q-rows)
+  const int tile  = warp >> 1;  // 0..2 (AMD) / 0..5 (CUDA) (M-tile of 16 Q-rows)
   const int part  = warp & 1;   // 0..1 (D-half of 128 dims; or K-half of 16 keys)
   const int q_blk = (int)gridDim.x - 1 - (int)blockIdx.x;
-  const int t0    = q_blk * R4_FA2_BQ;
+  const int t0    = q_blk * R4_VFA2_BQ;
   const int kvh   = (int)blockIdx.z;
   const int nh    = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
 
@@ -963,7 +992,7 @@ q35_fa_volta_rotg4_kernel(Q35PfFa2Args A) {
   const bool has_ring = (A.local_shift > 0 && (A.kring != nullptr || A.pf_kring != nullptr));
   if (tid == 0) {
     const int base   = *A.d_pos;
-    const int tk_max = min(t0 + R4_FA2_BQ - 1, A.M - 1);
+    const int tk_max = min(t0 + R4_VFA2_BQ - 1, A.M - 1);
     const int khi_v  = base + tk_max + 1;
     const int ntil_v = (khi_v + BN - 1) / BN;
     int lt_v = 0x7fffffff;
@@ -983,8 +1012,8 @@ q35_fa_volta_rotg4_kernel(Q35PfFa2Args A) {
     s_pm[tid] = 0.0f;
   }
 
-  // Load all 96 Q-rows ONCE into sQ[96][256] as half
-  for (int idx = tid; idx < BM * 32; idx += 384) {
+  // Load all BM Q-rows ONCE into sQ[BM][256] as half
+  for (int idx = tid; idx < BM * 32; idx += R4_VFA2_NT) {
     const int r  = idx >> 5;
     const int c  = idx & 31;
     const int tk = t0 + r / G;
@@ -1023,7 +1052,7 @@ q35_fa_volta_rotg4_kernel(Q35PfFa2Args A) {
     float*          const out_sc = kv ? s_vsc    : s_ksc;
     const float           emul   = kv ? 1.0f     : 0.0625f;
 
-    for (int idx = tid; idx < BN * 32; idx += 384) {
+    for (int idx = tid; idx < BN * 32; idx += R4_VFA2_NT) {
       const int key  = idx >> 5;
       const int c    = idx & 31;
       const int kidx = k0 + key;
@@ -1160,14 +1189,13 @@ q35_fa_volta_rotg4_kernel(Q35PfFa2Args A) {
   } // end KV loop
 
   // 6. Fused Combine + WHT256 + wo_gain/mu_v_raw + Gate + WHT512 + INT8 Quant Epilogue
-  //    Copy s_l[96] into a safe register/tail before reusing sm_dyn[0..24576) as s_out[24][256]!
-  //    Note: s_l sits at offset ~86 KB inside sm_dyn, well above s_out (0..24 KB), so s_l stays intact!
-  float* const s_out = reinterpret_cast<float*>(sm_dyn); // [24][256] = 24,576 B
+  //    Reuse sm_dyn[0..R4_VFA2_EP_ROWS*256*4) as s_out; s_l sits near the tail (checked by static_assert above).
+  float* const s_out = reinterpret_cast<float*>(sm_dyn); // [12|24][256] = 12,288 | 24,576 B
 
   #pragma unroll 1
   for (int pass = 0; pass < 4; ++pass) {
-    const int r_lo = 24 * pass;
-    const int r_hi = r_lo + 24;
+    const int r_lo = R4_VFA2_EP_ROWS * pass;
+    const int r_hi = r_lo + R4_VFA2_EP_ROWS;
     __syncthreads();
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -1188,9 +1216,9 @@ q35_fa_volta_rotg4_kernel(Q35PfFa2Args A) {
     }
     __syncthreads();
 
-    const int w_tok  = warp / 3;  // 0..3
+    const int w_tok  = warp / 3;  // 0..1 (AMD) / 0..3 (CUDA)
     const int pair_i = warp % 3;  // 0..2
-    const int tk     = t0 + 4 * pass + w_tok;
+    const int tk     = t0 + R4_VFA2_EP_TOKS * pass + w_tok;
     if (tk < A.M) {
       const int rl0   = 6 * w_tok + 2 * pair_i;
       const int head0 = kvh * G + 2 * pair_i;
@@ -1340,8 +1368,8 @@ static bool launch_q35_pf_fa2_rotg4_volta(const Q35PfFa2Args& A, cudaStream_t st
   if (g_volta_rotg4_ready[dev] < 0) init_q35_rotg4_volta_attrs();
   if (g_volta_rotg4_ready[dev] != 1) return false;
   const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
-  const dim3 grid((A.M + R4_FA2_BQ - 1) / R4_FA2_BQ, 1, kvh_n);
-  launch_k(q35_fa_volta_rotg4_kernel, grid, dim3(384), r4_volta_fa2_smem(), st, A);
+  const dim3 grid((A.M + R4_VFA2_BQ - 1) / R4_VFA2_BQ, 1, kvh_n);
+  launch_k(q35_fa_volta_rotg4_kernel, grid, dim3(R4_VFA2_NT), r4_volta_fa2_smem(), st, A);
   return true;
 }
 

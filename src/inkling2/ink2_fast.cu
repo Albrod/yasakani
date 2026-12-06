@@ -12,6 +12,10 @@
 #define FX13_G 8  // pairs of the pass per round of the shared sums
 
 namespace {
+#if defined(__HIP_PLATFORM_AMD__)
+using ::__ldg;
+using ::__ldcg;
+#endif
 
 __device__ __forceinline__ float fx_fp4(unsigned c) {  // E2M1 code in bits 0-3 -> twice its value (exact)
   return __fmul_rn(__uint_as_float(((c & 7u) << 22) | ((c & 8u) << 28)), __uint_as_float(0x7F000000u));
@@ -59,9 +63,13 @@ __device__ __forceinline__ float fx_xsum(float v) {
 // fx_xsum (a + b == b + a bit for bit). Lane l returns the sum of value (l >> 1) & 15.
 // selp in PTX: keeps both values in registers (a C select of array elements can turn the array into local memory)
 __device__ __forceinline__ float fx_sel(int p, float a, float b) {
+#if defined(__HIP_PLATFORM_AMD__)
+  return p ? a : b;
+#else
   float r;
   asm("{ .reg .pred q; setp.ne.s32 q, %3, 0; selp.f32 %0, %1, %2, q; }" : "=f"(r) : "f"(a), "f"(b), "r"(p));
   return r;
+#endif
 }
 template <int N>
 __device__ __forceinline__ void fx_half(float* v, int lane, int off) {
@@ -110,14 +118,23 @@ __device__ __forceinline__ void fx2_wait(const F2Launch& l) {
   if (!l.trig) fx2_trig();
 }
 __device__ __forceinline__ void fx2_span(const void* p, size_t n) {  // [p, p + n) into L2, by the threads of the block
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)p;
+  (void)n;
+#else
   const size_t a0 = (size_t)p & ~(size_t)127, a1 = (size_t)p + n;
   for (size_t o = a0 + (size_t)threadIdx.x * 128; o < a1; o += (size_t)blockDim.x * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"((const void*)o));
+#endif
 }
 __device__ __forceinline__ float4 fx_ld4(const float* p) { return __ldg((const float4*)p); }
 // The code word as seen inside a loop over pairs: an empty volatile asm, so the decoding is not hoisted out of the loop
 // (16 rows x 16 decoded values would not fit in the registers).
 __device__ __forceinline__ unsigned long long fx_opaque(unsigned long long c) {
+#if defined(__HIP_PLATFORM_AMD__)
+  asm volatile("" : "+v"(c));
+#else
   asm volatile("" : "+l"(c));
+#endif
   return c;
 }
 
@@ -553,7 +570,9 @@ __device__ __forceinline__ void fx2_spans(const F2Spans& s) {
     const long long nl = (long long)((a1 - a0 + 127) >> 7);
     for (long long q = g; q < nl; q += nt) {
       const void* ad = (const void*)(a0 + ((size_t)q << 7));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+      (void)ad;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       if (s.evict_last) asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(ad));
       else asm volatile("prefetch.global.L2 [%0];" ::"l"(ad));
 #else
@@ -1100,16 +1119,24 @@ int ink2_fast_smem_max(void) {
 }
 
 int ink2_fast_ptx_version(void) {
+#if defined(__HIP_PLATFORM_AMD__)
+  return 0;
+#else
   cudaFuncAttributes fa{};
   if (cudaFuncGetAttributes(&fa, fxcol<8, 0, 0, 0>) != cudaSuccess) {
     cudaGetLastError();
     return 0;
   }
   return fa.ptxVersion;
+#endif
 }
 
 static void fx_launch_pf(void (*k)(FxArgs, F2Launch, F2Spans), const FxArgs& a, const F2Spans& c, int grid, int block,
                          cudaStream_t s, bool pdl, const F2Launch& l) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)pdl;
+  k<<<grid, block, 0, s>>>(a, l, c);
+#else
   if (!pdl) {
     k<<<grid, block, 0, s>>>(a, l, c);
     return;
@@ -1124,9 +1151,14 @@ static void fx_launch_pf(void (*k)(FxArgs, F2Launch, F2Spans), const FxArgs& a, 
   cfg.attrs = at;
   cfg.numAttrs = 1;
   cudaLaunchKernelEx(&cfg, k, a, l, c);
+#endif
 }
 static void fx_launch_col(void (*k)(FxArgs, F2Launch, F2ColComb), const FxArgs& a, const F2ColComb& c, int grid, int block,
                           cudaStream_t s, bool pdl, const F2Launch& l) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)pdl;
+  k<<<grid, block, 0, s>>>(a, l, c);
+#else
   if (!pdl) {
     k<<<grid, block, 0, s>>>(a, l, c);
     return;
@@ -1141,10 +1173,15 @@ static void fx_launch_col(void (*k)(FxArgs, F2Launch, F2ColComb), const FxArgs& 
   cfg.attrs = at;
   cfg.numAttrs = 1;
   cudaLaunchKernelEx(&cfg, k, a, l, c);
+#endif
 }
 template <class A>
 static void fx_launch(void (*k)(A, F2Launch), const A& a, int grid, int block, int smem, cudaStream_t s, bool pdl,
                       const F2Launch& l) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)pdl;
+  k<<<grid, block, smem, s>>>(a, l);
+#else
   if (!pdl) {
     k<<<grid, block, smem, s>>>(a, l);
     return;
@@ -1160,10 +1197,15 @@ static void fx_launch(void (*k)(A, F2Launch), const A& a, int grid, int block, i
   cfg.attrs = at;
   cfg.numAttrs = 1;
   cudaLaunchKernelEx(&cfg, k, a, l);
+#endif
 }
 
 static void fx_launch_bar(void (*k)(BarArgs, F2Launch, FxArgs), const BarArgs& a, const FxArgs& c, int grid, int block,
                           cudaStream_t s, bool pdl, const F2Launch& l) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)pdl;
+  k<<<grid, block, 0, s>>>(a, l, c);
+#else
   if (!pdl) {
     k<<<grid, block, 0, s>>>(a, l, c);
     return;
@@ -1178,6 +1220,7 @@ static void fx_launch_bar(void (*k)(BarArgs, F2Launch, FxArgs), const BarArgs& a
   cfg.attrs = at;
   cfg.numAttrs = 1;
   cudaLaunchKernelEx(&cfg, k, a, l, c);
+#endif
 }
 
 // second set: the options of ink2_fast2.h (set by the backend) and the launch details of every fast kernel (per device)

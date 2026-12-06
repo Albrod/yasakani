@@ -35,37 +35,99 @@ __device__ __forceinline__ float ink2_bf16_hi(uint32_t u) {
   return __uint_as_float(u & 0xFFFF0000u);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t cvt_smem_ptr(const void* ptr) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
+#endif
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t addr = cvt_smem_ptr(ptr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+#else
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const unsigned long long p = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr));
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const unsigned long long rp = __shfl_sync(0xffffffffu, p, 8 * i + g);
+    r[i] = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(rp))[t];
+  }
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t addr = cvt_smem_ptr(ptr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+#else
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const unsigned long long p = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr));
+  #pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const unsigned long long rp = __shfl_sync(0xffffffffu, p, 8 * i + g);
+    r[i] = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(rp))[t];
+  }
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
                                                    const uint32_t (&b)[2], const float (&c)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
                : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
                  "r"(b[0]), "r"(b[1]),
                  "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+#else
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int g = lane >> 2, t = lane & 3;
+  float d0 = c[0], d1 = c[1], d2 = c[2], d3 = c[3];
+  auto dot2 = [](uint32_t x, uint32_t y) -> float {
+    return ink2_bf16_lo(x) * ink2_bf16_lo(y) + ink2_bf16_hi(x) * ink2_bf16_hi(y);
+  };
+  #pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int la = 4 * g + q;
+    const int lb0 = 8 * t + q;
+    const int lb1 = 8 * t + 4 + q;
+    const uint32_t A0 = __shfl_sync(0xffffffffu, a[0], la);
+    const uint32_t A1 = __shfl_sync(0xffffffffu, a[1], la);
+    const uint32_t A2 = __shfl_sync(0xffffffffu, a[2], la);
+    const uint32_t A3 = __shfl_sync(0xffffffffu, a[3], la);
+    const uint32_t B0c0 = __shfl_sync(0xffffffffu, b[0], lb0);
+    const uint32_t B1c0 = __shfl_sync(0xffffffffu, b[1], lb0);
+    const uint32_t B0c1 = __shfl_sync(0xffffffffu, b[0], lb1);
+    const uint32_t B1c1 = __shfl_sync(0xffffffffu, b[1], lb1);
+    d0 += dot2(A0, B0c0) + dot2(A2, B1c0);
+    d1 += dot2(A0, B0c1) + dot2(A2, B1c1);
+    d2 += dot2(A1, B0c0) + dot2(A3, B1c0);
+    d3 += dot2(A1, B0c1) + dot2(A3, B1c1);
+  }
+  d[0] = d0; d[1] = d1; d[2] = d2; d[3] = d3;
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_bf2_f32(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const __nv_bfloat162 v = __float22bfloat162_rn(make_float2(a, b));
   uint32_t u;
   memcpy(&u, &v, sizeof(u));
   return u;
+#else
+  auto f2bf = [](float f) -> uint32_t {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return u >> 16;
+  };
+  return f2bf(a) | (f2bf(b) << 16);
+#endif
 }
 
 __device__ __forceinline__ float warp_sum(float v) {

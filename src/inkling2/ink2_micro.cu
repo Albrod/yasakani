@@ -3,7 +3,11 @@
 // Micro measurements of the device (not part of the engine): what a kernel
 // launch costs, and what a barrier across all blocks of one kernel costs.
 // They decide how the kernels of a token are packaged.
+#if defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_cooperative_groups.h>
+#else
 #include <cooperative_groups.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <stdarg.h>
@@ -156,7 +160,11 @@ int ink2_cuda_microbench(char* report, int cap) {
         if (variant == 0) {
           int nn = n;
           void* args[2] = {&nn, &sink};
+#if defined(__HIP_PLATFORM_AMD__)
+          e = hipLaunchCooperativeKernel((const void*)mb_gridsync, dim3(grid), dim3(bs), args, 0, stream);
+#else
           e = cudaLaunchCooperativeKernel((void*)mb_gridsync, dim3(grid), dim3(bs), args, 0, stream);
+#endif
         } else if (variant == 1) {
           mb_spin<<<grid, bs, 0, stream>>>(n, grid, st, sink);
         } else {

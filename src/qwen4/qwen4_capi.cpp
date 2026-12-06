@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -38,13 +39,19 @@ inline int32_t map_exception(const std::exception& ex) {
   g_last_error = s;
   if (s.find("exceeds max_ctx") != std::string::npos) return YSKN_Q4_ERR_CTX_FULL;
   if (s.find("cancelled") != std::string::npos) return YSKN_Q4_ERR_CANCELLED;
-  if (s.find("Cannot open file") != std::string::npos) return YSKN_Q4_ERR_IO;
+  if (s.find("Cannot open file") != std::string::npos || s.find("cannot open") != std::string::npos ||
+      s.find("not found") != std::string::npos) return YSKN_Q4_ERR_IO;
   if (s.find("Invalid") != std::string::npos || s.find("Missing") != std::string::npos ||
-      s.find("Truncated") != std::string::npos || s.find("Unsupported") != std::string::npos) {
+      s.find("Truncated") != std::string::npos || s.find("Unsupported") != std::string::npos ||
+      s.find("q4_loop: invalid") != std::string::npos || s.find("q4_loop: missing") != std::string::npos ||
+      s.find("q4_loop: unrecognized") != std::string::npos || s.find("q4_loop: unsupported") != std::string::npos) {
     return YSKN_Q4_ERR_FORMAT;
   }
   if (s.find("out of memory") != std::string::npos) return YSKN_Q4_ERR_OOM_VRAM;
-  if (s.find("CUDA") != std::string::npos) return YSKN_Q4_ERR_CUDA;
+  if (s.find("CUDA") != std::string::npos || s.find("HIP") != std::string::npos ||
+      s.find("LDS/SMEM") != std::string::npos) {
+    return YSKN_Q4_ERR_CUDA;
+  }
   return YSKN_Q4_ERR_INTERNAL;
 }
 
@@ -79,9 +86,9 @@ YSKN_Q4_API yskn_q4_engine* yskn_q4_create(const yskn_q4_create_params* params) 
     }
     auto handle = std::make_unique<yskn_q4_engine>();
     handle->device = dev;
-    handle->default_use_graph = params->use_graph ? 1 : 0;
     handle->eng = std::make_unique<yskn_q4::EngineQwen4>(
         params->yq4_path, params->ple_path, max_ctx, use_rotg4, draft_path, params->ple_mode);
+    handle->default_use_graph = (params->use_graph && handle->eng->graph_allowed()) ? 1 : 0;
     return handle.release();
   } catch (const std::exception& ex) {
     map_exception(ex);
@@ -270,7 +277,7 @@ YSKN_Q4_API int32_t yskn_q4_info_get(const yskn_q4_engine* e, yskn_q4_info* out_
   out_info->draft_block_size = e->eng->has_dflash2() ? 8 : 0;
   out_info->vram_bytes = static_cast<uint64_t>(e->eng->vram_bytes());
   out_info->host_ple_bytes = static_cast<uint64_t>(e->eng->host_ple_bytes());
-  out_info->fixed_state_bytes = YSKN_Q4_FIXED_STATE_BYTES;
+  out_info->fixed_state_bytes = static_cast<uint64_t>(e->eng->fixed_state_bytes());
   return YSKN_Q4_OK;
 }
 
@@ -317,7 +324,15 @@ YSKN_Q4_API const char* yskn_q4_last_error(void) {
 }
 
 YSKN_Q4_API const char* yskn_q4_build_info(void) {
-  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1";
+#if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
+  return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop_q4=1";
+#elif defined(YSKN_FORCE_AMD_SIM_PATH)
+  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop_q4=1";
+#elif defined(YSKN_FORCE_SM70_PATH)
+  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop_q4=1";
+#else
+  return "abi=1;arch=qwen4;cuda=13020;sm=120a;pdl=1;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;loop_q4=1";
+#endif
 }
 
 YSKN_Q4_API int32_t yskn_q4_load_vision(yskn_q4_engine* e, const char* vision_yskn_path) {
@@ -435,6 +450,33 @@ YSKN_Q4_API int32_t yskn_q4_prefill_multimodal(yskn_q4_engine* e,
     }
     const int32_t nxt = e->eng->prefill_multimodal(v, vis_embeds_bf16, n_vis_toks, imgs, vids, nullptr);
     if (out_next_tok) *out_next_tok = nxt;
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_loop_info(const yskn_q4_engine* e,
+                                      int32_t* out_passes,
+                                      float* out_omega) {
+  clear_err();
+  if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
+  if (out_passes) *out_passes = e->eng->loop_passes();
+  if (out_omega) *out_omega = e->eng->loop_omega();
+  return YSKN_Q4_OK;
+}
+
+YSKN_Q4_API int32_t yskn_q4_set_loop_omega(yskn_q4_engine* e, float omega) {
+  clear_err();
+  if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
+  if (!std::isfinite(omega)) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Non-finite loop omega");
+  try {
+    cudaSetDevice(e->device);
+    if (!e->eng->has_loop()) {
+      if (omega == 0.0f) return YSKN_Q4_OK;
+      return set_err(YSKN_Q4_ERR_UNSUPPORTED, "Loop adapter is not active");
+    }
+    e->eng->set_loop_omega(omega);
     return YSKN_Q4_OK;
   } catch (const std::exception& ex) {
     return map_exception(ex);

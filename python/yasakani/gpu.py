@@ -99,7 +99,7 @@ _TESTED = re.compile(r"(^|\s)RTX 5090$")
 
 @dataclass(frozen=True)
 class GpuInfo:
-    """One row of nvidia-smi.  Values nvidia-smi could not give are None."""
+    """One row of nvidia-smi (or rocm-smi / amd-smi on AMD ROCm).  Values that could not be read are None."""
     index: int
     name: str
     uuid: Optional[str] = None
@@ -107,6 +107,7 @@ class GpuInfo:
     total_mib: Optional[int] = None
     used_mib: Optional[int] = None
     driver: Optional[str] = None
+    rocm_arch: Optional[str] = None
 
     @property
     def free_mib(self) -> Optional[int]:
@@ -120,13 +121,33 @@ class GpuInfo:
         return bool(_TESTED.search(self.name.strip())) and self.compute_cap in (None, (12, 0))
 
     @property
+    def is_rocm(self) -> bool:
+        """True when this GPU was discovered via AMD ROCm (rocm-smi / amd-smi)."""
+        return bool(self.rocm_arch) or (isinstance(self.driver, str) and self.driver.strip().lower().startswith("rocm"))
+
+    @property
+    def is_v100(self) -> bool:
+        """True for NVIDIA Tesla V100 (Volta, compute capability 7.0)."""
+        return self.compute_cap == (7, 0) or ("v100" in self.name.lower())
+
+    @property
+    def backend(self) -> str:
+        return "rocm" if self.is_rocm else "cuda"
+
+    @property
     def cc_text(self) -> str:
         return "%d.%d" % self.compute_cap if self.compute_cap else "?"
 
     @property
+    def arch_label(self) -> str:
+        if self.is_rocm:
+            return ("ROCm %s" % self.rocm_arch) if self.rocm_arch else "ROCm"
+        return "compute capability %s" % self.cc_text
+
+    @property
     def arch(self) -> str:
         """"ok" (7.0 Volta, 8.6 to 8.9, 12.x), "old" (below 8.6 except 7.0), "no-code" (9.x to 11.x, 13+)
-        or "unknown" (nvidia-smi did not tell)."""
+        or "unknown" (nvidia-smi did not tell / AMD ROCm)."""
         cc = self.compute_cap
         if cc is None:
             return "unknown"
@@ -184,6 +205,58 @@ def parse(text: str, fields: Sequence[str] = QUERY_FIELDS) -> List[GpuInfo]:
     return out
 
 
+_GFX_RE = re.compile(r"\b(gfx[0-9a-f]{3,5})\b", re.IGNORECASE)
+
+
+def infer_rocm_arch(name: Optional[str], hint: Optional[str] = None) -> Optional[str]:
+    """Extract or infer AMD ROCm GFX target (e.g. ``gfx1201``, ``gfx1100``, ``gfx90a``, ``gfx942``)."""
+    for raw in (hint, name):
+        if not raw:
+            continue
+        m = _GFX_RE.search(str(raw))
+        if m:
+            return m.group(1).lower()
+    low = (name or "").lower()
+    if any(k in low for k in ("rx 9070", "rx 9060", "r9700", "rdna 4", "rdna4", "navi 48")):
+        return "gfx1201"
+    if any(k in low for k in ("rx 7900", "w7900", "navi 31", "rdna 3", "rdna3")):
+        return "gfx1100"
+    if any(k in low for k in ("rx 7800", "rx 7700", "w7800", "navi 32")):
+        return "gfx1101"
+    if any(k in low for k in ("rx 7600", "w7600", "navi 33")):
+        return "gfx1102"
+    if any(k in low for k in ("mi300", "mi308", "mi325")):
+        return "gfx942"
+    if any(k in low for k in ("mi250", "mi210", "mi200")):
+        return "gfx90a"
+    return None
+
+
+def _mem_to_mib(val: object, unit: Optional[str] = None) -> Optional[int]:
+    """Convert a numeric memory quantity in B / KiB / MB / MiB / GB / GiB to integer MiB."""
+    if isinstance(val, dict):
+        return _mem_to_mib(val.get("value"), val.get("unit"))
+    if val is None or isinstance(val, bool):
+        return None
+    s = _value(str(val))
+    if s is None:
+        return None
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)", s)
+    if not m:
+        return None
+    num = float(m.group(1))
+    u = (unit or m.group(2) or "").strip().lower()
+    if u in ("", "mb", "mib"):
+        return int(round(num))
+    if u in ("b", "byte", "bytes"):
+        return int(num // MIB)
+    if u in ("kb", "kib"):
+        return int(round(num / 1024.0))
+    if u in ("gb", "gib"):
+        return int(round(num * 1024.0))
+    return int(round(num))
+
+
 def rocm_smi_path(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """The rocm-smi binary on Linux/ROCm systems.  ``YASAKANI_ROCM_SMI=none`` disables it."""
     env = os.environ if environ is None else environ
@@ -198,8 +271,22 @@ def rocm_smi_path(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
     return None
 
 
+def amd_smi_path(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The amd-smi binary on modern Linux/ROCm 6+ systems.  ``YASAKANI_AMD_SMI=none`` disables it."""
+    env = os.environ if environ is None else environ
+    if "YASAKANI_AMD_SMI" in env:
+        p = env["YASAKANI_AMD_SMI"].strip()
+        return p if p and p.lower() != "none" else None
+    p = shutil.which("amd-smi")
+    if p:
+        return p
+    if os.path.isfile("/opt/rocm/bin/amd-smi"):
+        return "/opt/rocm/bin/amd-smi"
+    return None
+
+
 def parse_rocm_smi_json(text: str) -> List[GpuInfo]:
-    """Parse ``rocm-smi --showproductname --showmeminfo vram --json`` -> list of GpuInfo (VRAM in MiB)."""
+    """Parse ``rocm-smi --showproductname --showmeminfo vram --json`` -> list of GpuInfo (VRAM in MiB + GFX arch)."""
     import json
     try:
         raw = json.loads(text)
@@ -228,30 +315,154 @@ def parse_rocm_smi_json(text: str) -> List[GpuInfo]:
         used_b = _int(_value(str(info.get("VRAM Total Used Memory (B)") or "")))
         total_mib = (tot_b // MIB) if (tot_b is not None and tot_b > 0) else None
         used_mib = (used_b // MIB) if (used_b is not None and used_b >= 0) else None
-        out.append(GpuInfo(index=idx, name=name, uuid=None, compute_cap=None,
-                           total_mib=total_mib, used_mib=used_mib, driver="ROCm"))
+        if total_mib is None:
+            for k_tot in ("VRAM Total Memory (MiB)", "VRAM Total Memory (MB)", "VRAM Total"):
+                if info.get(k_tot) is not None:
+                    total_mib = _mem_to_mib(info.get(k_tot), "MiB")
+                    if total_mib is not None:
+                        break
+        if used_mib is None:
+            for k_used in ("VRAM Total Used Memory (MiB)", "VRAM Total Used Memory (MB)", "VRAM Used"):
+                if info.get(k_used) is not None:
+                    used_mib = _mem_to_mib(info.get(k_used), "MiB")
+                    if used_mib is not None:
+                        break
+        arch_hint = (
+            _value(str(info.get("GFX Version") or ""))
+            or _value(str(info.get("Target Graphics Version") or ""))
+            or _value(str(info.get("gfx_version") or ""))
+            or _value(str(info.get("Architecture") or ""))
+            or _value(str(info.get("Card SKU") or ""))
+        )
+        rocm_arch = infer_rocm_arch(name, arch_hint)
+        uid = _value(str(info.get("Unique ID") or info.get("UUID") or ""))
+        out.append(GpuInfo(index=idx, name=name, uuid=uid, compute_cap=None,
+                           total_mib=total_mib, used_mib=used_mib, driver="ROCm", rocm_arch=rocm_arch))
     return out
+
+
+def parse_amd_smi_json(text: str) -> List[GpuInfo]:
+    """Parse ``amd-smi static --asic --vram --json`` / ``amd-smi list --json`` / ``amd-smi monitor`` JSON outputs."""
+    import json
+    try:
+        raw = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    entries: List[dict] = []
+    if isinstance(raw, list):
+        entries = [e for e in raw if isinstance(e, dict)]
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("gpu_data"), list):
+            entries = [e for e in raw["gpu_data"] if isinstance(e, dict)]
+        elif isinstance(raw.get("gpus"), list):
+            entries = [e for e in raw["gpus"] if isinstance(e, dict)]
+        else:
+            for k, v in sorted(raw.items()):
+                if isinstance(v, dict) and re.fullmatch(r"(?:gpu|card)\d+", str(k).strip().lower()):
+                    item = dict(v)
+                    if "gpu" not in item:
+                        item["gpu"] = int(re.sub(r"[^0-9]", "", str(k)) or "0")
+                    entries.append(item)
+    out: List[GpuInfo] = []
+    for n, item in enumerate(entries):
+        idx = _int(_value(str(item.get("gpu") if item.get("gpu") is not None else item.get("index", n))))
+        if idx is None:
+            idx = n
+        asic = item.get("asic") if isinstance(item.get("asic"), dict) else {}
+        vram = item.get("vram") if isinstance(item.get("vram"), dict) else {}
+        mem = item.get("mem_usage") if isinstance(item.get("mem_usage"), dict) else {}
+        name = (
+            _value(str(asic.get("market_name") or ""))
+            or _value(str(asic.get("asic_name") or ""))
+            or _value(str(item.get("market_name") or ""))
+            or _value(str(item.get("name") or ""))
+            or ("AMD Radeon GPU %d" % idx)
+        )
+        arch_hint = (
+            _value(str(asic.get("target_graphics_version") or ""))
+            or _value(str(asic.get("gfx_target_version") or ""))
+            or _value(str(item.get("target_graphics_version") or ""))
+            or _value(str(item.get("gfx_target_version") or ""))
+            or _value(str(item.get("gfx_version") or ""))
+        )
+        rocm_arch = infer_rocm_arch(name, arch_hint)
+        total_mib = (
+            _mem_to_mib(vram.get("size"))
+            or _mem_to_mib(mem.get("total_vram"))
+            or _mem_to_mib(item.get("vram_total_mb"), "MiB")
+            or _mem_to_mib(item.get("vram_total_bytes"), "B")
+        )
+        used_mib = _mem_to_mib(vram.get("used"))
+        if used_mib is None:
+            used_mib = _mem_to_mib(mem.get("used_vram"))
+        if used_mib is None:
+            used_mib = _mem_to_mib(item.get("vram_used_mb"), "MiB")
+        if used_mib is None:
+            used_mib = _mem_to_mib(item.get("vram_used_bytes"), "B")
+        if total_mib is not None and total_mib <= 0:
+            total_mib = None
+        if used_mib is not None and used_mib < 0:
+            used_mib = None
+        uid = _value(str(item.get("uuid") or asic.get("asic_serial") or ""))
+        out.append(GpuInfo(index=idx, name=name, uuid=uid, compute_cap=None,
+                           total_mib=total_mib, used_mib=used_mib, driver="ROCm", rocm_arch=rocm_arch))
+    out.sort(key=lambda g: g.index)
+    return out
+
+
+def query_amd_smi(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run,
+                  timeout: float = 15) -> Optional[List[GpuInfo]]:
+    """Query AMD GPUs via amd-smi (ROCm 6+) when nvidia-smi/rocm-smi is unavailable."""
+    exe = amd_smi_path(environ)
+    if not exe:
+        return None
+    for args in (
+        [exe, "static", "--asic", "--vram", "--json"],
+        [exe, "list", "--json"],
+    ):
+        try:
+            r = run(args, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        if r.returncode == 0:
+            gpus = parse_amd_smi_json(r.stdout or "")
+            if gpus:
+                # Best-effort live used VRAM merge from `amd-smi monitor -v --json` when static omitted used_mib.
+                if any(g.used_mib is None for g in gpus):
+                    try:
+                        rm = run([exe, "monitor", "-v", "--json"], capture_output=True, text=True, timeout=timeout)
+                        if rm.returncode == 0:
+                            mon = {m.index: m.used_mib for m in parse_amd_smi_json(rm.stdout or "") if m.used_mib is not None}
+                            gpus = [
+                                replace(g, used_mib=mon.get(g.index, g.used_mib))
+                                if g.used_mib is None else g
+                                for g in gpus
+                            ]
+                    except (OSError, subprocess.SubprocessError, ValueError):
+                        pass
+                return gpus
+    return None
 
 
 def query_rocm(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run,
                timeout: float = 15) -> Optional[List[GpuInfo]]:
-    """Query AMD Radeon GPUs via rocm-smi when nvidia-smi is unavailable."""
+    """Query AMD Radeon / Instinct GPUs via rocm-smi (falling back to amd-smi) when nvidia-smi is unavailable."""
     exe = rocm_smi_path(environ)
-    if not exe:
-        return None
-    try:
-        r = run([exe, "--showproductname", "--showmeminfo", "vram", "--json"],
-                capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    if r.returncode != 0:
-        return None
-    gpus = parse_rocm_smi_json(r.stdout or "")
-    return gpus if gpus else None
+    if exe:
+        try:
+            r = run([exe, "--showproductname", "--showmeminfo", "vram", "--json"],
+                    capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            r = None
+        if r is not None and r.returncode == 0:
+            gpus = parse_rocm_smi_json(r.stdout or "")
+            if gpus:
+                return gpus
+    return query_amd_smi(environ, run=run, timeout=timeout)
 
 
 def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run, timeout: float = 15) -> Optional[List[GpuInfo]]:
-    """Every GPU nvidia-smi (or rocm-smi on AMD ROCm systems) lists, or None when neither can be asked."""
+    """Every GPU nvidia-smi (or rocm-smi / amd-smi on AMD ROCm systems) lists, or None when none can be asked."""
     env = os.environ if environ is None else environ
     exe = smi_path(env)
     if exe:
@@ -266,8 +477,8 @@ def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subproces
                 if gpus:
                     return gpus
                 break
-    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless YASAKANI_ROCM_SMI is set.
-    if "YASAKANI_NVIDIA_SMI" in env and not exe and "YASAKANI_ROCM_SMI" not in env:
+    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless ROCm SMI is configured.
+    if "YASAKANI_NVIDIA_SMI" in env and not exe and "YASAKANI_ROCM_SMI" not in env and "YASAKANI_AMD_SMI" not in env:
         return None
     return query_rocm(env, run=run, timeout=timeout)
 
@@ -310,9 +521,11 @@ class Detected:
         if None in totals or None in frees:
             return None
         caps = [g.compute_cap for g in self.candidates if g.compute_cap]
+        rocm_arches = sorted({g.rocm_arch for g in self.candidates if g.rocm_arch})
         t, f = min(totals), min(frees)
         return replace(self.candidates[0], name="the smallest of %d GPUs" % len(self.candidates), uuid=None, total_mib=t,
-                       used_mib=t - f, compute_cap=min(caps) if caps else None)
+                       used_mib=t - f, compute_cap=min(caps) if caps else None,
+                       rocm_arch=rocm_arches[0] if len(rocm_arches) == 1 else None)
 
 
 def _pci_order(env: Mapping[str, str]) -> bool:
@@ -325,7 +538,7 @@ def has_uuid(g: Optional[GpuInfo]) -> bool:
 
 
 def _is_rocm_gpus(gpus: Sequence[GpuInfo]) -> bool:
-    return bool(gpus) and all(g.driver == "ROCm" for g in gpus)
+    return bool(gpus) and all(g.is_rocm for g in gpus)
 
 
 def _rocm_visible(gpus: Sequence[GpuInfo], env: Mapping[str, str]) -> List[GpuInfo]:
@@ -521,7 +734,10 @@ def untested_note(det: Detected) -> Optional[str]:
     if not det.untested:
         return None
     g = det.gpu
-    what = "%s (compute capability %s)" % (g.name, g.cc_text) if g else "this PC's GPUs (%s)" % ", ".join(sorted({x.name for x in det.candidates}))
+    if g:
+        what = "%s (%s)" % (g.name, g.arch_label)
+    else:
+        what = "this PC's GPUs (%s)" % ", ".join(sorted({x.name for x in det.candidates}))
     note = ("note: %s - YASAKANI runs on it since 0.1.3, but it is not optimized or tested there (it is tested on the RTX 5090 only); "
             "speed and operation are not guaranteed." % what)
     if g and g.arch in ("old", "no-code"):
@@ -796,7 +1012,7 @@ def _which_gpu(det: Detected, sizes: Sequence[int], model_max: int, *, os_name: 
         return ""
     s = "That is nvidia-smi's GPU %d (%s)" % (g.index, g.name)
     if det.numbered:
-        room = [o for o in det.gpus if o.index != g.index and o.arch == "ok" and o.free_mib is not None
+        room = [o for o in det.gpus if o.index != g.index and o.arch not in ("old", "no-code") and o.free_mib is not None
                 and choose(o.free_mib, sizes[0], sizes[1], sizes[2], model_max, tight=_is_tight_12gb(o, sizes[0]),
                            extra_margin_mib=platform_margin_mib(os_name, o.total_mib))[0] >= MIN_CONTEXT]
         if room:

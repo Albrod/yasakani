@@ -262,6 +262,20 @@ YSKN_Q4_API int32_t         yskn_q4_prefill_multimodal(yskn_q4_engine* e,
                                                        int32_t n_videos,
                                                        int32_t* out_next_tok);
 
+/* =========================================================================
+ * Optional Open-Channel Pure-Recurrence Loop Adapter (`Looped-Qwen4-35B-A3B`)
+ * (Additive — 100% backward compatible with ABI v1; configured at creation via
+ *  `YSKN_Q4_LOOP_ADAPTER` / `YSKN_LOOP_ADAPTER` and `YSKN_LOOP_*` env vars.)
+ * ========================================================================= */
+/* Query active loop pass count (`1` when disabled, `2..8` when active) and LoopCD omega. */
+YSKN_Q4_API int32_t         yskn_q4_loop_info(const yskn_q4_engine* e,
+                                              int32_t* out_passes,
+                                              float* out_omega);
+
+/* Dynamically update LoopCD extrapolation weight `omega` (rebuilds CUDA Graphs if changed). */
+YSKN_Q4_API int32_t         yskn_q4_set_loop_omega(yskn_q4_engine* e,
+                                                   float omega);
+
 #ifdef __cplusplus
 }
 #endif

@@ -4,7 +4,9 @@
 // Build with -fmad=false: plain a * b + c stays unfused, KFMA is the fused form.
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#if !defined(__HIP_PLATFORM_AMD__)
 #include <cuda_fp8.h>
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -107,6 +109,11 @@ struct CudaBackend : Backend {
   bool volta_path() override { return use_volta; }
 
   bool set_draft_l2(int mib) override {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void)mib;
+    draft_l2_bytes = 0;
+    return mib == 0;
+#else
     bind_dev();
     if (!mib) {
       draft_l2_bytes = 0;
@@ -122,6 +129,7 @@ struct CudaBackend : Backend {
     if (static_cast<size_t>(window) < bytes) bytes = static_cast<size_t>(window);
     draft_l2_bytes = bytes;
     return true;
+#endif
   }
   int packed_prompt = 0;  // 0 off, 1 TC GEMM (BF16 on sm_80+, FP16 WMMA on Volta), 2 legacy scalar prompt_packed
   bool set_packed_prompt(int mode) override {
@@ -196,6 +204,7 @@ struct CudaBackend : Backend {
   void run(int kid, const void* args, int grid, int block) override {
     if (failed) return;
     bind_dev();
+#if !defined(__HIP_PLATFORM_AMD__)
     if (kid == KID_dfold && draft_l2_bytes) {
       const auto& a = *static_cast<const DFoldArgs*>(args);
       const void* weights = a.fp ? static_cast<const void*>(a.fp) : a.f16 ? static_cast<const void*>(a.f16) : a.f32;
@@ -219,6 +228,7 @@ struct CudaBackend : Backend {
       if (error != cudaSuccess) fail("drafter cache hint", error);
       return;
     }
+#endif
     if (packed_prompt == 1 &&
         (kid == KID_pgemvcm || kid == KID_pgemvcm8 || kid == KID_pgemvcm4 || kid == KID_pgemvcm2 ||
          kid == KID_pgemvc || kid == KID_pgemvc8 || kid == KID_pgemvc4 || kid == KID_pgemvc2 ||
@@ -399,6 +409,9 @@ struct CudaBackend : Backend {
   bool pdl = false;  // launch with programmatic stream serialization (sm_90 and later)
   template <class A>
   void launch(void (*k)(A), const A& a, int grid, int block) {
+#if defined(__HIP_PLATFORM_AMD__)
+    k<<<grid, block, 0, stream>>>(a);
+#else
     if (!pdl) {
       k<<<grid, block, 0, stream>>>(a);
       return;
@@ -414,11 +427,17 @@ struct CudaBackend : Backend {
     cfg.attrs = at;
     cfg.numAttrs = 1;
     cudaLaunchKernelEx(&cfg, k, a);
+#endif
   }
   // Only when the code that runs was compiled for sm_90 or later (it then has the griddepcontrol prologue): a library
   // with PTX for an older target compiled at load time on a new card must not be launched as dependents.
   bool set_pdl(bool on) override {
     bind_dev();
+#if defined(__HIP_PLATFORM_AMD__)
+    (void)on;
+    pdl = false;
+    return false;
+#else
     if (use_volta) {
       pdl = false;
       return false;
@@ -430,6 +449,7 @@ struct CudaBackend : Backend {
     cudaGetLastError();
     pdl = on && maj >= 9 && code90;
     return pdl;
+#endif
   }
   int fast_cc = -1;
   int fast_level() override {
@@ -884,6 +904,9 @@ Backend* ink2_make_cuda_backend_dev(int device_id, char* errbuf, int err_cap) {
     delete b;
     return nullptr;
   }
+#if defined(__HIP_PLATFORM_AMD__)
+  b->use_volta = true;
+#else
   int maj = 0, mnr = 0;
   cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_id);
   cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, device_id);
@@ -891,6 +914,7 @@ Backend* ink2_make_cuda_backend_dev(int device_id, char* errbuf, int err_cap) {
   int ptx_ver = (cudaFuncGetAttributes(&fa, kk_norm) == cudaSuccess) ? fa.ptxVersion : 0;
   cudaGetLastError();
   b->use_volta = env_volta_path() || (maj * 10 + mnr < 80) || (ptx_ver > 0 && ptx_ver < 80);
+#endif
   return b;
 }
 

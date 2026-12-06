@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -14,10 +15,22 @@
 
 using namespace yskn_q4;
 
+namespace {
+void cli_set_env(const char* name, const std::string& value) {
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  setenv(name, value.c_str(), 1);
+#endif
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::setvbuf(stderr, nullptr, _IONBF, 0);
   std::string model_path, ple_path, ref_json, dflash2_path, dflash_prompt_json;
+  std::string loop_adapter_path, loop_passes_str, loop_omega_str, loop_ref_str;
+  bool loop_zero = false;
   int max_ctx = 32768;
   bool use_rotg4 = true;
   bool use_graph = true;
@@ -45,17 +58,28 @@ int main(int argc, char** argv) {
     else if (a == "--verify-ref" && i + 1 < argc) ref_json = argv[++i];
     else if (a == "--bench" && i + 1 < argc) bench_steps = std::stoi(argv[++i]);
     else if (a == "--bench-prompt" && i + 1 < argc) bench_prompt = std::stoi(argv[++i]);
+    else if (a == "--loop-adapter" && i + 1 < argc) loop_adapter_path = argv[++i];
+    else if (a == "--loop-passes" && i + 1 < argc) loop_passes_str = argv[++i];
+    else if (a == "--loop-omega" && i + 1 < argc) loop_omega_str = argv[++i];
+    else if (a == "--loop-ref" && i + 1 < argc) loop_ref_str = argv[++i];
+    else if (a == "--loop-zero") loop_zero = true;
   }
   if (model_path.empty() || ple_path.empty()) {
-    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
+    std::fprintf(stderr, "Usage: qwen4_cli --model <file.yq4> --ple <file.ple8|.ple4> [--dflash2 <file.yskn>] [--loop-adapter <path>] [--loop-passes <1..8>] [--loop-omega <F>] [--max-ctx 32768] [--kv-bf16|--kv-rotg4] [--verify-ref ref_dump.json] [--bench 128] [--bench-prompt 512]\n");
     return 2;
   }
+  if (!loop_adapter_path.empty()) cli_set_env("YSKN_Q4_LOOP_ADAPTER", loop_adapter_path);
+  if (!loop_passes_str.empty()) cli_set_env("YSKN_LOOP_PASSES", loop_passes_str);
+  if (!loop_omega_str.empty()) cli_set_env("YSKN_LOOP_OMEGA", loop_omega_str);
+  if (!loop_ref_str.empty()) cli_set_env("YSKN_LOOP_REF", loop_ref_str);
+  if (loop_zero) cli_set_env("YSKN_LOOP_ZERO", "1");
 
   try {
     auto t0 = std::chrono::steady_clock::now();
     EngineQwen4 eng(model_path, ple_path, max_ctx, use_rotg4, dflash2_path);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("Loaded in %.2fs.\n", load_s);
+    use_graph = use_graph && eng.graph_allowed();
+    std::printf("Loaded in %.2fs (%s, graph=%d).\n", load_s, eng.backend_tag().c_str(), use_graph ? 1 : 0);
 
     if (!ref_json.empty()) {
       std::ifstream f(ref_json);
@@ -109,6 +133,7 @@ int main(int argc, char** argv) {
       std::printf("\n");
 
       if (do_bisect) {
+        const int orig_pdl_mask = q4_get_pdl_mask();
         std::printf("\n=== PDL Domain Bisect (single load!) ===\n");
         const int masks[] = {0, 1, 2, 4, 8, 16, 32, 63};
         const char* names[] = {"NONE(0)", "HC(1)", "GDN(2)", "QSA(4)", "LIN(8)", "MOE(16)", "ARG(32)", "ALL(63)"};
@@ -135,7 +160,7 @@ int main(int argc, char** argv) {
           for (size_t s = 0; s < std::min<size_t>(8, gg.size()); ++s) std::printf("%d ", gg[s]);
           std::printf("\n");
         }
-        q4_set_pdl_mask(63);
+        q4_set_pdl_mask(orig_pdl_mask);
       }
 
       if (eng.has_dflash2()) {

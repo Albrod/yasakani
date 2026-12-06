@@ -27,7 +27,13 @@ __device__ __forceinline__ void f2_trigger() {
   asm volatile("griddepcontrol.launch_dependents;" :::);
 #endif
 }
-__device__ __forceinline__ void f2_pf_line(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
+__device__ __forceinline__ void f2_pf_line(const void* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)p;
+#else
+  asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+#endif
+}
 __device__ __forceinline__ void f2_pf_bulk(const void* p, unsigned n) {
 #if F2_SM90
   asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(n) : "memory");
@@ -991,6 +997,10 @@ __global__ void __launch_bounds__(MAXT, MINB) kf2_gemvm2(F2GemvM2 m, F2Launch l)
 namespace {
 template <class A>
 void f2_launch(void (*k)(A, F2Launch), const A& a, const F2Launch& l, int grid, int block, cudaStream_t s, bool pdl) {
+#if defined(__HIP_PLATFORM_AMD__)
+  (void)pdl;
+  k<<<grid, block, 0, s>>>(a, l);
+#else
   if (!pdl) {
     k<<<grid, block, 0, s>>>(a, l);
     return;
@@ -1005,6 +1015,7 @@ void f2_launch(void (*k)(A, F2Launch), const A& a, const F2Launch& l, int grid, 
   cfg.attrs = at;
   cfg.numAttrs = 1;
   cudaLaunchKernelEx(&cfg, k, a, l);
+#endif
 }
 // resident blocks of a kernel on the whole device (cached per device, kernel and block size)
 template <class A>

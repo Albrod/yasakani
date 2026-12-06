@@ -27,14 +27,11 @@ __device__ __forceinline__ float q4_kvx_sign(int d) {
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16_u16(float f) {
-  __nv_bfloat16 b = __float2bfloat16_rn(f);
-  uint16_t u;
-  memcpy(&u, &b, 2);
-  return u;
+  return q4_f32_to_bf16_u16(f);
 }
 
 __device__ __forceinline__ float bf16_u16_to_f32(uint16_t u) {
-  return __uint_as_float(uint32_t(u) << 16);
+  return q4_bf16_u16_to_f32(u);
 }
 
 __device__ __forceinline__ float block_fwht256(float x, float* sh256, bool inverse) {
@@ -315,8 +312,7 @@ __global__ void __launch_bounds__(256, 4) k_qsa_prep_fused_pdl(
         const float sc = fmaxf(vmax * (1.0f / 448.0f), 1e-12f);
         const int g_idx = tpos >> 2;
         if (d < 128) {
-          __nv_fp8_e4m3 q8(val / sc);
-          kp_fp8[size_t(g_idx) * 128 + d] = q8.__x;
+          kp_fp8[size_t(g_idx) * 128 + d] = q4_f32_to_e4m3_u8(val / sc);
         }
         if (d == 0) kp_sc[g_idx] = sc;
         acc = 0.0f;
@@ -658,15 +654,14 @@ __global__ void __launch_bounds__(256, 4) k_qsa_attn_combine_pdl(
 //   - SMEM LUT + native cvt.rn.bf16x2.f32 eliminates constant-cache replay in RotG4 KV decode!
 // ============================================================================
 __device__ __forceinline__ uint32_t qsa_pack_bf16x2(float a, float b) {
-  const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
-  return *reinterpret_cast<const uint32_t*>(&v);
+  return q4_pack_bf16x2_u32(a, b);
 }
 
 __device__ __forceinline__ void qsa_mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -767,6 +762,7 @@ __global__ void __launch_bounds__(128, 4) k_qsa_attn_prefill_tc(
     Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx,
     const int32_t* __restrict__ d_pos0, int kv_stride, bool inv_fwht_out,
     float* __restrict__ out4096, __half* __restrict__ out4096_h) {
+#if Q4_HAS_SM80
   __shared__ union {
     uint32_t k[32][132];   // 32 KV x 256 bf16 (+4 u32 pad -> 0 bank conflicts, 16.9 KiB)
     uint32_t vt[256][17];  // 256 dims x 16 bf16x2 pairs (XOR-swizzled -> 0 write conflicts, 17.4 KiB)
@@ -1006,6 +1002,10 @@ __global__ void __launch_bounds__(128, 4) k_qsa_attn_prefill_tc(
       if (out4096_h) out4096_h[base + d] = __float2half_rn(y);
     }
   }
+#else
+  (void)q; (void)gate; (void)k_bf16; (void)v_bf16; (void)rotg4; (void)sel_idx;
+  (void)d_pos0; (void)kv_stride; (void)inv_fwht_out; (void)out4096; (void)out4096_h;
+#endif
 }
 
 }  // namespace
@@ -1167,7 +1167,7 @@ void launch_q4_qsa_attn(
     float* part_m, float* part_l, float* part_o,
     float* out4096, __half* out4096_h, cudaStream_t s,
     uint16_t* k_dec_scratch, uint16_t* v_dec_scratch, int host_ctx_len) {
-  if (T >= 16) {
+  if (T >= 16 && q4_runtime_has_sm80(k_qsa_attn_prefill_tc<false>)) {
     if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
       k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
           rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);

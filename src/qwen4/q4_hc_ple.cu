@@ -9,7 +9,7 @@ namespace yskn_q4 {
 namespace {
 
 __device__ __forceinline__ uint4 hc_ldl2ef_u4(const uint4* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#if Q4_HAS_SM90
   uint4 r;
   asm volatile(
       "{\n\t"
@@ -25,7 +25,7 @@ __device__ __forceinline__ uint4 hc_ldl2ef_u4(const uint4* p) {
 }
 
 __device__ __forceinline__ int4 hc_ldl2ef_i4(const int4* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#if Q4_HAS_SM90
   int4 r;
   asm volatile(
       "{\n\t"

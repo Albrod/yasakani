@@ -12,12 +12,19 @@
 //   - k_qkv_rope_pack     : Axial 2D RoPE (head_dim=72, 36 H + 36 W, rotate_half) + transpose + pad 72->80
 //   - k_attn_hd72         : Bidirectional FlashAttention (16 heads, HD=72 padded to 80, FP32 online softmax, multi-frame)
 
-#include "q4_vision.hpp"
+#include "q4_quant_dev.cuh"
+#include <mma.h>
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#if Q4_IS_HIP
+// q4_vision.hpp forward-declares `struct CUstream_st; typedef CUstream_st* cudaStream_t;`.
+// Under HIP, cuda_runtime.h defines `using cudaStream_t = hipStream_t;` (`ihipStream_t*`).
+// Aliasing CUstream_st -> ihipStream_t keeps the exact hipStream_t ABI cleanly.
+#define CUstream_st ihipStream_t
+#include "q4_vision.hpp"
+#undef CUstream_st
+#else
+#include "q4_vision.hpp"
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -133,26 +140,13 @@ struct VisMmap {
 // ---------------------------------------------------------------------------
 // Device math & PTX primitives
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ float bf2f(u16 h) { return __uint_as_float((u32)h << 16); }
+__device__ __forceinline__ float bf2f(u16 h) { return q4_bf16_u16_to_f32(h); }
 
-__device__ __forceinline__ u16 f2bf(float f) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  return __bfloat16_as_ushort(__float2bfloat16_rn(f));
-#else
-  u32 u = __float_as_uint(f);
-  if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x0040u);
-  return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-#endif
-}
+__device__ __forceinline__ u16 f2bf(float f) { return q4_f32_to_bf16_u16(f); }
 
-__device__ __forceinline__ u32 pack2(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-  return *reinterpret_cast<u32*>(&v);
-#else
-  return (u32)f2bf(lo) | ((u32)f2bf(hi) << 16);
-#endif
-}
+__device__ __forceinline__ u32 pack2(float lo, float hi) { return q4_pack_bf16x2_u32(lo, hi); }
+
+__device__ __forceinline__ __half bf2h(u16 h) { return q4_bf16_u16_to_half(h); }
 
 __device__ __forceinline__ float gelu_tanh(float x) {
   constexpr float kSqrt2OverPi = 0.7978845608028654f;
@@ -165,7 +159,6 @@ __device__ __forceinline__ float gelu_erf(float x) {
   return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
 }
 
-#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)
 __device__ __forceinline__ float e4m3_to_f32_scalar(u8 b) {
   const float sign = (b & 0x80u) ? -1.0f : 1.0f;
   const int e = (b >> 3) & 0x0f;
@@ -173,10 +166,9 @@ __device__ __forceinline__ float e4m3_to_f32_scalar(u8 b) {
   if (e == 0) return sign * ((float)m * (1.0f / 512.0f));
   return sign * (1.0f + (float)m * 0.125f) * __uint_as_float((u32)(e + 120) << 23);
 }
-#endif
 
 __device__ __forceinline__ u32 e4m3x2_to_bf16x2_scaled(u16 raw2, float sc) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if Q4_HAS_SM89
   __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)raw2, __NV_E4M3);
   float2 f = __half22float2(*reinterpret_cast<__half2*>(&hr));
   return pack2(f.x * sc, f.y * sc);
@@ -188,49 +180,57 @@ __device__ __forceinline__ u32 e4m3x2_to_bf16x2_scaled(u16 raw2, float sc) {
 }
 
 __device__ __forceinline__ void mma16816(float* c, const u32* a, u32 b0, u32 b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
 #endif
 }
 
 __device__ __forceinline__ void ldsm4(u32* r, const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   u32 a = (u32)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(a));
+#else
+  (void)r; (void)p;
 #endif
 }
 
 __device__ __forceinline__ void ldsm4t(u32* r, const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   u32 a = (u32)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(a));
+#else
+  (void)r; (void)p;
 #endif
 }
 
 __device__ __forceinline__ void cp16(void* smem, const void* g, bool valid) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   u32 s = (u32)__cvta_generic_to_shared(smem);
   int n = valid ? 16 : 0;
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(g), "r"(n));
+#else
+  (void)smem; (void)g; (void)valid;
 #endif
 }
 
 __device__ __forceinline__ void cp_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 
 template <int N>
 __device__ __forceinline__ void cp_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if Q4_HAS_SM80
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 #endif
 }
@@ -477,6 +477,7 @@ __device__ __forceinline__ void dequant_b_halfrow(const VisGemmArgs& p, u16* sb,
 
 template <int MODE, int WTYPE>
 __global__ void __launch_bounds__(256) k_gemm(VisGemmArgs p) {
+#if Q4_HAS_SM80
   __shared__ __align__(16) u16 sm[GST * (GBM + GBN) * GLD];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 2, wn = warp & 3;
   const int g = lane >> 2, tig = lane & 3;
@@ -549,12 +550,16 @@ __global__ void __launch_bounds__(256) k_gemm(VisGemmArgs p) {
   }
 
   write_epilogue<MODE, 4, 64>(p, m0, n0, wm, wn, g, tig, acc);
+#else
+  (void)p;
+#endif
 }
 
 // High-occupancy small/medium tile GEMM: BM in {32, 64}, BN = 64, BK = 32, 4 warps (128 threads, 2x2 warps).
 // Keeps all 170 SMs on RTX 5090 saturated for small-to-medium image token counts (S = 64..1024).
 template <int MODE, int WTYPE, int BM>
 __global__ void __launch_bounds__(128) k_gemm_small(VisGemmArgs p) {
+#if Q4_HAS_SM80
   constexpr int BN = 64;
   constexpr int MI_CNT = BM / 32;     // 1 for BM=32, 2 for BM=64
   constexpr int W_MSTEP = BM / 2;     // 16 for BM=32, 32 for BM=64
@@ -631,6 +636,147 @@ __global__ void __launch_bounds__(128) k_gemm_small(VisGemmArgs p) {
   }
 
   write_epilogue<MODE, MI_CNT, W_MSTEP>(p, m0, n0, wm, wn, g, tig, acc);
+#else
+  (void)p;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// K3-Volta/HIP: Native FP16->FP32 WMMA GEMM (64 x 64 x 32, 256 thr = 8 warps = 4x2, SMEM = 16 KiB)
+// Runs on Volta V100 (sm_70 HMMA.884), AMD RDNA 3/4 (gfx1100/gfx1201 Wave32 WMMA), and simulation paths!
+// Supports DT_BF16, DT_Q8_32, DT_MXFP8 and all 5 fused epilogues.
+// ---------------------------------------------------------------------------
+template <int MODE, int WTYPE>
+__global__ void __launch_bounds__(256) k_gemm_volta(VisGemmArgs p) {
+  namespace wmma = nvcuda::wmma;
+  constexpr int BM = 64, BN = 64, BK = 32, ST = 40;
+  union Sm {
+    struct {
+      __align__(16) __half sa[BM * ST];
+      __align__(16) __half sb[BN * ST];
+    } ab;
+    __align__(16) float sc[8][16 * 32];
+  };
+  __shared__ Sm sm;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
+  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+  const int ktiles = (p.K + BK - 1) / BK;
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+  wmma::fill_fragment(acc[0], 0.0f);
+  wmma::fill_fragment(acc[1], 0.0f);
+
+  const int load_row = tid >> 2;        // 0..63
+  const int load_c0  = (tid & 3) * 8;   // 0, 8, 16, 24
+
+  for (int kt = 0; kt < ktiles; ++kt) {
+    const int k0 = kt * BK;
+    const int gk = k0 + load_c0;
+    // Load A [64 x 32] BF16 -> __half
+    {
+      const int gm = m0 + load_row;
+      const bool oka = (gm < p.M) && (gk < p.K);
+      const u16* ap = oka ? (p.a + static_cast<size_t>(gm) * p.lda + gk) : nullptr;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        sm.ab.sa[load_row * ST + load_c0 + j] = (oka && (gk + j < p.K)) ? bf2h(ap[j]) : __float2half_rn(0.0f);
+      }
+    }
+    // Load & dequant B [64 x 32] -> __half
+    {
+      const int gn = n0 + load_row;
+      const bool okb = (gn < p.N) && (gk < p.K);
+      if constexpr (WTYPE == DT_BF16) {
+        const u16* wb = reinterpret_cast<const u16*>(p.w);
+        const u16* wp = okb ? (wb + static_cast<size_t>(gn) * p.K + gk) : nullptr;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          sm.ab.sb[load_row * ST + load_c0 + j] = (okb && (gk + j < p.K)) ? bf2h(wp[j]) : __float2half_rn(0.0f);
+        }
+      } else if constexpr (WTYPE == DT_Q8_32) {
+        const int k_blks = p.K >> 5;
+        const i8* wq = reinterpret_cast<const i8*>(p.w);
+        const __half* sc_ptr = reinterpret_cast<const __half*>(p.scale);
+        const float sc = okb ? __half2float(sc_ptr[static_cast<size_t>(gn) * k_blks + kt]) : 0.0f;
+        const i8* wp = okb ? (wq + static_cast<size_t>(gn) * p.K + gk) : nullptr;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float v = (okb && (gk + j < p.K)) ? (static_cast<float>(wp[j]) * sc) : 0.0f;
+          sm.ab.sb[load_row * ST + load_c0 + j] = __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+        }
+      } else {
+        const int k_blks = p.K >> 5;
+        const u8* wq = reinterpret_cast<const u8*>(p.w);
+        const u8* sc_ptr = reinterpret_cast<const u8*>(p.scale);
+        const u8 eb = okb ? sc_ptr[static_cast<size_t>(gn) * k_blks + kt] : 0u;
+        const float sc = okb ? __uint_as_float(static_cast<u32>(eb) << 23) : 0.0f;
+        const u8* wp = okb ? (wq + static_cast<size_t>(gn) * p.K + gk) : nullptr;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float v = (okb && (gk + j < p.K)) ? (e4m3_to_f32_scalar(wp[j]) * sc) : 0.0f;
+          sm.ab.sb[load_row * ST + load_c0 + j] = __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+        }
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int kk = 0; kk < BK; kk += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
+      wmma::load_matrix_sync(fa, sm.ab.sa + wm * 16 * ST + kk, ST);
+      wmma::load_matrix_sync(fb0, sm.ab.sb + (wn * 32 + 0) * ST + kk, ST);
+      wmma::load_matrix_sync(fb1, sm.ab.sb + (wn * 32 + 16) * ST + kk, ST);
+      wmma::mma_sync(acc[0], fa, fb0, acc[0]);
+      wmma::mma_sync(acc[1], fa, fb1, acc[1]);
+    }
+    __syncthreads();
+  }
+
+  float* cw = sm.sc[warp];
+  wmma::store_matrix_sync(cw + 0, acc[0], 32, wmma::mem_row_major);
+  wmma::store_matrix_sync(cw + 16, acc[1], 32, wmma::mem_row_major);
+  __syncwarp();
+
+  // All 32 lanes write the warp's 16x32 tile as 16 pairs/row (8 rows/lane).
+  const int cp = lane & 15;
+  const int r_half = lane >> 4;
+  const int c = n0 + wn * 32 + 2 * cp;
+#pragma unroll
+  for (int rr = 0; rr < 8; ++rr) {
+    const int r_loc = r_half * 8 + rr;
+    const int r = m0 + wm * 16 + r_loc;
+    if (r >= p.M) continue;
+    if (c >= p.N) {
+      if constexpr (MODE == EP_BIAS_GELU_TANH) {
+        if (c < p.ldo) {
+          *reinterpret_cast<u32*>(p.oh + static_cast<size_t>(r) * p.ldo + c) = 0u;
+        }
+      }
+      continue;
+    }
+    float v0 = cw[r_loc * 32 + 2 * cp];
+    float v1 = cw[r_loc * 32 + 2 * cp + 1];
+    if (p.bias) {
+      v0 += bf2f(p.bias[c]);
+      v1 += bf2f(p.bias[c + 1]);
+    }
+    if constexpr (MODE == EP_BIAS_F32) {
+      *reinterpret_cast<float2*>(p.of + static_cast<size_t>(r) * p.ldo + c) = make_float2(v0, v1);
+    } else if constexpr (MODE == EP_BIAS_BF16) {
+      *reinterpret_cast<u32*>(p.oh + static_cast<size_t>(r) * p.ldo + c) = pack2(v0, v1);
+    } else if constexpr (MODE == EP_BIAS_RESID) {
+      float2* xp = reinterpret_cast<float2*>(p.of + static_cast<size_t>(r) * p.ldo + c);
+      float2 x = *xp;
+      x.x += v0;
+      x.y += v1;
+      *xp = x;
+    } else if constexpr (MODE == EP_BIAS_GELU_TANH) {
+      *reinterpret_cast<u32*>(p.oh + static_cast<size_t>(r) * p.ldo + c) = pack2(gelu_tanh(v0), gelu_tanh(v1));
+    } else if constexpr (MODE == EP_BIAS_GELU_ERF) {
+      *reinterpret_cast<u32*>(p.oh + static_cast<size_t>(r) * p.ldo + c) = pack2(gelu_erf(v0), gelu_erf(v1));
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +837,7 @@ constexpr size_t kAttnSmemBytes = (size_t)(AQ + 2 * AKT + 2 * AKT) * ALD * sizeo
 
 __global__ void __launch_bounds__(128) k_attn_hd72(const u16* q_pad, const u16* k_pad, const u16* v_pad,
                                                    u16* out, int S, int hw) {
+#if Q4_HAS_SM80
   extern __shared__ __align__(16) u16 sm_attn[];
   u16* sq    = sm_attn;
   u16* sk0   = sq + AQ * ALD;
@@ -858,6 +1005,163 @@ __global__ void __launch_bounds__(128) k_attn_hd72(const u16* q_pad, const u16* 
           pack2(o[dt][2 * r] * inv, o[dt][2 * r + 1] * inv);
     }
   }
+#else
+  (void)q_pad; (void)k_pad; (void)v_pad; (void)out; (void)S; (void)hw;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// K5-Volta/HIP: Native FP16->FP32 WMMA Bidirectional FlashAttention
+//   (NH=16, HD=72 padded to 80, multi-frame, 128 thr = 4 warps, static SMEM = 30,976 B <= 64 KiB!)
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(128) k_attn_hd72_volta(const u16* q_pad, const u16* k_pad, const u16* v_pad,
+                                                         u16* out, int S, int hw) {
+  namespace wmma = nvcuda::wmma;
+  constexpr int VQ = 64, VKT = 32, VLD = kVisHeadDimPad + 8, PST = VKT + 8;  // VLD=88, PST=40
+  union Sm {
+    struct {
+      __align__(16) __half sq[VQ * VLD];                // 64 * 88 * 2 = 11,264 B
+      __align__(16) __half skv[VKT * VLD];              // 32 * 88 * 2 =  5,632 B
+      __align__(16) float  sw[4][16 * VKT];             // 4 * 16 * 32 * 4 = 8,192 B
+      __align__(16) __half pw[4][16 * PST];             // 4 * 16 * 40 * 2 = 5,120 B
+    } lp;
+    __align__(16) float os[4][16 * kVisHeadDimPad];     // 4 * 16 * 80 * 4 = 20,480 B
+  };
+  __shared__ Sm sm;
+  __shared__ float m_sm[4][16], l_sm[4][16], al_sm[4][16];
+
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int q0 = blockIdx.x * VQ;
+  const int h = blockIdx.y;
+  const int frame = blockIdx.z;
+  const int f_base = frame * hw;
+
+  const u16* qh = q_pad + (static_cast<size_t>(h) * S + f_base) * kVisHeadDimPad;
+  const u16* kh = k_pad + (static_cast<size_t>(h) * S + f_base) * kVisHeadDimPad;
+  const u16* vh = v_pad + (static_cast<size_t>(h) * S + f_base) * kVisHeadDimPad;
+
+  constexpr float kScaleLog2 = 0.11785113019775793f * 1.4426950408889634f;
+  const float ninf = __int_as_float(0xff800000);
+
+  for (int i = tid; i < VQ * kVisHeadDimPad; i += 128) {
+    const int r = i / kVisHeadDimPad;
+    const int c = i % kVisHeadDimPad;
+    sm.lp.sq[r * VLD + c] = (q0 + r < hw)
+        ? bf2h(qh[static_cast<size_t>(q0 + r) * kVisHeadDimPad + c])
+        : __float2half_rn(0.0f);
+  }
+  if (lane < 16) {
+    m_sm[warp][lane] = -3.402823466e38f;
+    l_sm[warp][lane] = 0.0f;
+  }
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> of[5];
+#pragma unroll
+  for (int d = 0; d < 5; ++d) wmma::fill_fragment(of[d], 0.0f);
+  __syncthreads();
+
+  float* sw = sm.lp.sw[warp];
+  __half* pw = sm.lp.pw[warp];
+
+  for (int k0 = 0; k0 < hw; k0 += VKT) {
+    for (int i = tid; i < VKT * kVisHeadDimPad; i += 128) {
+      const int r = i / kVisHeadDimPad;
+      const int c = i % kVisHeadDimPad;
+      sm.lp.skv[r * VLD + c] = (k0 + r < hw)
+          ? bf2h(kh[static_cast<size_t>(k0 + r) * kVisHeadDimPad + c])
+          : __float2half_rn(0.0f);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> sa;
+      wmma::fill_fragment(sa, 0.0f);
+#pragma unroll
+      for (int kk = 0; kk < 5; ++kk) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
+        wmma::load_matrix_sync(qa, sm.lp.sq + warp * 16 * VLD + kk * 16, VLD);
+        wmma::load_matrix_sync(kb, sm.lp.skv + nt * 16 * VLD + kk * 16, VLD);
+        wmma::mma_sync(sa, qa, kb, sa);
+      }
+      wmma::store_matrix_sync(sw + nt * 16, sa, VKT, wmma::mem_row_major);
+    }
+    __syncwarp();
+
+    for (int r = 0; r < 16; ++r) {
+      const float s0 = (k0 + lane < hw) ? (sw[r * VKT + lane] * kScaleLog2) : ninf;
+      float rmax = fmaxf(m_sm[warp][r], s0);
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, o));
+      const float al = exp2f(m_sm[warp][r] - rmax);
+      const float p0 = (k0 + lane < hw) ? exp2f(s0 - rmax) : 0.0f;
+      float rsum = p0;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, o);
+      if (lane == 0) {
+        al_sm[warp][r] = al;
+        m_sm[warp][r] = rmax;
+        l_sm[warp][r] = l_sm[warp][r] * al + rsum;
+      }
+      pw[r * PST + lane] = __float2half_rn(p0);
+    }
+    __syncthreads();
+
+    for (int i = tid; i < VKT * kVisHeadDimPad; i += 128) {
+      const int r = i / kVisHeadDimPad;
+      const int c = i % kVisHeadDimPad;
+      sm.lp.skv[r * VLD + c] = (k0 + r < hw)
+          ? bf2h(vh[static_cast<size_t>(k0 + r) * kVisHeadDimPad + c])
+          : __float2half_rn(0.0f);
+    }
+    __syncthreads();
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa[2];
+    wmma::load_matrix_sync(pa[0], pw + 0, PST);
+    wmma::load_matrix_sync(pa[1], pw + 16, PST);
+#pragma unroll
+    for (int dn = 0; dn < 5; ++dn) {
+      wmma::store_matrix_sync(sw, of[dn], 16, wmma::mem_row_major);
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int idx = i * 32 + lane;
+        sw[idx] *= al_sm[warp][idx >> 4];
+      }
+      __syncwarp();
+      wmma::load_matrix_sync(of[dn], sw, 16, wmma::mem_row_major);
+      __syncwarp();
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
+        wmma::load_matrix_sync(vb, sm.lp.skv + kk * 16 * VLD + dn * 16, VLD);
+        wmma::mma_sync(of[dn], pa[kk], vb, of[dn]);
+      }
+    }
+    __syncthreads();
+  }
+
+  float* ob = sm.os[warp];
+#pragma unroll
+  for (int dn = 0; dn < 5; ++dn) {
+    wmma::store_matrix_sync(ob + dn * 16, of[dn], kVisHeadDimPad, wmma::mem_row_major);
+  }
+  __syncwarp();
+
+  for (int r = 0; r < 16; ++r) {
+    const int ql = q0 + warp * 16 + r;
+    if (ql >= hw) continue;
+    const size_t qg = static_cast<size_t>(f_base) + ql;
+    const float inv = (l_sm[warp][r] > 0.0f) ? (1.0f / l_sm[warp][r]) : 0.0f;
+    u32* dst32 = reinterpret_cast<u32*>(out + qg * kVisHidden + h * kVisHeadDim);
+    dst32[lane] = pack2(ob[r * kVisHeadDimPad + 2 * lane] * inv,
+                        ob[r * kVisHeadDimPad + 2 * lane + 1] * inv);
+    if (lane < 4) {
+      const int p = 32 + lane;
+      dst32[p] = pack2(ob[r * kVisHeadDimPad + 2 * p] * inv,
+                       ob[r * kVisHeadDimPad + 2 * p + 1] * inv);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -887,6 +1191,7 @@ struct BlockWeights {
 
 struct Qwen4VisionEngine::Impl {
   bool loaded = false;
+  bool use_volta = false;
   std::string mode_str;
   int inter_stride = kVisInter;
   float eps = 1e-6f;
@@ -927,7 +1232,7 @@ struct Qwen4VisionEngine::Impl {
   float* d_cap_blk26 = nullptr;
 
   void free_scratch() {
-    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    auto freep = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
     freep(d_x);
     freep(d_lnb);
     freep(d_qkv);
@@ -948,7 +1253,7 @@ struct Qwen4VisionEngine::Impl {
 
   void unload() {
     free_scratch();
-    if (d_weights) { cudaFree(d_weights); d_weights = nullptr; }
+    if (d_weights) { (void)cudaFree(d_weights); d_weights = nullptr; }
     weight_bytes = 0;
     loaded = false;
     mode_str.clear();
@@ -999,7 +1304,7 @@ struct Qwen4VisionEngine::Impl {
 
   bool ensure_rgb_buf(size_t nbytes, std::string* err) {
     if (nbytes <= cap_rgb_bytes) return true;
-    if (d_rgb_u8) { cudaFree(d_rgb_u8); d_rgb_u8 = nullptr; scratch_bytes -= cap_rgb_bytes; cap_rgb_bytes = 0; }
+    if (d_rgb_u8) { (void)cudaFree(d_rgb_u8); d_rgb_u8 = nullptr; scratch_bytes -= cap_rgb_bytes; cap_rgb_bytes = 0; }
     cudaError_t ce = cudaMalloc((void**)&d_rgb_u8, nbytes);
     if (ce != cudaSuccess) {
       if (err) *err = std::string("cudaMalloc rgb failed: ") + cudaGetErrorString(ce);
@@ -1026,6 +1331,13 @@ struct Qwen4VisionEngine::Impl {
     p.lda = lda;
     p.ldo = ldo;
     const int n_eff = std::max(lw.N, (MODE == EP_BIAS_GELU_TANH) ? ldo : lw.N);
+    if (use_volta) {
+      dim3 grid((n_eff + 63) / 64, (M + 63) / 64);
+      if (lw.dtype == DT_BF16)       k_gemm_volta<MODE, DT_BF16><<<grid, 256, 0, stream>>>(p);
+      else if (lw.dtype == DT_Q8_32) k_gemm_volta<MODE, DT_Q8_32><<<grid, 256, 0, stream>>>(p);
+      else                           k_gemm_volta<MODE, DT_MXFP8><<<grid, 256, 0, stream>>>(p);
+      return;
+    }
     const int blk_128 = ((n_eff + 127) / 128) * ((M + 127) / 128);
     const int blk_64  = ((n_eff + 63) / 64) * ((M + 63) / 64);
 
@@ -1057,13 +1369,13 @@ struct Qwen4VisionEngine::Impl {
     // 1. Patch Embed: [S, 1536] -> [S, 1152] (FP32)
     launch_gemm<EP_BIAS_F32>(patch_proj, d_patches_bf16, S, kVisPatchDim, d_x, nullptr, kVisHidden, stream);
     if (capture && d_cap_patch) {
-      cudaMemcpyAsync(d_cap_patch, d_x, (size_t)S * kVisHidden * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+      (void)cudaMemcpyAsync(d_cap_patch, d_x, (size_t)S * kVisHidden * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     }
 
     // 2. Bilinear 48x48 Pos Embed (align_corners=True)
     k_add_pos_embed<<<S, 288, 0, stream>>>(d_x, pos_embed, grid_h, grid_w);
     if (capture && d_cap_pos) {
-      cudaMemcpyAsync(d_cap_pos, d_x, (size_t)S * kVisHidden * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+      (void)cudaMemcpyAsync(d_cap_pos, d_x, (size_t)S * kVisHidden * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     }
 
     // 3. 27 ViT Blocks
@@ -1077,7 +1389,11 @@ struct Qwen4VisionEngine::Impl {
       k_layernorm_1152<<<S, 288, 0, stream>>>(d_x, b.norm1_w, b.norm1_b, eps, d_lnb);
       launch_gemm<EP_BIAS_BF16>(b.qkv, d_lnb, S, kVisHidden, nullptr, d_qkv, kVisQkvDim, stream);
       k_qkv_rope_pack<<<rope_grid, 64, 0, stream>>>(d_qkv, d_qpad, d_kpad, d_vpad, S, grid_h, grid_w, rope_freqs);
-      k_attn_hd72<<<attn_grid, 128, kAttnSmemBytes, stream>>>(d_qpad, d_kpad, d_vpad, d_lnb, S, hw);
+      if (use_volta) {
+        k_attn_hd72_volta<<<attn_grid, 128, 0, stream>>>(d_qpad, d_kpad, d_vpad, d_lnb, S, hw);
+      } else {
+        k_attn_hd72<<<attn_grid, 128, kAttnSmemBytes, stream>>>(d_qpad, d_kpad, d_vpad, d_lnb, S, hw);
+      }
       launch_gemm<EP_BIAS_RESID>(b.proj, d_lnb, S, kVisHidden, d_x, nullptr, kVisHidden, stream);
 
       // norm2 -> fc1 (gelu_pytorch_tanh) -> fc2 + resid
@@ -1087,9 +1403,9 @@ struct Qwen4VisionEngine::Impl {
 
       if (capture) {
         if (l == 0 && d_cap_blk0) {
-          cudaMemcpyAsync(d_cap_blk0, d_x, (size_t)S * kVisHidden * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+          (void)cudaMemcpyAsync(d_cap_blk0, d_x, (size_t)S * kVisHidden * sizeof(float), cudaMemcpyDeviceToDevice, stream);
         } else if (l == kVisDepth - 1 && d_cap_blk26) {
-          cudaMemcpyAsync(d_cap_blk26, d_x, (size_t)S * kVisHidden * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+          (void)cudaMemcpyAsync(d_cap_blk26, d_x, (size_t)S * kVisHidden * sizeof(float), cudaMemcpyDeviceToDevice, stream);
         }
       }
     }
@@ -1164,12 +1480,17 @@ bool Qwen4VisionEngine::load(const std::string& yskn_path, int initial_max_patch
     impl_->rope_freqs.inv_freq[k] = static_cast<float>(1.0 / std::pow(rope_theta, (2.0 * k) / 36.0));
   }
 
-  // Configure dynamic shared memory for FlashAttention (56,320 bytes > 48 KB default)
-  cudaError_t ce = cudaFuncSetAttribute(k_attn_hd72, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(kAttnSmemBytes));
-  if (ce != cudaSuccess) {
-    if (err) *err = std::string("cudaFuncSetAttribute(k_attn_hd72) failed: ") + cudaGetErrorString(ce);
-    return false;
+  // Select Volta/AMD WMMA path vs sm_80+ BF16 TC path at runtime
+  impl_->use_volta = !q4_runtime_has_sm80(k_gemm<EP_BIAS_F32, DT_BF16>);
+  cudaError_t ce = cudaSuccess;
+  if (!impl_->use_volta) {
+    // Configure dynamic shared memory for FlashAttention (56,320 bytes > 48 KB default)
+    ce = cudaFuncSetAttribute(k_attn_hd72, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              static_cast<int>(kAttnSmemBytes));
+    if (ce != cudaSuccess) {
+      if (err) *err = std::string("cudaFuncSetAttribute(k_attn_hd72) failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
   }
 
   // Single contiguous copy of the entire 64B-aligned payload block to GPU!
