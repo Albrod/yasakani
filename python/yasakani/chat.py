@@ -5,6 +5,7 @@ and tool calls."""
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -81,6 +82,24 @@ class Usage:
     parallel_avg: Optional[float] = None          # served in parallel: streams that shared its passes, on average
     ms_passes: int = 0                            # served in parallel: passes of the request in the multi-stream pass
     spec: Optional[dict] = None                   # Inkling-2 with its drafter: draft_mode, draft_passes, tokens_per_pass
+    stop_sequence: Optional[str] = None
+
+
+def parse_num(body: dict, key: str, default, lo=None, hi=None, kind=float):
+    v = body.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        raise RequestError("%s must be a number" % key)
+    try:
+        v = kind(v)
+    except (TypeError, ValueError, OverflowError):
+        raise RequestError("%s must be a number" % key)
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        raise RequestError("%s must be a finite number" % key)
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        raise RequestError("%s must be between %s and %s" % (key, lo, hi))
+    return v
 
 
 class StopFilter:
@@ -90,15 +109,17 @@ class StopFilter:
         self.stops = [s for s in stops if s]
         self.buf = ""
         self.hit = False
+        self.hit_sequence: Optional[str] = None
 
     def push(self, text: str) -> str:
         if not self.stops or self.hit:
             return "" if self.hit else text
         self.buf += text
-        cuts = [self.buf.find(s) for s in self.stops if s in self.buf]
+        cuts = [(self.buf.find(s), idx, s) for idx, s in enumerate(self.stops) if s in self.buf]
         if cuts:
-            out = self.buf[:min(cuts)]
-            self.buf, self.hit = "", True
+            pos, _, hit_seq = min(cuts)
+            out = self.buf[:pos]
+            self.buf, self.hit, self.hit_sequence = "", True, hit_seq
             return out
         keep = 0
         for s in self.stops:
@@ -645,6 +666,8 @@ class ChatRunner:
         usage.finish = "stop" if finish == "stop" else "length"
         if usage.tool_calls and usage.finish == "stop":
             usage.finish = "tool_calls"
+        elif stopf.hit:
+            usage.stop_sequence = stopf.hit_sequence
         return usage
 
     def _finish_after_loop(self, p, prompt, out_ids, usage, stops, stopf, emit, deliver, info, max_new, eng=None) -> str:
@@ -918,4 +941,6 @@ class ChatRunner:
         usage.finish = "stop" if finish == "stop" else "length"
         if usage.tool_calls and usage.finish == "stop":
             usage.finish = "tool_calls"
+        elif stopf.hit:
+            usage.stop_sequence = stopf.hit_sequence
         return usage

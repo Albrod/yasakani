@@ -164,6 +164,7 @@ class Usage:
     ms_passes: int = 0
     spec: Optional[dict] = None
     vision: Optional[dict] = None
+    stop_sequence: Optional[str] = None
 
 
 class StopFilter:
@@ -173,15 +174,17 @@ class StopFilter:
         self.stops = [s for s in stops if s]
         self.buf = ""
         self.hit = False
+        self.hit_sequence: Optional[str] = None
 
     def push(self, text: str) -> str:
         if not self.stops or self.hit:
             return "" if self.hit else text
         self.buf += text
-        cuts = [self.buf.find(s) for s in self.stops if s in self.buf]
+        cuts = [(self.buf.find(s), idx, s) for idx, s in enumerate(self.stops) if s in self.buf]
         if cuts:
-            out = self.buf[: min(cuts)]
-            self.buf, self.hit = "", True
+            pos, _, hit_seq = min(cuts)
+            out = self.buf[:pos]
+            self.buf, self.hit, self.hit_sequence = "", True, hit_seq
             return out
         keep = 0
         for s in self.stops:
@@ -1835,6 +1838,8 @@ class Qwen4Runner:
         usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
         usage.completion_tokens = n_think_consumed + gen_count
         usage.finish = "stop" if (finish == "stop" or stopf.hit) else "length"
+        if stopf.hit:
+            usage.stop_sequence = stopf.hit_sequence
         return usage
 
     def _run_thinking_stage(
@@ -2355,4 +2360,6 @@ class Qwen4Runner:
         usage.finish = "stop" if (finish == "stop" or stopf.hit) else "length"
         if usage.tool_calls > 0 and usage.finish == "stop":
             usage.finish = "tool_calls"
+        elif stopf.hit:
+            usage.stop_sequence = stopf.hit_sequence
         return usage
