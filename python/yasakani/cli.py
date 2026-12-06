@@ -688,6 +688,20 @@ def _seconds_option(value, env: str, option: str, *, off: bool = False) -> Optio
     return x
 
 
+def _serve_default_seed(args) -> Optional[int]:
+    """Fixed default seed for ``serve`` (--seed or $YASAKANI_SEED), else None (--seed0 auto-increment)."""
+    raw = getattr(args, "seed", None)
+    if raw is not None:
+        return int(raw)
+    env_val = (os.environ.get("YASAKANI_SEED") or "").strip()
+    if not env_val:
+        return None
+    try:
+        return int(env_val)
+    except ValueError as ex:
+        raise YasakaniError("YASAKANI_SEED must be an integer, not %r" % env_val) from ex
+
+
 def _turn_settings(args) -> dict:
     """--keep-turn and --max-wait (or $YASAKANI_KEEP_TURN, $YASAKANI_MAX_WAIT): the arguments of the scheduler for the next turn after
     tool calls."""
@@ -988,9 +1002,10 @@ def cmd_serve(args) -> int:
     prefix_cache_mb = int(getattr(args, "prefix_cache_mb", 512))
     if prefix_cache_mb < 0:
         raise YasakaniError("--prefix-cache-mb must be 0 or more")
+    default_seed = _serve_default_seed(args)
     _turn_settings(args)                         # a wrong value stops here, before the model loads
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, default_max_tokens=args.default_max_tokens,
-                       max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb)
+                       max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed)
     state = ApiState(cfg)
     state.version = __version__
     try:
@@ -1025,9 +1040,10 @@ def cmd_serve(args) -> int:
         elif getattr(pack, "is_gemma4", False):
             cfg.keep_tool_ids = True             # Gemma 4 chat_template.jinja maps tool responses via tool_call_id -> function name
         state.runner = runner
-        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s%s%s)" % (
+        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s%s%s%s)" % (
             base, cfg.model_id,
             ", API key required" if cfg.api_key else "",
+            ", fixed seed %d" % cfg.default_seed if cfg.default_seed is not None else "",
             ", image input on" if runner.vision is not None else "",
             ", loop T=%d" % cfg.loop_passes if cfg.loop_passes > 1 else "",
         ))
@@ -2139,6 +2155,7 @@ def _qwen4_cmd_serve(args) -> int:
     if _parallel_count(getattr(args, "parallel", None), env=True) >= 2:
         _say("note: --parallel is not supported for Qwen4-35B-A3B yet: serving one request at a time")
 
+    default_seed = _serve_default_seed(args)
     cfg = ServerConfig(
         host=args.host,
         port=args.port,
@@ -2148,6 +2165,7 @@ def _qwen4_cmd_serve(args) -> int:
         max_tokens_cap=args.max_tokens_cap,
         prefix_cache_mb=prefix_cache_mb,
         qwen4=True,
+        default_seed=default_seed,
     )
     qrun.configure_server_config(cfg)
     state = ApiState(cfg)
@@ -2174,9 +2192,10 @@ def _qwen4_cmd_serve(args) -> int:
             loop_think_only=bool(li.get("think_only", True)),
         )
         state.runner = runner
-        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s, KV=%s, PLE=%s%s)" % (
+        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s%s, KV=%s, PLE=%s%s)" % (
             base, cfg.model_id,
             ", API key required" if cfg.api_key else "",
+            ", fixed seed %d" % cfg.default_seed if cfg.default_seed is not None else "",
             plan.kv_mode_name, eng.ple_mode_name,
             ", loop T=%d" % cfg.loop_passes if cfg.loop_passes > 1 else "",
         ))
@@ -2540,6 +2559,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--api-key", default=os.environ.get("YASAKANI_API_KEY"), help="require this key (or set YASAKANI_API_KEY); needed for any non-local --host")
     sp.add_argument("--default-max-tokens", type=int, default=32768, help="answer limit when a request does not give one")
     sp.add_argument("--max-tokens-cap", type=int, default=None, help="upper limit for any request")
+    sp.add_argument("--seed", type=int, default=None,
+                    help="fixed default seed when a request omits 'seed' (overrides --seed0 auto-increment; default: $YASAKANI_SEED)")
     sp.add_argument("--no-warmup", action="store_true", help="skip the short warm-up run at start")
     sp.add_argument("--prefix-cache-mb", type=int, default=512, metavar="MB",
                     help="host-RAM limit (MiB) for the LRU conversation prefix metadata index (default 512; 0 disables)")

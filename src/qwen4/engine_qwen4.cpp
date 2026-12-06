@@ -1246,6 +1246,7 @@ void EngineQwen4::reset() {
   rope_delta_ = 0;
   logits_dirty_ = false;
   last_logits_slot_ = 0;
+  rng_.reseed(samp_cfg_.seed);
   cancel_flag_.store(false, std::memory_order_relaxed);
   ck(cudaMemsetAsync(d_bar_, 0, 1024 * sizeof(int32_t), st_), "reset d_bar");
   ple_ctx2_h_[0] = ple_meta_.eos_id;

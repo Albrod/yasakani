@@ -2142,6 +2142,35 @@ class TestRunnerAndOpenAiServer(unittest.TestCase):
             s1 = run_sampled(4242)
             s2 = run_sampled(4242)
             self.assertEqual(s1, s2)
+
+            # 4. Server-level fixed default_seed replays omitted-seed requests deterministically
+            state.cfg.default_seed = 42
+
+            def run_sampled_omitted():
+                mock.set_script(script)
+                return self._request(
+                    port,
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": "qwen4-35b-a3b",
+                        "messages": [{"role": "user", "content": "Sample"}],
+                        "enable_thinking": False,
+                        "temperature": 0.8,
+                        "top_p": 0.9,
+                        "top_k": 20,
+                        "min_p": 0.05,
+                        "max_tokens": 6,
+                    },
+                )
+
+            c_a, _, r_a = run_sampled_omitted()
+            c_b, _, r_b = run_sampled_omitted()
+            self.assertEqual((c_a, c_b), (200, 200))
+            self.assertEqual(
+                json.loads(r_a)["choices"][0]["message"]["content"],
+                json.loads(r_b)["choices"][0]["message"]["content"],
+            )
         finally:
             self._stop_server(httpd, eng)
 

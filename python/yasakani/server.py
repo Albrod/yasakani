@@ -240,11 +240,12 @@ class ServerMetrics:
 class ServerConfig:
     def __init__(self, host="127.0.0.1", port=8765, api_key=None, model_id="qwen3.8-27b", default_max_tokens=32768,
                  max_tokens_cap=None, default_thinking_budget=None, hf_inkling2=False, prefix_cache_mb=DEFAULT_PREFIX_CACHE_MB,
-                 qwen4=False):
+                 qwen4=False, default_seed: Optional[int] = None):
         self.host, self.port, self.api_key, self.model_id = host, int(port), api_key, model_id
         self.default_max_tokens, self.max_tokens_cap = int(default_max_tokens), max_tokens_cap
         self.hf_inkling2 = bool(hf_inkling2)               # the Inkling-2 engine of #28 (a folder without yasakani.json)
         self.prefix_cache_mb = max(0, int(prefix_cache_mb))
+        self.default_seed = None if default_seed is None else int(default_seed)
         if default_thinking_budget is None:               # no command-line option yet: the starter of the harness sets the variable
             try:
                 default_thinking_budget = int(os.environ.get("YASAKANI_THINKING_BUDGET") or 0)
@@ -406,16 +407,28 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
         top_p=_num(body, "top_p", d.get("top_p", DEFAULT_TOP_P), 1e-6, 1.0),
         top_k=_num(body, "top_k", d.get("top_k", DEFAULT_TOP_K), None, None, int),
         min_p=_num(body, "min_p", 0.0, 0.0, 1.0),
-        seed=None if seed is None else _num(body, "seed", 0, None, None, int),
+        seed=cfg.default_seed if seed is None else _num(body, "seed", 0, None, None, int),
         stop=list(stop), ignore_eos=bool(body.get("ignore_eos", False)), loop_guard=body.get("loop_guard", True) is not False,
         thinking_budget=thinking_budget, template_kwargs=kw, tools=tools,
         tool_choice="required" if tools and (choice == "required" or forced) else None,
         response_format=response_format)
 
 
-def tool_call_json(call: dict, index: Optional[int] = None) -> dict:
+def seeded_tool_call_id(seed: int, index: int = 0) -> str:
+    """Deterministic tool-call ID derived from ``seed`` and call ``index``."""
+    digest = hashlib.sha256(f"{int(seed)}:{int(index)}".encode("utf-8")).hexdigest()[:16]
+    return "call_" + digest
+
+
+def tool_call_json(call: dict, index: Optional[int] = None, *, seed: Optional[int] = None,
+                   call_index: Optional[int] = None) -> dict:
     """{"name", "arguments"} from the chat runner -> an OpenAI tool call (the arguments as a JSON string)."""
-    d = dict(id="call_" + uuid.uuid4().hex[:24], type="function",
+    if seed is None:
+        call_id = "call_" + uuid.uuid4().hex[:24]
+    else:
+        slot = call_index if call_index is not None else (0 if index is None else index)
+        call_id = seeded_tool_call_id(seed, slot)
+    d = dict(id=call_id, type="function",
              function=dict(name=call["name"], arguments=json.dumps(call["arguments"], ensure_ascii=False)))
     return d if index is None else dict(index=index, **d)
 
@@ -864,7 +877,7 @@ def make_handler(state: ApiState):
                         try:
                             start()
                             if kind == "tool_call":
-                                chunk(delta={"tool_calls": [tool_call_json(item, n_calls[0])]})
+                                chunk(delta={"tool_calls": [tool_call_json(item, n_calls[0], seed=params.seed)]})
                                 n_calls[0] += 1
                             else:
                                 chunk(delta={"reasoning_content" if kind == "reasoning" else "content": item})
@@ -980,7 +993,7 @@ def make_handler(state: ApiState):
                     if parts["reasoning"]:
                         msg["reasoning_content"] = "".join(parts["reasoning"])
                     if parts["tool_call"]:
-                        msg["tool_calls"] = [tool_call_json(c) for c in parts["tool_call"]]
+                        msg["tool_calls"] = [tool_call_json(c, seed=params.seed, call_index=i) for i, c in enumerate(parts["tool_call"])]
                         if not msg["content"]:
                             msg["content"] = None
                     self._json(200, dict(id=cid, object="chat.completion", created=created, model=cfg.model_id,

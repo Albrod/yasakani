@@ -1732,7 +1732,7 @@ class Qwen4Runner:
     ) -> Any:
         """Two-stage constrained JSON / JSON-Schema decoding: fast thinking -> grammar-masked JSON."""
         max_new = max(1, int(p.max_tokens))
-        rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
         stops = frozenset() if p.ignore_eos else frozenset(self.eos_ids)
         n_think_consumed = 0
 
@@ -2054,7 +2054,7 @@ class Qwen4Runner:
 
         max_new = max(1, int(p.max_tokens))
         seed = p.seed if p.seed is not None else self.next_seed()
-        rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
         stops = frozenset() if p.ignore_eos else frozenset(self.eos_ids)
         stopf = StopFilter(getattr(p, "stop", None) or ())
         usage = _make_usage(prompt_tokens=len(prompt))
