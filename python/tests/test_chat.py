@@ -249,6 +249,122 @@ class CleanMessagesAndPrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(RequestError, "chat template does not accept"):
             runner.prepare(ChatParams(messages=[{"role": "user", "content": "hi"}]))
 
+    def test_long_period_loop_cut_never_regresses_stream_seen(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from yasakani import chat as chat_mod
+        from yasakani.engine import GenResult
+        from yasakani.textio import OutputStream
+
+        class MockTok:
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join("<t%d>" % int(i) for i in ids)
+
+        class MockFmt:
+            hf_inkling2 = False
+            is_gemma4 = False
+            think_start = 49
+            think_end = 50
+            digit_ids = np.arange(10, 20, dtype=np.int32)
+            tok = MockTok()
+
+            def __init__(self, in_reasoning):
+                self._in_reasoning = in_reasoning
+
+            def encode(self, text):
+                return np.array([51, 50, 52], np.int32)
+
+            def prompt(self, messages, **kw):
+                return np.array([101, 102, 103], np.int32), self._in_reasoning
+
+        class ScriptEngine:
+            max_ctx = 32768
+            supports_visual = False
+            supports_logits = False
+            pack = SimpleNamespace(eos_ids=(2,))
+
+            def __init__(self, scripts, poll_step=10):
+                self.scripts = list(scripts)
+                self.poll_step = poll_step
+                self.cancelled = False
+                self.prompts = []
+
+            def set_sampling(self, smp):
+                pass
+
+            def cancel(self):
+                self.cancelled = True
+
+            def generate(self, prompt, max_new, stop_ids=None, on_tokens=None):
+                self.cancelled = False
+                self.prompts.append(np.asarray(prompt, np.int32).copy())
+                full = np.asarray(self.scripts.pop(0), np.int32)[:max_new]
+                pos = 0
+                while pos < len(full) and not self.cancelled:
+                    pos = min(len(full), pos + self.poll_step)
+                    if on_tokens is not None:
+                        on_tokens(full[:pos])
+                kept = full[:pos]
+                finish = "cancelled" if self.cancelled else ("stop" if (len(kept) and int(kept[-1]) == 2) else "length")
+                return GenResult(ids=kept.tolist(), finish=finish, prompt_tokens=len(prompt), cached_tokens=0, snap_mode=0,
+                                 passes=1, prefill_ms=1.0, gen_ms=1.0)
+
+        rng = np.random.default_rng(19)
+        para = rng.integers(200, 5000, size=130, dtype=np.int32)
+
+        # Case 1: Answer long-period loop where hit.at (10 + 130 + 1024 = 1164) is behind stream.seen (1210) when LONG_EVERY=64 scans at 1220
+        ans_script = np.concatenate([rng.integers(200, 5000, size=10, dtype=np.int32), np.tile(para, 15)])
+        eng = ScriptEngine([ans_script], poll_step=10)
+        runner = ChatRunner(eng, MockFmt(in_reasoning=False))
+        feed_history = []
+        real_os = OutputStream
+
+        class TrackedStream(real_os):
+            def feed(self, ids, final=False):
+                before = self.seen
+                ev = super().feed(ids, final=final)
+                feed_history.append((before, len(ids), self.seen, final))
+                return ev
+
+        emitted = []
+        with patch.object(chat_mod, "OutputStream", TrackedStream):
+            u = runner.run(ChatParams(messages=[{"role": "user", "content": "hi"}], max_tokens=8000),
+                           lambda k, t: emitted.append((k, t)))
+        self.assertIsNotNone(u.loop_guard)
+        self.assertEqual((u.loop_guard["where"], u.loop_guard["period"], u.loop_guard["at"]), ("answer", 130, 1164))
+        self.assertGreater(u.loop_guard["tokens_before"], u.loop_guard["at"])
+        for before, fed_len, after, _ in feed_history:
+            self.assertGreaterEqual(fed_len, before)
+            self.assertGreaterEqual(after, before)
+        content = "".join(t for k, t in emitted if k == "content")
+        self.assertEqual(content, MockTok().decode(ans_script[:u.completion_tokens]))
+
+        # Case 2: Reasoning long-period loop where hit.at (15 + 130 + 260 = 405) is behind stream.seen (410) when LONG_EVERY=64 scans at 420
+        th_script = np.concatenate([rng.integers(200, 5000, size=15, dtype=np.int32), np.tile(para, 8)])
+        stage2_ans = np.array([701, 702, 2], np.int32)
+        eng2 = ScriptEngine([th_script, stage2_ans], poll_step=10)
+        runner2 = ChatRunner(eng2, MockFmt(in_reasoning=True))
+        feed_history2 = []
+
+        class TrackedStream2(real_os):
+            def feed(self, ids, final=False):
+                before = self.seen
+                ev = super().feed(ids, final=final)
+                feed_history2.append((id(self), before, len(ids), self.seen, final))
+                return ev
+
+        emitted2 = []
+        with patch.object(chat_mod, "OutputStream", TrackedStream2):
+            u2 = runner2.run(ChatParams(messages=[{"role": "user", "content": "hi"}], max_tokens=8000),
+                            lambda k, t: emitted2.append((k, t)))
+        self.assertEqual((u2.loop_guard["where"], u2.loop_guard["at"]), ("reasoning", 405))
+        self.assertGreater(u2.loop_guard["tokens_before"], u2.loop_guard["at"])
+        for _, before, fed_len, after, _ in feed_history2:
+            self.assertGreaterEqual(fed_len, before)
+            self.assertGreaterEqual(after, before)
+        self.assertEqual(len(eng2.prompts[1]), 3 + u2.loop_guard["tokens_before"] + len(runner2.bridge))
+        self.assertEqual("".join(t for k, t in emitted2 if k == "content"), "<t701><t702>")
+
 
 if __name__ == "__main__":
     unittest.main()

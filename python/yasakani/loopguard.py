@@ -18,7 +18,13 @@ RUN_REASONING = 256        # an exact repetition this long inside the thinking i
 RUN_ANSWER = 1024          # ... inside the answer
 DIGITS = 1000              # this many digit ids in a row inside the thinking is a loop
 LONG_PERIOD_MAX = 512      # longer repeating units (a whole sentence or paragraph), looked for by a second, slower scan
-LONG_EVERY = 64            # the long scan runs once this many new ids have arrived
+LONG_EVERY = 64            # the long scan runs once this many new ids have arrived (and on </think>)
+LONG_ROW_PERIOD_MAX = 80   # answer units up to this length may be single rows of a table or struct array initializer
+RUN_LONG_ROW = 2048        # minimum repeated ids in the answer for medium-period row units (17..80)
+LONG_ROW_COPIES = 72       # minimum repeated copies (after the first) in the answer for medium-period row units
+RUN_LONG_BOILER = 4096     # minimum repeated ids in the answer for low-diversity boilerplate (zero matrices, empty tables)
+MAX_LONG_BOILER = 8192     # cap on the boilerplate threshold so runaway repetitive data still stops well before max_tokens
+LONG_BOILER_COPIES = 128   # minimum repeated copies (after the first) up to MAX_LONG_BOILER for low-diversity boilerplate
 
 BRIDGE = ("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n")
 NOTICE = "\n\n[loop guard: the same sequence kept repeating, so the thinking was cut here and the answer follows]\n"
@@ -76,43 +82,66 @@ class LoopWatch:
         if self.think_at is None:
             found = np.flatnonzero(ids[lo:n] == self.think_end)
             k = lo + int(found[0]) if len(found) else n          # ids[lo:k] are thinking
-            self.hit = self._reasoning(ids, lo, k)
-            if self.hit is not None:
+            h_short = self._reasoning(ids, lo, k)
+            if k < n or h_short is not None or k - self.long_checked >= LONG_EVERY:
+                lim = k if h_short is None else h_short.at
+                h_long = self._scan_long(ids, lim, self.base, RUN_REASONING, "reasoning")
+                if h_long is not None and (h_short is None
+                                           or (h_long.at, 0, h_long.period) < (h_short.at, 0 if h_short.kind == "repeat" else 1, h_short.period)):
+                    self.hit = h_long
+                    return self.hit
+            if h_short is not None:
+                self.hit = h_short
                 return self.hit
             if k == n:
-                return self._long(ids, n)
+                return None
             self.think_at = k
             self.runs = [0] * (PERIOD_MAX + 1)
+            self.long_runs = [0] * (LONG_PERIOD_MAX + 1)
+            self.long_checked = max(k + 1, self.base)
             lo = k + 1
         if self.loops:
             s = max(self.think_at + 1, self.base)
+            h_ans = None
             m, p = self._repeat(ids, max(lo, s), n, s, RUN_ANSWER)
             if m:
-                self.hit = LoopHit(where="answer", kind="repeat", at=m, period=p)
-        return self._long(ids, n)
+                h_ans = LoopHit(where="answer", kind="repeat", at=m, period=p)
+            if h_ans is not None or n - self.long_checked >= LONG_EVERY:
+                lim = n if h_ans is None else h_ans.at
+                h_long = self._scan_long(ids, lim, s, RUN_ANSWER, "answer")
+                if h_long is not None and (h_ans is None or (h_long.at, h_long.period) < (h_ans.at, h_ans.period)):
+                    self.hit = h_long
+                    return self.hit
+            if h_ans is not None:
+                self.hit = h_ans
+                return self.hit
+        return None
 
-    def _long(self, ids: np.ndarray, n: int) -> Optional[LoopHit]:
-        """The scan for repeating units longer than PERIOD_MAX ids, run once LONG_EVERY new ids have arrived.
+    def _scan_long(self, ids: np.ndarray, lim: int, start: int, run: int, where: str) -> Optional[LoopHit]:
+        """The scan for repeating units longer than PERIOD_MAX ids, run once LONG_EVERY new ids have arrived (and flushed at
+        ``</think>`` so chunk boundaries never drop a loop right before the end of thinking).
 
-        A repetition counts once it runs for ``max(run, 2 * p)`` ids (three copies of the unit), and only if it is not already a
-        repetition with a period <= PERIOD_MAX: those belong to the exact scan above, whose results this one never changes."""
-        if self.hit is not None or not self.loops or n - self.long_checked < LONG_EVERY:
-            return self.hit
-        lo, self.long_checked = self.long_checked, n
-        if self.think_at is None:                        # still thinking
-            m, p = self._repeat_long(ids, lo, n, self.base, RUN_REASONING)
-            where = "reasoning"
-        else:
-            s = max(self.think_at + 1, self.base)
-            if lo < s:                                   # the thinking ended since the last long scan: start over in the answer
-                lo, self.long_runs = s, [0] * (LONG_PERIOD_MAX + 1)
-            m, p = self._repeat_long(ids, lo, n, s, RUN_ANSWER)
-            where = "answer"
-        if m:
-            self.hit = LoopHit(where=where, kind="repeat", at=m, period=p)
-        return self.hit
+        Inside the thinking, a repetition counts once it runs for ``max(run, 2 * p)`` ids.  Inside the answer, single-row units
+        (``p <= LONG_ROW_PERIOD_MAX``) and low-diversity boilerplate units (zero-initialised matrices, empty template tables, etc.)
+        require enough copies that legitimate 50..64-row tables and struct arrays pass untouched while paragraph and runaway loops stop."""
+        if not self.loops or lim <= self.long_checked:
+            return None
+        lo, self.long_checked = self.long_checked, lim
+        m, p = self._repeat_long(ids, lo, lim, start, run, answer=(where == "answer"))
+        return LoopHit(where=where, kind="repeat", at=m, period=p) if m else None
 
-    def _repeat_long(self, ids: np.ndarray, a0: int, b: int, s: int, run: int):
+    @staticmethod
+    def _long_run_needed(unit: np.ndarray, p: int, run: int, answer: bool) -> int:
+        if not answer:
+            return max(run, 2 * p)
+        u = len(set(unit.tolist()))
+        if u <= 12 or u * 3 < p:                         # low-diversity data (zero matrix, empty table, repeated fields)
+            return max(RUN_LONG_BOILER, min(MAX_LONG_BOILER, LONG_BOILER_COPIES * p))
+        if p <= LONG_ROW_PERIOD_MAX:                     # single-line row / struct element: allow 64-entry tables/arrays
+            return max(RUN_LONG_ROW, LONG_ROW_COPIES * p)
+        return max(run, 2 * p)
+
+    def _repeat_long(self, ids: np.ndarray, a0: int, b: int, s: int, run: int, answer: bool = False):
         """As ``_repeat`` for PERIOD_MAX < p <= LONG_PERIOD_MAX: the smallest m in (a0, b] and its period, (0, 0) if there is none."""
         best_m, best_p = 0, 0
         for p in range(PERIOD_MAX + 1, LONG_PERIOD_MAX + 1):
@@ -122,18 +151,38 @@ class LoopWatch:
             carry = self.long_runs[p] if a == a0 else 0
             idx = np.arange(b - a)
             same = ids[a:b] == ids[a - p:b - p]
-            cnt = idx - np.maximum.accumulate(np.where(same, -1 - carry, idx))
+            last_diff = np.maximum.accumulate(np.where(same, -1 - carry, idx))
+            cnt = idx - last_diff
             self.long_runs[p] = int(cnt[-1])
-            ok = np.flatnonzero(cnt >= max(run, 2 * p))
-            if not len(ok):
+            floor = max(RUN_LONG_ROW, LONG_ROW_COPIES * p) if (answer and p <= LONG_ROW_PERIOD_MAX) else max(run, 2 * p)
+            cand = np.flatnonzero(cnt >= floor)
+            if not len(cand):
                 continue
-            m = a + int(ok[0]) + 1
-            if best_m and m >= best_m:
-                continue
-            w = ids[m - 2 * p:m]                         # skip a unit that is itself a short repetition (the exact scan's case)
-            if any(np.array_equal(w[q:], w[:len(w) - q]) for q in range(1, PERIOD_MAX + 1)):
-                continue
-            best_m, best_p = m, p
+            ld = last_diff[cand]
+            starts = cand[np.concatenate(([True], ld[1:] != ld[:-1]))]
+            for k0_np in starts:
+                k0 = int(k0_np)
+                m0 = a + k0 + 1
+                if best_m and m0 >= best_m:
+                    break                                # later runs in [a, b) have even larger m
+                w = ids[m0 - 2 * p:m0]                   # skip a unit whose minimal period is smaller (exact scan or divisor of p)
+                if any(np.array_equal(w[q:], w[:len(w) - q]) for q in range(1, PERIOD_MAX + 1)):
+                    continue
+                unit = w[p:]
+                if any(p % q == 0 and np.array_equal(unit[q:], unit[:p - q]) for q in range(PERIOD_MAX + 1, p // 2 + 1)):
+                    continue
+                req = self._long_run_needed(unit, p, run, answer)
+                if req <= int(cnt[k0]):
+                    m = m0
+                else:
+                    d = int(last_diff[k0])
+                    hit_idx = np.flatnonzero((last_diff == d) & (cnt >= req))
+                    if not len(hit_idx):
+                        continue
+                    m = a + int(hit_idx[0]) + 1
+                if best_m == 0 or m < best_m:
+                    best_m, best_p = m, p
+                break                                    # any subsequent run in [a, b) starts strictly after m
         return best_m, best_p
 
     def _reasoning(self, ids: np.ndarray, lo: int, k: int) -> Optional[LoopHit]:

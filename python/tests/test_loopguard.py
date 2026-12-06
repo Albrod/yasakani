@@ -157,10 +157,6 @@ class LoopWatchTests(unittest.TestCase):
         self.assertIs(loopguard.LoopWatch, LoopWatch)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LongPeriodTests(unittest.TestCase):
     """Repeating units longer than PERIOD_MAX (a whole sentence or paragraph) are found by the long scan."""
 
@@ -169,6 +165,11 @@ class LongPeriodTests(unittest.TestCase):
 
     def tokens(self, n):
         return self.rng.integers(100, 30000, size=n).astype(np.int32)
+
+    def prose_paragraph(self, n, vocab_size=80):
+        # Realistic natural-language paragraph diversity (~55-75% unique tokens, mixed with recurring function words)
+        vocab = self.rng.choice(np.arange(200, 20000, dtype=np.int32), size=vocab_size, replace=False)
+        return self.rng.choice(vocab, size=n, replace=True).astype(np.int32)
 
     def test_paragraph_loop_in_the_answer(self):
         para = self.tokens(130)
@@ -204,3 +205,84 @@ class LongPeriodTests(unittest.TestCase):
     def test_disabled(self):
         ids = np.concatenate([self.tokens(500), np.tile(self.tokens(130), 40)])
         self.assertIsNone(watch(ids, [8] * (len(ids) // 8 + 2), in_reasoning=False, loops=False))
+
+    def test_zero_matrix_50x8_is_not_cut(self):
+        # 50x8 zero-initialised float matrix ("    [0.0000, ... 8 cols ...],\n", p=49, 5 unique ids) and wide 50x16 (p=97)
+        cell = [15, 13, 15, 15, 15]                       # "0.000"
+        row8 = np.array([262] + cell + ([328] + cell) * 7 + [930], np.int32)
+        self.assertEqual(len(row8), 49)
+        row16 = np.array([262] + cell + ([328] + cell) * 15 + [930], np.int32)
+        self.assertEqual(len(row16), 97)
+        for row in (row8, row16):
+            ans = np.concatenate([self.tokens(80), np.tile(row, 50), self.tokens(80)])
+            for c in (1, 16, 64, len(ans)):
+                self.assertIsNone(watch(ans, [c] * (len(ans) // c + 2), in_reasoning=False))
+            with_think = np.concatenate([self.tokens(120), np.array([THINK_END], np.int32), ans])
+            self.assertIsNone(watch(with_think, [32] * (len(with_think) // 32 + 2), in_reasoning=True))
+
+    def test_cpp_struct_array_64_is_not_cut(self):
+        # 64-element C++ struct initialisers: positional (p=28), designated (p=44, 26 unique ids -> exercises 2*p=88 harmonic skip),
+        # and wide 10-field designated struct (p=68, 18 unique ids).
+        pos_row = np.array([300, 15, 301, 302, 16, 301, 15, 301, 303, 301, 304, 301,
+                            15, 13, 15, 305, 301, 16, 13, 15, 305, 301, 306, 307,
+                            301, 15, 308, 198], np.int32)
+        self.assertEqual(len(pos_row), 28)
+        desig_row = np.array([
+            300, 401, 310, 302, 16, 301, 402, 310, 15, 301, 403, 310, 15, 301,
+            404, 310, 405, 301, 406, 310, 303, 301, 407, 310, 304, 301,
+            408, 310, 409, 301, 410, 310, 411, 301, 412, 310, 413, 301,
+            414, 310, 415, 301, 308, 198,
+        ], np.int32)
+        self.assertEqual(len(desig_row), 44)
+        wide_fields = []
+        for idx_f in range(10):
+            wide_fields.extend([320, 500 + idx_f, 310, 15, 301, 220])
+        wide_row = np.array([300, 220, 220, 220] + wide_fields + [308, 309, 301, 198], np.int32)
+        self.assertEqual(len(wide_row), 68)
+        for row in (pos_row, desig_row, wide_row):
+            ids = np.concatenate([self.tokens(60), np.tile(row, 64), self.tokens(60)])
+            for c in (1, 13, 64, len(ids)):
+                self.assertIsNone(watch(ids, [c] * (len(ids) // c + 2), in_reasoning=False))
+
+    def test_template_table_60_rows_is_not_cut(self):
+        # 60-row empty HTML "<tr><td>...</td></tr>\n" (p=22) and 60-row placeholder table (p=36)
+        html_row = np.array([600] + [601, 602, 603] * 6 + [604, 605, 198], np.int32)
+        self.assertEqual(len(html_row), 22)
+        tpl_row = np.array([600, 610, 611, 612, 15, 13, 15, 603] * 3 + [600, 610, 613, 612, 614, 603] * 2, np.int32)
+        self.assertEqual(len(tpl_row), 36)
+        for row in (html_row, tpl_row):
+            ids = np.concatenate([self.tokens(70), np.tile(row, 60), self.tokens(50)])
+            for c in (1, 11, 64, len(ids)):
+                self.assertIsNone(watch(ids, [c] * (len(ids) // c + 2), in_reasoning=False))
+
+    def test_paragraph_loops_120_to_200_stop_in_answer_and_thinking(self):
+        for p in (120, 150, 180, 200):
+            para = self.prose_paragraph(p, vocab_size=max(55, p // 2))
+            ans_ids = np.concatenate([self.tokens(200), np.array([THINK_END], np.int32), self.tokens(100), np.tile(para, 14)])
+            for c in (1, 19, 64, len(ans_ids)):
+                h = watch(ans_ids, [c] * (len(ans_ids) // c + 2), in_reasoning=True)
+                self.assertIsNotNone(h)
+                self.assertEqual((h[0], h[1], h[3]), ("answer", "repeat", p))
+                self.assertEqual(h[2], 301 + p + max(RUN_ANSWER, 2 * p))
+            th_ids = np.concatenate([self.tokens(150), np.tile(para, 6)])
+            h_th = watch(th_ids, [17] * (len(th_ids) // 17 + 2), in_reasoning=True)
+            self.assertEqual(h_th, ("reasoning", "repeat", 150 + p + max(RUN_REASONING, 2 * p), p))
+
+    def test_long_loop_right_before_think_end_matches_step1_and_oneshot(self):
+        # Thinking loop reaches threshold at m=666 (26 ids past the 640 scan boundary), followed closely by </think> (< LONG_EVERY)
+        para = self.prose_paragraph(110, vocab_size=70)
+        expect_at = 300 + 110 + RUN_REASONING
+        for tail_before_end in (0, 1, 17, 35, 63):
+            think_len = expect_at + tail_before_end
+            reps = (think_len - 300) // 110 + 2
+            think_part = np.concatenate([self.tokens(300), np.tile(para, reps)])[:think_len]
+            ids = np.concatenate([think_part, np.array([THINK_END], np.int32), self.tokens(40)])
+            expect = ("reasoning", "repeat", expect_at, 110)
+            self.assertEqual(watch(ids, [1] * len(ids), in_reasoning=True), expect)
+            self.assertEqual(watch(ids, [len(ids)], in_reasoning=True), expect)
+            for c in (3, 7, 32, 64):
+                self.assertEqual(watch(ids, [c] * (len(ids) // c + 2), in_reasoning=True), expect)
+
+
+if __name__ == "__main__":
+    unittest.main()

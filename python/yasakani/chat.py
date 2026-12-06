@@ -579,11 +579,11 @@ class ChatRunner:
                     eng.cancel()
 
         def on_tokens(ids):
-            # look before showing: a cut by the loop guard or the thinking budget keeps exactly ``hit.at`` ids, a count that depends
-            # only on the ids (not on how many the engine commits per pass), and nothing after it is shown
+            # look before showing: a cut by the loop guard or the thinking budget keeps ``hit.at`` ids (clamped to ``stream.seen``
+            # if a periodic long-period scan matched slightly behind already-streamed tokens), and nothing after it is shown
             look(ids)
             h = state["hit"]
-            deliver(stream.feed(ids[:h.at] if h is not None else ids))
+            deliver(stream.feed(ids[:max(stream.seen, h.at)] if h is not None else ids))
 
         # with a thinking budget, stage 1 asks for at most ``budget`` ids, so a cut at the budget never has ids after it that the
         # engine would have to forget; when the thinking ends inside the budget, the answer goes on from where the engine stopped
@@ -610,7 +610,8 @@ class ChatRunner:
         hit = state["hit"]
         produced = len(out_ids)
         if hit is not None:
-            out_ids = out_ids[:hit.at]
+            cut_at = max(stream.seen, hit.at)
+            out_ids = out_ids[:cut_at]
         deliver(stream.feed(out_ids, final=True))      # feed the complete array once more, then flush
         if stopf.hit:
             n_out = _stop_prefix_tokens(self.fmt, out_ids, in_reasoning, eos_ids, p.stop, is_ink2=is_ink2)
@@ -722,13 +723,13 @@ class ChatRunner:
         def on_tokens(ids):
             look(ids)
             h = hit2["hit"]
-            deliver(stream.feed(ids[:h.at] if h is not None else ids))
+            deliver(stream.feed(ids[:max(stream.seen, h.at)] if h is not None else ids))
 
         r2 = eng.generate(seq, n2 + 1, stop_ids=stops, on_tokens=on_tokens)
         ids2 = np.asarray(r2.ids, np.int32)
         look(ids2)
         if hit2["hit"] is not None:
-            ids2 = ids2[:hit2["hit"].at]
+            ids2 = ids2[:max(stream.seen, hit2["hit"].at)]
         deliver(stream.feed(ids2, final=True))
         if stopf.hit:
             eos_ids = getattr(getattr(eng, "pack", None), "eos_ids", EOS_IDS)
@@ -818,7 +819,7 @@ class ChatRunner:
             def on_tokens(ids):
                 look(ids)
                 h = st["hit"]
-                arr = ids[:h.at] if h is not None else ids
+                arr = ids[:max(stream.seen, h.at)] if h is not None else ids
                 if self.fmt.think_end in arr.tolist():
                     pos = arr.tolist().index(self.fmt.think_end)
                     deliver(stream.feed(arr[:pos + 1]))
@@ -844,7 +845,7 @@ class ChatRunner:
 
             hit = st["hit"]
             if hit is not None:
-                out_ids = out_ids[:hit.at]
+                out_ids = out_ids[:max(stream.seen, hit.at)]
             id_list = out_ids.tolist()
             if self.fmt.think_end in id_list:
                 pos = id_list.index(self.fmt.think_end)
