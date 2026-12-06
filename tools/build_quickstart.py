@@ -124,6 +124,8 @@ def _py_repr_str_literal_block(var_name: str, source_text: str) -> str:
 
 def _py_val(obj: Any) -> str:
     """Deterministic Python literal formatting for catalog projection values."""
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=False)
     if isinstance(obj, dict):
         items = [f"{_py_val(k)}: {_py_val(v)}" for k, v in obj.items()]
         return "{" + ", ".join(items) + "}"
@@ -242,7 +244,7 @@ def _render_quickstart_catalog(qp: Dict[str, Any], raw_cat: Dict[str, Any], ink2
                 % (m["repo"], ink2_base_rev, int(m["need_gb"]), m["model_id"])
             )
         else:
-            lines.append(f"    {k!r}: {_py_val(m)},")
+            lines.append(f"    {_py_val(k)}: {_py_val(m)},")
     lines.append("}")
     lines.append(f"MODEL_ORDER = {_py_val(qp['MODEL_ORDER'])}")
     lines.append("MODEL_KEYS = {str(i + 1): name for i, name in enumerate(MODEL_ORDER)}")

@@ -156,25 +156,25 @@ def _load_embedded_module(mod_name, source_text):
 
 # ---- Catalog projection (generated from python/yasakani/models_catalog.json & inkling2.py)
 MAX_BODY = 64 << 20
-QWEN38_LOOP_MODELS = ('quality', 'speed', 'max', 'light')
-LOOP_REPO = 'sliderforthewin/Looped-Qwen3.8-27B'
-LOOP_VERSION = 'v3.1'
-LOOP_FILE = 'ckpt_200.safetensors'
-LOOP_META = 'ckpt_200.json'
-LOOP_SHA256 = 'f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6'
-LOOP_URL = 'https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.safetensors'
-LOOP_META_URL = 'https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.json'
-QWEN4_LOOP_REPO_ID = 'sliderforthewin/Looped-Qwen4-35B-A3B'
-QWEN4_LOOP_VERSION = 'qwen4_v1.0'
-QWEN4_LOOP_FILENAME = 'ckpt_best.safetensors'
-QWEN4_LOOP_META_FILENAME = 'ckpt_best.json'
+QWEN38_LOOP_MODELS = ("quality", "speed", "max", "light")
+LOOP_REPO = "sliderforthewin/Looped-Qwen3.8-27B"
+LOOP_VERSION = "v3.1"
+LOOP_FILE = "ckpt_200.safetensors"
+LOOP_META = "ckpt_200.json"
+LOOP_SHA256 = "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6"
+LOOP_URL = "https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.safetensors"
+LOOP_META_URL = "https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.json"
+QWEN4_LOOP_REPO_ID = "sliderforthewin/Looped-Qwen4-35B-A3B"
+QWEN4_LOOP_VERSION = "qwen4_v1.0"
+QWEN4_LOOP_FILENAME = "ckpt_best.safetensors"
+QWEN4_LOOP_META_FILENAME = "ckpt_best.json"
 QWEN4_LOOP_BYTES = 104613120
 QWEN4_LOOP_SIZE_MB = 99.8
-QWEN4_LOOP_SHA256 = 'ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f'
-QWEN4_LOOP_LICENSE = 'MIT'
+QWEN4_LOOP_SHA256 = "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f"
+QWEN4_LOOP_LICENSE = "MIT"
 QWEN4_LOOP_DEFAULT_OMEGA = 0.0
-QWEN4_LOOP_URL = 'https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/ckpt_best.safetensors'
-QWEN4_LOOP_META_URL = 'https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/ckpt_best.json'
+QWEN4_LOOP_URL = "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/ckpt_best.safetensors"
+QWEN4_LOOP_META_URL = "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/ckpt_best.json"
 
 INK2_FOLDER_SIZES = {
     'inkling_2_mini_quality.yskn': 15052423172,
@@ -197,7 +197,7 @@ INK2_IMAGE = {"revision": 'e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8',
                         'yasakani.json': (3162, 'e201cb7f0c1247565b07dd583ca335ded8352ef09b335344fb1481570fbe28fb'),
                         'NOTICE': (2166, '26efb9e1322dcbd3000266093f05b8718778a0c37a7da33366e0700594e282d9'),
                         'README.md': (7581, '7c3b12a4a71eb8d35e1c0bae002289be3c4d1bab44d53fa134732e2ba100326c')}}
-INK2_IMAGE_FILE = 'inkling_2_mini_vision.yskn'
+INK2_IMAGE_FILE = "inkling_2_mini_vision.yskn"
 
 
 def ink2_download_bytes(image=None):
@@ -209,9 +209,9 @@ def ink2_download_bytes(image=None):
     return sum(sizes.values())
 
 
-QWEN4_ARCH = 'qwen4_moe'
-QWEN4_HF_REPO = 'yasakani-dev/Qwen4-35B-A3B-YASAKANI'
-QWEN4_ADDON_FILES = {'ple4': 'qwen4.ple4', 'ple8': 'qwen4.ple8', 'dflash2': 'q4_dflash2_q8.yskn', 'vision': 'qwen4_vision_q8.yskn'}
+QWEN4_ARCH = "qwen4_moe"
+QWEN4_HF_REPO = "yasakani-dev/Qwen4-35B-A3B-YASAKANI"
+QWEN4_ADDON_FILES = {"ple4": "qwen4.ple4", "ple8": "qwen4.ple8", "dflash2": "q4_dflash2_q8.yskn", "vision": "qwen4_vision_q8.yskn"}
 QWEN4_CONTAINER_MAGICS = (b"YQK4", b"YQ4\x00")
 QWEN4_DFLASH2_MAGIC = b"YQD2"
 QWEN4_VISION_MAGIC = b"YQV4"
@@ -243,30 +243,30 @@ QWEN4_HF_FILES = {
     'LICENSE': (11358, 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'),
 }
 QWEN4_HF_FILES.update(QWEN4_LEGACY_V1_HF_FILES)
-QWEN4_SHARED_BASE_FILES = ('tiktoken.model', 'tokenizer_config.json', 'config.json', 'generation_config.json', 'preprocessor_config.json', 'processor_config.json', 'encoding_qwen4.py', 'processing_qwen4.py', 'qwen4_detector.py', 'tokenization_qwen4.py', 'LICENSE')
-QWEN4_LARGE_SHARED_FILES = ('qwen4.ple4', 'qwen4.ple8', 'q4_dflash2_q8.yskn', 'qwen4_vision_q8.yskn')
+QWEN4_SHARED_BASE_FILES = ("tiktoken.model", "tokenizer_config.json", "config.json", "generation_config.json", "preprocessor_config.json", "processor_config.json", "encoding_qwen4.py", "processing_qwen4.py", "qwen4_detector.py", "tokenization_qwen4.py", "LICENSE")
+QWEN4_LARGE_SHARED_FILES = ("qwen4.ple4", "qwen4.ple8", "q4_dflash2_q8.yskn", "qwen4_vision_q8.yskn")
 QWEN4_SHARED_ALL_FILES = QWEN4_SHARED_BASE_FILES + QWEN4_LARGE_SHARED_FILES
-QWEN4_MODEL_ORDER = ('qwen4-35b-a3b-max-quality-32gb', 'qwen4-35b-a3b-quality-24gb', 'qwen4-35b-a3b-balanced-16gb', 'qwen4-35b-a3b-compact-12gb')
+QWEN4_MODEL_ORDER = ("qwen4-35b-a3b-max-quality-32gb", "qwen4-35b-a3b-quality-24gb", "qwen4-35b-a3b-balanced-16gb", "qwen4-35b-a3b-compact-12gb")
 QWEN4_LOOP_MODELS = QWEN4_MODEL_ORDER
 LOOP_MODELS = QWEN38_LOOP_MODELS + QWEN4_LOOP_MODELS
-QWEN4_MODEL_TO_PROFILE = {'qwen4-35b-a3b-max-quality-32gb': 'p1_max32', 'qwen4-35b-a3b-quality-24gb': 'p2_lnord4', 'qwen4-35b-a3b-balanced-16gb': 'p3_lnord3', 'qwen4-35b-a3b-compact-12gb': 'p4_lnord2'}
+QWEN4_MODEL_TO_PROFILE = {"qwen4-35b-a3b-max-quality-32gb": "p1_max32", "qwen4-35b-a3b-quality-24gb": "p2_lnord4", "qwen4-35b-a3b-balanced-16gb": "p3_lnord3", "qwen4-35b-a3b-compact-12gb": "p4_lnord2"}
 QWEN4_PROFILE_TO_MODEL = {v: k for k, v in QWEN4_MODEL_TO_PROFILE.items()}
 
 MODELS = {
-    'quality': {'repo': 'yasakani-dev/Qwen3.8-27B-YASAKANI-quality', 'need_gb': 16},
-    'speed': {'repo': 'yasakani-dev/Qwen3.8-27B-YASAKANI-speed', 'need_gb': 14},
-    'max': {'repo': 'yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality', 'need_gb': 20},
-    'light': {'repo': 'yasakani-dev/Qwen3.8-27B-YASAKANI-light', 'need_gb': 12},
+    "quality": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-quality", "need_gb": 16},
+    "speed": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-speed", "need_gb": 14},
+    "max": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality", "need_gb": 20},
+    "light": {"repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-light", "need_gb": 12},
     "inkling2": {"repo": 'yasakani-dev/Inkling-2-Mini-YASAKANI-quality',
                  "revision": (INK2_IMAGE or {}).get("revision") or '8de37e9980397da63b050fe008493a35f1c483e9',
                  "need_gb": 17, "get_gb": "%.1f" % (ink2_download_bytes(INK2_IMAGE) / 1e9), "model_id": 'inkling-2-mini-quality'},
-    'gemma4': {'repo': 'yasakani-dev/Gemma-4-31B-YASAKANI-3bit', 'need_gb': 16, 'model_id': 'gemma-4-31b-it-3bit'},
-    'qwen4-35b-a3b-max-quality-32gb': {'repo': 'yasakani-dev/Qwen4-35B-A3B-YASAKANI', 'arch': 'qwen4_moe', 'profile': 'p1_max32', 'weights_file': 'qwen4-35b-a3b-max-quality-32gb-v2.yskn', 'legacy_weights_file': 'qwen4-35b-a3b-max-quality-32gb.yskn', 'weights_bytes': 19238475456, 'weights_sha256': '5c9e1f4572e638e6c48c4d017bcd6e9df4915824d178de6333ce3c365ea0261e', 'min_vram_mib': 30000, 'target_vram_gb': 32, 'need_gb': 33, 'get_gb': '19.2', 'model_id': 'qwen4-35b-a3b-max-quality-32gb'},
-    'qwen4-35b-a3b-quality-24gb': {'repo': 'yasakani-dev/Qwen4-35B-A3B-YASAKANI', 'arch': 'qwen4_moe', 'profile': 'p2_lnord4', 'weights_file': 'qwen4-35b-a3b-high-quality-24gb-v2.yskn', 'legacy_weights_file': 'qwen4-35b-a3b-high-quality-24gb.yskn', 'weights_bytes': 17815595776, 'weights_sha256': 'd79b0f96d12288e92627f7bf186ad573a451997e14d8762d3d19d48b97b42e11', 'min_vram_mib': 19000, 'target_vram_gb': 24, 'need_gb': 31, 'get_gb': '17.8', 'model_id': 'qwen4-35b-a3b-quality-24gb'},
-    'qwen4-35b-a3b-balanced-16gb': {'repo': 'yasakani-dev/Qwen4-35B-A3B-YASAKANI', 'arch': 'qwen4_moe', 'profile': 'p3_lnord3', 'weights_file': 'qwen4-35b-a3b-quality-16gb-v2.yskn', 'legacy_weights_file': 'qwen4-35b-a3b-quality-16gb.yskn', 'weights_bytes': 15668112128, 'weights_sha256': 'f699e478452198ce0f8fc5ac99672767996a05567ce91df563843c3162a6a552', 'min_vram_mib': 15000, 'target_vram_gb': 16, 'need_gb': 29, 'get_gb': '15.7', 'model_id': 'qwen4-35b-a3b-balanced-16gb'},
-    'qwen4-35b-a3b-compact-12gb': {'repo': 'yasakani-dev/Qwen4-35B-A3B-YASAKANI', 'arch': 'qwen4_moe', 'profile': 'p4_lnord2', 'weights_file': 'qwen4-35b-a3b-speed-light-12gb-v2.yskn', 'legacy_weights_file': 'qwen4-35b-a3b-speed-light-12gb.yskn', 'weights_bytes': 11641580288, 'weights_sha256': '8d33638bed9f7afe27557faa03d733d72260704ad09f397a8a831ddd3266ad26', 'min_vram_mib': 11500, 'target_vram_gb': 12, 'need_gb': 25, 'get_gb': '11.6', 'model_id': 'qwen4-35b-a3b-compact-12gb'},
+    "gemma4": {"repo": "yasakani-dev/Gemma-4-31B-YASAKANI-3bit", "need_gb": 16, "model_id": "gemma-4-31b-it-3bit"},
+    "qwen4-35b-a3b-max-quality-32gb": {"repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI", "arch": "qwen4_moe", "profile": "p1_max32", "weights_file": "qwen4-35b-a3b-max-quality-32gb-v2.yskn", "legacy_weights_file": "qwen4-35b-a3b-max-quality-32gb.yskn", "weights_bytes": 19238475456, "weights_sha256": "5c9e1f4572e638e6c48c4d017bcd6e9df4915824d178de6333ce3c365ea0261e", "min_vram_mib": 30000, "target_vram_gb": 32, "need_gb": 33, "get_gb": "19.2", "model_id": "qwen4-35b-a3b-max-quality-32gb"},
+    "qwen4-35b-a3b-quality-24gb": {"repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI", "arch": "qwen4_moe", "profile": "p2_lnord4", "weights_file": "qwen4-35b-a3b-high-quality-24gb-v2.yskn", "legacy_weights_file": "qwen4-35b-a3b-high-quality-24gb.yskn", "weights_bytes": 17815595776, "weights_sha256": "d79b0f96d12288e92627f7bf186ad573a451997e14d8762d3d19d48b97b42e11", "min_vram_mib": 19000, "target_vram_gb": 24, "need_gb": 31, "get_gb": "17.8", "model_id": "qwen4-35b-a3b-quality-24gb"},
+    "qwen4-35b-a3b-balanced-16gb": {"repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI", "arch": "qwen4_moe", "profile": "p3_lnord3", "weights_file": "qwen4-35b-a3b-quality-16gb-v2.yskn", "legacy_weights_file": "qwen4-35b-a3b-quality-16gb.yskn", "weights_bytes": 15668112128, "weights_sha256": "f699e478452198ce0f8fc5ac99672767996a05567ce91df563843c3162a6a552", "min_vram_mib": 15000, "target_vram_gb": 16, "need_gb": 29, "get_gb": "15.7", "model_id": "qwen4-35b-a3b-balanced-16gb"},
+    "qwen4-35b-a3b-compact-12gb": {"repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI", "arch": "qwen4_moe", "profile": "p4_lnord2", "weights_file": "qwen4-35b-a3b-speed-light-12gb-v2.yskn", "legacy_weights_file": "qwen4-35b-a3b-speed-light-12gb.yskn", "weights_bytes": 11641580288, "weights_sha256": "8d33638bed9f7afe27557faa03d733d72260704ad09f397a8a831ddd3266ad26", "min_vram_mib": 11500, "target_vram_gb": 12, "need_gb": 25, "get_gb": "11.6", "model_id": "qwen4-35b-a3b-compact-12gb"},
 }
-MODEL_ORDER = ('quality', 'speed', 'max', 'light', 'inkling2', 'gemma4', 'qwen4-35b-a3b-max-quality-32gb', 'qwen4-35b-a3b-quality-24gb', 'qwen4-35b-a3b-balanced-16gb', 'qwen4-35b-a3b-compact-12gb')
+MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2", "gemma4", "qwen4-35b-a3b-max-quality-32gb", "qwen4-35b-a3b-quality-24gb", "qwen4-35b-a3b-balanced-16gb", "qwen4-35b-a3b-compact-12gb")
 MODEL_KEYS = {str(i + 1): name for i, name in enumerate(MODEL_ORDER)}
 MODEL_FILE_GB = {
     'quality': '12.4',
@@ -292,8 +292,8 @@ HEAD_OFF_BELOW = 65536
 MARGIN_MIB = 512
 FULL_CONTEXT = 262144
 TIGHT_OVERHEAD_MIB = 1730
-MODEL_BYTES = {'quality': (12365242368, 1164969472, 1411010584), 'speed': (10311344128, 1164969472, 1411010584), 'max': (15723962368, 1164969472, 1411010584), 'light': (8422596608, 1164969472, 1411010584)}
-OVERHEAD_MIB = {'quality': 2380, 'speed': 2180, 'max': 2380, 'light': 2180}
+MODEL_BYTES = {"quality": (12365242368, 1164969472, 1411010584), "speed": (10311344128, 1164969472, 1411010584), "max": (15723962368, 1164969472, 1411010584), "light": (8422596608, 1164969472, 1411010584)}
+OVERHEAD_MIB = {"quality": 2380, "speed": 2180, "max": 2380, "light": 2180}
 INK2_FILES_BYTES = (15052423172, 209688040)
 INK2_BYTES_PER_POSITION = 88064
 INK2_ROLLBACK_MIB = 806.4
@@ -315,12 +315,12 @@ GEMMA4_KV_BYTES_PER_TOKEN = 22016
 GEMMA4_OVERHEAD_MIB = 4300
 GEMMA4_DEFAULT_CONTEXT = 65536
 QWEN4_PROFILES = {
-    'p1_max32': {'code': 'P1', 'repo': 'yasakani-dev/Qwen4-35B-A3B-YASAKANI', 'file': 'qwen4-35b-a3b-max-quality-32gb-v2.yskn', 'legacy_file': 'qwen4-35b-a3b-max-quality-32gb.yskn', 'model_key': 'qwen4-35b-a3b-max-quality-32gb', 'weights_gib': 17.92, 'base_vram_gib': 18.4, 'vram_1m_df_gib': 24.45, 'target_vram_gb': 32, 'min_vram_mib': 30000, 'target_ctx': 1048576, 'moe': 'LNORD K=8', 'core': 'Q8_32 + BF16 Idx/PLE'},
-    'p2_lnord4': {'code': 'P2', 'repo': 'yasakani-dev/Qwen4-35B-A3B-YASAKANI', 'file': 'qwen4-35b-a3b-high-quality-24gb-v2.yskn', 'legacy_file': 'qwen4-35b-a3b-high-quality-24gb.yskn', 'model_key': 'qwen4-35b-a3b-quality-24gb', 'weights_gib': 16.59, 'base_vram_gib': 17.07, 'vram_1m_df_gib': 23.13, 'target_vram_gb': 24, 'min_vram_mib': 19000, 'target_ctx': 1048576, 'moe': 'Asym LNORD 3.73b', 'core': 'Q8_32 + BF16 Idx/PLE'},
-    'p3_lnord3': {'code': 'P3', 'repo': 'yasakani-dev/Qwen4-35B-A3B-YASAKANI', 'file': 'qwen4-35b-a3b-quality-16gb-v2.yskn', 'legacy_file': 'qwen4-35b-a3b-quality-16gb.yskn', 'model_key': 'qwen4-35b-a3b-balanced-16gb', 'weights_gib': 14.59, 'base_vram_gib': 15.07, 'vram_1m_df_gib': None, 'target_vram_gb': 16, 'min_vram_mib': 15000, 'target_ctx': 65536, 'moe': 'Asym LNORD 3.20b', 'core': 'Q8_32 + BF16 Idx/PLE'},
-    'p4_lnord2': {'code': 'P4', 'repo': 'yasakani-dev/Qwen4-35B-A3B-YASAKANI', 'file': 'qwen4-35b-a3b-speed-light-12gb-v2.yskn', 'legacy_file': 'qwen4-35b-a3b-speed-light-12gb.yskn', 'model_key': 'qwen4-35b-a3b-compact-12gb', 'weights_gib': 10.84, 'base_vram_gib': 11.32, 'vram_1m_df_gib': None, 'target_vram_gb': 12, 'min_vram_mib': 11500, 'target_ctx': 32768, 'moe': 'Asym LNORD 2.20b', 'core': 'Q8_32 + BF16 Idx/PLE'},
+    'p1_max32': {"code": "P1", "repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI", "file": "qwen4-35b-a3b-max-quality-32gb-v2.yskn", "legacy_file": "qwen4-35b-a3b-max-quality-32gb.yskn", "model_key": "qwen4-35b-a3b-max-quality-32gb", "weights_gib": 17.92, "base_vram_gib": 18.4, "vram_1m_df_gib": 24.45, "target_vram_gb": 32, "min_vram_mib": 30000, "target_ctx": 1048576, "moe": "LNORD K=8", "core": "Q8_32 + BF16 Idx/PLE"},
+    'p2_lnord4': {"code": "P2", "repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI", "file": "qwen4-35b-a3b-high-quality-24gb-v2.yskn", "legacy_file": "qwen4-35b-a3b-high-quality-24gb.yskn", "model_key": "qwen4-35b-a3b-quality-24gb", "weights_gib": 16.59, "base_vram_gib": 17.07, "vram_1m_df_gib": 23.13, "target_vram_gb": 24, "min_vram_mib": 19000, "target_ctx": 1048576, "moe": "Asym LNORD 3.73b", "core": "Q8_32 + BF16 Idx/PLE"},
+    'p3_lnord3': {"code": "P3", "repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI", "file": "qwen4-35b-a3b-quality-16gb-v2.yskn", "legacy_file": "qwen4-35b-a3b-quality-16gb.yskn", "model_key": "qwen4-35b-a3b-balanced-16gb", "weights_gib": 14.59, "base_vram_gib": 15.07, "vram_1m_df_gib": None, "target_vram_gb": 16, "min_vram_mib": 15000, "target_ctx": 65536, "moe": "Asym LNORD 3.20b", "core": "Q8_32 + BF16 Idx/PLE"},
+    'p4_lnord2': {"code": "P4", "repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI", "file": "qwen4-35b-a3b-speed-light-12gb-v2.yskn", "legacy_file": "qwen4-35b-a3b-speed-light-12gb.yskn", "model_key": "qwen4-35b-a3b-compact-12gb", "weights_gib": 10.84, "base_vram_gib": 11.32, "vram_1m_df_gib": None, "target_vram_gb": 12, "min_vram_mib": 11500, "target_ctx": 32768, "moe": "Asym LNORD 2.20b", "core": "Q8_32 + BF16 Idx/PLE"},
 }
-QWEN4_PROFILE_ORDER = ('p1_max32', 'p2_lnord4', 'p3_lnord3', 'p4_lnord2')
+QWEN4_PROFILE_ORDER = ("p1_max32", "p2_lnord4", "p3_lnord3", "p4_lnord2")
 QWEN4_ROTG4_BYTES_PER_TOKEN = 5760
 QWEN4_BF16_BYTES_PER_TOKEN = 21120
 QWEN4_FIXED_STATE_MIB = 61.55
