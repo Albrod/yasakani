@@ -23,6 +23,44 @@ namespace yskn {
 
 extern thread_local int g_pdl_rows;
 
+// Host-stub forward declarations for the 11-CTA cooperative RMSNorm kernels in gemma4_kernels.cu,
+// used solely to query real per-SM/CU resident occupancy via cudaOccupancyMaxActiveBlocksPerMultiprocessor.
+// MSVC includes pointer __restrict qualifiers in C++ name mangling, so match gemma4_kernels.cu exactly.
+#if defined(_MSC_VER)
+#define YSKN_G4_RESTRICT __restrict
+#else
+#define YSKN_G4_RESTRICT __restrict__
+#endif
+
+void g4_embed_ln1_a8_11_kernel(
+    const uint32_t* YSKN_G4_RESTRICT codes, int K, const uint16_t* YSKN_G4_RESTRICT lut16,
+    const uint16_t* YSKN_G4_RESTRICT scale16, const int8_t* YSKN_G4_RESTRICT emb_sg,
+    const int* YSKN_G4_RESTRICT d_toks, float* YSKN_G4_RESTRICT h,
+    const uint16_t* YSKN_G4_RESTRICT ln1, float eps, const int8_t* YSKN_G4_RESTRICT q_sg_in,
+    int8_t* YSKN_G4_RESTRICT qx, float* YSKN_G4_RESTRICT alpha,
+    float* norm_ss, unsigned* norm_cnt, unsigned* norm_ep, int lo);
+
+void g4_post_attn_pre_mlp_a8_11_kernel(
+    long long* YSKN_G4_RESTRICT ao, const float* YSKN_G4_RESTRICT us,
+    const float* YSKN_G4_RESTRICT tau_o, const int8_t* YSKN_G4_RESTRICT sg_o_out,
+    float* YSKN_G4_RESTRICT h, const uint16_t* YSKN_G4_RESTRICT post_attn_ln,
+    const uint16_t* YSKN_G4_RESTRICT pre_ffn_ln, float eps,
+    const int8_t* YSKN_G4_RESTRICT sg_gu_in, int8_t* YSKN_G4_RESTRICT qx,
+    float* YSKN_G4_RESTRICT alpha, float* norm_ss, unsigned* norm_cnt,
+    unsigned* norm_ep, int lo, int M);
+
+void g4_post_mlp_next_ln_a8_11_kernel(
+    long long* YSKN_G4_RESTRICT ad, const float* YSKN_G4_RESTRICT us,
+    const float* YSKN_G4_RESTRICT tau_d, const int8_t* YSKN_G4_RESTRICT sg_d_out,
+    float* YSKN_G4_RESTRICT h, const uint16_t* YSKN_G4_RESTRICT post_ffn_ln,
+    const uint16_t* YSKN_G4_RESTRICT layer_scalar, const uint16_t* YSKN_G4_RESTRICT next_ln,
+    float eps, const int8_t* YSKN_G4_RESTRICT sg_next_in,
+    int8_t* YSKN_G4_RESTRICT qx, float* YSKN_G4_RESTRICT alpha,
+    float* YSKN_G4_RESTRICT cap_dst, float* norm_ss, unsigned* norm_cnt,
+    unsigned* norm_ep, int lo, int M);
+
+#undef YSKN_G4_RESTRICT
+
 namespace {
 
 template <class T2>
@@ -233,7 +271,33 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   }
 
   const int M = Pmax_;
-  max_co_m_ = std::max(1, std::min(Pmax_, (m_.sm_count * 5) / 11));
+  // Query true resident occupancy across all three 11-CTA spin-barrier RMSNorm kernels (256 threads/CTA).
+  // Assuming 5 CTA/SM deadlocks AMD RDNA 3/4 GPUs where 256-thread max residency is <= 2 CTA/CU.
+  {
+    int b0 = 0, b1 = 0, b2 = 0;
+    const bool ok0 = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b0, g4_embed_ln1_a8_11_kernel, 256, 0) == cudaSuccess && b0 > 0;
+    const bool ok1 = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b1, g4_post_attn_pre_mlp_a8_11_kernel, 256, 0) == cudaSuccess && b1 > 0;
+    const bool ok2 = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b2, g4_post_mlp_next_ln_a8_11_kernel, 256, 0) == cudaSuccess && b2 > 0;
+    cudaGetLastError();
+#if defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP)
+    const int fallback_blk = 1;
+#else
+    const int fallback_blk = 5;
+#endif
+    int occ_blk = fallback_blk;
+    if (ok0 || ok1 || ok2) {
+      occ_blk = std::min({ok0 ? b0 : fallback_blk, ok1 ? b1 : fallback_blk, ok2 ? b2 : fallback_blk});
+    }
+#if defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP)
+    // Reserve 1 CTA/CU headroom on AMD RDNA WGP scheduling when occupancy >= 2 so 11-CTA barriers never stall.
+    const int eff_blk = (occ_blk > 1) ? (occ_blk - 1) : occ_blk;
+    max_co_m_ = std::max(0, std::min(Pmax_, (m_.sm_count * eff_blk) / 11));
+#else
+    // Keep NVIDIA RTX 30/40/50 & V100 behavior identical (capped at 5 CTA/SM matching __launch_bounds__(256, 5)).
+    const int eff_blk = std::min(occ_blk, 5);
+    max_co_m_ = std::max(0, std::min(Pmax_, (m_.sm_count * eff_blk) / 11));
+#endif
+  }
   norm_ss_ = dz_g4<float>((size_t)M * 32 * sizeof(float));
   norm_cnt_ = dz_g4<unsigned>((size_t)M * sizeof(unsigned));
   norm_ep_ = dz_g4<unsigned>((size_t)M * sizeof(unsigned));

@@ -641,6 +641,21 @@ __global__ void __launch_bounds__(128) k_gemm_small(VisGemmArgs p) {
 #endif
 }
 
+// Cross-lane LDS visibility barrier after wmma::store_matrix_sync / before cross-lane LDS read.
+// On AMD RDNA 3/4 (Wave32), a workgroup-scoped acquire/release fence + wave barrier drains
+// pending DS stores (s_waitcnt lgkmcnt(0) on gfx11 / s_wait_dscnt 0 on gfx12) without stalling
+// sibling waves; on NVIDIA CUDA, keeps native __syncwarp() untouched.
+__device__ __forceinline__ void vis_warp_lds_sync() {
+#if Q4_IS_HIP
+#  if defined(__HIP_DEVICE_COMPILE__)
+  __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+  __builtin_amdgcn_wave_barrier();
+#  endif
+#else
+  __syncwarp();
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // K3-Volta/HIP: Native FP16->FP32 WMMA GEMM (64 x 64 x 32, 256 thr = 8 warps = 4x2, SMEM = 16 KiB)
 // Runs on Volta V100 (sm_70 HMMA.884), AMD RDNA 3/4 (gfx1100/gfx1201 Wave32 WMMA), and simulation paths!
@@ -736,7 +751,7 @@ __global__ void __launch_bounds__(256) k_gemm_volta(VisGemmArgs p) {
   float* cw = sm.sc[warp];
   wmma::store_matrix_sync(cw + 0, acc[0], 32, wmma::mem_row_major);
   wmma::store_matrix_sync(cw + 16, acc[1], 32, wmma::mem_row_major);
-  __syncwarp();
+  vis_warp_lds_sync();
 
   // All 32 lanes write the warp's 16x32 tile as 16 pairs/row (8 rows/lane).
   const int cp = lane & 15;
@@ -1041,7 +1056,11 @@ __global__ void __launch_bounds__(128) k_attn_hd72_volta(const u16* q_pad, const
   const u16* vh = v_pad + (static_cast<size_t>(h) * S + f_base) * kVisHeadDimPad;
 
   constexpr float kScaleLog2 = 0.11785113019775793f * 1.4426950408889634f;
+#if Q4_IS_HIP
+  const float ninf = -3.402823466e+38f;
+#else
   const float ninf = __int_as_float(0xff800000);
+#endif
 
   for (int i = tid; i < VQ * kVisHeadDimPad; i += 128) {
     const int r = i / kVisHeadDimPad;
@@ -1086,7 +1105,7 @@ __global__ void __launch_bounds__(128) k_attn_hd72_volta(const u16* q_pad, const
       }
       wmma::store_matrix_sync(sw + nt * 16, sa, VKT, wmma::mem_row_major);
     }
-    __syncwarp();
+    vis_warp_lds_sync();
 
     for (int r = 0; r < 16; ++r) {
       const float s0 = (k0 + lane < hw) ? (sw[r * VKT + lane] * kScaleLog2) : ninf;
@@ -1122,15 +1141,15 @@ __global__ void __launch_bounds__(128) k_attn_hd72_volta(const u16* q_pad, const
 #pragma unroll
     for (int dn = 0; dn < 5; ++dn) {
       wmma::store_matrix_sync(sw, of[dn], 16, wmma::mem_row_major);
-      __syncwarp();
+      vis_warp_lds_sync();
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const int idx = i * 32 + lane;
         sw[idx] *= al_sm[warp][idx >> 4];
       }
-      __syncwarp();
+      vis_warp_lds_sync();
       wmma::load_matrix_sync(of[dn], sw, 16, wmma::mem_row_major);
-      __syncwarp();
+      vis_warp_lds_sync();
 #pragma unroll
       for (int kk = 0; kk < 2; ++kk) {
         wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
@@ -1146,7 +1165,7 @@ __global__ void __launch_bounds__(128) k_attn_hd72_volta(const u16* q_pad, const
   for (int dn = 0; dn < 5; ++dn) {
     wmma::store_matrix_sync(ob + dn * 16, of[dn], kVisHeadDimPad, wmma::mem_row_major);
   }
-  __syncwarp();
+  vis_warp_lds_sync();
 
   for (int r = 0; r < 16; ++r) {
     const int ql = q0 + warp * 16 + r;

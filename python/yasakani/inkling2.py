@@ -148,40 +148,73 @@ def fast_mode_of(value: Optional[str] = None, environ=None) -> str:
 # context planned before the load (fast_expected) and the engine (Ink2Engine through fast_choice) use this one rule;
 # quickstart/quickstart.py keeps a copy of it (INK2_FAST_AUTO_CAPS).
 FAST_AUTO_CAPS = ((7, 0), (8, 6), (8, 9), (12, 0))
+FAST_AUTO_ROCM_PREFIXES = ("gfx11", "gfx12")   # AMD Radeon RDNA 3 / RDNA 4 (Wave32) HIP fast path
 CAP_UNKNOWN = (0, 0)                   # a caller asked nvidia-smi and got no answer: auto = off, and the engine does not ask again
 
 
 def _cap(compute_cap):
+    if isinstance(compute_cap, str):
+        return None
     try:
         return tuple(int(x) for x in compute_cap) if compute_cap else None
     except (TypeError, ValueError):
         return None
 
 
-def fast_expected(mode: str, compute_cap) -> bool:
+def is_fast_rocm_arch(rocm_arch: Optional[str]) -> bool:
+    """True for AMD ROCm Wave32 RDNA 3/4 targets (``gfx11*``, ``gfx12*``) enabled by ``--fast auto``."""
+    if not isinstance(rocm_arch, str):
+        return False
+    a = rocm_arch.strip().lower()
+    return any(a.startswith(p) for p in FAST_AUTO_ROCM_PREFIXES)
+
+
+def fast_expected(mode: str, compute_cap, rocm_arch: Optional[str] = None) -> bool:
     """For planning the context before the load: does ``mode`` turn the fast path on for a GPU of ``compute_cap`` (nvidia-smi,
-    (major, minor) or None = unknown)?  auto: on for FAST_AUTO_CAPS (RTX 30, 40 and 50), off for others and when unknown."""
-    return mode == "on" or (mode == "auto" and _cap(compute_cap) in FAST_AUTO_CAPS)
+    (major, minor) or None = unknown) or AMD ROCm ``rocm_arch`` (e.g. ``gfx1100``, ``gfx1201``)?
+    auto: on for FAST_AUTO_CAPS (V100, RTX 30, 40 and 50) and AMD RDNA 3/4 (gfx11*, gfx12*), off for others and when unknown."""
+    if mode == "on":
+        return True
+    if mode != "auto":
+        return False
+    if _cap(compute_cap) in FAST_AUTO_CAPS:
+        return True
+    return is_fast_rocm_arch(rocm_arch) or (isinstance(compute_cap, str) and is_fast_rocm_arch(compute_cap))
+
+
+def engine_gpu_caps(environ=None) -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
+    """``(compute_cap, rocm_arch)`` of the GPU the engine opens (device 0 of what it sees via gpu.detect).  Never raises."""
+    try:
+        from . import gpu as gpus
+        g = gpus.detect(0, environ).worst()
+        if g is None:
+            return None, None
+        return _cap(g.compute_cap), (g.rocm_arch if g.is_rocm else None)
+    except Exception:
+        return None, None
 
 
 def engine_compute_cap(environ=None):
     """The compute capability of the GPU the engine opens (CUDA device 0 of what it sees; nvidia-smi through gpu.detect, which
     follows CUDA_VISIBLE_DEVICES), or None.  Never raises: an unknown GPU leaves auto off."""
-    try:
-        from . import gpu as gpus
-        g = gpus.detect(0, environ).worst()
-        return _cap(g.compute_cap) if g is not None else None
-    except Exception:
-        return None
+    return engine_gpu_caps(environ)[0]
 
 
-def fast_choice(mode: str, compute_cap, nvfp4: bool, has_fast: bool, backend: str):
+def fast_choice(mode: str, compute_cap, nvfp4: bool, has_fast: bool, backend: str,
+                rocm_arch: Optional[str] = None):
     """(fast, fast_nvfp4, start-up line) of the engine.  ``compute_cap``: (major, minor) or None (unknown); ``nvfp4``: the library
-    runs the NVFP4 prompt products on this GPU; ``has_fast``: the library has the fast path (0.3.3 or later).  auto = on for
-    FAST_AUTO_CAPS and where the library reports NVFP4.  Raises YasakaniError for --fast on with a library without the fast path."""
+    runs the NVFP4 prompt products on this GPU; ``has_fast``: the library has the fast path (0.3.3 or later); ``rocm_arch``:
+    optional AMD ROCm GFX architecture (e.g. ``gfx1100``, ``gfx1201``).  auto = on for FAST_AUTO_CAPS, AMD RDNA 3/4 (without
+    NVIDIA-only NVFP4 prompt products), and where the library reports NVFP4.  Raises YasakaniError for --fast on without it."""
     cap = _cap(compute_cap)
+    arch_str = rocm_arch if isinstance(rocm_arch, str) and rocm_arch.strip() else (
+        compute_cap if isinstance(compute_cap, str) and compute_cap.strip() else None
+    )
+    rocm = bool(arch_str)
     cuda = backend == "cuda"
-    want = mode == "on" or (mode == "auto" and (fast_expected(mode, cap) or (cuda and bool(nvfp4))))
+    # AMD ROCm GPUs never run NVIDIA Blackwell NVFP4 prompt kernels.
+    allow_nvfp4 = cuda and bool(nvfp4) and not rocm
+    want = mode == "on" or (mode == "auto" and (fast_expected(mode, compute_cap, rocm_arch=arch_str) or allow_nvfp4))
     if want and not has_fast:
         if mode == "on":
             raise YasakaniError("--fast on needs the engine library of 0.3.3 or later")
@@ -189,11 +222,17 @@ def fast_choice(mode: str, compute_cap, nvfp4: bool, has_fast: bool, backend: st
     if want and not cuda:
         return False, False, "fast path: off (it runs on the GPU only; the %s backend runs the standard path)" % backend
     if want:
-        nv = cuda and bool(nvfp4)
+        if rocm:
+            return True, False, ("fast path: on (4-bit RotG4 key/value cache, ROCm %s; --fast off for the standard path)"
+                                 % arch_str.strip().lower())
+        nv = allow_nvfp4
         return True, nv, "fast path: on (4-bit RotG4 key/value cache%s; --fast off for the standard path)" % (
             ", NVFP4 prompt products" if nv else "; this GPU has no NVFP4 prompt products")
     if mode == "off":
         return False, False, "fast path: off (--fast off or %s=off; auto turns it on for RTX 30, 40 and 50 cards)" % FAST_ENV
+    if rocm:
+        return False, False, ("fast path: off (ROCm %s is outside auto RDNA 3/4 targets; --fast on turns it on here)"
+                              % arch_str.strip().lower())
     if cap is None or cap == CAP_UNKNOWN:
         return False, False, ("fast path: off (the GPU's compute capability is unknown; auto turns it on for RTX 30, 40 and 50 "
                               "cards; --fast on turns it on)")
@@ -943,10 +982,10 @@ class Ink2Engine:
     extends them (the next turn of a chat) reads only the new ids."""
 
     def __init__(self, pack: Ink2Pack, max_ctx: int, dll: Optional[str] = None, graph: bool = True, log=None,
-                 fast: Optional[str] = None, compute_cap=None):
+                 fast: Optional[str] = None, compute_cap=None, rocm_arch: Optional[str] = None):
         """``fast``: auto | on | off (None: $YASAKANI_INK2_FAST, else auto); ``self.fast`` says what the engine runs.
         ``compute_cap``: the GPU's (major, minor) the caller planned the context with (CAP_UNKNOWN: asked, no answer); None: not
-        given, then auto asks nvidia-smi here (engine_compute_cap) unless the library reports NVFP4.  The rule: fast_choice."""
+        given, then auto asks nvidia-smi / ROCm discovery here (engine_gpu_caps) unless the library reports NVFP4.  The rule: fast_choice."""
         fast_mode = fast_mode_of(fast)
         read_config(pack.root)                               # values the library does not take stop here, with a message
         self.dll = find_dll(dll)
@@ -957,12 +996,19 @@ class Ink2Engine:
         self.backend = backend_of(self.build_info)
         self.max_ctx = int(max_ctx)
         nvfp4 = self.backend == "cuda" and bool(getattr(self.mod, "nvfp4_prompt", lambda _: 0)(lib))
-        if compute_cap is None and fast_mode == "auto" and self.backend == "cuda" and not nvfp4:
-            compute_cap = engine_compute_cap()
-        self.fast_mode, self.compute_cap = fast_mode, _cap(compute_cap)
+        if rocm_arch is None and isinstance(compute_cap, str) and compute_cap.strip():
+            rocm_arch = compute_cap.strip().lower()
+            compute_cap = None
+        if compute_cap is None and rocm_arch is None and fast_mode == "auto" and self.backend == "cuda" and not nvfp4:
+            compute_cap, rocm_arch = engine_gpu_caps()
+        if rocm_arch:
+            nvfp4 = False
+        self.fast_mode, self.compute_cap, self.rocm_arch = fast_mode, _cap(compute_cap), rocm_arch
         has_fast = bool(lib.caps & 16 and hasattr(lib, "ink2_fast_path"))
         try:                                               # the CPU build of the tests: off whatever is asked
-            self.fast, self.fast_nvfp4, self.fast_note = fast_choice(fast_mode, compute_cap, nvfp4, has_fast, self.backend)
+            self.fast, self.fast_nvfp4, self.fast_note = fast_choice(
+                fast_mode, compute_cap, nvfp4, has_fast, self.backend, rocm_arch=rocm_arch
+            )
         except YasakaniError as ex:
             raise YasakaniError("%s (%s)" % (ex, self.dll)) from ex
         self._cancel = threading.Event()
@@ -2008,7 +2054,7 @@ class Ink2Runner:
 def open_runner(pack: Ink2Pack, max_ctx: int, dll: Optional[str] = None, seed0: int = 1, say=None, warm: bool = True,
                 draft: str = "auto", draft_depth: Optional[int] = None, copy: Optional[str] = None, copy_min=None,
                 fast: Optional[str] = None, compute_cap=None, vision: Optional[str] = None, vision_max_image_tokens=None,
-                vision_max_request_tokens=None, vision_cache_mib=None):
+                vision_max_request_tokens=None, vision_cache_mib=None, rocm_arch: Optional[str] = None):
     """Model folder -> (formatter, engine, runner).  ``fast`` / ``compute_cap``: see Ink2Engine (without ``compute_cap``, auto asks
     nvidia-smi for the GPU the engine opens, as the command line does).  The tokenizer and template are read first, so a broken folder fails before
     the load.  ``draft``: auto | on | off (see the module text); ``eng.draft_note`` says what became of the drafter.  ``vision``:
@@ -2016,7 +2062,7 @@ def open_runner(pack: Ink2Pack, max_ctx: int, dll: Optional[str] = None, seed0: 
     fmt = Ink2Formatter(pack.root)
     vision = vision_mode_of(vision)
     vision_limits(vision_max_image_tokens, vision_max_request_tokens)  # wrong values fail before the long load
-    eng = Ink2Engine(pack, max_ctx, dll=dll, fast=fast, compute_cap=compute_cap)
+    eng = Ink2Engine(pack, max_ctx, dll=dll, fast=fast, compute_cap=compute_cap, rocm_arch=rocm_arch)
     try:
         eng.set_vision(pack, vision, vision_max_image_tokens, vision_max_request_tokens, vision_cache_mib)
         eng.set_drafter(pack, draft, draft_depth)

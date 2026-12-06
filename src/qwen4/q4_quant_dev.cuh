@@ -6,6 +6,9 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP) || defined(__HIPCC__)
+#include <mma.h>
+#endif
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -163,6 +166,39 @@ inline bool q4_runtime_has_sm80(KernelFn probe_fn) {
       }
       s_cached = ok ? 1 : 0;
     }
+  }
+  return s_cached == 1;
+#endif
+}
+
+// Host-side runtime check for V100 (sm_70) / AMD HIP / virtual-silicon WMMA kernels.
+// Returns true iff the compiled binary actually contains the !Q4_HAS_SM80 WMMA path for the active device.
+// Leaves sm_86/89/120a release binaries 100% untouched while enabling native V100 sm_70, AMD gfx11/gfx12,
+// and -DYSKN_Q4_FORCE_SM70_SIM=ON / -DYSKN_Q4_FORCE_AMD_SIM=ON virtual-silicon execution.
+template <typename KernelFn>
+inline bool q4_runtime_use_wmma(KernelFn wmma_fn) {
+#if Q4_IS_HIP || defined(YSKN_FORCE_SM70_PATH) || defined(YSKN_FORCE_AMD_SIM_PATH)
+  (void)wmma_fn;
+  return true;
+#else
+  static int s_cached = -1;
+  if (s_cached < 0) {
+    int dev = 0, major = 0;
+    bool use = false;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+      if (major < 8) {
+        use = true;
+      } else {
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, wmma_fn) == cudaSuccess) {
+          if (fa.ptxVersion > 0 && fa.ptxVersion < 80) use = true;
+        } else {
+          (void)cudaGetLastError();
+        }
+      }
+    }
+    s_cached = use ? 1 : 0;
   }
   return s_cached == 1;
 #endif
@@ -596,8 +632,8 @@ __device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_ge
     }
 #elif Q4_IS_HIP
     const int32_t cur_gen = __hip_atomic_load(bar_gen, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-    __threadfence();
-    const int32_t arrived = atomicAdd(bar_cnt, 1) + 1;
+    const int32_t arrived =
+        __hip_atomic_fetch_add(bar_cnt, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1;
     if (arrived == n_ctas) {
       __hip_atomic_store(bar_cnt, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       __hip_atomic_store(bar_gen, cur_gen + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -605,6 +641,11 @@ __device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_ge
       int32_t g;
       do {
         g = __hip_atomic_load(bar_gen, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        if (g == cur_gen) {
+#if defined(__HIP_DEVICE_COMPILE__)
+          __builtin_amdgcn_s_sleep(1);
+#endif
+        }
       } while (g == cur_gen);
     }
 #else
@@ -783,18 +824,195 @@ __device__ __forceinline__ void q4_quant_x_q8_smem(
   }
 }
 
-// __dp4a dot product of 32 int8 weights (2x int4) with 32 packed int8 activations in SMEM
+// ---- Portable V100 (sm_70) & AMD RDNA 3/4 (gfx11/gfx12) INT8 dp4a/sudot4 + FP16 WMMA Primitives ----
+
+// Fast signed int8x4 dot-product-accumulate:
+//   - CUDA (sm_70+ & virtual-silicon sim): __dp4a -> IDP.4A.S8.S8
+//   - AMD RDNA 3/4 (gfx11/gfx12):          __builtin_amdgcn_sudot4 -> v_dot4_i32_iu8
+//   - AMD CDNA/GCN (gfx906..gfx942):       __builtin_amdgcn_sdot4  -> v_dot4_i32_i8
+__device__ __forceinline__ int q4_dp4a_s8(int a, int b, int c) {
+#if Q4_IS_HIP
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
+  return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
+  return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+  return __dp4a(a, b, c);
+#endif
+#else
+  return __dp4a(a, b, c);
+#endif
+}
+
+__device__ __forceinline__ int q4_sdot4(int a, int b, int c) {
+  return q4_dp4a_s8(a, b, c);
+}
+
+// __dp4a / v_dot4 dot product of 32 int8 weights (2x int4) with 32 packed int8 activations
 __device__ __forceinline__ int q4_dp4a_32(int4 w0, int4 w1, int4 x0, int4 x1) {
   int d = 0;
-  d = __dp4a(w0.x, x0.x, d);
-  d = __dp4a(w0.y, x0.y, d);
-  d = __dp4a(w0.z, x0.z, d);
-  d = __dp4a(w0.w, x0.w, d);
-  d = __dp4a(w1.x, x1.x, d);
-  d = __dp4a(w1.y, x1.y, d);
-  d = __dp4a(w1.z, x1.z, d);
-  d = __dp4a(w1.w, x1.w, d);
+  d = q4_dp4a_s8(w0.x, x0.x, d);
+  d = q4_dp4a_s8(w0.y, x0.y, d);
+  d = q4_dp4a_s8(w0.z, x0.z, d);
+  d = q4_dp4a_s8(w0.w, x0.w, d);
+  d = q4_dp4a_s8(w1.x, x1.x, d);
+  d = q4_dp4a_s8(w1.y, x1.y, d);
+  d = q4_dp4a_s8(w1.z, x1.z, d);
+  d = q4_dp4a_s8(w1.w, x1.w, d);
   return d;
 }
+
+#if !Q4_HAS_SM80
+// 4-lane sub-group reduce-scatter for delayed-reduction dp4a (3 SHFLs total per 4 accumulators):
+//   lane tig in {0,1,2,3} receives sum_{k=0..3} v_{tig} across the 4-lane sub-group.
+__device__ __forceinline__ int q4_reduce_scatter4_i32(int v0, int v1, int v2, int v3, int tig) {
+  const bool p = (tig & 1) != 0;
+  const int s0 = __shfl_xor_sync(0xffffffffu, p ? v0 : v1, 1);
+  const int a0 = (p ? v1 : v0) + s0;
+  const int s2 = __shfl_xor_sync(0xffffffffu, p ? v2 : v3, 1);
+  const int a2 = (p ? v3 : v2) + s2;
+  const bool q = (tig & 2) != 0;
+  const int su = __shfl_xor_sync(0xffffffffu, q ? a0 : a2, 2);
+  return (q ? a2 : a0) + su;
+}
+
+// Bit-exact 5-op packed int8x4 -> 2x __half2 converter (100% lossless for all int8 in [-128, 127]):
+//   IEEE-754 FP16 magic bias 1024.0h (0x6400) + -1152.0h (0xE480):
+//     half(0x6400 | (x ^ 0x80)) + half(-1152.0) == half(x).
+__device__ __forceinline__ void q4_i8x4_to_h2x2(uint32_t packed_s8x4, __half2& h01, __half2& h23) {
+  const uint32_t u = packed_s8x4 ^ 0x80808080u;
+#if !Q4_NO_PTX
+  const uint32_t p01 = __byte_perm(u, 0x64006400u, 0x7150u);
+  const uint32_t p23 = __byte_perm(u, 0x64006400u, 0x7352u);
+#elif Q4_IS_HIP && defined(__HIP_DEVICE_COMPILE__)
+  const uint32_t p01 = __builtin_amdgcn_perm(0x64006400u, u, 0x07010500u);
+  const uint32_t p23 = __builtin_amdgcn_perm(0x64006400u, u, 0x07030502u);
+#else
+  const uint32_t p01 = 0x64006400u | (u & 0x000000FFu) | ((u & 0x0000FF00u) << 8);
+  const uint32_t p23 = 0x64006400u | ((u >> 16) & 0x000000FFu) | ((u >> 8) & 0x00FF0000u);
+#endif
+  const uint32_t neg = 0xE480E480u;  // {-1152.0h, -1152.0h}
+  __half2 t01, t23, bias;
+  memcpy(&t01, &p01, 4);
+  memcpy(&t23, &p23, 4);
+  memcpy(&bias, &neg, 4);
+  h01 = __hadd2(t01, bias);
+  h23 = __hadd2(t23, bias);
+}
+
+// Clamped FP32x2 -> __half2 (NaN/Inf-safe for FP16 WMMA inputs on V100 & RDNA 3/4)
+__device__ __forceinline__ __half2 q4_f32x2_to_h2(float f0, float f1) {
+  const float c0 = fminf(fmaxf(f0, -65504.0f), 65504.0f);
+  const float c1 = fminf(fmaxf(f1, -65504.0f), 65504.0f);
+#if Q4_IS_HIP
+  return __halves2half2(__float2half_rn(c0), __float2half_rn(c1));
+#else
+  return __floats2half2_rn(c0, c1);
+#endif
+}
+
+// Clamped packed BF16x2 -> __half2 for FP16 WMMA on V100 & RDNA 3/4
+__device__ __forceinline__ __half2 q4_bf16x2_to_h2(uint32_t bf2) {
+  return q4_f32x2_to_h2(__uint_as_float(bf2 << 16), __uint_as_float(bf2 & 0xFFFF0000u));
+}
+
+// Scaled packed int8x4 -> 2x __half2 (FP32 scale avoids FP16 subnormal precision loss when |sc| < 1e-4)
+__device__ __forceinline__ void q4_i8x4_scaled_to_h2x2(
+    uint32_t packed_s8x4, float sc, __half2& h01, __half2& h23) {
+  __half2 r01, r23;
+  q4_i8x4_to_h2x2(packed_s8x4, r01, r23);
+  const float2 f01 = __half22float2(r01);
+  const float2 f23 = __half22float2(r23);
+  h01 = q4_f32x2_to_h2(f01.x * sc, f01.y * sc);
+  h23 = q4_f32x2_to_h2(f23.x * sc, f23.y * sc);
+}
+
+// Fast packed int8x4 * __half weight scale -> 2x __half2 (for Q8_32 weights where scale is already FP16)
+__device__ __forceinline__ void q4_i8x4_hscaled_to_h2x2(
+    uint32_t packed_s8x4, __half ws_h, __half2& h01, __half2& h23) {
+  const float ws_f = __half2float(ws_h);
+  if (fabsf(ws_f) <= 512.0f) {
+    __half2 r01, r23;
+    q4_i8x4_to_h2x2(packed_s8x4, r01, r23);
+    const __half2 s2 = __half2half2(ws_h);
+    h01 = __hmul2(r01, s2);
+    h23 = __hmul2(r23, s2);
+  } else {
+    q4_i8x4_scaled_to_h2x2(packed_s8x4, ws_f, h01, h23);
+  }
+}
+
+#if defined(__CUDACC__) || Q4_IS_HIP
+// Portable native FP16 16x16x16 -> FP32 WMMA tile helpers:
+//   - NVIDIA V100 (sm_70):   HMMA.884.F32.F32 (125 TFLOPS)
+//   - AMD RDNA 3 (gfx1100):  v_wmma_f32_16x16x16_f16 (Wave32)
+//   - AMD RDNA 4 (gfx1201):  v_wmma_f32_16x16x16_f16 (Wave32)
+//   - Virtual-silicon sim (YSKN_FORCE_SM70_PATH / YSKN_FORCE_AMD_SIM_PATH): native Tensor Core WMMA
+using Q4WmmaAcc16  = nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>;
+using Q4WmmaA16Row = nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major>;
+using Q4WmmaB16Col = nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major>;
+using Q4WmmaB16Row = nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major>;
+
+__device__ __forceinline__ void q4_wmma_zero(Q4WmmaAcc16& acc) {
+  nvcuda::wmma::fill_fragment(acc, 0.0f);
+}
+
+__device__ __forceinline__ void q4_wmma_load_a(Q4WmmaA16Row& fa, const __half* a_ptr, unsigned lda) {
+  nvcuda::wmma::load_matrix_sync(fa, a_ptr, lda);
+}
+
+__device__ __forceinline__ void q4_wmma_load_b_col(Q4WmmaB16Col& fb, const __half* b_ptr, unsigned ldb) {
+  nvcuda::wmma::load_matrix_sync(fb, b_ptr, ldb);
+}
+
+__device__ __forceinline__ void q4_wmma_load_b_row(Q4WmmaB16Row& fb, const __half* b_ptr, unsigned ldb) {
+  nvcuda::wmma::load_matrix_sync(fb, b_ptr, ldb);
+}
+
+template <typename FragB>
+__device__ __forceinline__ void q4_wmma_mma(Q4WmmaAcc16& acc, const Q4WmmaA16Row& fa, const FragB& fb) {
+  nvcuda::wmma::mma_sync(acc, fa, fb, acc);
+}
+
+// D[16x16] += A[16x16, row_major] * B[16x16, col_major]^T (B stored as [N=16][K=16], row stride ldb)
+__device__ __forceinline__ void q4_wmma_mma_rc_f16(
+    Q4WmmaAcc16& acc, const __half* a_ptr, unsigned lda, const __half* b_ptr, unsigned ldb) {
+  Q4WmmaA16Row fa;
+  Q4WmmaB16Col fb;
+  nvcuda::wmma::load_matrix_sync(fa, a_ptr, lda);
+  nvcuda::wmma::load_matrix_sync(fb, b_ptr, ldb);
+  nvcuda::wmma::mma_sync(acc, fa, fb, acc);
+}
+
+// D[16x16] += A[16x16, row_major] * B[16x16, row_major] (B stored as [K=16][N=16], row stride ldb)
+__device__ __forceinline__ void q4_wmma_mma_rr_f16(
+    Q4WmmaAcc16& acc, const __half* a_ptr, unsigned lda, const __half* b_ptr, unsigned ldb) {
+  Q4WmmaA16Row fa;
+  Q4WmmaB16Row fb;
+  nvcuda::wmma::load_matrix_sync(fa, a_ptr, lda);
+  nvcuda::wmma::load_matrix_sync(fb, b_ptr, ldb);
+  nvcuda::wmma::mma_sync(acc, fa, fb, acc);
+}
+
+// Intra-warp LDS visibility fence (prevents cross-lane DS store/load races on AMD RDNA 3/4)
+__device__ __forceinline__ void q4_wmma_lds_fence() {
+#if Q4_IS_HIP && defined(__HIP_DEVICE_COMPILE__)
+  __threadfence_block();
+  __syncwarp();
+#else
+  __syncwarp();
+#endif
+}
+
+// Store 16x16 FP32 accumulator tile into 16-byte-aligned row-major SMEM buffer + intra-warp LDS fence
+__device__ __forceinline__ void q4_wmma_store_row_sync(
+    float* dst, const Q4WmmaAcc16& acc, unsigned ldc) {
+  nvcuda::wmma::store_matrix_sync(dst, acc, ldc, nvcuda::wmma::mem_row_major);
+  q4_wmma_lds_fence();
+}
+#endif  // defined(__CUDACC__) || Q4_IS_HIP
+#endif  // !Q4_HAS_SM80
 
 }  // namespace yskn_q4

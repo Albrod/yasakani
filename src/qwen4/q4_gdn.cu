@@ -4,7 +4,10 @@
 #include "q4_quant_dev.cuh"
 #include "q4_gdn_chunk64.cuh"
 #include <cmath>
+#include <cstdlib>
+#include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace yskn_q4 {
 namespace {
@@ -672,11 +675,62 @@ __global__ void __launch_bounds__(32, 12) k_gdn_norm_sigmoid_gate_pdl(
 
 }  // namespace
 
+namespace {
+
+inline bool gdn_wy_env_disabled() {
+  const char* gc = std::getenv("YSKN_Q4_GDN_CHUNK64");
+  return (gc && gc[0] && std::atoi(gc) == 0);
+}
+
+// Lazily allocated 4-chunk (20 MiB) WY scratch used when V100 / AMD HIP prefill (T >= 64)
+// enters `launch_q4_gdn_state(..., write_state=true)` directly without an explicit handle.
+// Intentionally omits static-destructor cudaFree to avoid driver-shutdown ordering issues.
+const Q4GdnChunkWorkspace* gdn_try_get_fallback_wy_ws(cudaStream_t s) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+    return nullptr;
+  }
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+
+  struct DevSlot {
+    int dev = -1;
+    bool failed = false;
+    Q4GdnChunkWorkspace ws;
+  };
+  static std::mutex mu;
+  static std::vector<DevSlot> slots;
+
+  std::lock_guard<std::mutex> lk(mu);
+  for (auto& sl : slots) {
+    if (sl.dev == dev) {
+      return (!sl.failed && sl.ws.max_chunks > 0) ? &sl.ws : nullptr;
+    }
+  }
+  slots.emplace_back();
+  auto& sl = slots.back();
+  sl.dev = dev;
+  if (sl.ws.allocate(4) != cudaSuccess) {
+    (void)cudaGetLastError();
+    sl.failed = true;
+    return nullptr;
+  }
+  return &sl.ws;
+}
+
+}  // namespace
+
 void launch_q4_gdn_conv_l2_ab(
     const float* qkvz, const float* ab, const float* conv_w, float* conv_state,
     const float* A_log, const float* dt_bias,
     float* q_out, float* k_out, float* v_out, float* beta_out, float* g_out,
     int T, cudaStream_t s, bool write_state, float* qkvz8_save_opt) {
+  if (T >= Q4_GDN_C && write_state && !qkvz8_save_opt && !gdn_wy_env_disabled() &&
+      !q4_runtime_has_sm80(q4_gdn_detail::k_q4_gdn_wy_stage1)) {
+    launch_q4_gdn_conv_prep_fast(qkvz, ab, conv_w, conv_state, A_log, dt_bias,
+                                 q_out, k_out, v_out, /*z_out=*/nullptr, beta_out, g_out, T, s);
+    return;
+  }
   const bool use_pdl = (T <= 8 && q4_pdl_enabled(2));
   if (!write_state) {
     if (use_pdl) {
@@ -724,6 +778,14 @@ void launch_q4_gdn_state(
     if (use_pdl) q4_launch_pdl<2>(dim3(32, 4), dim3(256), 0, s, k_gdn_state_m8_128b_pdl<8, true, true>, q, k, v, beta, g, S_state, core_out, T);
     else k_gdn_state_m8_128b_pdl<8, false, true><<<dim3(32, 4), 256, 0, s>>>(q, k, v, beta, g, S_state, core_out, T);
   } else {
+    if (T >= Q4_GDN_C && !gdn_wy_env_disabled() &&
+        !q4_runtime_has_sm80(q4_gdn_detail::k_q4_gdn_wy_stage1)) {
+      if (const Q4GdnChunkWorkspace* ws = gdn_try_get_fallback_wy_ws(s)) {
+        launch_q4_gdn_state_chunk64(q, k, v, beta, g, S_state, core_out, T, *ws, s,
+                                    /*force_min_chunk_T=*/Q4_GDN_C, /*max_l2_chunks=*/4);
+        return;
+      }
+    }
     k_gdn_state_generic_t<true><<<dim3(32, 8), 64, 0, s>>>(q, k, v, beta, g, S_state, core_out, T);
   }
 }

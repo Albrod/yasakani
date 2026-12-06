@@ -288,6 +288,9 @@ __device__ __forceinline__ void __stcs(T* ptr, T val) { *ptr = val; }
 
 __device__ __forceinline__ void __syncwarp(unsigned /*mask*/ = 0xffffffffu) {
 #if defined(__HIP_DEVICE_COMPILE__)
+  // Enforce workgroup-scope LDS/memory visibility across Wave32 lanes before
+  // reconvergence (emits s_waitcnt lgkmcnt(0) on gfx11 and s_wait_dscnt 0x0 on gfx12).
+  __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
   __builtin_amdgcn_wave_barrier();
 #endif
 }

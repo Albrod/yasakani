@@ -5,10 +5,31 @@ cmake_minimum_required(VERSION 3.24)
 # compute capability 12.1), so the default there is sm_121 alone.
 # For AMD Radeon RDNA 3 / RDNA 4 (ROCm HIP, Wave32), pass -DYSKN_HIP=ON (no NVIDIA CUDA Toolkit required).
 option(YSKN_HIP "Build full engine library with AMD ROCm HIP for Radeon RDNA 3/4 (gfx1100;gfx1201)" OFF)
-set(ROCM_ROOT "/opt/rocm" CACHE PATH "ROCm installation root when YSKN_HIP=ON")
+set(_yskn_rocm_default "/opt/rocm")
+if(YSKN_HIP AND NOT DEFINED ROCM_ROOT)
+  if(DEFINED ENV{ROCM_PATH} AND NOT "$ENV{ROCM_PATH}" STREQUAL "" AND EXISTS "$ENV{ROCM_PATH}")
+    set(_yskn_rocm_default "$ENV{ROCM_PATH}")
+  elseif(NOT EXISTS "/opt/rocm")
+    find_program(_YSKN_ROCM_SDK NAMES rocm-sdk)
+    if(_YSKN_ROCM_SDK)
+      execute_process(
+        COMMAND "${_YSKN_ROCM_SDK}" path --root
+        OUTPUT_VARIABLE _yskn_rocm_sdk_root
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _yskn_rocm_sdk_rc
+      )
+      if(_yskn_rocm_sdk_rc EQUAL 0 AND NOT "${_yskn_rocm_sdk_root}" STREQUAL "" AND EXISTS "${_yskn_rocm_sdk_root}")
+        set(_yskn_rocm_default "${_yskn_rocm_sdk_root}")
+      endif()
+    endif()
+  endif()
+endif()
+set(ROCM_ROOT "${_yskn_rocm_default}" CACHE PATH "ROCm installation root when YSKN_HIP=ON")
 set(YSKN_HIP_ARCHITECTURES "gfx1100;gfx1101;gfx1102;gfx1200;gfx1201" CACHE STRING "AMD ROCm GPU architectures when YSKN_HIP=ON")
 
 if(YSKN_HIP)
+  message(STATUS "YSKN_HIP: ROCM_ROOT=${ROCM_ROOT}")
   if(NOT DEFINED CMAKE_CXX_COMPILER)
     # Prefer ROCm's clang++ directly (avoids hipcc's rocminfo probe hang on headless/CI/cross-compile hosts).
     find_program(_YSKN_HIP_CXX NAMES clang++ hipcc
@@ -219,7 +240,7 @@ if(YSKN_WITH_QWEN4)
     endif()
     set_source_files_properties(${YSKN_Q4_GPU_SRCS} PROPERTIES
       LANGUAGE CXX
-      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
     )
     set_source_files_properties(${YSKN_Q4_HOST_SRCS} PROPERTIES
       COMPILE_OPTIONS "-O3;-Wno-unused-result"
@@ -227,6 +248,8 @@ if(YSKN_WITH_QWEN4)
     message(STATUS "YSKN_WITH_QWEN4: AMD ROCm HIP build (${YSKN_HIP_ARCHITECTURES})")
   else()
     set(YSKN_Q4_GENCODE_FLAGS "")
+    set(_yskn_q4_has_pdl 0)
+    set(_yskn_q4_arch_list "")
     foreach(_q4_arch IN LISTS YSKN_Q4_CUDA_ARCHITECTURES)
       string(REGEX REPLACE "-real$" "" _q4_clean "${_q4_arch}")
       if(_q4_clean MATCHES "^([0-9]+)" AND CMAKE_MATCH_1 LESS 70)
@@ -244,8 +267,17 @@ if(YSKN_WITH_QWEN4)
         # Blackwell mma.sync.aligned.kind::mxf4nvf4 requires architecture-accelerated sm_120a.
         set(_q4_clean "120a")
       endif()
+      if(_q4_clean MATCHES "^([0-9]+)" AND CMAKE_MATCH_1 GREATER_EQUAL 90)
+        set(_yskn_q4_has_pdl 1)
+      endif()
+      list(APPEND _yskn_q4_arch_list "${_q4_clean}")
       list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_${_q4_clean},code=sm_${_q4_clean}")
     endforeach()
+    string(REPLACE ";" "," _yskn_q4_compiled_archs "${_yskn_q4_arch_list}")
+    target_compile_definitions(q4_core PRIVATE
+      YSKN_Q4_COMPILED_ARCHS="${_yskn_q4_compiled_archs}"
+      YSKN_Q4_HAS_PDL=${_yskn_q4_has_pdl}
+    )
     # Embed compute_89 PTX for forward JIT compatibility on Hopper (sm_90) and Spark (sm_121).
     if("89" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES OR "89-real" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES)
       list(APPEND YSKN_Q4_GENCODE_FLAGS "-gencode=arch=compute_89,code=compute_89")
@@ -282,9 +314,17 @@ if(YSKN_WITH_QWEN4)
     target_link_libraries(yskn_qwen4 PRIVATE amdhip64)
     target_link_options(yskn_qwen4 PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
   elseif(MSVC)
+    target_compile_definitions(yskn_qwen4 PRIVATE
+      YSKN_Q4_COMPILED_ARCHS="${_yskn_q4_compiled_archs}"
+      YSKN_Q4_HAS_PDL=${_yskn_q4_has_pdl}
+    )
     target_compile_options(yskn_qwen4 PRIVATE /utf-8 /O2 /bigobj /d1trimfile:${CMAKE_SOURCE_DIR}/)
     target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
   else()
+    target_compile_definitions(yskn_qwen4 PRIVATE
+      YSKN_Q4_COMPILED_ARCHS="${_yskn_q4_compiled_archs}"
+      YSKN_Q4_HAS_PDL=${_yskn_q4_has_pdl}
+    )
     target_compile_options(yskn_qwen4 PRIVATE -O3)
     target_link_libraries(yskn_qwen4 PRIVATE CUDA::cudart)
   endif()
@@ -310,4 +350,60 @@ if(YSKN_WITH_QWEN4)
       target_link_libraries(qwen4_cli PRIVATE CUDA::cudart)
     endif()
   endif()
+endif()
+
+# Standalone Inkling-2 engine library (`libyskn_inkling2.so`) for AMD ROCm HIP (-DYSKN_HIP=ON -DYSKN_HIP_INK2=ON).
+# Opt-in; leaves Linux CUDA -DYSKN_WITH_INK2 behavior and Windows yskn.dll builds unchanged.
+option(YSKN_HIP_INK2 "Build standalone Inkling-2 library (libyskn_inkling2.so) with AMD ROCm HIP when YSKN_HIP=ON" OFF)
+if(YSKN_HIP_INK2)
+  if(NOT YSKN_HIP)
+    message(FATAL_ERROR "YSKN_HIP_INK2 requires -DYSKN_HIP=ON (for NVIDIA CUDA Inkling-2 builds use src/inkling2/build_linux.sh or src/inkling2/build.cmd).")
+  endif()
+  set(YSKN_INK2_GPU_STRICT_SRCS
+    src/inkling2/ink2_cuda.cu
+    src/inkling2/ink2_micro.cu
+    src/inkling2/ink2_vision.cu
+  )
+  set(YSKN_INK2_GPU_FAST_SRCS
+    src/inkling2/ink2_fast.cu
+  )
+  set(YSKN_INK2_HOST_SRCS
+    src/inkling2/ink2_engine.cpp
+    src/inkling2/ink2_selftest.cpp
+    src/inkling2/ink2_host_stub_linux.cpp
+  )
+  add_library(yskn_inkling2 SHARED
+    ${YSKN_INK2_GPU_STRICT_SRCS}
+    ${YSKN_INK2_GPU_FAST_SRCS}
+    ${YSKN_INK2_HOST_SRCS}
+  )
+  target_include_directories(yskn_inkling2 BEFORE PRIVATE src/hip/compat)
+  target_include_directories(yskn_inkling2 PRIVATE src/inkling2 "${ROCM_ROOT}/include")
+  target_compile_definitions(yskn_inkling2 PRIVATE
+    __HIP_PLATFORM_AMD__=1
+    YSKN_HIP=1
+    INK2_WITH_CUDA=1
+    INK2_WITH_VISION=1
+    NOMINMAX
+    _CRT_SECURE_NO_WARNINGS
+  )
+  if(_YSKN_HIP_ALL_GFX12)
+    target_compile_definitions(yskn_inkling2 PRIVATE YSKN_HIP_RDNA4=1)
+  endif()
+  set_source_files_properties(${YSKN_INK2_GPU_STRICT_SRCS} PROPERTIES
+    LANGUAGE CXX
+    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+  )
+  set_source_files_properties(${YSKN_INK2_GPU_FAST_SRCS} PROPERTIES
+    LANGUAGE CXX
+    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+  )
+  set_source_files_properties(${YSKN_INK2_HOST_SRCS} PROPERTIES
+    COMPILE_OPTIONS "-O2;-fvisibility=hidden;-ffp-contract=off;-Wno-unused-result"
+  )
+  set_target_properties(yskn_inkling2 PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  target_link_directories(yskn_inkling2 PRIVATE "${ROCM_ROOT}/lib")
+  target_link_libraries(yskn_inkling2 PRIVATE amdhip64 pthread dl rt)
+  target_link_options(yskn_inkling2 PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
+  message(STATUS "YSKN_HIP_INK2: AMD ROCm HIP Inkling-2 build (${YSKN_HIP_ARCHITECTURES})")
 endif()

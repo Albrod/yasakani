@@ -63,6 +63,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -111,7 +112,34 @@ constexpr int DFL_CHMAX = (DFL_WIN - 1 + DFL_DCTX - 1) / DFL_DCTX;  // 64
 constexpr int LMH_GROUPS = Q4DFlash2::kLmHeadGroups;  // 1020 (170 SMs x 6 exact)
 constexpr int LMH_MAX_CNT = 256;          // ceil(248320 / 1020) = 244 <= 256
 
-__constant__ float c_rope_inv[DFL_HD / 2];
+#if Q4_IS_HIP
+// On AMD RDNA 3/4 (max 16 Wave32/CU), CUDA-tuned minBlocksPerSM hints (e.g. 16x2=32 waves)
+// exceed hardware wave limits and force hipcc/LLVM into aggressive VGPR spilling.
+#  define DFL_LAUNCH_BOUNDS(thr, minblk) __launch_bounds__(thr)
+#else
+#  define DFL_LAUNCH_BOUNDS(thr, minblk) __launch_bounds__(thr, minblk)
+#endif
+
+// Per-instance device buffer registry for RoPE inverse frequencies (eliminates anonymous-namespace
+// __constant__ + cudaMemcpyToSymbol static-symbol lookup flakiness on ROCm HIP).
+std::mutex g_rope_inv_mu;
+std::unordered_map<const Q4DFlash2*, const float*> g_rope_inv_map;
+
+static void dfl_set_rope_inv(const Q4DFlash2* self, const float* dev_ptr) {
+  std::lock_guard<std::mutex> lk(g_rope_inv_mu);
+  g_rope_inv_map[self] = dev_ptr;
+}
+
+static const float* dfl_get_rope_inv(const Q4DFlash2* self) {
+  std::lock_guard<std::mutex> lk(g_rope_inv_mu);
+  auto it = g_rope_inv_map.find(self);
+  return (it != g_rope_inv_map.end()) ? it->second : nullptr;
+}
+
+static void dfl_erase_rope_inv(const Q4DFlash2* self) {
+  std::lock_guard<std::mutex> lk(g_rope_inv_mu);
+  g_rope_inv_map.erase(self);
+}
 
 static void cuda_chk(cudaError_t e, const char* where) {
   if (e != cudaSuccess) {
@@ -199,7 +227,11 @@ struct Yqd2Entry {
 // Device helpers
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float neg_inf() {
+#if Q4_IS_HIP
+  return -3.402823466e+38f;  // -FLT_MAX: avoids (-inf) - (-inf) = NaN under fast-math on AMD HIP
+#else
   return __uint_as_float(0xFF800000u);
+#endif
 }
 
 __device__ __forceinline__ float bf2f(uint16_t u) {
@@ -882,7 +914,11 @@ __global__ void __launch_bounds__(256) k_dfl_mma_bf16(
   const uint32_t* xp = reinterpret_cast<const uint32_t*>(X_bf16 + static_cast<size_t>(groupID) * K);
   const int k2_end = K >> 1;
 
+#if Q4_HAS_SM80
   #pragma unroll 4
+#else
+  #pragma unroll 1
+#endif
   for (int k2 = w_loc * 8; k2 < k2_end; k2 += WPR * 8) {
     const uint32_t a0 = (r0 < N) ? dfl_ldl2pf_u32(wp0 + k2 + tid4) : 0u;
     const uint32_t a2 = (r0 < N) ? dfl_ldl2pf_u32(wp0 + k2 + 4 + tid4) : 0u;
@@ -948,7 +984,11 @@ __global__ void __launch_bounds__(256) k_dfl_gate_up_swiglu_mma_bf16(
   const uint32_t* xp = reinterpret_cast<const uint32_t*>(X_bf16 + static_cast<size_t>(groupID) * K);
   const int k2_end = K >> 1;
 
+#if Q4_HAS_SM80
   #pragma unroll 4
+#else
+  #pragma unroll 1
+#endif
   for (int k2 = w_loc * 8; k2 < k2_end; k2 += WPR * 8) {
     const uint32_t a0 = (r0 < N2) ? dfl_ldl2pf_u32(wp0 + k2 + tid4) : 0u;
     const uint32_t a2 = (r0 < N2) ? dfl_ldl2pf_u32(wp0 + k2 + 4 + tid4) : 0u;
@@ -1024,7 +1064,7 @@ __device__ __forceinline__ int32_t dfl_dp4a_32(int4 w0, int4 w1, int4 x0, int4 x
 // Grid: 64 CTAs (1 CTA = 1 Q8_32 block of 32 channels = 2 conv groups = 8 kp rows!), Block: 256 (8 warps).
 // Eliminates side-0 d_dyn_ global traffic AND 10 kernel launches per draft round!
 template <bool UsePDL = false>
-__global__ void __launch_bounds__(256, 4) k_dfl_kp_gconv_in_prep_q8(
+__global__ void DFL_LAUNCH_BOUNDS(256, 4) k_dfl_kp_gconv_in_prep_q8(
     const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
     const int8_t* qx_in, const float* xs_in,
     const float* x1, const uint16_t* __restrict__ base,
@@ -1093,7 +1133,7 @@ __global__ void __launch_bounds__(256, 4) k_dfl_kp_gconv_in_prep_q8(
 
 // Compile-time M=8, K=2048 Q8 Linear (qkv N=2560 -> 1280 CTAs, o N=2048 -> 1024 CTAs):
 // 2 warps/CTA (64 thr), 0 SMEM, 0 __syncthreads(), full 32B-block dp4a_32 + 4x int4 __ldcs burst!
-__global__ void __launch_bounds__(64, 16) k_dfl_lin_q8_k2048_m8(
+__global__ void DFL_LAUNCH_BOUNDS(64, 16) k_dfl_lin_q8_k2048_m8(
     const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
     const int8_t* qx, const float* xs,
     float* __restrict__ Y, int N) {
@@ -1130,7 +1170,7 @@ __global__ void __launch_bounds__(64, 16) k_dfl_lin_q8_k2048_m8(
 
 // Compile-time M=8, K=6144 Q8 Down Proj (2048 CTAs x 96 thr = WPR=3 warps/row = 10 CTAs/SM = 30 warps/SM!):
 // Each warp owns EXACTLY 2 full 32B blocks/lane (2048B contiguous), 0 loop, 4x int4 __ldcs burst + dp4a_32!
-__global__ void __launch_bounds__(96, 10) k_dfl_down_q8_k6144_m8(
+__global__ void DFL_LAUNCH_BOUNDS(96, 10) k_dfl_down_q8_k6144_m8(
     const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
     const int8_t* qx, const float* xs,
     float* __restrict__ Y, int N) {
@@ -1170,6 +1210,62 @@ __global__ void __launch_bounds__(96, 10) k_dfl_down_q8_k6144_m8(
   __syncthreads();
   if (warp == 0 && lane < DFL_B) {
     Y[static_cast<size_t>(lane) * N + row] = s_red[0][lane] + s_red[1][lane] + s_red[2][lane];
+  }
+}
+
+// Compile-time M=8, K=2048 Direct-dp4a Fused Q8 `gate_up` + SiLU*mul for V100 (sm_70) & AMD HIP!
+// 256 thr = 8 warps = 4 interleaved (gate, up) row pairs/CTA; 256 B SMEM, 1 __syncthreads(),
+// loads each 2048B weight row ONCE and reuses across all M=8 tokens via native __dp4a / sudot4.
+__global__ void DFL_LAUNCH_BOUNDS(256, 4) k_dfl_gate_up_swiglu_q8_dp4a_m8(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
+    const int8_t* qx, const float* xs,
+    float* __restrict__ act_out, int I_dim) {
+  __shared__ float s_gu[4][2][DFL_B];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;       // 0..7
+  const int lane = tid & 31;       // 0..31
+  const int pair_loc = warp >> 1;  // 0..3
+  const int side = warp & 1;       // 0=gate, 1=up
+  const int p = static_cast<int>(blockIdx.x) * 4 + pair_loc;
+
+  if (p < I_dim) {
+    const int row = 2 * p + side;
+    const int4* wp = reinterpret_cast<const int4*>(Wq + static_cast<size_t>(row) * DFL_H);
+    const __half* sp = Ws + static_cast<size_t>(row) * 64;
+
+    const int4 w0 = dfl_ldcs_i4(wp + 2 * lane + 0);
+    const int4 w1 = dfl_ldcs_i4(wp + 2 * lane + 1);
+    const int4 w2 = dfl_ldcs_i4(wp + 64 + 2 * lane + 0);
+    const int4 w3 = dfl_ldcs_i4(wp + 64 + 2 * lane + 1);
+    const float s0 = __half2float(__ldg(sp + lane));
+    const float s1 = __half2float(__ldg(sp + 32 + lane));
+
+    #pragma unroll
+    for (int m = 0; m < DFL_B; ++m) {
+      const int4* xp = reinterpret_cast<const int4*>(qx + static_cast<size_t>(m) * DFL_H);
+      const int4 x0 = dfl_ldca_i4(xp + 2 * lane + 0);
+      const int4 x1 = dfl_ldca_i4(xp + 2 * lane + 1);
+      const int4 x2 = dfl_ldca_i4(xp + 64 + 2 * lane + 0);
+      const int4 x3 = dfl_ldca_i4(xp + 64 + 2 * lane + 1);
+      const float sx0 = dfl_ldca_f32(xs + static_cast<size_t>(m) * 64 + lane);
+      const float sx1 = dfl_ldca_f32(xs + static_cast<size_t>(m) * 64 + 32 + lane);
+      float acc = static_cast<float>(dfl_dp4a_32(w0, w1, x0, x1)) * (s0 * sx0);
+      acc = fmaf(static_cast<float>(dfl_dp4a_32(w2, w3, x2, x3)), s1 * sx1, acc);
+      const float sum = warp_sum(acc);
+      if (lane == 0) s_gu[pair_loc][side][m] = sum;
+    }
+  }
+  __syncthreads();
+
+  if (tid < 4 * DFL_B) {
+    const int m = tid >> 2;
+    const int pl = tid & 3;
+    const int p_out = static_cast<int>(blockIdx.x) * 4 + pl;
+    if (p_out < I_dim) {
+      const float gv = s_gu[pl][0][m];
+      const float uv = s_gu[pl][1][m];
+      act_out[static_cast<size_t>(m) * I_dim + p_out] = (gv / (1.0f + __expf(-gv))) * uv;
+    }
   }
 }
 
@@ -1424,7 +1520,7 @@ __global__ void __launch_bounds__(128, 6) k_dfl_lin_q8_tc_m8(
 
 // Device-Parameterized K=10240 Q8 `fc` Projection (2048 CTAs x 160 thr = WPR=5 warps/row!):
 // Each warp owns EXACTLY 2 full 32B blocks/lane (2048B contiguous), 0 loop over K, `__ldcs` + `dp4a_32`!
-__global__ void __launch_bounds__(160, 6) k_dfl_fc_q8_k10240_dyn(
+__global__ void DFL_LAUNCH_BOUNDS(160, 6) k_dfl_fc_q8_k10240_dyn(
     const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
     const int8_t* qx, const float* xs,
     float* __restrict__ Y, int M, const int32_t* d_M, int N) {
@@ -1481,7 +1577,7 @@ __device__ __forceinline__ T dfl_pick5(T a0, T a1, T a2, T a3, T a4, int l) {
   return (l == 0) ? a0 : ((l == 1) ? a1 : ((l == 2) ? a2 : ((l == 3) ? a3 : a4)));
 }
 
-__global__ void __launch_bounds__(64, 16) k_dfl_ctx_kv_all5_q8_dyn(
+__global__ void DFL_LAUNCH_BOUNDS(64, 16) k_dfl_ctx_kv_all5_q8_dyn(
     DflCtxKvArgs args, const int8_t* qx, const float* xs,
     const int32_t* d_cpos, int M, const int32_t* d_M, float* __restrict__ k_all5_out) {
   const int mc = d_M ? min(8, dfl_ldca_i32(d_M)) : M;
@@ -1533,7 +1629,7 @@ __global__ void __launch_bounds__(64, 16) k_dfl_ctx_kv_all5_q8_dyn(
 }
 
 // Generic fallback for dynamic M (non-standard shapes)
-__global__ void __launch_bounds__(128, 6) k_dfl_lin_q8_gen(
+__global__ void DFL_LAUNCH_BOUNDS(128, 6) k_dfl_lin_q8_gen(
     const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
     const int8_t* qx, const float* xs,
     float* __restrict__ Y, int M, const int32_t* d_M, int N, int K) {
@@ -1603,7 +1699,8 @@ static void launch_dfl_linear_prepped(const DFlashWeight& w, int mc, const int32
 // QK-Norm + NeoX RoPE (HD=128)
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float dfl_norm_rope128(
-    float x, const uint16_t* __restrict__ w, int pos, float eps, float* sh4, float* v128) {
+    float x, const uint16_t* __restrict__ w, const float* __restrict__ rope_inv,
+    int pos, float eps, float* sh4, float* v128) {
   const int d = threadIdx.x;
   float s = warp_sum(x * x);
   if ((d & 31) == 0) sh4[d >> 5] = s;
@@ -1613,13 +1710,13 @@ __device__ __forceinline__ float dfl_norm_rope128(
   __syncthreads();
   const int i = d & 63;
   float sn, cs;
-  sincosf(static_cast<float>(pos) * c_rope_inv[i], &sn, &cs);
+  sincosf(static_cast<float>(pos) * __ldg(rope_inv + i), &sn, &cs);
   return (d < 64) ? (v128[d] * cs - v128[d + 64] * sn) : (v128[d] * cs + v128[d - 64] * sn);
 }
 
 __global__ void __launch_bounds__(128) k_dfl_qkv_norm_rope(
     const float* qkv, const uint16_t* __restrict__ qn, const uint16_t* __restrict__ kn,
-    const int32_t* d_pos, float eps,
+    const float* __restrict__ rope_inv, const int32_t* d_pos, float eps,
     float* __restrict__ q_out, float* __restrict__ k_out, float* __restrict__ v_out) {
   __shared__ float sh4[4];
   __shared__ float v128[DFL_HD];
@@ -1637,17 +1734,17 @@ __global__ void __launch_bounds__(128) k_dfl_qkv_norm_rope(
   if (h < DFL_NH) {
     const float x = src[h * DFL_HD + d];
     q_out[(static_cast<size_t>(m) * DFL_NH + h) * DFL_HD + d] =
-        dfl_norm_rope128(x, qn, pm, eps, sh4, v128);
+        dfl_norm_rope128(x, qn, rope_inv, pm, eps, sh4, v128);
   } else {
     const int hk = h - DFL_NH;
     const float x = src[DFL_NH * DFL_HD + hk * DFL_HD + d];
     k_out[(static_cast<size_t>(m) * DFL_NKV + hk) * DFL_HD + d] =
-        dfl_norm_rope128(x, kn, pm, eps, sh4, v128);
+        dfl_norm_rope128(x, kn, rope_inv, pm, eps, sh4, v128);
   }
 }
 
 __global__ void __launch_bounds__(128) k_dfl_ctx_kv_ring(
-    const float* kv_ctx, const uint16_t* __restrict__ kn,
+    const float* kv_ctx, const uint16_t* __restrict__ kn, const float* __restrict__ rope_inv,
     const int32_t* d_cpos, const int32_t* d_mc, float eps,
     uint16_t* __restrict__ rk, uint16_t* __restrict__ rv) {
   __shared__ float sh4[4];
@@ -1665,7 +1762,7 @@ __global__ void __launch_bounds__(128) k_dfl_ctx_kv_ring(
     return;
   }
   const float x = src[h * DFL_HD + d];
-  rk[dst_off] = f2bf(dfl_norm_rope128(x, kn, pm, eps, sh4, v128));
+  rk[dst_off] = f2bf(dfl_norm_rope128(x, kn, rope_inv, pm, eps, sh4, v128));
 }
 
 // Fused ALL-5-LAYER K RMSNorm + NeoX RoPE -> Circular BF16 rk[0..4] in 1 launch!
@@ -1676,7 +1773,7 @@ struct DflCtxKArgs {
 };
 
 __global__ void __launch_bounds__(128) k_dfl_ctx_k_norm_rope_all5(
-    const float* k_all5, DflCtxKArgs args,
+    const float* k_all5, DflCtxKArgs args, const float* __restrict__ rope_inv,
     const int32_t* d_cpos, int M, const int32_t* d_M, float eps) {
   __shared__ float sh4[4];
   __shared__ float v128[DFL_HD];
@@ -1691,7 +1788,7 @@ __global__ void __launch_bounds__(128) k_dfl_ctx_k_norm_rope_all5(
   const float x = dfl_ldca_f32(k_all5 + (static_cast<size_t>(l) * DFL_B + m) * (DFL_NKV * DFL_HD) + h * DFL_HD + d);
   const uint16_t* kn_l = dfl_pick5(args.kn[0], args.kn[1], args.kn[2], args.kn[3], args.kn[4], l);
   uint16_t* rk_l = dfl_pick5(args.rk[0], args.rk[1], args.rk[2], args.rk[3], args.rk[4], l);
-  rk_l[dst_off] = f2bf(dfl_norm_rope128(x, kn_l, pm, eps, sh4, v128));
+  rk_l[dst_off] = f2bf(dfl_norm_rope128(x, kn_l, rope_inv, pm, eps, sh4, v128));
 }
 
 // ---------------------------------------------------------------------------
@@ -1816,7 +1913,13 @@ __global__ void __launch_bounds__(256) k_dfl_attn_part(
       mx[r] = mm;
       l[r] = warp_sum(e0 + e1);
     }
+#if Q4_IS_HIP
+    // All 8 warps reach this point uniformly (s = blockIdx.y, cnt is CTA-uniform);
+    // __syncthreads() drains DS stores (s_waitcnt lgkmcnt(0) / s_wait_dscnt 0) before cross-lane s_p reads.
+    __syncthreads();
+#else
     __syncwarp();
+#endif
 
     for (int j = 0; j < cnt; ++j) {
       const uint2 vw = *reinterpret_cast<const uint2*>(&s_v[j][4 * lane]);
@@ -2001,7 +2104,11 @@ __global__ void __launch_bounds__(256) k_dfl_lmhead_top16_mma_bf16(
     const bool ok1 = lr1 < cnt;
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#if Q4_HAS_SM80
     #pragma unroll 4
+#else
+    #pragma unroll 1
+#endif
     for (int k2 = 0; k2 < K2; k2 += 8) {
       const uint32_t a0 = ok0 ? dfl_ldl2pf_u32(wp0 + k2 + tid4) : 0u;
       const uint32_t a2 = ok0 ? dfl_ldl2pf_u32(wp0 + k2 + 4 + tid4) : 0u;
@@ -2030,7 +2137,7 @@ __global__ void __launch_bounds__(256) k_dfl_lmhead_top16_mma_bf16(
 //   - 1-row-ahead register prefetch overlaps 508 MB DRAM fetch with 7-token dp4a_32 compute + pre-PDL row-0 prefetch!
 //   - 100% BIT-EXACT logits & tau with original dp4a_32 draft LM head!
 template <bool UsePDL = false>
-__global__ void __launch_bounds__(128, 6) k_dfl_lmhead_top16_q8_smem(
+__global__ void DFL_LAUNCH_BOUNDS(128, 6) k_dfl_lmhead_top16_q8_smem(
     const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
     const int8_t* qx, const float* xs, int V, float mul,
     float* __restrict__ part_val, int32_t* __restrict__ part_id) {
@@ -2185,7 +2292,7 @@ __global__ void __launch_bounds__(256) k_dfl_lmhead_top16_nvfp4_smem(
 // 1020-CTA 128-thr LNORD K=8 LM Head + Pre-PDL s_lut & nx[4] Register Prefetch + Warp Top-16
 // Removes 14 KiB s_qx (L1-resident via q4_ldca_u4 while lno uses L1::no_allocate) -> 15.5 KiB SMEM -> 6 CTAs/SM = 1 wave!
 template <bool UsePDL = false>
-__global__ void __launch_bounds__(128, 6) k_dfl_lmhead_top16_lnord_k8_smem(
+__global__ void DFL_LAUNCH_BOUNDS(128, 6) k_dfl_lmhead_top16_lnord_k8_smem(
     const uint4* __restrict__ lno, const uint16_t* __restrict__ lut8, const float* __restrict__ tau,
     const int8_t* qx, const float* alpha, int V, float mul,
     float* __restrict__ part_val, int32_t* __restrict__ part_id) {
@@ -2238,17 +2345,28 @@ __global__ void __launch_bounds__(128, 6) k_dfl_lmhead_top16_lnord_k8_smem(
     const uint4* sp = lno + static_cast<size_t>(tile) * 8 * 4 * 32 + lane;
     float pacc0 = 0.0f, pacc1 = 0.0f, pacc2 = 0.0f, pacc3 = 0.0f;
     int d[4] = {0, 0, 0, 0};
+#if !Q4_HAS_SM80
+    int acc0[DFL_J];
+    int acc1[DFL_J];
+#endif
 
     #pragma unroll 1
     for (int bi = 0; bi < 8; ++bi) {
       const int grp = bi >> 1;
       const int blk = bi & 1;
+#if !Q4_HAS_SM80
+      if (blk == 0) {
+        #pragma unroll
+        for (int t = 0; t < DFL_J; ++t) { acc0[t] = 0; acc1[t] = 0; }
+      }
+#endif
       unsigned w[16];
       #pragma unroll
       for (int u = 0; u < 4; ++u) {
         w[4 * u + 0] = nx[u].x; w[4 * u + 1] = nx[u].y;
         w[4 * u + 2] = nx[u].z; w[4 * u + 3] = nx[u].w;
       }
+#if Q4_HAS_SM80
       if (bi < 7) {
         const uint4* sp_n = sp + static_cast<size_t>(bi + 1) * 128;
         #pragma unroll
@@ -2258,6 +2376,7 @@ __global__ void __launch_bounds__(128, 6) k_dfl_lmhead_top16_lnord_k8_smem(
         #pragma unroll
         for (int u = 0; u < 4; ++u) nx[u] = dfl_ldl2pf_u4(sp_n + 32 * u);
       }
+#endif
 
       const uint4* xp = (gi < DFL_J)
           ? reinterpret_cast<const uint4*>(qx + static_cast<size_t>(gi) * DFL_H + grp * 512 + blk * 256 + 64 * tig)
@@ -2282,9 +2401,45 @@ __global__ void __launch_bounds__(128, 6) k_dfl_lmhead_top16_lnord_k8_smem(
         q0 = p20 >> 12; q1 = p21 >> 12;
         if ((m & 1) == 0) xb = xp ? dfl_ldca_u4(xp + (m >> 1)) : make_uint4(0u, 0u, 0u, 0u);
         uint2 b = (m & 1) ? make_uint2(xb.z, xb.w) : make_uint2(xb.x, xb.y);
+#if Q4_HAS_SM80
         dfl_mma_m16n8k32_s8(d[0], d[1], d[2], d[3], A[0], A[1], A[2], A[3], b.x, b.y);
+#else
+        // Deferred K-slice direct __dp4a accumulation across all 16 steps of the H512 group
+        // (eliminates 32 shfl_xor per m-step on V100 sm_70 & AMD RDNA 3/4, bit-exact integer dot).
+        #pragma unroll
+        for (int t = 0; t < DFL_J; ++t) {
+          const int src_b = (t << 2) | tig;
+          const int bx = static_cast<int>(__shfl_sync(0xffffffffu, b.x, src_b));
+          const int by = static_cast<int>(__shfl_sync(0xffffffffu, b.y, src_b));
+          acc0[t] = __dp4a(static_cast<int>(A[0]), bx, __dp4a(static_cast<int>(A[2]), by, acc0[t]));
+          acc1[t] = __dp4a(static_cast<int>(A[1]), bx, __dp4a(static_cast<int>(A[3]), by, acc1[t]));
+        }
+#endif
       }
+#if !Q4_HAS_SM80
+      if (bi < 7) {
+        const uint4* sp_n = sp + static_cast<size_t>(bi + 1) * 128;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) nx[u] = dfl_ldl2pf_u4(sp_n + 32 * u);
+      } else if (tile_nxt < t_end) {
+        const uint4* sp_n = lno + static_cast<size_t>(tile_nxt) * 8 * 4 * 32 + lane;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) nx[u] = dfl_ldl2pf_u4(sp_n + 32 * u);
+      }
+#endif
       if (blk == 1) {
+#if !Q4_HAS_SM80
+        d[0] = d[1] = d[2] = d[3] = 0;
+        #pragma unroll
+        for (int t = 0; t < DFL_J; ++t) {
+          acc0[t] += __shfl_xor_sync(0xffffffffu, acc0[t], 1);
+          acc0[t] += __shfl_xor_sync(0xffffffffu, acc0[t], 2);
+          acc1[t] += __shfl_xor_sync(0xffffffffu, acc1[t], 1);
+          acc1[t] += __shfl_xor_sync(0xffffffffu, acc1[t], 2);
+          if (t == c0) { d[0] = acc0[t]; d[2] = acc1[t]; }
+          if (t == c1) { d[1] = acc0[t]; d[3] = acc1[t]; }
+        }
+#endif
         if (c0 < DFL_J) {
           const float a0 = s_al[c0][grp];
           pacc0 = __fadd_rn(pacc0, __fmul_rn(a0, static_cast<float>(d[0])));
@@ -2410,46 +2565,64 @@ __global__ void __launch_bounds__(512) k_dfl_sel_walk(
     const float* hp, const float* top_val,
     const int32_t* top_id, DFlashWeight pred_cb, DFlashWeight succ_cb,
     const int32_t* d_prev_tok, float* __restrict__ sel_scores,
-    int32_t* __restrict__ out_toks) {
+    int32_t* __restrict__ out_toks, int V) {
   __shared__ float s_a[DFL_RANK];
   __shared__ float s_sc[DFL_TOPK];
+  __shared__ int32_t s_cand[DFL_TOPK];
   __shared__ int32_t s_pred;
 
   const int tid = threadIdx.x;
   const int w = tid >> 5;
   const int lane = tid & 31;
+  const int v_pred = (pred_cb.rows > 0 && pred_cb.rows < V) ? pred_cb.rows : V;
+  const int v_succ = (succ_cb.rows > 0 && succ_cb.rows < V) ? succ_cb.rows : V;
 
-  if (tid == 0) s_pred = dfl_ldca_i32(d_prev_tok);
+  if (tid == 0) {
+    const int32_t p0 = dfl_ldca_i32(d_prev_tok);
+    s_pred = (p0 >= 0 && p0 < v_pred) ? p0 : -1;
+  }
   __syncthreads();
 
   for (int j = 0; j < DFL_J; ++j) {
+    const int32_t pred = s_pred;
+    const bool pred_ok = (pred >= 0 && pred < v_pred);
     if (tid < DFL_RANK) {
-      s_a[tid] = cb_load(pred_cb, s_pred, tid) * hp[static_cast<size_t>(j) * DFL_RANK + tid];
+      s_a[tid] = pred_ok ? (cb_load(pred_cb, pred, tid) * hp[static_cast<size_t>(j) * DFL_RANK + tid]) : 0.0f;
     }
     __syncthreads();
 
     const int32_t cand = top_id[j * DFL_TOPK + w];
+    const bool cand_ok = (cand >= 0 && cand < v_succ);
     float sm = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      const int r = lane + k * 32;
-      sm += s_a[r] * cb_load(succ_cb, cand, r);
+    if (cand_ok) {
+      #pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int r = lane + k * 32;
+        sm += s_a[r] * cb_load(succ_cb, cand, r);
+      }
     }
     sm = warp_sum(sm);
     if (lane == 0) {
-      const float sc = top_val[j * DFL_TOPK + w] + sm;
+      const float sc = cand_ok ? (top_val[j * DFL_TOPK + w] + sm) : neg_inf();
       s_sc[w] = sc;
+      s_cand[w] = cand_ok ? cand : -1;
       if (sel_scores) sel_scores[j * DFL_TOPK + w] = sc;
     }
     __syncthreads();
 
     if (tid == 0) {
-      int best = 0;
-      float bv = s_sc[0];
-      for (int c = 1; c < DFL_TOPK; ++c) {
-        if (s_sc[c] > bv) { bv = s_sc[c]; best = c; }
+      int best = -1;
+      float bv = neg_inf();
+      for (int c = 0; c < DFL_TOPK; ++c) {
+        if (s_cand[c] >= 0) {
+          const float v = s_sc[c];
+          if (best < 0 || v > bv || (!(bv == bv) && (v == v))) {
+            bv = v;
+            best = c;
+          }
+        }
       }
-      const int32_t chosen = top_id[j * DFL_TOPK + best];
+      const int32_t chosen = (best >= 0) ? s_cand[best] : 0;
       s_pred = chosen;
       out_toks[j] = chosen;
     }
@@ -2490,6 +2663,7 @@ void Q4DFlash2::destroy_graphs() {
 
 void Q4DFlash2::release_all() {
   destroy_graphs();
+  dfl_erase_rope_inv(this);
   if (h_pin_toks_) { cudaFreeHost(h_pin_toks_); h_pin_toks_ = nullptr; }
   for (void* p : allocs_) cudaFree(p);
   allocs_.clear();
@@ -2562,7 +2736,9 @@ void Q4DFlash2::init(const std::string& yskn_path, const DFlashWeight& embed_tok
     h_inv[i] = static_cast<float>(std::pow(static_cast<double>(cfg_.rope_theta),
                                            -static_cast<double>(2 * i) / static_cast<double>(DFL_HD)));
   }
-  cuda_chk(cudaMemcpyToSymbol(c_rope_inv, h_inv, sizeof(h_inv)), "cudaMemcpyToSymbol(c_rope_inv)");
+  float* d_rope_inv = static_cast<float*>(alloc_gpu(sizeof(h_inv)));
+  cuda_chk(cudaMemcpy(d_rope_inv, h_inv, sizeof(h_inv), cudaMemcpyHostToDevice), "cudaMemcpy(d_rope_inv)");
+  dfl_set_rope_inv(this, d_rope_inv);
 
   std::unordered_map<std::string, Yqd2Entry> tmap;
   for (const auto& t : root.at("tensors")) {
@@ -2767,6 +2943,7 @@ void Q4DFlash2::run_commit_chunk(int row_off, int m, const int32_t* d_cpos, cuda
       d_yfc_, hidden_norm_, cfg_.eps, m, nullptr, d_ctx_h_,
       is_bf16 ? d_x_bf16_ : nullptr, is_bf16 ? nullptr : d_qx_, is_bf16 ? nullptr : d_xs_);
 
+  const float* d_rope_inv = dfl_get_rope_inv(this);
   if (!is_bf16) {
     DflCtxKvArgs kv_args;
     DflCtxKArgs k_args;
@@ -2780,12 +2957,12 @@ void Q4DFlash2::run_commit_chunk(int row_off, int m, const int32_t* d_cpos, cuda
     k_dfl_ctx_kv_all5_q8_dyn<<<dim3(DFL_KV / 2, kLayers), 64, 0, s>>>(
         kv_args, d_qx_, d_xs_, d_cpos, m, nullptr, d_kv_ctx_);
     k_dfl_ctx_k_norm_rope_all5<<<dim3(m, kNKV, kLayers), kHD, 0, s>>>(
-        d_kv_ctx_, k_args, d_cpos, m, nullptr, cfg_.eps);
+        d_kv_ctx_, k_args, d_rope_inv, d_cpos, m, nullptr, cfg_.eps);
   } else {
     for (int l = 0; l < kLayers; ++l) {
       launch_dfl_linear_prepped(layers_[l].kv_slice, m, nullptr, d_x_bf16_, d_qx_, d_xs_, d_kv_ctx_, s);
       k_dfl_ctx_kv_ring<<<dim3(m, 2 * kNKV), kHD, 0, s>>>(
-          d_kv_ctx_, layers_[l].k_norm, d_cpos, nullptr, cfg_.eps, rk_[l], rv_[l]);
+          d_kv_ctx_, layers_[l].k_norm, d_rope_inv, d_cpos, nullptr, cfg_.eps, rk_[l], rv_[l]);
     }
   }
 }
@@ -2803,6 +2980,7 @@ void Q4DFlash2::record_commit_kv_dyn(const int32_t* d_n_commit, const int32_t* d
       d_yfc_, hidden_norm_, cfg_.eps, 8, d_n_commit, d_ctx_h_,
       is_bf16 ? d_x_bf16_ : nullptr, is_bf16 ? nullptr : d_qx_, is_bf16 ? nullptr : d_xs_);
 
+  const float* d_rope_inv = dfl_get_rope_inv(this);
   if (!is_bf16) {
     DflCtxKvArgs kv_args;
     DflCtxKArgs k_args;
@@ -2816,12 +2994,12 @@ void Q4DFlash2::record_commit_kv_dyn(const int32_t* d_n_commit, const int32_t* d
     k_dfl_ctx_kv_all5_q8_dyn<<<dim3(DFL_KV / 2, kLayers), 64, 0, s>>>(
         kv_args, d_qx_, d_xs_, d_cpos, 8, d_n_commit, d_kv_ctx_);
     k_dfl_ctx_k_norm_rope_all5<<<dim3(8, kNKV, kLayers), kHD, 0, s>>>(
-        d_kv_ctx_, k_args, d_cpos, 8, d_n_commit, cfg_.eps);
+        d_kv_ctx_, k_args, d_rope_inv, d_cpos, 8, d_n_commit, cfg_.eps);
   } else {
     for (int l = 0; l < kLayers; ++l) {
       launch_dfl_linear_prepped(layers_[l].kv_slice, 8, d_n_commit, d_x_bf16_, d_qx_, d_xs_, d_kv_ctx_, s);
       k_dfl_ctx_kv_ring<<<dim3(8, 2 * kNKV), kHD, 0, s>>>(
-          d_kv_ctx_, layers_[l].k_norm, d_cpos, d_n_commit, cfg_.eps, rk_[l], rv_[l]);
+          d_kv_ctx_, layers_[l].k_norm, d_rope_inv, d_cpos, d_n_commit, cfg_.eps, rk_[l], rv_[l]);
     }
   }
 }
@@ -2869,8 +3047,10 @@ void Q4DFlash2::run_backbone_body(const int32_t* d_prev_tok, const int32_t* d_po
       embed_, d_prev_tok, cfg_.mask_token_id, layers_[0].ln1, cfg_.eps,
       d_h_, d_x1_, p_bf16, p_qx, p_xs);
 
-  // 2. 5 Fused Transformer Layers (PDL-overlapped Q8 Tensor Core backbone!)
+  // 2. 5 Fused Transformer Layers (PDL-overlapped Q8 TC on sm_80+; direct __dp4a on V100 sm_70 & AMD HIP!)
   const bool use_pdl_bb = dfl_pdl_enabled(8);
+  const bool use_tc_q8 = q4_runtime_has_sm80(k_dfl_lin_q8_tc_m8<1, false>);
+  const float* d_rope_inv = dfl_get_rope_inv(this);
   for (int l = 0; l < kLayers; ++l) {
     const auto& lw = layers_[l];
     // Attention Conv prepare -> directly preps QKV input!
@@ -2879,6 +3059,13 @@ void Q4DFlash2::run_backbone_body(const int32_t* d_prev_tok, const int32_t* d_po
       k_dfl_gconv_in_prep<<<dim3(kH / 256, kBlockSize), 256, 0, st_>>>(
           d_x1_, d_dyn_, lw.abase, p_bf16, p_qx, p_xs);
       launch_dfl_linear_prepped(lw.qkv, kBlockSize, nullptr, d_x_bf16_, d_qx_, d_xs_, d_qkv_, st_);
+    } else if (!use_tc_q8) {
+      k_dfl_kp_gconv_in_prep_q8<false><<<kH / 32, 256, 0, st_>>>(
+          static_cast<const int8_t*>(lw.akp.data), static_cast<const __half*>(lw.akp.scale),
+          d_qx_, d_xs_, d_x1_, lw.abase, d_dyn_, qx_s1, xs_s1);
+      k_dfl_lin_q8_k2048_m8<<<(DFL_QKV + 1) / 2, 64, 0, st_>>>(
+          static_cast<const int8_t*>(lw.qkv.data), static_cast<const __half*>(lw.qkv.scale),
+          qx_s1, xs_s1, d_qkv_, DFL_QKV);
     } else if (use_pdl_bb) {
       dfl_launch_pdl<8>(dim3(kH / 32), dim3(256), 0, st_, k_dfl_kp_gconv_in_prep_q8<true>,
                        static_cast<const int8_t*>(lw.akp.data), static_cast<const __half*>(lw.akp.scale),
@@ -2895,7 +3082,7 @@ void Q4DFlash2::run_backbone_body(const int32_t* d_prev_tok, const int32_t* d_po
           qx_s1, xs_s1, d_qkv_, DFL_QKV, kH);
     }
     k_dfl_qkv_norm_rope<<<dim3(kBlockSize, kNH + 2 * kNKV), kHD, 0, st_>>>(
-        d_qkv_, lw.q_norm, lw.k_norm, d_pos, cfg_.eps, d_q_, d_kblk_, d_vblk_);
+        d_qkv_, lw.q_norm, lw.k_norm, d_rope_inv, d_pos, cfg_.eps, d_q_, d_kblk_, d_vblk_);
 
     // 2-Pass Split-K Sliding-Window Causal GQA + Fused Combine-and-Prep for o_proj!
     k_dfl_attn_part<<<dim3(kNKV, DFL_DSPLIT, 2), 256, 0, st_>>>(
@@ -2905,6 +3092,13 @@ void Q4DFlash2::run_backbone_body(const int32_t* d_prev_tok, const int32_t* d_po
     // O Proj + Fused(splitK_sum + gconv_out_res + post_attention_layernorm + prep for mkp)!
     if (is_bf16) {
       launch_dfl_linear_prepped(lw.o, kBlockSize, nullptr, d_x_bf16_, d_qx_, d_xs_, d_proj_out_, st_);
+      k_dfl_gconv_res_rmsnorm_prep<false><<<kBlockSize, 256, 0, st_>>>(
+          d_proj_out_, 1, d_dyn_, lw.abase, d_h_, lw.ln2, cfg_.eps, 0,
+          d_x1_, p_bf16, p_qx, p_xs);
+    } else if (!use_tc_q8) {
+      k_dfl_lin_q8_k2048_m8<<<(kH + 1) / 2, 64, 0, st_>>>(
+          static_cast<const int8_t*>(lw.o.data), static_cast<const __half*>(lw.o.scale),
+          d_qx_, d_xs_, d_proj_out_, kH);
       k_dfl_gconv_res_rmsnorm_prep<false><<<kBlockSize, 256, 0, st_>>>(
           d_proj_out_, 1, d_dyn_, lw.abase, d_h_, lw.ln2, cfg_.eps, 0,
           d_x1_, p_bf16, p_qx, p_xs);
@@ -2937,6 +3131,27 @@ void Q4DFlash2::run_backbone_body(const int32_t* d_prev_tok, const int32_t* d_po
       k_dfl_gate_up_swiglu_mma_bf16<<<(n16 + 1) / 2, 256, 0, st_>>>(
           static_cast<const uint16_t*>(lw.gate_up.data), d_x_bf16_, act_bf16, kI, kH);
       launch_dfl_linear_prepped(lw.down, kBlockSize, nullptr, act_bf16, act_qx, act_xs, d_proj_out_, st_);
+      if (l + 1 < kLayers) {
+        k_dfl_gconv_res_rmsnorm_prep<false><<<kBlockSize, 256, 0, st_>>>(
+            d_proj_out_, 1, d_dyn_, lw.mbase, d_h_, layers_[l + 1].ln1, cfg_.eps, 0,
+            d_x1_, p_bf16, p_qx, p_xs);
+      } else {
+        k_dfl_gconv_res_rmsnorm_prep<false><<<kBlockSize, 256, 0, st_>>>(
+            d_proj_out_, 1, d_dyn_, lw.mbase, d_h_, final_norm_, cfg_.eps, 1,
+            d_hf_, d_x_bf16_, d_qx_, d_xs_);
+      }
+    } else if (!use_tc_q8) {
+      k_dfl_kp_gconv_in_prep_q8<false><<<kH / 32, 256, 0, st_>>>(
+          static_cast<const int8_t*>(lw.mkp.data), static_cast<const __half*>(lw.mkp.scale),
+          d_qx_, d_xs_, d_x1_, lw.mbase, d_dyn_, qx_s1, xs_s1);
+      k_dfl_gate_up_swiglu_q8_dp4a_m8<<<(kI + 3) / 4, 256, 0, st_>>>(
+          static_cast<const int8_t*>(lw.gate_up.data), static_cast<const __half*>(lw.gate_up.scale),
+          qx_s1, xs_s1, d_act_, kI);
+      k_dfl_quant_x_q8<false><<<dim3(((kI / 32) + 3) / 4, kBlockSize), 128, 0, st_>>>(
+          d_act_, act_qx, act_xs, kI);
+      k_dfl_down_q8_k6144_m8<<<kH, 96, 0, st_>>>(
+          static_cast<const int8_t*>(lw.down.data), static_cast<const __half*>(lw.down.scale),
+          act_qx, act_xs, d_proj_out_, kH);
       if (l + 1 < kLayers) {
         k_dfl_gconv_res_rmsnorm_prep<false><<<kBlockSize, 256, 0, st_>>>(
             d_proj_out_, 1, d_dyn_, lw.mbase, d_h_, layers_[l + 1].ln1, cfg_.eps, 0,
@@ -3043,7 +3258,7 @@ void Q4DFlash2::run_head_select_body(const DFlashWeight& lm_head, const int32_t*
   k_dfl_mma_bf16<8><<<kSelRank / 16, 256, 0, st_>>>(sel_hp_, d_x_bf16_, d_hp_, kNumDraft, kSelRank, kH);
   k_dfl_sel_walk<<<1, 32 * kSelTopK, 0, st_>>>(
       d_hp_, d_top_vals_, d_top_ids_, sel_pred_, sel_succ_,
-      d_prev_tok, d_sel_scores_, d_out_toks);
+      d_prev_tok, d_sel_scores_, d_out_toks, cfg_.vocab);
 }
 
 void Q4DFlash2::draft_backbone_async(int32_t prev_tok, int pos, bool use_graph) {

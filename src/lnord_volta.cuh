@@ -398,7 +398,15 @@ lnord_volta_wmma_kernel(GemvLaunch P) {
         #pragma unroll
         for (int im = 0; im < NTILES_M; ++im) {
           wmma::store_matrix_sync(&s_ep[warp][0], d_frag[im], 16, wmma::mem_row_major);
+#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_DEVICE_COMPILE__)
+          // Enforce cross-lane LDS visibility after s_ep[warp] writes on Wave32.
+          __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+          __builtin_amdgcn_wave_barrier();
+#endif
+#else
           __syncwarp();
+#endif
           #pragma unroll
           for (int k = 0; k < 8; ++k) {
             const int idx = k * 32 + lane;
@@ -413,7 +421,15 @@ lnord_volta_wmma_kernel(GemvLaunch P) {
               }
             }
           }
+#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_DEVICE_COMPILE__)
+          // Drain cross-lane LDS reads before the next tile overwrites s_ep[warp].
+          __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+          __builtin_amdgcn_wave_barrier();
+#endif
+#else
           __syncwarp();
+#endif
           wmma::fill_fragment(d_frag[im], 0.f);
         }
       }

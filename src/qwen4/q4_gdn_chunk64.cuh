@@ -31,6 +31,7 @@
 
 #include "q4_quant_dev.cuh"
 #include <cuda_runtime.h>
+#include <mma.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -116,6 +117,28 @@ __device__ __forceinline__ float warp_sum(float v) {
   #pragma unroll
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
+}
+
+__device__ __forceinline__ __half gdn_f32_to_h16(float x) {
+  return __float2half_rn(fminf(fmaxf(x, -65504.0f), 65504.0f));
+}
+
+__device__ __forceinline__ void gdn_wmma_axpy(
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>& dst,
+    float dst_scale,
+    const nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>& add,
+    float add_scale) {
+#if Q4_IS_HIP
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    dst.v[i] = fmaf(add.v[i], add_scale, dst.v[i] * dst_scale);
+  }
+#else
+  #pragma unroll
+  for (int i = 0; i < dst.num_elements; ++i) {
+    dst.x[i] = fmaf(add.x[i], add_scale, dst.x[i] * dst_scale);
+  }
+#endif
 }
 
 // ============================================================================
@@ -699,6 +722,654 @@ k_q4_gdn_wy_stage2(
 }
 
 // ============================================================================
+// Portable <= 44 KiB LDS FP16-WMMA Chunkwise-64 WY Prefill
+//   Targets NVIDIA Volta V100 (sm_70 HMMA.884, 48 KiB default SMEM without opt-in)
+//   and AMD RDNA 3/4 (gfx11/gfx12 Wave32 WMMA, 64 KiB LDS), plus virtual-silicon sims.
+//   Preserves exact FP32 forward-substitution T = (I+M)^{-1}, exact FP32 state S,
+//   and dynamic tile scaling to avoid FP16 overflow/underflow.
+// ============================================================================
+__global__ void __launch_bounds__(256)
+k_q4_gdn_wy_stage1_wmma(
+    const float* __restrict__ q,      // [T, 16, 128]
+    const float* __restrict__ k,      // [T, 16, 128]
+    const float* __restrict__ v,      // [T, 32, 128]
+    const float* __restrict__ beta,   // [T, 32]
+    const float* __restrict__ g,      // [T, 32]
+    float* __restrict__ wy_w,         // [n_chunks, 32, 64, 128]
+    float* __restrict__ wy_u,         // [n_chunks, 32, 64, 128]
+    float* __restrict__ wy_a) {       // [n_chunks, 32, 64,  64]
+  namespace wmma = nvcuda::wmma;
+  struct S1WmmaSm {
+    __align__(16) __half buf0[Q4_GDN_C * 136];    // 17,408 B: K_h, then K_scaled_h, then (beta*V)_h (ld=136)
+    __align__(16) __half T_h[Q4_GDN_C * 72];      //  9,216 B: T in FP16 (ld=72)
+    union {
+      __align__(16) float  f32[Q4_GDN_C * 68];    // 17,408 B: M_f32 / A_f32 / W,U half-tile staging (ld=68)
+      __align__(16) __half q_h[Q4_GDN_C * 136];   // 17,408 B: Q_h (ld=136)
+    } buf2;
+    __align__(16) float g[Q4_GDN_C];              //    256 B
+    __align__(16) float gam[Q4_GDN_C];            //    256 B
+    __align__(16) float beta[Q4_GDN_C];           //    256 B
+    __align__(16) float red[8];                   //     32 B
+  };
+  static_assert(sizeof(S1WmmaSm) <= 45056, "Q4 GDN Stage 1 WMMA LDS exceeds 44 KiB budget");
+  __shared__ S1WmmaSm sm;
+
+  const int h    = static_cast<int>(blockIdx.x);  // 0..31 (V head)
+  const int c    = static_cast<int>(blockIdx.y);  // 0..n_chunks-1
+  const int kh   = h >> 1;                        // 0..15 (QK head)
+  const int t0   = c * Q4_GDN_C;
+  const int tid  = threadIdx.x;
+  const int warp = tid >> 5;                      // 0..7
+  const int lane = tid & 31;
+  const int wm   = warp >> 1;                     // 0..3
+  const int wn   = warp & 1;                      // 0..1
+  const int r0   = 16 * wm;
+  const int c0   = 32 * wn;
+
+  // 0. Load g, beta, and K[64][128] into FP16 sm.buf0
+  if (tid < Q4_GDN_C) {
+    sm.g[tid]    = g[static_cast<size_t>(t0 + tid) * Q4_GDN_GV + h];
+    sm.beta[tid] = beta[static_cast<size_t>(t0 + tid) * Q4_GDN_GV + h];
+  }
+  for (int idx = tid; idx < Q4_GDN_C * (Q4_GDN_GD / 4); idx += 256) {
+    const int row  = idx >> 5;
+    const int col  = (idx & 31) * 4;
+    const float4 kv = *reinterpret_cast<const float4*>(
+        k + (static_cast<size_t>(t0 + row) * Q4_GDN_GK + kh) * Q4_GDN_GD + col);
+    __half* dst = sm.buf0 + row * 136 + col;
+    dst[0] = gdn_f32_to_h16(kv.x);
+    dst[1] = gdn_f32_to_h16(kv.y);
+    dst[2] = gdn_f32_to_h16(kv.z);
+    dst[3] = gdn_f32_to_h16(kv.w);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < Q4_GDN_C; ++i) {
+      acc += sm.g[i];
+      sm.gam[i] = acc;
+    }
+  }
+  __syncthreads();
+
+  // 1. M = tril_strict(beta_i * exp(gamma_i - gamma_j) * (K @ K^T)) -> sm.buf2.f32[64][68]
+  {
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+    wmma::fill_fragment(acc[0], 0.0f);
+    wmma::fill_fragment(acc[1], 0.0f);
+    if (r0 + 15 > c0) {
+      #pragma unroll 1
+      for (int kk = 0; kk < Q4_GDN_GD; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0;
+        wmma::load_matrix_sync(fa, sm.buf0 + r0 * 136 + kk, 136);
+        wmma::load_matrix_sync(fb0, sm.buf0 + (c0 + 0) * 136 + kk, 136);
+        wmma::mma_sync(acc[0], fa, fb0, acc[0]);
+        if (r0 + 15 > c0 + 16) {
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb1;
+          wmma::load_matrix_sync(fb1, sm.buf0 + (c0 + 16) * 136 + kk, 136);
+          wmma::mma_sync(acc[1], fa, fb1, acc[1]);
+        }
+      }
+    }
+    wmma::store_matrix_sync(sm.buf2.f32 + r0 * 68 + c0 + 0,  acc[0], 68, wmma::mem_row_major);
+    wmma::store_matrix_sync(sm.buf2.f32 + r0 * 68 + c0 + 16, acc[1], 68, wmma::mem_row_major);
+  }
+  __syncthreads();
+
+  for (int idx = tid; idx < Q4_GDN_C * Q4_GDN_C; idx += 256) {
+    const int ri = idx >> 6;
+    const int cj = idx & 63;
+    const float val = sm.buf2.f32[ri * 68 + cj];
+    sm.buf2.f32[ri * 68 + cj] = (ri > cj) ? (sm.beta[ri] * expf(sm.gam[ri] - sm.gam[cj]) * val) : 0.0f;
+  }
+  __syncthreads();
+
+  // 2. Exact FP32 Forward Substitution T = (I + M)^{-1} in registers -> dynamically scaled FP16 sm.T_h[64][72]
+  float t_scale = 1.0f;
+  {
+    const int j   = tid >> 2;
+    const int sub = tid & 3;
+    float tc[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) tc[m] = 0.0f;
+    if ((j & 3) == sub) {
+      const int jm = j >> 2;
+      #pragma unroll
+      for (int m = 0; m < 16; ++m) {
+        if (m == jm) tc[m] = 1.0f;
+      }
+    }
+
+    const int i_start = (j & ~7) + 1;
+    for (int i = i_start; i < Q4_GDN_C; ++i) {
+      float sum = 0.0f;
+      const float* const m_row = sm.buf2.f32 + i * 68;
+      if (i > j) {
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+          const int kk = 4 * m + sub;
+          if (kk >= j && kk < i) sum = fmaf(m_row[kk], tc[m], sum);
+        }
+      }
+      sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+      sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+      if (i > j && (i & 3) == sub) {
+        const float val = -sum;
+        const int im = i >> 2;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+          if (m == im) tc[m] = val;
+        }
+      }
+    }
+
+    float tmax = 0.0f;
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) tmax = fmaxf(tmax, fabsf(tc[m]));
+    tmax = q4_warp_max(tmax);
+    if (lane == 0) sm.red[warp] = tmax;
+    __syncthreads();
+    float gmax = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, sm.red[w]);
+    t_scale = (gmax > 1024.0f && gmax < 3.4e38f) ? (gmax * (1.0f / 1024.0f)) : 1.0f;
+    const float t_inv = 1.0f / t_scale;
+
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+      sm.T_h[(4 * m + sub) * 72 + j] = gdn_f32_to_h16(tc[m] * t_inv);
+    }
+  }
+  __syncthreads();
+
+  // 3. Load Q * 16 into sm.buf2.q_h[64][136], compute A = tril_incl(exp(g_i - g_j) * Q @ K^T) -> wy_a
+  for (int idx = tid; idx < Q4_GDN_C * (Q4_GDN_GD / 4); idx += 256) {
+    const int row = idx >> 5;
+    const int col = (idx & 31) * 4;
+    const float4 qv = *reinterpret_cast<const float4*>(
+        q + (static_cast<size_t>(t0 + row) * Q4_GDN_GK + kh) * Q4_GDN_GD + col);
+    __half* dst = sm.buf2.q_h + row * 136 + col;
+    dst[0] = gdn_f32_to_h16(qv.x * 16.0f);
+    dst[1] = gdn_f32_to_h16(qv.y * 16.0f);
+    dst[2] = gdn_f32_to_h16(qv.z * 16.0f);
+    dst[3] = gdn_f32_to_h16(qv.w * 16.0f);
+  }
+  __syncthreads();
+
+  {
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+    wmma::fill_fragment(acc[0], 0.0f);
+    wmma::fill_fragment(acc[1], 0.0f);
+    if (r0 + 15 >= c0) {
+      #pragma unroll 1
+      for (int kk = 0; kk < Q4_GDN_GD; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0;
+        wmma::load_matrix_sync(fa, sm.buf2.q_h + r0 * 136 + kk, 136);
+        wmma::load_matrix_sync(fb0, sm.buf0 + (c0 + 0) * 136 + kk, 136);
+        wmma::mma_sync(acc[0], fa, fb0, acc[0]);
+        if (r0 + 15 >= c0 + 16) {
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb1;
+          wmma::load_matrix_sync(fb1, sm.buf0 + (c0 + 16) * 136 + kk, 136);
+          wmma::mma_sync(acc[1], fa, fb1, acc[1]);
+        }
+      }
+    }
+    __syncthreads();  // All warps finished reading sm.buf2.q_h before writing sm.buf2.f32
+    wmma::store_matrix_sync(sm.buf2.f32 + r0 * 68 + c0 + 0,  acc[0], 68, wmma::mem_row_major);
+    wmma::store_matrix_sync(sm.buf2.f32 + r0 * 68 + c0 + 16, acc[1], 68, wmma::mem_row_major);
+  }
+  __syncthreads();
+
+  {
+    float* const dst_a = wy_a + (static_cast<size_t>(c) * Q4_GDN_GV + h) * Q4_GDN_C * Q4_GDN_C;
+    for (int idx = tid; idx < Q4_GDN_C * (Q4_GDN_C / 4); idx += 256) {
+      const int ri  = idx >> 4;
+      const int cj0 = (idx & 15) * 4;
+      const float gi = sm.gam[ri];
+      const float4 raw = *reinterpret_cast<const float4*>(sm.buf2.f32 + ri * 68 + cj0);
+      const float v0 = (ri >= cj0 + 0) ? (0.0625f * expf(gi - sm.gam[cj0 + 0]) * raw.x) : 0.0f;
+      const float v1 = (ri >= cj0 + 1) ? (0.0625f * expf(gi - sm.gam[cj0 + 1]) * raw.y) : 0.0f;
+      const float v2 = (ri >= cj0 + 2) ? (0.0625f * expf(gi - sm.gam[cj0 + 2]) * raw.z) : 0.0f;
+      const float v3 = (ri >= cj0 + 3) ? (0.0625f * expf(gi - sm.gam[cj0 + 3]) * raw.w) : 0.0f;
+      *reinterpret_cast<float4*>(dst_a + ri * Q4_GDN_C + cj0) = make_float4(v0, v1, v2, v3);
+    }
+  }
+  __syncthreads();
+
+  // Helper: compute dst_mat[64][128] = (sm.T_h @ sm.buf0) * out_scale using lower-triangular WMMA
+  auto gemm_T_mul_wmma = [&](float* dst_mat, float out_scale) {
+    const int k_end = r0 + 16;
+    #pragma unroll
+    for (int ch = 0; ch < 2; ++ch) {
+      const int col_half = 64 * ch;
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+      wmma::fill_fragment(acc[0], 0.0f);
+      wmma::fill_fragment(acc[1], 0.0f);
+      #pragma unroll 1
+      for (int kk = 0; kk < k_end; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb0, fb1;
+        wmma::load_matrix_sync(fa, sm.T_h + r0 * 72 + kk, 72);
+        wmma::load_matrix_sync(fb0, sm.buf0 + kk * 136 + col_half + c0 + 0,  136);
+        wmma::load_matrix_sync(fb1, sm.buf0 + kk * 136 + col_half + c0 + 16, 136);
+        wmma::mma_sync(acc[0], fa, fb0, acc[0]);
+        wmma::mma_sync(acc[1], fa, fb1, acc[1]);
+      }
+      wmma::store_matrix_sync(sm.buf2.f32 + r0 * 68 + c0 + 0,  acc[0], 68, wmma::mem_row_major);
+      wmma::store_matrix_sync(sm.buf2.f32 + r0 * 68 + c0 + 16, acc[1], 68, wmma::mem_row_major);
+      __syncthreads();
+
+      for (int idx = tid; idx < Q4_GDN_C * (64 / 4); idx += 256) {
+        const int ri  = idx >> 4;
+        const int cj0 = (idx & 15) * 4;
+        const float4 v4 = *reinterpret_cast<const float4*>(sm.buf2.f32 + ri * 68 + cj0);
+        *reinterpret_cast<float4*>(dst_mat + ri * Q4_GDN_GD + col_half + cj0) =
+            make_float4(v4.x * out_scale, v4.y * out_scale, v4.z * out_scale, v4.w * out_scale);
+      }
+      __syncthreads();
+    }
+  };
+
+  // 4. Reload FP32 K, scale by beta_i * exp(gam_i - gam_0) -> sm.buf0, compute W = T @ K_scaled -> wy_w
+  const float g0 = sm.gam[0];
+  for (int idx = tid; idx < Q4_GDN_C * (Q4_GDN_GD / 4); idx += 256) {
+    const int row = idx >> 5;
+    const int col = (idx & 31) * 4;
+    const float sc = sm.beta[row] * expf(sm.gam[row] - g0);
+    const float4 kv = *reinterpret_cast<const float4*>(
+        k + (static_cast<size_t>(t0 + row) * Q4_GDN_GK + kh) * Q4_GDN_GD + col);
+    __half* dst = sm.buf0 + row * 136 + col;
+    dst[0] = gdn_f32_to_h16(kv.x * sc);
+    dst[1] = gdn_f32_to_h16(kv.y * sc);
+    dst[2] = gdn_f32_to_h16(kv.z * sc);
+    dst[3] = gdn_f32_to_h16(kv.w * sc);
+  }
+  __syncthreads();
+
+  gemm_T_mul_wmma(wy_w + (static_cast<size_t>(c) * Q4_GDN_GV + h) * Q4_GDN_C * Q4_GDN_GD,
+                  expf(g0) * t_scale);
+
+  // 5. Load dynamically scaled beta * V -> sm.buf0, compute U = T @ (beta * V) -> wy_u
+  float vmax = 0.0f;
+  for (int idx = tid; idx < Q4_GDN_C * (Q4_GDN_GD / 4); idx += 256) {
+    const int row = idx >> 5;
+    const int col = (idx & 31) * 4;
+    const float b = sm.beta[row];
+    const float4 vv = *reinterpret_cast<const float4*>(
+        v + (static_cast<size_t>(t0 + row) * Q4_GDN_GV + h) * Q4_GDN_GD + col);
+    vmax = fmaxf(vmax, fmaxf(fmaxf(fabsf(vv.x), fabsf(vv.y)), fmaxf(fabsf(vv.z), fabsf(vv.w))) * b);
+  }
+  vmax = q4_warp_max(vmax);
+  if (lane == 0) sm.red[warp] = vmax;
+  __syncthreads();
+  float vgmax = 0.0f;
+  #pragma unroll
+  for (int w = 0; w < 8; ++w) vgmax = fmaxf(vgmax, sm.red[w]);
+  const bool v_ok = (vgmax > 0.0f && vgmax < 3.4e38f);
+  const float v_scale = v_ok ? (vgmax * (1.0f / 1024.0f)) : 1.0f;
+  const float v_inv   = v_ok ? (1024.0f / vgmax) : 0.0f;
+
+  for (int idx = tid; idx < Q4_GDN_C * (Q4_GDN_GD / 4); idx += 256) {
+    const int row = idx >> 5;
+    const int col = (idx & 31) * 4;
+    const float sc = sm.beta[row] * v_inv;
+    const float4 vv = *reinterpret_cast<const float4*>(
+        v + (static_cast<size_t>(t0 + row) * Q4_GDN_GV + h) * Q4_GDN_GD + col);
+    __half* dst = sm.buf0 + row * 136 + col;
+    dst[0] = gdn_f32_to_h16(vv.x * sc);
+    dst[1] = gdn_f32_to_h16(vv.y * sc);
+    dst[2] = gdn_f32_to_h16(vv.z * sc);
+    dst[3] = gdn_f32_to_h16(vv.w * sc);
+  }
+  __syncthreads();
+
+  gemm_T_mul_wmma(wy_u + (static_cast<size_t>(c) * Q4_GDN_GV + h) * Q4_GDN_C * Q4_GDN_GD,
+                  v_scale * t_scale);
+}
+
+// ============================================================================
+// Stage 2 WMMA: <= 34 KiB LDS FP16-WMMA Chunkwise-64 State Recurrence & Output
+//   Grid: (32 V-heads, 4 V-col splits of 32) = 128 CTAs, Block: 128 thr (4 warps)
+//   Keeps exact FP32 recurrent state S in 4 WMMA accumulator fragments (32 regs/thr).
+// ============================================================================
+__global__ void __launch_bounds__(128)
+k_q4_gdn_wy_stage2_wmma(
+    const float* __restrict__ q,      // [T, 16, 128]
+    const float* __restrict__ k,      // [T, 16, 128]
+    const float* __restrict__ g,      // [T, 32]
+    const float* __restrict__ wy_w,   // [n_chunks, 32, 64, 128]
+    const float* __restrict__ wy_u,   // [n_chunks, 32, 64, 128]
+    const float* __restrict__ wy_a,   // [n_chunks, 32, 64,  64]
+    float* __restrict__ S,            // [32, 128, 128]
+    float* __restrict__ core,         // [T, 32, 128]
+    int n_chunks) {
+  namespace wmma = nvcuda::wmma;
+  struct S2WmmaSm {
+    __align__(16) __half sS_h[Q4_GDN_GD * 40];         // 10,240 B: S in FP16 (ld=40)
+    __align__(16) __half sD_h[Q4_GDN_C * 40];          //  5,120 B: Delta in FP16 (ld=40)
+    union {
+      __align__(16) float  f32_128[Q4_GDN_GD * 36];    // 18,432 B: FP32 S staging (ld=36)
+      __align__(16) __half kt_h[Q4_GDN_GD * 72];       // 18,432 B: K_tilde^T in FP16 (ld=72)
+      struct {
+        union {
+          __align__(16) __half tile_h[Q4_GDN_C * 72];  //  9,216 B: W / Q_tilde / A 64x64 tile (ld=72)
+          __align__(16) float  o0[Q4_GDN_C * 36];      //  9,216 B: WS / Delta / O_a staging (ld=36)
+        } lo;
+        __align__(16) float o1[Q4_GDN_C * 36];         //  9,216 B: O_q staging (non-overlapping with lo!)
+      } split;
+    } work;
+    __align__(16) float gam[Q4_GDN_C];                 //    256 B
+    __align__(16) float red[4];                        //     16 B
+  };
+  static_assert(sizeof(S2WmmaSm) <= 45056, "Q4 GDN Stage 2 WMMA LDS exceeds 44 KiB budget");
+  __shared__ S2WmmaSm sm;
+
+  const int h    = static_cast<int>(blockIdx.x);       // 0..31
+  const int j0   = static_cast<int>(blockIdx.y) * 32;  // 0, 32, 64, 96
+  const int kh   = h >> 1;                             // 0..15
+  const int tid  = threadIdx.x;                        // 0..127
+  const int warp = tid >> 5;                           // 0..3
+  const int lane = tid & 31;
+  const int wm   = warp >> 1;                          // 0..1
+  const int wn   = warp & 1;                           // 0..1
+
+  float* const Sp = S + static_cast<size_t>(h) * Q4_GDN_GD * Q4_GDN_GD;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag[4];
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    wmma::load_matrix_sync(
+        s_frag[r],
+        Sp + static_cast<size_t>(64 * wm + 16 * r) * Q4_GDN_GD + j0 + 16 * wn,
+        Q4_GDN_GD, wmma::mem_row_major);
+  }
+
+  for (int c = 0; c < n_chunks; ++c) {
+    const int t0 = c * Q4_GDN_C;
+
+    // 1. Stage FP32 s_frag -> sm.work.f32_128, compute sm.gam[0..63], dynamically scale S -> sm.sS_h
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      wmma::store_matrix_sync(
+          sm.work.f32_128 + (64 * wm + 16 * r) * 36 + 16 * wn,
+          s_frag[r], 36, wmma::mem_row_major);
+    }
+    if (tid == 0) {
+      float acc = 0.0f;
+      #pragma unroll
+      for (int i = 0; i < Q4_GDN_C; ++i) {
+        acc += g[static_cast<size_t>(t0 + i) * Q4_GDN_GV + h];
+        sm.gam[i] = acc;
+      }
+    }
+    __syncthreads();
+
+    float smax = 0.0f;
+    for (int idx = tid; idx < Q4_GDN_GD * 8; idx += 128) {
+      const int sr = idx >> 3;
+      const int sc = (idx & 7) * 4;
+      const float4 sv = *reinterpret_cast<const float4*>(sm.work.f32_128 + sr * 36 + sc);
+      smax = fmaxf(smax, fmaxf(fmaxf(fabsf(sv.x), fabsf(sv.y)), fmaxf(fabsf(sv.z), fabsf(sv.w))));
+    }
+    smax = q4_warp_max(smax);
+    if (lane == 0) sm.red[warp] = smax;
+    __syncthreads();
+    const float sgmax = fmaxf(fmaxf(sm.red[0], sm.red[1]), fmaxf(sm.red[2], sm.red[3]));
+    const bool s_ok = (sgmax > 0.0f && sgmax < 3.4e38f);
+    const float s_scale = s_ok ? (sgmax * (1.0f / 1024.0f)) : 1.0f;
+    const float s_inv   = s_ok ? (1024.0f / sgmax) : 0.0f;
+
+    for (int idx = tid; idx < Q4_GDN_GD * 8; idx += 128) {
+      const int sr = idx >> 3;
+      const int sc = (idx & 7) * 4;
+      const float4 sv = *reinterpret_cast<const float4*>(sm.work.f32_128 + sr * 36 + sc);
+      __half* dst = sm.sS_h + sr * 40 + sc;
+      dst[0] = gdn_f32_to_h16(sv.x * s_inv);
+      dst[1] = gdn_f32_to_h16(sv.y * s_inv);
+      dst[2] = gdn_f32_to_h16(sv.z * s_inv);
+      dst[3] = gdn_f32_to_h16(sv.w * s_inv);
+    }
+    __syncthreads();
+
+    // 2. Delta = U - W @ S -> dynamically scaled FP16 sm.sD_h[64][40]
+    const float* const W_base = wy_w + (static_cast<size_t>(c) * Q4_GDN_GV + h) * Q4_GDN_C * Q4_GDN_GD;
+    float wmax = 0.0f;
+    for (int idx = tid; idx < Q4_GDN_C * (Q4_GDN_GD / 4); idx += 128) {
+      const float4 wv = *reinterpret_cast<const float4*>(W_base + idx * 4);
+      wmax = fmaxf(wmax, fmaxf(fmaxf(fabsf(wv.x), fabsf(wv.y)), fmaxf(fabsf(wv.z), fabsf(wv.w))));
+    }
+    wmax = q4_warp_max(wmax);
+    if (lane == 0) sm.red[warp] = wmax;
+    __syncthreads();
+    const float wgmax = fmaxf(fmaxf(sm.red[0], sm.red[1]), fmaxf(sm.red[2], sm.red[3]));
+    const bool w_ok = (wgmax > 0.0f && wgmax < 3.4e38f);
+    const float w_scale = w_ok ? (wgmax * (1.0f / 1024.0f)) : 1.0f;
+    const float w_inv   = w_ok ? (1024.0f / wgmax) : 0.0f;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+    wmma::fill_fragment(acc[0], 0.0f);
+    wmma::fill_fragment(acc[1], 0.0f);
+
+    if (s_ok && w_ok) {
+      #pragma unroll 1
+      for (int khalf = 0; khalf < 2; ++khalf) {
+        const int k_off = 64 * khalf;
+        for (int idx = tid; idx < Q4_GDN_C * 16; idx += 128) {
+          const int row = idx >> 4;
+          const int col = (idx & 15) * 4;
+          const float4 wv = *reinterpret_cast<const float4*>(W_base + row * Q4_GDN_GD + k_off + col);
+          __half* dst = sm.work.split.lo.tile_h + row * 72 + col;
+          dst[0] = gdn_f32_to_h16(wv.x * w_inv);
+          dst[1] = gdn_f32_to_h16(wv.y * w_inv);
+          dst[2] = gdn_f32_to_h16(wv.z * w_inv);
+          dst[3] = gdn_f32_to_h16(wv.w * w_inv);
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int kk = 0; kk < 64; kk += 16) {
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+          wmma::load_matrix_sync(fb, sm.sS_h + (k_off + kk) * 40 + 16 * wn, 40);
+          #pragma unroll
+          for (int m = 0; m < 2; ++m) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, sm.work.split.lo.tile_h + (32 * wm + 16 * m) * 72 + kk, 72);
+            wmma::mma_sync(acc[m], fa, fb, acc[m]);
+          }
+        }
+        __syncthreads();
+      }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+      wmma::store_matrix_sync(
+          sm.work.split.lo.o0 + (32 * wm + 16 * m) * 36 + 16 * wn,
+          acc[m], 36, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    const float* const U_base = wy_u + (static_cast<size_t>(c) * Q4_GDN_GV + h) * Q4_GDN_C * Q4_GDN_GD;
+    const float ws_unscale = w_scale * s_scale;
+    float dmax = 0.0f;
+    for (int idx = tid; idx < Q4_GDN_C * 8; idx += 128) {
+      const int row = idx >> 3;
+      const int col = (idx & 7) * 4;
+      const float4 uv = *reinterpret_cast<const float4*>(U_base + row * Q4_GDN_GD + j0 + col);
+      const float4 wsv = *reinterpret_cast<const float4*>(sm.work.split.lo.o0 + row * 36 + col);
+      const float4 dv = make_float4(
+          uv.x - wsv.x * ws_unscale,
+          uv.y - wsv.y * ws_unscale,
+          uv.z - wsv.z * ws_unscale,
+          uv.w - wsv.w * ws_unscale);
+      *reinterpret_cast<float4*>(sm.work.split.lo.o0 + row * 36 + col) = dv;
+      dmax = fmaxf(dmax, fmaxf(fmaxf(fabsf(dv.x), fabsf(dv.y)), fmaxf(fabsf(dv.z), fabsf(dv.w))));
+    }
+    dmax = q4_warp_max(dmax);
+    if (lane == 0) sm.red[warp] = dmax;
+    __syncthreads();
+    const float dgmax = fmaxf(fmaxf(sm.red[0], sm.red[1]), fmaxf(sm.red[2], sm.red[3]));
+    const bool d_ok = (dgmax > 0.0f && dgmax < 3.4e38f);
+    const float d_scale = d_ok ? (dgmax * (1.0f / 1024.0f)) : 1.0f;
+    const float d_inv   = d_ok ? (1024.0f / dgmax) : 0.0f;
+
+    for (int idx = tid; idx < Q4_GDN_C * 8; idx += 128) {
+      const int row = idx >> 3;
+      const int col = (idx & 7) * 4;
+      const float4 dv = *reinterpret_cast<const float4*>(sm.work.split.lo.o0 + row * 36 + col);
+      __half* dst = sm.sD_h + row * 40 + col;
+      dst[0] = gdn_f32_to_h16(dv.x * d_inv);
+      dst[1] = gdn_f32_to_h16(dv.y * d_inv);
+      dst[2] = gdn_f32_to_h16(dv.z * d_inv);
+      dst[3] = gdn_f32_to_h16(dv.w * d_inv);
+    }
+    __syncthreads();
+
+    // 3a. O_q = Q_tilde @ S -> stored to non-overlapping sm.work.split.o1
+    const float g0 = sm.gam[0];
+    wmma::fill_fragment(acc[0], 0.0f);
+    wmma::fill_fragment(acc[1], 0.0f);
+    if (s_ok) {
+      #pragma unroll 1
+      for (int khalf = 0; khalf < 2; ++khalf) {
+        const int k_off = 64 * khalf;
+        for (int idx = tid; idx < Q4_GDN_C * 16; idx += 128) {
+          const int row = idx >> 4;
+          const int col = (idx & 15) * 4;
+          const float eg = 16.0f * expf(sm.gam[row] - g0);
+          const float4 qv = *reinterpret_cast<const float4*>(
+              q + (static_cast<size_t>(t0 + row) * Q4_GDN_GK + kh) * Q4_GDN_GD + k_off + col);
+          __half* dst = sm.work.split.lo.tile_h + row * 72 + col;
+          dst[0] = gdn_f32_to_h16(qv.x * eg);
+          dst[1] = gdn_f32_to_h16(qv.y * eg);
+          dst[2] = gdn_f32_to_h16(qv.z * eg);
+          dst[3] = gdn_f32_to_h16(qv.w * eg);
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int kk = 0; kk < 64; kk += 16) {
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+          wmma::load_matrix_sync(fb, sm.sS_h + (k_off + kk) * 40 + 16 * wn, 40);
+          #pragma unroll
+          for (int m = 0; m < 2; ++m) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, sm.work.split.lo.tile_h + (32 * wm + 16 * m) * 72 + kk, 72);
+            wmma::mma_sync(acc[m], fa, fb, acc[m]);
+          }
+        }
+        __syncthreads();
+      }
+    }
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+      wmma::store_matrix_sync(
+          sm.work.split.o1 + (32 * wm + 16 * m) * 36 + 16 * wn,
+          acc[m], 36, wmma::mem_row_major);
+    }
+
+    // 3b. O_a = A @ Delta (uses sm.work.split.lo.tile_h while o1 stays intact!) -> sm.work.split.lo.o0
+    const float* const A_base = wy_a + (static_cast<size_t>(c) * Q4_GDN_GV + h) * Q4_GDN_C * Q4_GDN_C;
+    for (int idx = tid; idx < Q4_GDN_C * 16; idx += 128) {
+      const int row = idx >> 4;
+      const int col = (idx & 15) * 4;
+      const float4 av = *reinterpret_cast<const float4*>(A_base + row * Q4_GDN_C + col);
+      __half* dst = sm.work.split.lo.tile_h + row * 72 + col;
+      dst[0] = gdn_f32_to_h16(av.x * 16.0f);
+      dst[1] = gdn_f32_to_h16(av.y * 16.0f);
+      dst[2] = gdn_f32_to_h16(av.z * 16.0f);
+      dst[3] = gdn_f32_to_h16(av.w * 16.0f);
+    }
+    __syncthreads();
+
+    wmma::fill_fragment(acc[0], 0.0f);
+    wmma::fill_fragment(acc[1], 0.0f);
+    if (d_ok) {
+      #pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const int k_end = 32 * wm + 16 * m + 16;
+        #pragma unroll 1
+        for (int kk = 0; kk < k_end; kk += 16) {
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+          wmma::load_matrix_sync(fa, sm.work.split.lo.tile_h + (32 * wm + 16 * m) * 72 + kk, 72);
+          wmma::load_matrix_sync(fb, sm.sD_h + kk * 40 + 16 * wn, 40);
+          wmma::mma_sync(acc[m], fa, fb, acc[m]);
+        }
+      }
+    }
+    __syncthreads();  // Done reading sm.work.split.lo.tile_h before writing sm.work.split.lo.o0
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+      wmma::store_matrix_sync(
+          sm.work.split.lo.o0 + (32 * wm + 16 * m) * 36 + 16 * wn,
+          acc[m], 36, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    const float q_unscale = expf(g0) * 0.0625f * s_scale;
+    const float a_unscale = 0.0625f * d_scale;
+    for (int idx = tid; idx < Q4_GDN_C * 8; idx += 128) {
+      const int row = idx >> 3;
+      const int col = (idx & 7) * 4;
+      const float4 oq = *reinterpret_cast<const float4*>(sm.work.split.o1 + row * 36 + col);
+      const float4 oa = *reinterpret_cast<const float4*>(sm.work.split.lo.o0 + row * 36 + col);
+      *reinterpret_cast<float4*>(
+          core + (static_cast<size_t>(t0 + row) * Q4_GDN_GV + h) * Q4_GDN_GD + j0 + col) =
+          make_float4(
+              fmaf(oq.x, q_unscale, oa.x * a_unscale),
+              fmaf(oq.y, q_unscale, oa.y * a_unscale),
+              fmaf(oq.z, q_unscale, oa.z * a_unscale),
+              fmaf(oq.w, q_unscale, oa.w * a_unscale));
+    }
+    __syncthreads();
+
+    // 4. S = exp(gamma_end) * S + K_tilde^T @ Delta directly into exact FP32 s_frag[0..3]
+    const float g_end   = sm.gam[Q4_GDN_C - 1];
+    const float dec_end = expf(g_end);
+    for (int idx = tid; idx < Q4_GDN_C * (Q4_GDN_GD / 4); idx += 128) {
+      const int k_tok = idx >> 5;
+      const int d4    = (idx & 31) * 4;
+      const float dk  = expf(g_end - sm.gam[k_tok]);
+      const float4 kv = *reinterpret_cast<const float4*>(
+          k + (static_cast<size_t>(t0 + k_tok) * Q4_GDN_GK + kh) * Q4_GDN_GD + d4);
+      sm.work.kt_h[(d4 + 0) * 72 + k_tok] = gdn_f32_to_h16(kv.x * dk);
+      sm.work.kt_h[(d4 + 1) * 72 + k_tok] = gdn_f32_to_h16(kv.y * dk);
+      sm.work.kt_h[(d4 + 2) * 72 + k_tok] = gdn_f32_to_h16(kv.z * dk);
+      sm.work.kt_h[(d4 + 3) * 72 + k_tok] = gdn_f32_to_h16(kv.w * dk);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> upd;
+      wmma::fill_fragment(upd, 0.0f);
+      if (d_ok) {
+        #pragma unroll 1
+        for (int kk = 0; kk < Q4_GDN_C; kk += 16) {
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+          wmma::load_matrix_sync(fa, sm.work.kt_h + (64 * wm + 16 * r) * 72 + kk, 72);
+          wmma::load_matrix_sync(fb, sm.sD_h + kk * 40 + 16 * wn, 40);
+          wmma::mma_sync(upd, fa, fb, upd);
+        }
+      }
+      gdn_wmma_axpy(s_frag[r], dec_end, upd, d_scale);
+    }
+    __syncthreads();
+  }
+
+  // Write final exact FP32 state S back to global memory
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    wmma::store_matrix_sync(
+        Sp + static_cast<size_t>(64 * wm + 16 * r) * Q4_GDN_GD + j0 + 16 * wn,
+        s_frag[r], Q4_GDN_GD, wmma::mem_row_major);
+  }
+}
+
+// ============================================================================
 // Exact FP32 Register-Resident Recurrence for T < 64 (Decode / Verify / Tail)
 // ============================================================================
 __global__ void __launch_bounds__(128, 2)
@@ -845,7 +1516,7 @@ k_q4_gdn_conv_split_par(
       k_out[static_cast<size_t>(t) * 2048 + (c - 2048)] = act;
     } else {
       v_out[static_cast<size_t>(t) * 4096 + (c - 4096)] = act;
-      z_out[static_cast<size_t>(t) * 4096 + (c - 4096)] = row[8192 + (c - 4096)];
+      if (z_out) z_out[static_cast<size_t>(t) * 4096 + (c - 4096)] = row[8192 + (c - 4096)];
     }
     s0 = s1; s1 = s2; s2 = x;
   }
@@ -920,13 +1591,21 @@ inline void launch_q4_gdn_state_chunk64(
     float* S_state, float* core_out,
     int T, const Q4GdnChunkWorkspace& ws, cudaStream_t s,
     int force_min_chunk_T = 128, int max_l2_chunks = 8) {
-  // TF32 WY Chunk-64 requires sm_80+ and > 64 KiB dynamic SMEM (Stage 1 = 85 KB);
-  // on V100 (sm_70), AMD HIP (gfx1100/gfx1201, 64 KiB LDS), or forced simulation paths,
-  // route cleanly to exact FP32 register-resident recurrence (2,176 B SMEM/LDS).
-  bool use_wy = (T >= force_min_chunk_T && T >= Q4_GDN_C &&
-                 ws.max_chunks > 0 && ws.wy_w && ws.wy_u && ws.wy_a &&
-                 q4_runtime_has_sm80(q4_gdn_detail::k_q4_gdn_wy_stage1));
-  if (use_wy) {
+  const bool can_chunk = (T >= force_min_chunk_T && T >= Q4_GDN_C &&
+                          ws.max_chunks > 0 && ws.wy_w && ws.wy_u && ws.wy_a);
+  if (!can_chunk) {
+    if (T > 0) {
+      q4_gdn_detail::k_q4_gdn_state_reg_tail<<<dim3(Q4_GDN_GV, 4), 128, 0, s>>>(
+          q, k, v, beta, g, S_state, core_out, T);
+    }
+    return;
+  }
+
+  // On sm_80+ (RTX 30/40/50) with >= 85 KiB SMEM, keep the original TF32 WY path 100% untouched!
+  // On V100 (sm_70), AMD RDNA 3/4 (gfx11/gfx12, 64 KiB LDS), forced sim paths, or tight-SMEM GPUs,
+  // automatically dispatch the <= 44 KiB static-LDS FP16-WMMA WY Chunk-64 path (0 opt-in SMEM!).
+  bool use_sm80_tf32 = q4_runtime_has_sm80(q4_gdn_detail::k_q4_gdn_wy_stage1);
+  if (use_sm80_tf32) {
     static int s_attr_ready = -1;
     if (s_attr_ready < 0) {
       int occ1 = 0, occ2 = 0;
@@ -947,18 +1626,11 @@ inline void launch_q4_gdn_state_chunk64(
       if (!ok1 || !ok2) (void)cudaGetLastError();
       s_attr_ready = (ok1 && ok2) ? 1 : 0;
     }
-    use_wy = (s_attr_ready == 1);
-  }
-  if (!use_wy) {
-    if (T > 0) {
-      q4_gdn_detail::k_q4_gdn_state_reg_tail<<<dim3(Q4_GDN_GV, 4), 128, 0, s>>>(
-          q, k, v, beta, g, S_state, core_out, T);
-    }
-    return;
+    use_sm80_tf32 = (s_attr_ready == 1);
   }
 
   // Cap super-chunk size to `max_l2_chunks` (default 8 = 512 tokens = 20 MiB WY scratch)
-  // so wy_w / wy_u / wy_a remain 100% resident in RTX 5090's 96 MB L2 cache even at T=4096+!
+  // so wy_w / wy_u / wy_a remain 100% resident in L2/MALL cache even at T=4096+!
   const int pass_cap = std::min(ws.max_chunks, std::max(1, max_l2_chunks));
   const int total_chunks = T / Q4_GDN_C;
   int done_chunks = 0;
@@ -972,10 +1644,17 @@ inline void launch_q4_gdn_state_chunk64(
     const float* g_p = g    + static_cast<size_t>(off) * Q4_GDN_GV;
     float*       o_p = core_out + static_cast<size_t>(off) * Q4_GDN_GV * Q4_GDN_GD;
 
-    q4_gdn_detail::k_q4_gdn_wy_stage1<<<dim3(Q4_GDN_GV, nc), 256, q4_gdn_detail::Q4_GDN_S1_SMEM, s>>>(
-        q_p, k_p, v_p, b_p, g_p, ws.wy_w, ws.wy_u, ws.wy_a);
-    q4_gdn_detail::k_q4_gdn_wy_stage2<<<dim3(Q4_GDN_GV, 4), 128, q4_gdn_detail::Q4_GDN_S2_SMEM, s>>>(
-        q_p, k_p, g_p, ws.wy_w, ws.wy_u, ws.wy_a, S_state, o_p, nc);
+    if (use_sm80_tf32) {
+      q4_gdn_detail::k_q4_gdn_wy_stage1<<<dim3(Q4_GDN_GV, nc), 256, q4_gdn_detail::Q4_GDN_S1_SMEM, s>>>(
+          q_p, k_p, v_p, b_p, g_p, ws.wy_w, ws.wy_u, ws.wy_a);
+      q4_gdn_detail::k_q4_gdn_wy_stage2<<<dim3(Q4_GDN_GV, 4), 128, q4_gdn_detail::Q4_GDN_S2_SMEM, s>>>(
+          q_p, k_p, g_p, ws.wy_w, ws.wy_u, ws.wy_a, S_state, o_p, nc);
+    } else {
+      q4_gdn_detail::k_q4_gdn_wy_stage1_wmma<<<dim3(Q4_GDN_GV, nc), 256, 0, s>>>(
+          q_p, k_p, v_p, b_p, g_p, ws.wy_w, ws.wy_u, ws.wy_a);
+      q4_gdn_detail::k_q4_gdn_wy_stage2_wmma<<<dim3(Q4_GDN_GV, 4), 128, 0, s>>>(
+          q_p, k_p, g_p, ws.wy_w, ws.wy_u, ws.wy_a, S_state, o_p, nc);
+    }
     done_chunks += nc;
   }
 

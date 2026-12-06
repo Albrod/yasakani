@@ -370,6 +370,124 @@ __global__ void __launch_bounds__(256, 4) k_qsa_idx_score_pdl(
   if constexpr (UsePDL) q4_pdl_trigger();
 }
 
+// V100 (sm_70) HMMA.884 & AMD RDNA 3/4 v_wmma_f32_16x16x16_f16 QSA Indexer Scoring (T >= 16, LDS = 25.5 KiB)
+// Computes exact ReLU-summed 4-head indexer scores [T, G_cap]; k_qsa_idx_topk512_pdl compaction stays 100% untouched!
+__global__ void __launch_bounds__(128, 2) k_qsa_idx_score_wmma(
+    const float* __restrict__ iq, const uint8_t* __restrict__ kp_fp8,
+    const float* __restrict__ kp_sc, const int32_t* __restrict__ d_pos0,
+    int T, int G_cap, float* __restrict__ scores) {
+#if !Q4_HAS_SM80
+  __shared__ __align__(16) __half s_k[64][136];  // 17,408 B (LD=136 halfs, 16B aligned)
+  __shared__ __align__(16) __half s_q[16][136];  //  4,352 B
+  __shared__ __align__(16) float  s_ep[4][256];  //  4,096 B
+  __shared__ float s_ksc[64];                    //    256 B (total LDS = 25.5 KiB <= 48 KiB)
+
+  const int g0   = static_cast<int>(blockIdx.x) * 64;
+  const int t0   = static_cast<int>(blockIdx.y) * 16;
+  const int tid  = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int pos0   = q4_ldca_i32(d_pos0);
+  const int t_end  = min(T, t0 + 16);
+  const int max_cg = (pos0 + t_end) >> 2;
+
+  // Causal fast-skip: entire [64 groups x 16 tokens] tile is strictly beyond complete_g
+  if (g0 >= max_cg) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int idx = lane + 32 * j;
+      const int gg  = g0 + warp * 16 + (idx >> 4);
+      const int gt  = t0 + (idx & 15);
+      if (gt < T && gg < G_cap) scores[size_t(gt) * G_cap + gg] = -1e30f;
+    }
+    return;
+  }
+
+  // 1. Dequantize 64 FP8 key groups x 128 dims ONCE into FP16 s_k[64][136]
+  if (tid < 64) {
+    const int gg = g0 + tid;
+    s_ksc[tid] = (gg < G_cap && gg < max_cg) ? q4_ldca_f32(kp_sc + gg) : 0.0f;
+  }
+  __syncthreads();
+
+  const uint32_t* kp_u32 = reinterpret_cast<const uint32_t*>(kp_fp8);
+  #pragma unroll
+  for (int it = 0; it < 16; ++it) {
+    const int idx = tid + it * 128;
+    const int gl  = idx >> 5;  // 0..63
+    const int d4  = idx & 31;  // 0..31
+    const int gg  = g0 + gl;
+    __half2* kd = reinterpret_cast<__half2*>(&s_k[gl][d4 * 4]);
+    if (gg < G_cap && gg < max_cg) {
+      const float sc = s_ksc[gl];
+      const uint32_t kb = q4_ldca_u32(kp_u32 + size_t(gg) * 32 + d4);
+      kd[0] = q4_f32x2_to_h2(q4_e4m3_f32(uint8_t(kb)) * sc,
+                             q4_e4m3_f32(uint8_t(kb >> 8)) * sc);
+      kd[1] = q4_f32x2_to_h2(q4_e4m3_f32(uint8_t(kb >> 16)) * sc,
+                             q4_e4m3_f32(uint8_t(kb >> 24)) * sc);
+    } else {
+      const __half2 z = __float2half2_rn(0.0f);
+      kd[0] = z; kd[1] = z;
+    }
+  }
+
+  float tot[8];
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) tot[j] = 0.0f;
+
+  const float4* iq_f4 = reinterpret_cast<const float4*>(iq);
+  #pragma unroll 1
+  for (int h = 0; h < 4; ++h) {
+    // 2. Stage 16 tokens x 128 dims of head h into FP16 s_q[16][136]
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * 128;
+      const int tl  = idx >> 5;  // 0..15
+      const int d4  = idx & 31;  // 0..31
+      const int gt  = t0 + tl;
+      __half2* qd = reinterpret_cast<__half2*>(&s_q[tl][d4 * 4]);
+      if (gt < T) {
+        const float4 fv = q4_ldca_f4(iq_f4 + (size_t(gt) * 4 + h) * 32 + d4);
+        qd[0] = q4_f32x2_to_h2(fv.x, fv.y);
+        qd[1] = q4_f32x2_to_h2(fv.z, fv.w);
+      } else {
+        const __half2 z = __float2half2_rn(0.0f);
+        qd[0] = z; qd[1] = z;
+      }
+    }
+    __syncthreads();
+
+    Q4WmmaAcc16 acc;
+    q4_wmma_zero(acc);
+    #pragma unroll
+    for (int kk = 0; kk < 128; kk += 16) {
+      q4_wmma_mma_rc_f16(acc, &s_k[warp * 16][kk], 136, &s_q[0][kk], 136);
+    }
+    q4_wmma_store_row_sync(s_ep[warp], acc, 16);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float v = s_ep[warp][lane + 32 * j];
+      if (v > 0.0f) tot[j] += v;
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int idx = lane + 32 * j;
+    const int gg  = g0 + warp * 16 + (idx >> 4);
+    const int gt  = t0 + (idx & 15);
+    if (gt < T && gg < G_cap) {
+      const int complete_g = (pos0 + gt + 1) >> 2;
+      scores[size_t(gt) * G_cap + gg] = (gg < complete_g) ? (tot[j] * 0.08838834764831845f) : -1e30f;
+    }
+  }
+#else
+  (void)iq; (void)kp_fp8; (void)kp_sc; (void)d_pos0; (void)T; (void)G_cap; (void)scores;
+#endif
+}
+
 template <bool UsePDL>
 __global__ void __launch_bounds__(256, 2) k_qsa_idx_topk512_pdl(
     float* scores, const int32_t* d_pos0, int G_cap,
@@ -1008,6 +1126,250 @@ __global__ void __launch_bounds__(128, 4) k_qsa_attn_prefill_tc(
 #endif
 }
 
+// ============================================================================
+// V100 (sm_70) HMMA.884 & AMD RDNA 3/4 v_wmma_f32_16x16x16_f16 QSA Prefill Attention
+//   - Grid: dim3(2 KV heads, T), Block: 128 thr (4 warps), LDS = 30.3 KiB <= 48 KiB
+//   - Preserves exact RotG4-256 KV unpacking, 32-KV-block Online Softmax,
+//     zero-transpose row-major PV WMMA, in-warp Inv-FWHT-256, and Sigmoid output gate!
+//   - Strictly guarded under #if !Q4_HAS_SM80 -> 0 bytes on sm_86/89/120a!
+// ============================================================================
+template <bool UsePreDec>
+__global__ void __launch_bounds__(128, 2) k_qsa_attn_prefill_wmma(
+    const float* __restrict__ q, const float* __restrict__ gate,
+    const uint16_t* __restrict__ k_bf16, const uint16_t* __restrict__ v_bf16,
+    Q4RotG4Layer rotg4, const int32_t* __restrict__ sel_idx,
+    const int32_t* __restrict__ d_pos0, int kv_stride, bool inv_fwht_out,
+    float* __restrict__ out4096, __half* __restrict__ out4096_h) {
+#if !Q4_HAS_SM80
+  __shared__ __align__(16) union {
+    __half k[32][264];        // 16,896 B (LD=264 halfs, 16B aligned)
+    __half v[32][264];        // 16,896 B (row-major V, 0 transpose!)
+    float  out[8][256];       //  8,192 B (epilogue 8 Q heads x 256 f32)
+  } sm;
+  __shared__ __align__(16) __half s_q[16][264];   // 8,448 B (8 Q heads + 8 zero pad)
+  __shared__ __align__(16) __half s_p[16][40];    // 1,280 B (8 Q heads + 8 zero pad)
+  __shared__ __align__(16) union {
+    float scores[2][16][32];  // 4,096 B (2 k-halves x 16 x 32)
+    float ep[4][256];         // 4,096 B (4 warps x 16x16 FP32)
+  } sc_buf;
+  __shared__ float   s_lut_g4[16];
+  __shared__ float   s_lut_m4[16];
+  __shared__ int32_t s_kp[32];
+  __shared__ float   s_m[8];
+  __shared__ float   s_l[8];
+  __shared__ float   s_alpha[8];
+
+  const int kvh  = static_cast<int>(blockIdx.x);  // 0..1
+  const int t    = static_cast<int>(blockIdx.y);  // 0..T-1
+  const int tid  = threadIdx.x;
+  const int warp = tid >> 5;   // 0..3
+  const int lane = tid & 31;   // 0..31
+
+  if constexpr (!UsePreDec) {
+    if (tid < 16) {
+      s_lut_g4[tid] = R4_G4[tid];
+      s_lut_m4[tid] = R4_M4[tid];
+    }
+  } else {
+    (void)s_lut_g4;
+    (void)s_lut_m4;
+  }
+  if (tid < 8) {
+    s_m[tid]     = -1e30f;
+    s_l[tid]     = 0.0f;
+    s_alpha[tid] = 1.0f;
+  }
+
+  // Stage 8 Q heads (rows 0..7) + zero pad (rows 8..15) into FP16 s_q[16][264]
+  const float* q_base = q + (size_t(t) * 16 + kvh * 8) * 256;
+  #pragma unroll
+  for (int i = tid; i < 16 * 64; i += 128) {
+    const int qh_l = i >> 6;  // 0..15
+    const int q4i  = i & 63;  // 0..63
+    __half2* qd = reinterpret_cast<__half2*>(&s_q[qh_l][q4i * 4]);
+    if (qh_l < 8) {
+      const float4 fv = q4_ldca_f4(reinterpret_cast<const float4*>(q_base + qh_l * 256) + q4i);
+      qd[0] = q4_f32x2_to_h2(fv.x, fv.y);
+      qd[1] = q4_f32x2_to_h2(fv.z, fv.w);
+    } else {
+      const __half2 z = __float2half2_rn(0.0f);
+      qd[0] = z; qd[1] = z;
+    }
+  }
+  // Zero pad rows 8..15 of s_p once upfront
+  reinterpret_cast<__half2*>(s_p[8 + (tid >> 4)])[tid & 15] = __float2half2_rn(0.0f);
+  __syncthreads();
+
+  const int pos = q4_ldca_i32(d_pos0) + t;
+  const int n_kv = sel_idx ? 2051 : (pos + 1);
+  const size_t kv_base = size_t(kvh) * kv_stride;
+  const int32_t* sel_t = sel_idx ? (sel_idx + size_t(t) * 2051) : nullptr;
+
+  // Per-lane FP32 output accumulator: 4 dim tiles x 4 elements/lane = 16 regs (100% WMMA-layout portable!)
+  float o_acc[4][4];
+  #pragma unroll
+  for (int dt = 0; dt < 4; ++dt) o_acc[dt][0] = o_acc[dt][1] = o_acc[dt][2] = o_acc[dt][3] = 0.0f;
+
+  auto fetch_kv_u4 = [&](int kp, bool is_v) -> uint4 {
+    if constexpr (UsePreDec) {
+      const uint16_t* src = is_v ? v_bf16 : k_bf16;
+      return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (kv_base + kp) * 256) + lane);
+    } else {
+      if (!rotg4.enabled) {
+        const uint16_t* src = is_v ? v_bf16 : k_bf16;
+        return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (kv_base + kp) * 256) + lane);
+      }
+      const int rslot = kp & Q4RotG4Layer::kRingMask;
+      if (kp < Q4RotG4Layer::kSinks) {
+        const uint16_t* src = is_v ? rotg4.vsink : rotg4.ksink;
+        return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (size_t(kvh) * Q4RotG4Layer::kSinks + kp) * 256) + lane);
+      }
+      if (int(q4_ldca_u32(reinterpret_cast<const uint32_t*>(rotg4.rtag + rslot))) == kp + 1) {
+        const uint16_t* src = is_v ? rotg4.vring : rotg4.kring;
+        return q4_ldca_u4(reinterpret_cast<const uint4*>(src + (size_t(kvh) * Q4RotG4Layer::kRing + rslot) * 256) + lane);
+      }
+      const uint64_t sc = q4_ldca_u64((is_v ? rotg4.vs : rotg4.ks) + kv_base + kp);
+      const uint8_t* pay = (is_v ? rotg4.vp : rotg4.kp) + (kv_base + kp) * 128;
+      return rotg4_decode_8_bf16_smem(pay, sc, lane, s_lut_g4, s_lut_m4);
+    }
+  };
+
+  auto store_bf16u4_as_h2x4 = [](__half* dst8, uint4 bf8) {
+    __half2* d2 = reinterpret_cast<__half2*>(dst8);
+    d2[0] = q4_bf16x2_to_h2(bf8.x);
+    d2[1] = q4_bf16x2_to_h2(bf8.y);
+    d2[2] = q4_bf16x2_to_h2(bf8.z);
+    d2[3] = q4_bf16x2_to_h2(bf8.w);
+  };
+
+  for (int j_base = 0; j_base < n_kv; j_base += 32) {
+    // 1. Resolve 32 KV positions & load/decode K[32][256] -> FP16 sm.k[32][264]
+    if (tid < 32) {
+      const int j = j_base + tid;
+      s_kp[tid] = (j < n_kv) ? (sel_t ? q4_ldca_i32(sel_t + j) : j) : -1;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      const int kvi = warp * 8 + s;
+      const int kp  = s_kp[kvi];
+      const uint4 ku = (kp >= 0) ? fetch_kv_u4(kp, false) : make_uint4(0u, 0u, 0u, 0u);
+      store_bf16u4_as_h2x4(&sm.k[kvi][lane * 8], ku);
+    }
+    __syncthreads();
+
+    // 2. QK^T via native FP16 16x16x16 WMMA: (kv_half = warp>>1, k_half = warp&1)
+    {
+      const int kv0    = (warp >> 1) * 16;
+      const int k_half = warp & 1;
+      const int d_off  = k_half * 128;
+      Q4WmmaAcc16 acc_qk;
+      q4_wmma_zero(acc_qk);
+      #pragma unroll
+      for (int kk = 0; kk < 128; kk += 16) {
+        q4_wmma_mma_rc_f16(acc_qk, &s_q[0][d_off + kk], 264, &sm.k[kv0][d_off + kk], 264);
+      }
+      nvcuda::wmma::store_matrix_sync(&sc_buf.scores[k_half][0][kv0], acc_qk, 32, nvcuda::wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    // 3. Online Softmax over all 32 KV tokens (4 warps x 2 Q-heads = 8 Q-heads!)
+    const bool kv_valid = (s_kp[lane] >= 0);
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int qh_l = warp * 2 + p;
+      const float sc = kv_valid ? ((sc_buf.scores[0][qh_l][lane] + sc_buf.scores[1][qh_l][lane]) * 0.0625f) : -1e30f;
+      const float bmax = q4_warp_max(sc);
+      const float m_old = s_m[qh_l];
+      float m_new = m_old;
+      float alpha = 1.0f;
+      float pv = 0.0f;
+      if (bmax > -1e29f) {
+        m_new = fmaxf(m_old, bmax);
+        alpha = (m_old > -1e29f) ? expf(m_old - m_new) : 0.0f;
+        pv = kv_valid ? expf(sc - m_new) : 0.0f;
+      }
+      const float bsum = q4_warp_sum(pv);
+      if (lane == 0) {
+        s_m[qh_l]     = m_new;
+        s_l[qh_l]     = fmaf(s_l[qh_l], alpha, bsum);
+        s_alpha[qh_l] = alpha;
+      }
+      s_p[qh_l][lane] = __float2half_rn(pv);
+    }
+
+    // 4. Load/decode V[32][256] -> FP16 row-major sm.v[32][264] (0 transpose!)
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      const int kvi = warp * 8 + s;
+      const int kp  = s_kp[kvi];
+      const uint4 vu = (kp >= 0) ? fetch_kv_u4(kp, true) : make_uint4(0u, 0u, 0u, 0u);
+      store_bf16u4_as_h2x4(&sm.v[kvi][lane * 8], vu);
+    }
+    __syncthreads();
+
+    // 5. PV via native FP16 16x16x16 WMMA (row_major s_p x row_major sm.v) + alpha rescale
+    const int d_warp = warp * 64;
+    #pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+      const int d0 = d_warp + dt * 16;
+      Q4WmmaAcc16 pv_tile;
+      q4_wmma_zero(pv_tile);
+      q4_wmma_mma_rr_f16(pv_tile, &s_p[0][0],  40, &sm.v[0][d0],  264);
+      q4_wmma_mma_rr_f16(pv_tile, &s_p[0][16], 40, &sm.v[16][d0], 264);
+      if (dt > 0) q4_wmma_lds_fence();
+      q4_wmma_store_row_sync(sc_buf.ep[warp], pv_tile, 16);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int idx  = lane + 32 * j;
+        const int qh_l = idx >> 4;
+        o_acc[dt][j] = fmaf(o_acc[dt][j], s_alpha[qh_l], sc_buf.ep[warp][idx]);
+      }
+    }
+    __syncthreads();
+  }
+
+  // 6. Fused Epilogue: Normalize + Optional In-Warp Inv-FWHT-256 + Sigmoid Gate -> out4096!
+  const int d_warp = warp * 64;
+  #pragma unroll
+  for (int dt = 0; dt < 4; ++dt) {
+    const int d0 = d_warp + dt * 16;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int idx   = lane + 32 * j;
+      const int qh_l  = idx >> 4;
+      const int dl    = idx & 15;
+      const float inv = (s_l[qh_l] > 0.0f) ? (1.0f / s_l[qh_l]) : 0.0f;
+      sm.out[qh_l][d0 + dl] = o_acc[dt][j] * inv;
+    }
+  }
+  __syncthreads();
+
+  #pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int qh_l = warp * 2 + p;
+    const int qh   = kvh * 8 + qh_l;
+    float v[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = sm.out[qh_l][lane + 32 * i];
+    if (inv_fwht_out) qsa_wfwht256_inv(v, lane);
+    const size_t base = (size_t(t) * 16 + qh) * 256;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int d = lane + 32 * i;
+      const float gv = q4_ldca_f32(gate + base + d);
+      const float y  = v[i] * (1.0f / (1.0f + expf(-gv)));
+      out4096[base + d] = y;
+      if (out4096_h) out4096_h[base + d] = __float2half_rn(y);
+    }
+  }
+#else
+  (void)q; (void)gate; (void)k_bf16; (void)v_bf16; (void)rotg4; (void)sel_idx;
+  (void)d_pos0; (void)kv_stride; (void)inv_fwht_out; (void)out4096; (void)out4096_h;
+#endif
+}
+
 }  // namespace
 
 void launch_q4_qsa_prep(
@@ -1153,6 +1515,10 @@ void launch_q4_qsa_index_select(
                      iq, idx_kp_fp8, idx_kp_sc, d_pos0, max_groups_cap, d_idx_scores);
     q4_launch_pdl<4>(dim3(1), dim3(256), 0, s, k_qsa_idx_topk512_pdl<true>,
                      d_idx_scores, d_pos0, max_groups_cap, d_sel_idx);
+  } else if (T >= 16 && q4_runtime_use_wmma(k_qsa_idx_score_wmma)) {
+    k_qsa_idx_score_wmma<<<dim3((max_groups_cap + 63) / 64, (T + 15) / 16), 128, 0, s>>>(
+        iq, idx_kp_fp8, idx_kp_sc, d_pos0, T, max_groups_cap, d_idx_scores);
+    k_qsa_idx_topk512_pdl<false><<<T, 256, 0, s>>>(d_idx_scores, d_pos0, max_groups_cap, d_sel_idx);
   } else {
     k_qsa_idx_score_pdl<false><<<dim3((max_groups_cap + 7) / 8, T), 256, 0, s>>>(
         iq, idx_kp_fp8, idx_kp_sc, d_pos0, max_groups_cap, d_idx_scores);
@@ -1176,6 +1542,20 @@ void launch_q4_qsa_attn(
           host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
     } else {
       k_qsa_attn_prefill_tc<false><<<dim3(2, T), 128, 0, s>>>(
+          q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0,
+          max_ctx, rotg4.enabled, out4096, out4096_h);
+    }
+    return;
+  }
+  if (T >= 16 && q4_runtime_use_wmma(k_qsa_attn_prefill_wmma<false>)) {
+    if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
+      k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
+          rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch);
+      k_qsa_attn_prefill_wmma<true><<<dim3(2, T), 128, 0, s>>>(
+          q, gate, k_dec_scratch, v_dec_scratch, rotg4, d_sel_idx, d_pos0,
+          host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);
+    } else {
+      k_qsa_attn_prefill_wmma<false><<<dim3(2, T), 128, 0, s>>>(
           q, gate, k_bf16, v_bf16, rotg4, d_sel_idx, d_pos0,
           max_ctx, rotg4.enabled, out4096, out4096_h);
     }

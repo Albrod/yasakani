@@ -122,7 +122,7 @@ class GpuInfo:
 
     @property
     def is_rocm(self) -> bool:
-        """True when this GPU was discovered via AMD ROCm (rocm-smi / amd-smi)."""
+        """True when this GPU was discovered via AMD ROCm (rocm-smi / amd-smi / Linux DRM sysfs)."""
         return bool(self.rocm_arch) or (isinstance(self.driver, str) and self.driver.strip().lower().startswith("rocm"))
 
     @property
@@ -444,9 +444,113 @@ def query_amd_smi(environ: Optional[Mapping[str, str]] = None, run: Callable = s
     return None
 
 
+_AMD_PCI_DEVICES: Dict[str, Tuple[str, str]] = {
+    "0x7550": ("AMD Radeon RX 9070", "gfx1201"),
+    "0x7551": ("AMD Radeon AI PRO R9700", "gfx1201"),
+    "0x7590": ("AMD Radeon RX 9060 XT", "gfx1200"),
+    "0x744c": ("AMD Radeon RX 7900 Series", "gfx1100"),
+    "0x7448": ("AMD Radeon PRO W7900", "gfx1100"),
+    "0x744a": ("AMD Radeon PRO W7800", "gfx1100"),
+    "0x747e": ("AMD Radeon RX 7800 XT", "gfx1101"),
+    "0x7480": ("AMD Radeon RX 7600", "gfx1102"),
+    "0x74a0": ("AMD Instinct MI300A", "gfx942"),
+    "0x74a1": ("AMD Instinct MI300X", "gfx942"),
+    "0x74a5": ("AMD Instinct MI325X", "gfx942"),
+    "0x7408": ("AMD Instinct MI250X", "gfx90a"),
+    "0x740c": ("AMD Instinct MI250", "gfx90a"),
+    "0x740f": ("AMD Instinct MI210", "gfx90a"),
+}
+
+
+def rocm_sysfs_root(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Linux DRM sysfs root for offline AMD GPU fallback.  ``YASAKANI_ROCM_SYSFS=none`` disables it."""
+    env = os.environ if environ is None else environ
+    if "YASAKANI_ROCM_SYSFS" in env:
+        p = env["YASAKANI_ROCM_SYSFS"].strip()
+        return p if p and p.lower() != "none" else None
+    return "/sys/class/drm"
+
+
+def _read_sysfs_text(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _parse_sysfs_uevent(text: Optional[str]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not text:
+        return out
+    for ln in text.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            k = k.strip()
+            if k:
+                out[k] = v.strip()
+    return out
+
+
+def query_rocm_sysfs(environ: Optional[Mapping[str, str]] = None,
+                     drm_root: Optional[str] = None) -> Optional[List[GpuInfo]]:
+    """Read-only Linux ``/sys/class/drm/card*/device/`` fallback for AMD GPUs when rocm-smi and amd-smi are absent."""
+    root = drm_root if drm_root is not None else rocm_sysfs_root(environ)
+    if not root or not os.path.isdir(root):
+        return None
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    cards: List[Tuple[int, str]] = []
+    for entry in names:
+        m = re.fullmatch(r"card(\d+)", entry)
+        if m:
+            cards.append((int(m.group(1)), os.path.join(root, entry, "device")))
+    cards.sort(key=lambda item: item[0])
+    out: List[GpuInfo] = []
+    for idx, dev_dir in cards:
+        vendor = (_read_sysfs_text(os.path.join(dev_dir, "vendor")) or "").lower()
+        if vendor != "0x1002":
+            continue
+        uevent = _parse_sysfs_uevent(_read_sysfs_text(os.path.join(dev_dir, "uevent")))
+        tot_b = _int(_value(_read_sysfs_text(os.path.join(dev_dir, "mem_info_vram_total")) or ""))
+        used_b = _int(_value(_read_sysfs_text(os.path.join(dev_dir, "mem_info_vram_used")) or ""))
+        driver_name = (uevent.get("DRIVER") or "").lower()
+        if tot_b is None and driver_name != "amdgpu":
+            continue
+        total_mib = (tot_b // MIB) if (tot_b is not None and tot_b > 0) else None
+        used_mib = (used_b // MIB) if (used_b is not None and used_b >= 0) else None
+
+        dev_id = (_read_sysfs_text(os.path.join(dev_dir, "device")) or "").lower()
+        if not dev_id:
+            pci_id = uevent.get("PCI_ID") or ""
+            if ":" in pci_id:
+                _, raw_did = pci_id.split(":", 1)
+                raw_did = raw_did.strip().lower()
+                if raw_did:
+                    dev_id = raw_did if raw_did.startswith("0x") else ("0x" + raw_did)
+        known_name, known_arch = _AMD_PCI_DEVICES.get(dev_id, (None, None))
+        if dev_id == "0x7550" and total_mib is not None and total_mib >= 28000:
+            known_name = "AMD Radeon AI PRO R9700"
+
+        product = _value(_read_sysfs_text(os.path.join(dev_dir, "product_name")) or "")
+        name = product or known_name or (("AMD Radeon GPU (%s)" % dev_id) if dev_id else ("AMD Radeon GPU %d" % idx))
+        arch_hint = (
+            _value(_read_sysfs_text(os.path.join(dev_dir, "gfx_target_version")) or "")
+            or known_arch
+            or uevent.get("PCI_ID")
+        )
+        rocm_arch = infer_rocm_arch(name, arch_hint)
+        uid = _value(_read_sysfs_text(os.path.join(dev_dir, "unique_id")) or "")
+        out.append(GpuInfo(index=idx, name=name, uuid=uid, compute_cap=None,
+                           total_mib=total_mib, used_mib=used_mib, driver="ROCm", rocm_arch=rocm_arch))
+    return out or None
+
+
 def query_rocm(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run,
                timeout: float = 15) -> Optional[List[GpuInfo]]:
-    """Query AMD Radeon / Instinct GPUs via rocm-smi (falling back to amd-smi) when nvidia-smi is unavailable."""
+    """Query AMD Radeon / Instinct GPUs via rocm-smi, amd-smi, or Linux DRM sysfs when nvidia-smi is unavailable."""
     exe = rocm_smi_path(environ)
     if exe:
         try:
@@ -458,11 +562,14 @@ def query_rocm(environ: Optional[Mapping[str, str]] = None, run: Callable = subp
             gpus = parse_rocm_smi_json(r.stdout or "")
             if gpus:
                 return gpus
-    return query_amd_smi(environ, run=run, timeout=timeout)
+    gpus = query_amd_smi(environ, run=run, timeout=timeout)
+    if gpus:
+        return gpus
+    return query_rocm_sysfs(environ)
 
 
 def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run, timeout: float = 15) -> Optional[List[GpuInfo]]:
-    """Every GPU nvidia-smi (or rocm-smi / amd-smi on AMD ROCm systems) lists, or None when none can be asked."""
+    """Every GPU nvidia-smi (or rocm-smi / amd-smi / DRM sysfs on AMD ROCm systems) lists, or None when none can be asked."""
     env = os.environ if environ is None else environ
     exe = smi_path(env)
     if exe:
@@ -477,8 +584,11 @@ def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subproces
                 if gpus:
                     return gpus
                 break
-    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless ROCm SMI is configured.
-    if "YASAKANI_NVIDIA_SMI" in env and not exe and "YASAKANI_ROCM_SMI" not in env and "YASAKANI_AMD_SMI" not in env:
+    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless ROCm discovery is configured.
+    if ("YASAKANI_NVIDIA_SMI" in env and not exe
+            and "YASAKANI_ROCM_SMI" not in env
+            and "YASAKANI_AMD_SMI" not in env
+            and "YASAKANI_ROCM_SYSFS" not in env):
         return None
     return query_rocm(env, run=run, timeout=timeout)
 
