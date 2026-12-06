@@ -418,6 +418,8 @@ QWEN4_TIGHT_16GB_OVERHEAD_MIB = 410
 QWEN4_TIGHT_16GB_MARGIN_MIB = 64
 QWEN4_TIGHT_12GB_OVERHEAD_MIB = 408
 QWEN4_TIGHT_12GB_MARGIN_MIB = 44
+QWEN4_AUTO_DRAFT_TIGHT_MAX_TOTAL_MIB = 20000
+QWEN4_AUTO_DRAFT_16GB_CUSHION_MIB = 512
 QWEN4_MIN_CONTEXT = 8192
 QWEN4_CONTEXT_STEP = 8192
 QWEN4_PLE_FP8_GIB = 19.07
@@ -3801,11 +3803,21 @@ def plan_qwen4_safe_context(model=None, gpu=None, mdir=None, loop_passes=1, kv_m
         except (TypeError, ValueError):
             supports_lp = True
         if supports_lp:
+            auto_tight_cushion = (
+                QWEN4_AUTO_DRAFT_16GB_CUSHION_MIB
+                if (dflash2 is None and total is not None and int(total) < QWEN4_AUTO_DRAFT_TIGHT_MAX_TOTAL_MIB)
+                else 0
+            )
             for try_df in ((df_key, "off") if df_key != "off" else ("off",)):
                 try:
+                    try_free = float(free) - (auto_tight_cushion if try_df != "off" else 0)
+                    if try_free <= 0:
+                        if try_df != "off":
+                            continue
+                        break
                     plan = planner(
                         vram_total_mib=int(total) if total is not None else None,
-                        vram_free_mib=float(free),
+                        vram_free_mib=try_free,
                         profile=prof_key,
                         weights_bytes=weights_bytes,
                         kv_mode=kv_mode,
@@ -3837,8 +3849,13 @@ def plan_qwen4_safe_context(model=None, gpu=None, mdir=None, loop_passes=1, kv_m
         eff_df = df_key
     else:
         eff_df = df_key
+        df_free = (
+            max(0.0, float(free) - QWEN4_AUTO_DRAFT_16GB_CUSHION_MIB)
+            if (want_df and dflash2 is None and total is not None and int(total) < QWEN4_AUTO_DRAFT_TIGHT_MAX_TOTAL_MIB)
+            else free
+        )
         ctx = estimate_qwen4_context(
-            free, prof_key, total_mib=total, dflash2=want_df, vision_q8=bool(vision_q8),
+            df_free, prof_key, total_mib=total, dflash2=want_df, vision_q8=bool(vision_q8),
             kv_mode=kv_mode, loop_passes=t_passes,
         )
         if ctx < QWEN4_MIN_CONTEXT and want_df:

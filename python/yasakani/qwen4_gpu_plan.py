@@ -128,6 +128,8 @@ VRAM_MARGIN_MIB = 512                              # 0.50 GiB desktop / driver s
 TIGHT_16GB_MARGIN_MIB = 64                         # tight CUDA margin on 16 GB cards (free_mib already excludes desktop)
 TIGHT_12GB_MARGIN_MIB = 44                         # tight CUDA margin on 12 GB cards (free_mib already excludes desktop)
 LINUX_16GB_EXTRA_MARGIN_MIB = 24                   # small extra CUDA-driver cushion on Linux 16 GB (free_mib already excludes compositor)
+AUTO_DRAFT_TIGHT_MAX_TOTAL_MIB = 20000             # 12/16 GB GPU classes where CUDA/HIP context + fatbin is tight
+AUTO_DRAFT_16GB_CUSHION_MIB = 512                  # extra safety cushion for auto DFlash2 against shared-memory spill
 
 # Optional resident add-on footprints (GiB, measured on RTX 5090 v12c)
 DFLASH2_VRAM_GIB: Dict[str, float] = {
@@ -1149,6 +1151,174 @@ def plan_qwen4(
         loop_passes=loop_n,
         loop_extra_vram_mib=extra_vram_mib,
     )
+
+
+def plan_qwen4_auto_draft(
+    *,
+    cli_draft: Optional[str] = None,
+    draft_name: Optional[str] = None,
+    vram_total_mib: Optional[int] = None,
+    vram_free_mib: Optional[int] = None,
+    ram_total_mib: Optional[int] = None,
+    ram_avail_mib: Optional[int] = None,
+    profile: Optional[str] = None,
+    weights_bytes: Optional[int] = None,
+    max_ctx: Optional[int] = None,
+    kv_mode: int | str = KV_ROTG4,
+    ple_mode: int | str = "auto",
+    drafter: str = "off",
+    vision: bool | str = False,
+    vision_auto_unload: bool = False,
+    prefer: str = "balanced",
+    min_ctx: int = MIN_CONTEXT,
+    os_name: Optional[str] = None,
+    available_ple_files: Optional[Sequence[str]] = None,
+    device: int = 0,
+    environ: Optional[Mapping[str, str]] = None,
+    gpu: Optional[Any] = None,
+    loop_passes: int = 1,
+) -> Qwen4AutoPlan:
+    """Plan Qwen4 VRAM/RAM while protecting 12/16 GB GPUs against auto-DFlash2 shared-memory spill.
+
+    - ``cli_draft == "off"`` or ``drafter == "off"``: plans directly with ``drafter="off"``.
+    - ``cli_draft == "on"``: forces ``drafter`` without auto-disabling (raises ``Qwen4PlanError`` if unfit).
+    - ``cli_draft in (None, "auto")``:
+      * On 12/16 GB class GPUs (``total < 20,000 MiB``), reserves an extra ``AUTO_DRAFT_16GB_CUSHION_MIB``
+        (512 MiB) for uncounted CUDA/HIP driver context + fatbin overhead whenever DFlash2 is active so
+        auto context sizing steps down cleanly (e.g. ``128K -> 64K`` on RTX 5070 Ti 16 GB + v1 16 GB)
+        instead of spilling into WDDM shared system memory.
+      * When DFlash2 + safety cushion cannot fit ``min_ctx`` (or explicit ``max_ctx``), automatically
+        falls back to ``drafter="off"`` and records an explanatory note in ``plan.notes``.
+    """
+    policy = str(cli_draft or "auto").strip().lower()
+    if policy not in ("auto", "on", "off"):
+        raise ValueError(f"unsupported cli_draft={cli_draft!r}; expected None, 'auto', 'on', or 'off'")
+    d_norm = (drafter or "off").strip().lower()
+
+    common_kw: Dict[str, Any] = dict(
+        ram_total_mib=ram_total_mib,
+        ram_avail_mib=ram_avail_mib,
+        profile=profile,
+        weights_bytes=weights_bytes,
+        max_ctx=max_ctx,
+        kv_mode=kv_mode,
+        ple_mode=ple_mode,
+        vision=vision,
+        vision_auto_unload=vision_auto_unload,
+        prefer=prefer,
+        min_ctx=min_ctx,
+        os_name=os_name,
+        available_ple_files=available_ple_files,
+        device=device,
+        environ=environ,
+        loop_passes=loop_passes,
+    )
+
+    if policy == "off" or d_norm in ("off", "none", ""):
+        return plan_qwen4(
+            vram_total_mib=vram_total_mib,
+            vram_free_mib=vram_free_mib,
+            drafter="off",
+            gpu=gpu,
+            **common_kw,
+        )
+
+    if policy == "on":
+        return plan_qwen4(
+            vram_total_mib=vram_total_mib,
+            vram_free_mib=vram_free_mib,
+            drafter=drafter,
+            gpu=gpu,
+            **common_kw,
+        )
+
+    det_gpu = gpu
+    if det_gpu is None and vram_total_mib is None and vram_free_mib is None:
+        try:
+            try:
+                from . import gpu as _ygpu
+            except ImportError:
+                from yasakani import gpu as _ygpu  # type: ignore[import-not-found]
+
+            det_gpu = _ygpu.detect(int(device), environ=environ).worst()
+        except Exception:
+            det_gpu = None
+    eff_total = vram_total_mib if vram_total_mib is not None else (getattr(det_gpu, "total_mib", None) if det_gpu is not None else None)
+    eff_free = vram_free_mib if vram_free_mib is not None else (getattr(det_gpu, "free_mib", None) if det_gpu is not None else None)
+    if eff_free is None and eff_total is not None:
+        eff_free = int(round(eff_total * 0.94))
+
+    df_label = draft_name or drafter
+    vision_on = (
+        vision
+        if isinstance(vision, bool)
+        else str(vision or "off").strip().lower() not in ("off", "none", "false", "0", "")
+    )
+    resident_vision: bool | str = "off" if (vision_on and vision_auto_unload) else vision
+
+    if eff_total is not None and eff_total < AUTO_DRAFT_TIGHT_MAX_TOTAL_MIB and eff_free is not None:
+        cushioned_free = float(eff_free) - AUTO_DRAFT_16GB_CUSHION_MIB
+        if cushioned_free > 0.0:
+            try:
+                plan = plan_qwen4(
+                    vram_total_mib=eff_total,
+                    vram_free_mib=cushioned_free,
+                    drafter=drafter,
+                    gpu=det_gpu,
+                    **common_kw,
+                )
+                w_mib = float(weights_bytes) / MIB if weights_bytes is not None else plan.profile.weights_mib
+                _, req_with_margin = estimate_total_vram_mib(
+                    w_mib,
+                    plan.max_ctx,
+                    kv_mode=plan.kv_mode,
+                    drafter=drafter,
+                    vision=resident_vision,
+                    total_vram_mib=eff_total,
+                    os_name=os_name,
+                    loop_passes=plan.loop_passes,
+                )
+                if req_with_margin <= cushioned_free + 1e-6:
+                    plan.vram_free_gib = round(float(eff_free) / 1024.0, 2)
+                    return plan
+            except Qwen4PlanError:
+                pass
+
+        plan_off = plan_qwen4(
+            vram_total_mib=eff_total,
+            vram_free_mib=eff_free,
+            drafter="off",
+            gpu=det_gpu,
+            **common_kw,
+        )
+        gpu_gb = 12 if eff_total < 14500 else 16
+        plan_off.notes.append(
+            f"note: disabled auto DFlash2 drafter ({df_label}) on {gpu_gb} GB GPU to avoid shared-memory slowdown "
+            f"(pass --draft on to force)."
+        )
+        return plan_off
+
+    try:
+        return plan_qwen4(
+            vram_total_mib=eff_total,
+            vram_free_mib=eff_free,
+            drafter=drafter,
+            gpu=det_gpu,
+            **common_kw,
+        )
+    except Qwen4PlanError:
+        plan_off = plan_qwen4(
+            vram_total_mib=eff_total,
+            vram_free_mib=eff_free,
+            drafter="off",
+            gpu=det_gpu,
+            **common_kw,
+        )
+        free_s = f"{float(eff_free) / 1024.0:.2f} GiB" if eff_free is not None else "available"
+        plan_off.notes.append(
+            f"note: disabled auto DFlash2 drafter ({df_label}) to fit in {free_s} free VRAM (pass --draft on to force)."
+        )
+        return plan_off
 
 
 def plan_matrix_table(

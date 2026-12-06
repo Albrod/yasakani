@@ -112,6 +112,13 @@ QWEN4_SAMPLING_DEFAULTS: Dict[str, float] = {
 }
 CONTEXT_MARGIN = 64
 
+# Online --draft auto cost-model thresholds (protects against WDDM shared-memory spill / slow drafter passes)
+QWEN4_DRAFT_POLICIES: Tuple[str, ...] = ("auto", "on", "off")
+AUTO_DRAFT_MIN_BASELINE_MS = 1.0          # ignore sub-millisecond CPU mock engines in cost-model checks
+AUTO_DRAFT_MIN_MEASURED_PASSES = 4        # pure post-graph-warmup speculative passes before evaluating
+AUTO_DRAFT_SLOWDOWN_RATIO = 1.15          # fallback when eff_ms_per_tok > baseline_step_ms * 1.15
+AUTO_DRAFT_UNWARMED_PROBE_MS = 25.0       # if --no-warmup sees >=25 ms/tok over 4 passes, probe 3 T=1 steps
+
 
 # ---- Standalone / YASAKANI shared request & usage types -------------------------------------------------------------
 class RequestError(ValueError):
@@ -1486,7 +1493,23 @@ class Qwen4Runner:
         loop_adapter: Optional[str | os.PathLike[str]] = None,
         loop_omega: Optional[float] = None,
         loop_think_only: bool = True,
+        draft_policy: str = "auto",
+        say: Optional[Callable[[str], None]] = None,
     ):
+        dp = str(draft_policy or "auto").strip().lower()
+        if dp not in QWEN4_DRAFT_POLICIES:
+            raise ValueError(f"unsupported draft_policy={draft_policy!r}; expected one of {QWEN4_DRAFT_POLICIES}")
+        self.draft_policy: str = dp
+        self._say: Optional[Callable[[str], None]] = say
+        self._baseline_step_ms: Optional[float] = None
+        self._spec_graph_warmed: bool = False
+        self._spec_measured_passes: int = 0
+        self._spec_measured_tokens: int = 0
+        self._spec_measured_ms: float = 0.0
+        self._auto_spec_disabled: bool = False
+        self._auto_spec_fallback_noted: bool = False
+        self._auto_spec_eff_ms_per_tok: Optional[float] = None
+
         self.engine = engine
         self.fmt = formatter if isinstance(formatter, Qwen4ChatFormatter) else Qwen4ChatFormatter(formatter)
         self.tok = self.fmt.tok
@@ -1579,12 +1602,39 @@ class Qwen4Runner:
                     self._mask_cache = _StandaloneTokenMaskCache(self.tok, special_ids=special)
             return self._mask_cache
 
+    def _trigger_auto_draft_fallback(self, engine: Any, eff_ms_per_tok: float, baseline_ms: float) -> None:
+        """Disable auto speculative drafting for the remainder of this session and emit a one-time diagnostic note."""
+        self._auto_spec_disabled = True
+        self._auto_spec_eff_ms_per_tok = float(eff_ms_per_tok)
+        if not self._auto_spec_fallback_noted:
+            self._auto_spec_fallback_noted = True
+            d_name = DRAFT_MODE_NAMES.get(getattr(engine, "draft_mode", 0), "DFlash2")
+            msg = (
+                f"note: auto-disabled {d_name} drafter for this session "
+                f"({eff_ms_per_tok:.1f} ms/tok > {baseline_ms:.1f} ms/tok single-step; "
+                f"likely GPU VRAM spill — pass --draft on to force)."
+            )
+            if self._say is not None:
+                self._say(msg)
+            else:
+                print(msg, file=sys.stderr, flush=True)
+
     def warmup(self, say: Optional[Callable[[str], None]] = None) -> None:
+        if say is not None and self._say is None:
+            self._say = say
         ids, _ = self.fmt.prompt([{"role": "user", "content": "warm-up"}], enable_thinking=False)
         nxt, _ = self.engine.read_prompt(ids)
-        for _ in range(4):
+        step_ms_samples: List[float] = []
+        for i in range(4):
+            t0 = time.perf_counter()
             nxt = self.engine.step(nxt)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            if i >= 1:
+                step_ms_samples.append(dt_ms)
         self.engine.reset()
+        if step_ms_samples:
+            med_ms = sorted(step_ms_samples)[len(step_ms_samples) // 2]
+            self._baseline_step_ms = med_ms if med_ms >= AUTO_DRAFT_MIN_BASELINE_MS else None
         if say is not None:
             say(f"Qwen4-35B-A3B warm-up ok (KV={self.engine.kv_bytes_per_tok} B/tok, PLE={self.engine.ple_mode_name})")
 
@@ -2232,12 +2282,23 @@ class Qwen4Runner:
         # Use DFlash2 / Hybrid Lookup speculative decoding for greedy (temperature <= 0.0) and also for
         # stochastic sampling (temperature > 0.0) when the native library supports exact lossless
         # speculative rejection sampling (`spec_sample=1` in `yskn_q4_build_info()`).
-        use_spec = bool(
+        can_spec = bool(
             engine.supports_draft and (p.temperature <= 0.0 or getattr(engine, "supports_spec_sampling", False))
         )
+        if self.draft_policy == "off":
+            use_spec = False
+        elif self.draft_policy == "on":
+            use_spec = can_spec
+        else:
+            use_spec = can_spec and not self._auto_spec_disabled
         draft_passes = 0
         draft_proposed = 0
         draft_accepted = 0
+        req_spec_passes = 0
+        req_spec_tokens = 0
+        req_spec_ms = 0.0
+        unwarmed_probe_rem = 0
+        unwarmed_probe_samples: List[float] = []
 
         cur_tok = self._pick_next_token(
             engine, greedy_first, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
@@ -2314,9 +2375,18 @@ class Qwen4Runner:
             ):
                 max_d = min(engine.draft_block_size, rem_budget - 1, ctx_rem - 1)
                 fed_before = len(engine.fed_ids)
+                was_graph_warm = bool(self._spec_graph_warmed or getattr(engine, "_spec_graph_warmed", False))
+                t_sd0 = time.perf_counter()
                 emitted, n_d, n_a, stopped_flag = engine.step_draft(
                     cur_tok, max_draft=max_d, stop_ids=() if p.ignore_eos else tuple(stops)
                 )
+                dt_sd_ms = (time.perf_counter() - t_sd0) * 1000.0
+                if not was_graph_warm:
+                    self._spec_graph_warmed = True
+                    try:
+                        setattr(engine, "_spec_graph_warmed", True)
+                    except Exception:
+                        pass
                 draft_passes += 1
                 usage.passes += 1
                 draft_proposed += n_d
@@ -2339,8 +2409,61 @@ class Qwen4Runner:
                 if not p.ignore_eos and stopped_flag and not done:
                     finish = "stop"
                     done = True
+
+                # Online --draft auto cost model (first pass excluded for verify/commit CUDA graph capture)
+                if was_graph_warm and self.draft_policy == "auto" and not self._auto_spec_disabled:
+                    n_pass_toks = len(emitted)
+                    req_spec_passes += 1
+                    req_spec_tokens += n_pass_toks
+                    req_spec_ms += dt_sd_ms
+                    if self._spec_measured_passes >= 8:
+                        self._spec_measured_passes //= 2
+                        self._spec_measured_tokens = max(1, self._spec_measured_tokens // 2)
+                        self._spec_measured_ms *= 0.5
+                    self._spec_measured_passes += 1
+                    self._spec_measured_tokens += n_pass_toks
+                    self._spec_measured_ms += dt_sd_ms
+
+                    if self._baseline_step_ms is not None and self._baseline_step_ms >= AUTO_DRAFT_MIN_BASELINE_MS:
+                        eff_ms_per_tok: Optional[float] = None
+                        if req_spec_passes >= AUTO_DRAFT_MIN_MEASURED_PASSES:
+                            eff_ms_per_tok = req_spec_ms / max(1, req_spec_tokens)
+                        elif self._spec_measured_passes >= AUTO_DRAFT_MIN_MEASURED_PASSES:
+                            eff_ms_per_tok = self._spec_measured_ms / max(1, self._spec_measured_tokens)
+                        if (
+                            eff_ms_per_tok is not None
+                            and eff_ms_per_tok > self._baseline_step_ms * AUTO_DRAFT_SLOWDOWN_RATIO
+                        ):
+                            self._trigger_auto_draft_fallback(engine, eff_ms_per_tok, self._baseline_step_ms)
+                            use_spec = False
+                    elif req_spec_passes >= AUTO_DRAFT_MIN_MEASURED_PASSES and unwarmed_probe_rem == 0:
+                        eff_unwarmed = req_spec_ms / max(1, req_spec_tokens)
+                        if eff_unwarmed >= AUTO_DRAFT_UNWARMED_PROBE_MS:
+                            unwarmed_probe_rem = 3
+                            unwarmed_probe_samples.clear()
+                            use_spec = False
             else:
-                nxt_greedy = engine.step(cur_tok)
+                if unwarmed_probe_rem > 0:
+                    t_st0 = time.perf_counter()
+                    nxt_greedy = engine.step(cur_tok)
+                    dt_st_ms = (time.perf_counter() - t_st0) * 1000.0
+                    if unwarmed_probe_rem <= 2:
+                        unwarmed_probe_samples.append(dt_st_ms)
+                    unwarmed_probe_rem -= 1
+                    if unwarmed_probe_rem == 0 and unwarmed_probe_samples:
+                        probe_ms = min(unwarmed_probe_samples)
+                        if probe_ms >= AUTO_DRAFT_MIN_BASELINE_MS:
+                            self._baseline_step_ms = probe_ms
+                            eff_ms_per_tok = req_spec_ms / max(1, req_spec_tokens)
+                            if eff_ms_per_tok > probe_ms * AUTO_DRAFT_SLOWDOWN_RATIO:
+                                self._trigger_auto_draft_fallback(engine, eff_ms_per_tok, probe_ms)
+                                use_spec = False
+                            else:
+                                use_spec = can_spec
+                        else:
+                            use_spec = can_spec
+                else:
+                    nxt_greedy = engine.step(cur_tok)
                 usage.passes += 1
                 cur_tok = self._pick_next_token(
                     engine, nxt_greedy, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
@@ -2407,12 +2530,19 @@ class Qwen4Runner:
         usage.reasoning_tokens = stream.reasoning_tokens
         usage.draft_n = draft_proposed
         usage.draft_n_accepted = draft_accepted
-        if draft_passes > 0:
-            usage.spec = {
+        if draft_passes > 0 or (self._auto_spec_disabled and can_spec and self.draft_policy == "auto"):
+            spec_info: Dict[str, Any] = {
                 "draft_mode": DRAFT_MODE_NAMES.get(engine.draft_mode, "draft"),
                 "draft_passes": draft_passes,
                 "tokens_per_pass": round(len(gen_ids) / max(1, usage.passes), 3),
             }
+            if self._auto_spec_disabled and self.draft_policy == "auto":
+                spec_info["auto_fallback"] = True
+                if self._auto_spec_eff_ms_per_tok is not None:
+                    spec_info["eff_ms_per_tok"] = round(self._auto_spec_eff_ms_per_tok, 3)
+                if self._baseline_step_ms is not None:
+                    spec_info["baseline_ms_per_tok"] = round(self._baseline_step_ms, 3)
+            usage.spec = spec_info
 
         # Fallback enforcement for tool_choice="required" when model did not emit a tool call
         if want_tool_req and usage.tool_calls == 0 and not stopf.hit and not _is_cancelled(engine, cancel_cb):

@@ -1617,6 +1617,18 @@ def _qwen4_kv_mode(args) -> str:
     return val
 
 
+def _qwen4_draft_policy(args) -> str:
+    cli_draft = _draft_mode_of(args)
+    if cli_draft is not None:
+        return cli_draft
+    raw = (os.environ.get("YASAKANI_DRAFT") or "").strip().lower()
+    if not raw:
+        return "auto"
+    if raw not in ("auto", "on", "off"):
+        raise YasakaniError("--draft (or YASAKANI_DRAFT) must be auto, on, or off (got %r)" % raw)
+    return raw
+
+
 def _qwen4_folder_meta(root: Path) -> dict:
     mf = root / "yasakani.json"
     if not mf.is_file():
@@ -1714,8 +1726,9 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
     cli_dflash2 = getattr(args, "dflash2", None)
     if cli_draft == "off" and cli_dflash2:
         raise YasakaniError("cannot combine --draft off / --no-draft with --dflash2")
+    draft_policy = _qwen4_draft_policy(args)
     draft_path: Optional[Path] = None
-    if cli_draft != "off":
+    if draft_policy != "off":
         explicit_draft = cli_dflash2 or (os.environ.get("YASAKANI_Q4_DFLASH2") or "").strip() or None
         if explicit_draft:
             draft_path = Path(explicit_draft)
@@ -1730,7 +1743,7 @@ def _qwen4_resolve_files(root: Path, meta: dict, args) -> dict:
                     if is_qwen4_dflash2_file(p):
                         draft_path = p
                         break
-        if cli_draft == "on" and draft_path is None:
+        if draft_policy == "on" and draft_path is None:
             raise YasakaniError("Qwen4 --draft on requires a DFlash2 drafter file (--dflash2 or in the model folder)")
 
     cli_vision = getattr(args, "vision", None)
@@ -1830,47 +1843,25 @@ def _qwen4_plan(info: dict, args, det=None):
     avail_ple = [p.name for p in info["ple_by_suffix"].values()] or None
     req_ctx = getattr(args, "max_ctx", None)
     df_key = _qwen4_drafter_key(info["draft"])
-    cli_draft = _draft_mode_of(args)
-    try:
-        plan = qplan.plan_qwen4(
-            vram_total_mib=vram_total,
-            vram_free_mib=vram_free,
-            profile=info["profile"],
-            weights_bytes=weights_bytes,
-            max_ctx=req_ctx,
-            kv_mode=kv_mode,
-            ple_mode=ple_mode,
-            drafter=df_key,
-            vision=_qwen4_vision_key(info["vision"]),
-            vision_auto_unload=True,
-            available_ple_files=avail_ple,
-            gpu=g,
-            loop_passes=loop_passes,
-        )
-    except qplan.Qwen4PlanError:
-        # On tight 12/16 GB GPUs with v2 weights, auto-disable DFlash2 (+0.43 GiB) before failing when --draft is auto/omitted.
-        if cli_draft not in (None, "auto") or df_key == "off":
-            raise
-        plan = qplan.plan_qwen4(
-            vram_total_mib=vram_total,
-            vram_free_mib=vram_free,
-            profile=info["profile"],
-            weights_bytes=weights_bytes,
-            max_ctx=req_ctx,
-            kv_mode=kv_mode,
-            ple_mode=ple_mode,
-            drafter="off",
-            vision=_qwen4_vision_key(info["vision"]),
-            vision_auto_unload=True,
-            available_ple_files=avail_ple,
-            gpu=g,
-            loop_passes=loop_passes,
-        )
-        free_s = f"{vram_free / 1024.0:.2f} GiB" if vram_free is not None else "available"
-        df_name = info["draft"].name if info.get("draft") is not None else df_key
-        plan.notes.append(
-            f"note: disabled auto DFlash2 drafter ({df_name}) to fit in {free_s} free VRAM (pass --draft on to force)."
-        )
+    draft_policy = _qwen4_draft_policy(args)
+    df_name = info["draft"].name if info.get("draft") is not None else df_key
+    plan = qplan.plan_qwen4_auto_draft(
+        cli_draft=draft_policy,
+        draft_name=df_name,
+        vram_total_mib=vram_total,
+        vram_free_mib=vram_free,
+        profile=info["profile"],
+        weights_bytes=weights_bytes,
+        max_ctx=req_ctx,
+        kv_mode=kv_mode,
+        ple_mode=ple_mode,
+        drafter=df_key,
+        vision=_qwen4_vision_key(info["vision"]),
+        vision_auto_unload=True,
+        available_ple_files=avail_ple,
+        gpu=g,
+        loop_passes=loop_passes,
+    )
     if req_ctx is None and info["max_ctx"] > 0 and plan.max_ctx > info["max_ctx"]:
         old_c_mib = qplan.cache_vram_mib(plan.max_ctx, kv_mode=plan.kv_mode, loop_passes=plan.loop_passes)
         new_c_mib = qplan.cache_vram_mib(info["max_ctx"], kv_mode=plan.kv_mode, loop_passes=plan.loop_passes)
@@ -1917,6 +1908,7 @@ def _qwen4_open_stack(args, *, warm: bool = True):
         raise YasakaniError("Qwen4 model folder %s is missing a PLE sidecar (.ple8 or .ple4)" % root)
 
     plan, ple_mode, _, det = _qwen4_plan(info, args)
+    draft_policy = _qwen4_draft_policy(args)
     ple_path = info["ple_by_suffix"].get(plan.ple.file_suffix)
     if ple_path is None:
         if ple_mode in ("fp8_pinned", "q4_pinned"):
@@ -2055,6 +2047,7 @@ def _qwen4_open_stack(args, *, warm: bool = True):
             loop_adapter=loop_adapter_path,
             loop_omega=loop_omega,
             loop_think_only=loop_think_only,
+            draft_policy=draft_policy,
         )
         if warm:
             runner.warmup(say=_say)
@@ -2064,6 +2057,9 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     _say("model ready in %.1f s (context %d tokens, KV=%s %d B/tok, PLE=%s%s)" % (
         time.time() - t0, eng.max_ctx, plan.kv_mode_name, eng.kv_bytes_per_tok, eng.ple_mode_name,
         ", loop=T%d" % loop_passes if loop_passes > 1 else ""))
+    note = _gpu_memory_warning(det.gpu.index if det.gpu else (0 if len(det.gpus) < 2 else None))
+    if note:
+        _say(note)
     return info, eng, fmt, runner, plan
 
 
@@ -2476,6 +2472,8 @@ def _qwen4_cmd_bench(args) -> int:
                 )
                 if u.draft_n > 0:
                     row.update(draft_n=u.draft_n, draft_n_accepted=u.draft_n_accepted)
+                if isinstance(u.spec, dict) and u.spec.get("auto_fallback"):
+                    row["draft_auto_fallback"] = True
                 rows.append(row)
                 if not args.json:
                     print("%-12s run %d  prompt %5d (%.2f s)  generated %5d  %7.1f tokens/s  %.2f tokens/pass" % (
