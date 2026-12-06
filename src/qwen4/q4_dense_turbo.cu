@@ -83,7 +83,7 @@ cudaError_t Q4DenseTurboWorkspace::allocate(int max_tokens) {
   if ((e = alloc(&d_hc_lo_h,       static_cast<size_t>(max_T) * 256 * sizeof(__half))) != cudaSuccess) goto fail;
   if ((e = alloc(&d_hc_lo_qx,      static_cast<size_t>(max_T) * 64 * sizeof(int32_t))) != cudaSuccess) goto fail;
   if ((e = alloc(&d_hc_lo_xsc,     static_cast<size_t>(max_T) * 8 * sizeof(float))) != cudaSuccess) goto fail;
-  if ((e = alloc(&d_hc_lo_part16,  16ull * 8 * 256 * sizeof(float))) != cudaSuccess) goto fail;
+  if ((e = alloc(&d_hc_lo_part16,  (4ull * 2048 + 16ull * 8 * 256) * sizeof(float))) != cudaSuccess) goto fail;
   if ((e = alloc(&d_qx_tmp,        static_cast<size_t>(max_T) * 2048 * sizeof(int32_t))) != cudaSuccess) goto fail;
   if ((e = alloc(&d_xsc_tmp,       static_cast<size_t>(max_T) * 256 * sizeof(float))) != cudaSuccess) goto fail;
   if ((e = alloc(&d_lno_qx,        static_cast<size_t>(max_T) * 8192 * sizeof(int8_t))) != cudaSuccess) goto fail;
@@ -3384,7 +3384,8 @@ k_dt_hc_down_inj_2k(
 // ---- High-Occupancy Non-Barrier 2-Kernel PDL Tensor Core HC_pre (M=2..8, NVFP4 & Q8_32) ----
 //   - Eliminates dt_gpu_barrier completely (works at peak speed on RTX 3090/4090/5090 — ANY SM count!)
 //   - 3x-6x higher occupancy (__launch_bounds__(128, 6/4) vs (256, 1)!), full #pragma unroll, 128-bit uint4 2-stage prefetch!
-//   - Kernel 1 (Down + Wave-1 W_inj): 256 + (W_inj?4:0) CTAs x 128 thr -> atomicAdd into 8 KiB L2 4-slot ring buffer
+//   - Kernel 1 (Down + Wave-1 W_inj): 256 + (W_inj?4:0) CTAs x 128 thr -> per-K-chunk partials, last CTA per tile
+//                                     sums them in fixed order into the 8 KiB L2 4-slot ring buffer (deterministic)
 //   - Kernel 2 (Up + 4-Stream Mix):   256 CTAs x 128 thr (100% SM saturation, 2 streams x 8 ch per TC tile!),
 //                                     bank-conflict-free SMEM s_lo (+8 half / +4 u32 pad!), non-spinning last-CTA gen bump!
 template <int FMT, bool UsePDL>
@@ -3395,9 +3396,11 @@ k_dt_hc_pre_down_inj_tc_m8_pdl(
     const float* Hn, const __half* Hn_h,
     const int32_t* Hn_qx, const float* Hn_xsc,
     float* __restrict__ inj_out,
-    const uint32_t* slot_gen, float* __restrict__ lo_part_slots_m8, int T) {
+    const uint32_t* slot_gen, float* __restrict__ lo_part_slots_m8, int T,
+    uint32_t* __restrict__ tile_cnt) {
   __shared__ float s_red[4][128];
   __shared__ uint32_t s_gen;
+  __shared__ uint32_t s_prev;
 
   const int bid     = static_cast<int>(blockIdx.x);
   const int tid     = threadIdx.x;
@@ -3582,14 +3585,36 @@ k_dt_hc_pre_down_inj_tc_m8_pdl(
   s_red[warp][c0 * 16 + gi + 8] = acc2;
   s_red[warp][c1 * 16 + gi + 8] = acc3;
   __syncthreads();
-  // Trigger Up+Mix early so it prefetches 2.1 MB Wu while Down drains atomicAdds!
+  // Trigger Up+Mix early so it prefetches 2.1 MB Wu while Down reduces its K-chunk partials!
   if constexpr (UsePDL) dt_pdl_trigger();
+  float* cur_part = lo_part_slots_m8 + static_cast<int>(gen & 3u) * 2048;
+  // Deterministic split-K reduce (same scheme as k_dt_gemv_lnord_sk2_direct): every CTA stores its K-chunk partial,
+  // the last CTA of the tile (acq_rel counter) sums the 16 partials in fixed chunk order and writes cur_part.
+  float* chunk_part = lo_part_slots_m8 + 4 * 2048;  // [16 chunks][8 tok][256]
   if (tid < T * 16) {
     const int tok  = tid >> 4;
     const int rloc = tid & 15;
-    float* cur_part = lo_part_slots_m8 + static_cast<int>(gen & 3u) * 2048;
-    const float sum = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
-    atomicAdd(&cur_part[static_cast<size_t>(tok) * 256 + r_base + rloc], sum);
+    chunk_part[static_cast<size_t>(chunk) * 2048 + static_cast<size_t>(tok) * 256 + r_base + rloc] =
+        (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t prev;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(tile_cnt + tile) : "memory");
+    if (prev == 15u) {
+      asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(tile_cnt + tile) : "memory");
+    }
+    s_prev = prev;
+  }
+  __syncthreads();
+  if (s_prev == 15u && tid < T * 16) {
+    const int tok  = tid >> 4;
+    const int rloc = tid & 15;
+    const size_t off = static_cast<size_t>(tok) * 256 + r_base + rloc;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) sum = __fadd_rn(sum, dt_ldcg_f32(chunk_part + static_cast<size_t>(c) * 2048 + off));
+    cur_part[off] = sum;
   }
 }
 
@@ -3828,8 +3853,9 @@ k_dt_hc_pre_up_mix_tc_m8_pdl(
 
 // ---- Ultra-Fast 1-Kernel 132-CTA Fused Tensor Core HC_pre (M=2..8, NVFP4 & Q8_32) ----
 //   Grid: 132 CTAs (128 = 16 tiles x 8 K-chunks + 4 W_inj rows; <= 170 SMs = 1 SINGLE WAVE!), Block: 256 thr (8 warps)
-//   - Phase 1: 16-row TC HC_down (16x less Hn L2 traffic: 32.8 MB -> 2.0 MB!), 8-warp SMEM reduce, only 8 atomics/elem
-//              into L2-resident 8 KiB 4-slot ring buffer; CTAs 128..131 compute W_inj directly (0 atomics!)
+//   - Phase 1: 16-row TC HC_down (16x less Hn L2 traffic: 32.8 MB -> 2.0 MB!), 8-warp SMEM reduce, per-K-chunk partials
+//              summed in fixed order by the last CTA of each tile into the L2-resident 8 KiB 4-slot ring buffer;
+//              CTAs 128..131 compute W_inj directly
 //   - Barrier: 132-CTA cooperative GPU barrier (~0.8 us, 0 extra kernel launch!)
 //   - Phase 2: 128 CTAs (= 128 x 16 = 2048 ch EXACT!), Wu prefetched behind SiLU load, 16-row TC HC_up reading
 //              s_lo directly from SMEM (0 global B traffic!), fused 4-stream sigmoid mix + x_out/x_h_out store!
@@ -3843,7 +3869,9 @@ k_dt_hc_pre_fused_tc_m8(
     const int32_t* Hn_qx, const float* Hn_xsc,
     float* __restrict__ x_out, __half* __restrict__ x_h_out, float* __restrict__ inj_out,
     uint32_t* __restrict__ bar_cnt, uint32_t* __restrict__ bar_gen,
-    float* __restrict__ lo_part_slots_m8, int T) {
+    float* __restrict__ lo_part_slots_m8, int T,
+    uint32_t* __restrict__ tile_cnt) {
+  __shared__ uint32_t s_prev_f;
   union LoBufM8 {
     __half h[8][264];  // +8 half pad (132 u32 -> 132 % 32 == 4 -> ZERO SMEM bank conflicts!)
     struct {
@@ -4052,14 +4080,31 @@ k_dt_hc_pre_fused_tc_m8(
     s_red[warp][c0 * 16 + gi + 8] = acc2;
     s_red[warp][c1 * 16 + gi + 8] = acc3;
     __syncthreads();
-    if (tid < 128) {
-      const int tok  = tid >> 4;
-      const int rloc = tid & 15;
-      if (tok < T) {
+    {
+      // Deterministic split-K reduce: store the K-chunk partial, last CTA of the tile sums the 8 chunks in fixed order.
+      float* chunk_part = lo_part_slots_m8 + 4 * 2048;  // [8 chunks][8 tok][256]
+      if (tid < 128 && (tid >> 4) < T) {
         float sum = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) sum += s_red[w][tid];
-        atomicAdd(&cur_part[static_cast<size_t>(tok) * 256 + r_base + rloc], sum);
+        chunk_part[static_cast<size_t>(chunk) * 2048 + static_cast<size_t>(tid >> 4) * 256 + r_base + (tid & 15)] = sum;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t prev;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(tile_cnt + tile) : "memory");
+        if (prev == 7u) {
+          asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(tile_cnt + tile) : "memory");
+        }
+        s_prev_f = prev;
+      }
+      __syncthreads();
+      if (s_prev_f == 7u && tid < 128 && (tid >> 4) < T) {
+        const size_t off = static_cast<size_t>(tid >> 4) * 256 + r_base + (tid & 15);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) sum = __fadd_rn(sum, dt_ldcg_f32(chunk_part + static_cast<size_t>(c) * 2048 + off));
+        cur_part[off] = sum;
       }
     }
   }
@@ -5805,11 +5850,11 @@ cudaError_t q4_hc_pre_nvfp4(
         ? dt_launch(k_dt_hc_pre_fused_tc_m8<0, true>,  dim3(n_ctas), dim3(256), 0, true,  stream,
                     w_down.w, w_down.ws, w_down.w_out, w_inj_bf16, w_up.w, w_up.ws, w_up.w_out,
                     Hn, Hn_h, static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
-                    x_out, x_h_out, inj_out, bar, bar + 1, ws.d_hc_lo_part16, T)
+                    x_out, x_h_out, inj_out, bar, bar + 1, ws.d_hc_lo_part16, T, ws.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride)
         : dt_launch(k_dt_hc_pre_fused_tc_m8<0, false>, dim3(n_ctas), dim3(256), 0, false, stream,
                     w_down.w, w_down.ws, w_down.w_out, w_inj_bf16, w_up.w, w_up.ws, w_up.w_out,
                     Hn, Hn_h, static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
-                    x_out, x_h_out, inj_out, bar, bar + 1, ws.d_hc_lo_part16, T);
+                    x_out, x_h_out, inj_out, bar, bar + 1, ws.d_hc_lo_part16, T, ws.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride);
   }
   {
     const int n_down = (w_inj_bf16 != nullptr) ? (256 + 4 * T) : 256;
@@ -5817,10 +5862,10 @@ cudaError_t q4_hc_pre_nvfp4(
     e = use_pdl
         ? dt_launch(k_dt_hc_pre_down_inj_tc_m8_pdl<0, true>,  dim3(n_down), dim3(128), 0, true,  stream,
                     w_down.w, w_down.ws, w_inj_bf16, Hn, Hn_h, static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
-                    inj_out, static_cast<const uint32_t*>(bar + 1), ws.d_hc_lo_part16, T)
+                    inj_out, static_cast<const uint32_t*>(bar + 1), ws.d_hc_lo_part16, T, ws.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride)
         : dt_launch(k_dt_hc_pre_down_inj_tc_m8_pdl<0, false>, dim3(n_down), dim3(128), 0, false, stream,
                     w_down.w, w_down.ws, w_inj_bf16, Hn, Hn_h, static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
-                    inj_out, static_cast<const uint32_t*>(bar + 1), ws.d_hc_lo_part16, T);
+                    inj_out, static_cast<const uint32_t*>(bar + 1), ws.d_hc_lo_part16, T, ws.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride);
     if (e != cudaSuccess) return e;
     return use_pdl
         ? dt_launch(k_dt_hc_pre_up_mix_tc_m8_pdl<0, true>,  dim3(256), dim3(128), 0, true,  stream,
@@ -5882,12 +5927,12 @@ cudaError_t q4_hc_pre_q8(
                     w_down.wq, w_down.ws, static_cast<const float*>(nullptr), w_inj_bf16,
                     w_up.wq, w_up.ws, static_cast<const float*>(nullptr),
                     Hn, static_cast<const __half*>(nullptr), Hn_qx, Hn_xsc,
-                    x_out, x_h_out, inj_out, bar, bar + 1, ws.d_hc_lo_part16, T)
+                    x_out, x_h_out, inj_out, bar, bar + 1, ws.d_hc_lo_part16, T, ws.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride)
         : dt_launch(k_dt_hc_pre_fused_tc_m8<1, false>, dim3(n_ctas), dim3(256), 0, false, stream,
                     w_down.wq, w_down.ws, static_cast<const float*>(nullptr), w_inj_bf16,
                     w_up.wq, w_up.ws, static_cast<const float*>(nullptr),
                     Hn, static_cast<const __half*>(nullptr), Hn_qx, Hn_xsc,
-                    x_out, x_h_out, inj_out, bar, bar + 1, ws.d_hc_lo_part16, T);
+                    x_out, x_h_out, inj_out, bar, bar + 1, ws.d_hc_lo_part16, T, ws.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride);
   }
   {
     const int n_down = (w_inj_bf16 != nullptr) ? (256 + 4 * T) : 256;
@@ -5895,10 +5940,10 @@ cudaError_t q4_hc_pre_q8(
     e = use_pdl
         ? dt_launch(k_dt_hc_pre_down_inj_tc_m8_pdl<1, true>,  dim3(n_down), dim3(128), 0, true,  stream,
                     w_down.wq, w_down.ws, w_inj_bf16, Hn, static_cast<const __half*>(nullptr), Hn_qx, Hn_xsc,
-                    inj_out, static_cast<const uint32_t*>(bar + 1), ws.d_hc_lo_part16, T)
+                    inj_out, static_cast<const uint32_t*>(bar + 1), ws.d_hc_lo_part16, T, ws.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride)
         : dt_launch(k_dt_hc_pre_down_inj_tc_m8_pdl<1, false>, dim3(n_down), dim3(128), 0, false, stream,
                     w_down.wq, w_down.ws, w_inj_bf16, Hn, static_cast<const __half*>(nullptr), Hn_qx, Hn_xsc,
-                    inj_out, static_cast<const uint32_t*>(bar + 1), ws.d_hc_lo_part16, T);
+                    inj_out, static_cast<const uint32_t*>(bar + 1), ws.d_hc_lo_part16, T, ws.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride);
     if (e != cudaSuccess) return e;
     return use_pdl
         ? dt_launch(k_dt_hc_pre_up_mix_tc_m8_pdl<1, true>,  dim3(256), dim3(128), 0, true,  stream,
