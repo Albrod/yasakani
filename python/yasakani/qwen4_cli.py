@@ -660,9 +660,7 @@ def setup_conv_cache(eng, mib: int, loop_passes: int = 1) -> Optional[str]:
         return "note: --conv-cache-mib %d is not supported with --loop %d yet: the conversation cache is off" % (mib, int(loop_passes))
     if not eng.supports_state:
         return "note: this Qwen4 engine library cannot save conversations (no yskn_q4_state_*): --conv-cache-mib %d is off" % mib
-    from .qwen4_conv_cache import Qwen4ConvCache
-    eng.attach_conv_cache(Qwen4ConvCache(int(mib) << 20))
-    return "conversation cache: up to %d MiB of pinned host memory (conversations of 1024 tokens or more)" % mib
+    return _hooks().cli_mod._setup_conv_cache(eng, mib)
 
 
 def cmd_serve(args) -> int:

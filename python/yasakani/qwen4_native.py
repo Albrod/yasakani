@@ -1396,7 +1396,7 @@ class Qwen4Engine:
         return getattr(self, "_conv_cache", None)
 
     def attach_conv_cache(self, cache: Any) -> bool:
-        """Use ``cache`` (a :class:`~yasakani.qwen4_conv_cache.Qwen4ConvCache`) in :meth:`read_prompt`.  False (and no cache)
+        """Use ``cache`` (a :class:`~yasakani.conv_cache.ConvCache`) in :meth:`read_prompt`.  False (and no cache)
         when the library cannot save the state."""
         with self._lock:
             if not self.supports_state:
@@ -1448,10 +1448,9 @@ class Qwen4Engine:
         """Case 4 of :meth:`read_prompt` with the conversation cache: save the conversation held now, then continue a saved
         one that is a prefix of ``ids``.  None when no saved one serves (the caller reads the prompt from scratch)."""
         cache = self.conv_cache
-        cand = cache.find(ids)
-        if self._fed_ids and self._fed_mm_sig is None:
-            cache.save(self, self._fed_ids, self._last_pred, protect=cand)
-        if cand is None or not cache.restore(self, cand):
+        held = self._fed_ids if self._fed_mm_sig is None else None
+        cand = cache.switch(self, held, self._last_pred, ids)
+        if cand is None:
             return None
         k = len(cand.tokens)
         if k == len(ids):
