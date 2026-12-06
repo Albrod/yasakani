@@ -407,6 +407,24 @@ print(r.choices[0].message.tool_calls)
   them. These times are measured inside the engine. The speed tables of this project are measured by the client, from the first to the
   last chunk ([docs/MEASUREMENTS.md](https://github.com/yasakani-dev/yasakani/blob/main/docs/MEASUREMENTS.md)), so their numbers differ from these.
 
+### OpenAI Responses API (`/v1/responses`)
+
+The server also exposes the OpenAI Responses dialect alongside `/v1/chat/completions` (`yasakani/responses.py`), sharing the same Bearer `--api-key`, Host/Origin checks, `--parallel N` scheduler, and constrained-decoding grammar support:
+
+* **Endpoints:** `POST /v1/responses` (streaming SSE and non-streaming JSON), `GET /v1/responses/{response_id}`, and `DELETE /v1/responses/{response_id}`.
+* **Request fields:** `input` (string or item list: `message` with `input_text`/`output_text`/`input_image`, `reasoning`, `function_call`, `function_call_output`), `instructions` (system prompt), `previous_response_id` (multi-turn continuation), `store` (default `true`, backed by a bounded thread-safe LRU store of up to 256 entries / 16 MiB total and 4 MiB per entry), `reasoning` (`{"effort": "none"|"off"|"minimal"|"low"|"medium"|"high"|"xhigh"}`), flat function `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "name": "..."}`), `parallel_tool_calls`, `text.format` (`text`, `json_object`, `json_schema`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `stop`, `seed` (produces deterministic `call_<sha256>` tool-call IDs when set), and `stream`.
+* **SSE streaming:** emits `response.created`, `response.in_progress`, per-item `response.output_item.added`, delta/done events (`response.reasoning_summary_text.delta`, `response.output_text.delta`, `response.function_call_arguments.delta`, `response.function_call_arguments.done`, `response.output_text.done`, `response.content_part.done`, `response.output_item.done`), and `response.completed` or `response.incomplete`.
+
+```python
+r = client.responses.create(
+    model="qwen3.8-27b",
+    instructions="Be concise.",
+    input="How is the weather in Osaka?",
+    reasoning={"effort": "low"},
+)
+print(r.output_text)
+```
+
 ### Output token suppression (`--suppress-tokens`)
 
 `yasakani serve` and `yasakani chat` accept `--suppress-tokens PATH` (repeatable; or `YASAKANI_SUPPRESS_TOKENS`, paths separated by the

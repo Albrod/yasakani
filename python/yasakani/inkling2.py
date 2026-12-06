@@ -1884,11 +1884,19 @@ class Ink2Runner:
             if in_answer == "head":                          # thinking off, several: the prompt ends with <|message_model|>
                 name["node"] = trie.root
 
+        single_tool = not bool(getattr(p, "parallel_tool_calls", True))
+        single_tool_stop = [False]
+
         def deliver(events):
             for kind, text in events:
+                if single_tool_stop[0]:
+                    break
                 if kind == "tool_call":
                     usage.tool_calls += 1
                     emit("tool_call", text)
+                    if single_tool:
+                        single_tool_stop[0] = True
+                        break
                     continue
                 if kind == "content":
                     text = stopf.push(text)
@@ -1938,6 +1946,9 @@ class Ink2Runner:
                     ban_state["now"] = ban_state["pending"]
                 ban_state["pending"] = None
             deliver(stream.feed(tok))
+            if single_tool_stop[0]:
+                state["finish"] = "stop"
+                return END
             if more["stage"] == "end":
                 more["stage"] = None
                 if tok == ids[T_MODEL]:
@@ -1971,10 +1982,14 @@ class Ink2Runner:
 
         passes = generate(eng, first, on_token, pick_at, ban=(lambda: ban_state["now"]) if plan is not None else None)
         n_out, finish = state["n"], state["finish"]
-        deliver(stream.flush())
-        tail = stopf.flush()
-        if tail:
-            emit("content", tail)
+        if not single_tool_stop[0]:
+            deliver(stream.flush())
+            if single_tool_stop[0]:
+                finish = "stop"
+            else:
+                tail = stopf.flush()
+                if tail:
+                    emit("content", tail)
         usage.gen_ms = (time.perf_counter() - t1) * 1000.0
         usage.completion_tokens = n_out
         usage.passes = n_out
