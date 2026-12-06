@@ -41,6 +41,18 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+try:
+    from yasakani import harness_runtime as _hr
+except ImportError:
+    _hr = None
+
+try:
+    from yasakani import models_catalog as _mc
+except ImportError:
+    _mc = None
+
+_HARNESS_CATALOG = _mc.build_harness_projection() if _mc is not None else None
+
 HARNESS_VERSION = "0.6.6"
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_VERSION = "0.2.1-rc.2"                       # the version all tests were run with
@@ -57,15 +69,19 @@ THINKING = "high"                                # how much a new session thinks
 MAX_OUTPUT = 98304                               # tokens one reply may take, thinking included (the harness asks the server for this many)
 THINKING_BUDGET = 49152                          # a thinking longer than this is closed by the server and the model goes on to the answer
 LOOP_MAX = 3
-LOOP_MODELS = ("quality", "speed", "max", "light")
-LOOP_FILE = "ckpt_200.safetensors"
-LOOP_FILE_QWEN4 = "ckpt_best.safetensors"
+LOOP_MODELS = _HARNESS_CATALOG["LOOP_MODELS"] if _HARNESS_CATALOG else ("quality", "speed", "max", "light")
+LOOP_FILE = _HARNESS_CATALOG["LOOP_FILE"] if _HARNESS_CATALOG else "ckpt_200.safetensors"
+LOOP_FILE_QWEN4 = _HARNESS_CATALOG["LOOP_FILE_QWEN4"] if _HARNESS_CATALOG else "ckpt_best.safetensors"
 LOOP_CACHE_SUBDIR = ("loop_adapters", "v3.1")
 LOOP_CACHE_SUBDIRS_QWEN4 = (("loop_adapters", "qwen4_v1.0"), ("loop_adapters", "qwen4"))
 LOOP_QWEN4_DIR_CANDIDATES = (
-    LOOP_FILE_QWEN4,
-    "ckpt_best_alesha_v3.safetensors",
-    "loop_adapter_mlx.safetensors",
+    _HARNESS_CATALOG["LOOP_QWEN4_DIR_CANDIDATES"]
+    if _HARNESS_CATALOG
+    else (
+        LOOP_FILE_QWEN4,
+        "ckpt_best_alesha_v3.safetensors",
+        "loop_adapter_mlx.safetensors",
+    )
 )
 LOOP_ENV_KEYS = (
     "YASAKANI_LOOP",
@@ -79,32 +95,40 @@ LOOP_ENV_KEYS = (
     "YSKN_LOOP_OMEGA",
     "YSKN_LOOP_THINK_ONLY",
 )
-QWEN4_ARCH = "qwen4_moe"
+QWEN4_ARCH = _HARNESS_CATALOG["QWEN4_ARCH"] if _HARNESS_CATALOG else "qwen4_moe"
 QWEN4_CONTAINER_MAGICS = (b"YQK4", b"YQ4\x00")
 QWEN4_VISION_MAGIC = b"YQV4"
-MODEL_ORDER = ("quality", "speed", "max", "light", "inkling2", "gemma4", "qwen4")
-MODEL_IDS = {
-    "quality": "qwen3.8-27b-quality",
-    "speed": "qwen3.8-27b-speed",
-    "max": "qwen3.8-27b-max",
-    "light": "qwen3.8-27b-light",
-    "inkling2": "inkling-2-mini-quality",
-    "gemma4": "gemma-4-31b-it-3bit",
-    "qwen4": "qwen4-35b-a3b",
-}
+MODEL_ORDER = _HARNESS_CATALOG["MODEL_ORDER"] if _HARNESS_CATALOG else ("quality", "speed", "max", "light", "inkling2", "gemma4", "qwen4")
+MODEL_IDS = (
+    dict(_HARNESS_CATALOG["MODEL_IDS"])
+    if _HARNESS_CATALOG
+    else {
+        "quality": "qwen3.8-27b-quality",
+        "speed": "qwen3.8-27b-speed",
+        "max": "qwen3.8-27b-max",
+        "light": "qwen3.8-27b-light",
+        "inkling2": "inkling-2-mini-quality",
+        "gemma4": "gemma-4-31b-it-3bit",
+        "qwen4": "qwen4-35b-a3b",
+    }
+)
 COMPACT_HEADROOM = 65536                         # DeepSeek Harness default headroom; scaled down automatically when ctx <= 104025
 COMPACT_HEADROOM_CTX_LIMIT = 104025              # smallest context where DSH default headroomTokens=65536 leaves positive pressure margin
-MAX_RELAY_BODY = 64 * 1024 * 1024                # 64 MiB cap on relay POST bodies
+MAX_RELAY_BODY = _hr.MAX_BODY if _hr is not None else (_HARNESS_CATALOG["MAX_BODY"] if _HARNESS_CATALOG else 64 * 1024 * 1024)
 MAX_BODY = MAX_RELAY_BODY                        # alias matching server.MAX_BODY (64 MiB)
 DSH_STREAM_IDLE_TIMEOUT_MS = 900000              # 15 min idle watchdog (dsh-llm-pi-ai profile.streamIdleTimeoutMs; default 300s)
-RELAY_POLL_INTERVAL = 0.5                        # seconds between client-disconnect checks during backend waits
-RELAY_BACKEND_TIMEOUT = 1800.0                   # seconds before an idle backend wait times out
+RELAY_POLL_INTERVAL = _hr.RELAY_POLL_INTERVAL if _hr is not None else 0.5
+RELAY_BACKEND_TIMEOUT = _hr.RELAY_BACKEND_TIMEOUT if _hr is not None else 1800.0
 FORWARDED_RESPONSE_HEADERS = (
-    "Retry-After",
-    "Cache-Control",
-    "X-Content-Type-Options",
-    "Referrer-Policy",
-    "X-Frame-Options",
+    _hr.FORWARDED_RESPONSE_HEADERS
+    if _hr is not None
+    else (
+        "Retry-After",
+        "Cache-Control",
+        "X-Content-Type-Options",
+        "Referrer-Policy",
+        "X-Frame-Options",
+    )
 )
 
 PATCH = """# Written by the YASAKANI harness starter at every start - changes made here are lost.
@@ -321,6 +345,8 @@ T = {
     "not_windows": {"ja": "Windows 専用です。", "en": "This runs on Windows only."},
     "bad_path": {"ja": "フォルダーの名前に日本語などが入っていると動きません：{p}", "en": "The folder name must be plain ASCII: {p}"},
 }
+if _HARNESS_CATALOG:
+    T.update(_HARNESS_CATALOG["T_MODELS"])
 
 
 class Ui:
@@ -1178,6 +1204,8 @@ def start_server(vpy, env, mdir, dll, port, log_path, loop_passes=1, loop_adapte
 
 def strip_unregistered_tools(parsed):
     """Remove DeepSeek cloud `web_search` tool entries while preserving local `web_fetch` and all other tools."""
+    if _hr is not None:
+        return _hr.strip_unregistered_tools_inplace(parsed)
     if not isinstance(parsed, dict):
         return False
     tools = parsed.get("tools")
@@ -1218,6 +1246,8 @@ def _read_exact(rfile, n):
 
 def read_http_body(rfile, headers, max_bytes=MAX_RELAY_BODY):
     """Read an HTTP/1.1 request body supporting both `Transfer-Encoding: chunked` and `Content-Length`."""
+    if _hr is not None:
+        return _hr.read_http_body(rfile, headers, max_body=max_bytes)
     te = (headers.get("Transfer-Encoding") or "").strip().lower()
     if te and te != "identity" and "chunked" not in te:
         raise ValueError("unsupported Transfer-Encoding")
@@ -1237,7 +1267,6 @@ def read_http_body(rfile, headers, max_bytes=MAX_RELAY_BODY):
             if size < 0:
                 raise ValueError("negative chunk size")
             if size == 0:
-                # consume optional trailers until blank line
                 while True:
                     tr = rfile.readline(65536)
                     if tr in (b"", b"\r\n", b"\n"):
@@ -1265,6 +1294,8 @@ def read_http_body(rfile, headers, max_bytes=MAX_RELAY_BODY):
 
 def _client_disconnected(sock):
     """Non-blocking check whether a client TCP socket has already received FIN/RST."""
+    if _hr is not None:
+        return _hr.client_disconnected(sock, select_mod=select)
     if sock is None:
         return True
     try:
@@ -1301,6 +1332,8 @@ def _client_disconnected(sock):
 
 def _response_socket(conn, resp):
     """Return the underlying socket for an HTTPResponse (even when Connection: close detached conn.sock)."""
+    if _hr is not None:
+        return _hr.response_socket(conn, resp)
     fp = getattr(resp, "fp", None)
     raw = getattr(fp, "raw", None)
     sock = getattr(raw, "_sock", None)
@@ -1311,6 +1344,8 @@ def _response_socket(conn, resp):
 
 def _response_has_buffered_data(resp, back_sock):
     """True when `resp.fp` already has unread body bytes buffered without blocking on `back_sock`."""
+    if _hr is not None:
+        return _hr.response_has_buffered_data(resp, back_sock)
     fp = getattr(resp, "fp", None)
     if fp is None or back_sock is None:
         return True
@@ -1329,7 +1364,7 @@ def _response_has_buffered_data(resp, back_sock):
         if getattr(resp, "chunked", False) and getattr(resp, "chunk_left", None) == 0:
             return len(peeked) > 2
         return True
-    except OSError:
+    except (OSError, ValueError):
         return True
     finally:
         try:
@@ -1345,11 +1380,20 @@ def _wait_backend_readable(back_sock, client_sock, deadline, stop_check=None, po
     Uses ``select.poll`` on POSIX (no 1024-fd cap) and ``select.select`` on Windows,
     never triggering ``SocketIO`` timeout poisoning on the backend stream.
     """
+    if _hr is not None:
+        return _hr.wait_backend_readable_status(
+            back_sock,
+            client_sock,
+            deadline,
+            stop_check=stop_check,
+            poll_interval=poll_interval,
+            select_mod=select,
+        )
     watch_client = client_sock is not None
     while True:
         if stop_check is not None and stop_check():
             return "stopping"
-        if _client_disconnected(client_sock):
+        if watch_client and _client_disconnected(client_sock):
             return "client_gone"
         rem = deadline - time.monotonic()
         if rem <= 0:
@@ -1407,19 +1451,22 @@ def _wait_backend_readable(back_sock, client_sock, deadline, stop_check=None, po
         except InterruptedError:
             continue
         except (OSError, ValueError):
-            if _client_disconnected(client_sock):
+            if watch_client and _client_disconnected(client_sock):
                 return "client_gone"
             return "ready"
 
 
-class _NoDelayHTTPConnection(http.client.HTTPConnection):
-    def connect(self):
-        super().connect()
-        try:
-            if self.sock is not None:
-                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
+if _hr is not None:
+    _NoDelayHTTPConnection = _hr.NoDelayHTTPConnection
+else:
+    class _NoDelayHTTPConnection(http.client.HTTPConnection):
+        def connect(self):
+            super().connect()
+            try:
+                if self.sock is not None:
+                    self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
 
 class Switchboard:

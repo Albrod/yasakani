@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "start_files": [
+    "LICENSE",
+    "README.txt",
+    "START.cmd",
+    "chat.html",
+    "lookahead_check.py",
+    "quickstart.py"
+  ],
+  "quickstart_dir_files": [
+    "README.txt",
+    "START.cmd",
+    "chat.html",
+    "lookahead_check.py",
+    "quickstart.py"
+  ],
+  "page_csp": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'",
+  "limits": {
+    "max_start_file_bytes": 4194304,
+    "warn_start_file_bytes": 3355443,
+    "max_start_zip_bytes": 16777216
+  },
+  "targets": {
+    "quickstart_py": {
+      "output": "quickstart/quickstart.py",
+      "parts": [
+        "quickstart_src/py/00_header.py",
+        "quickstart_src/py/10_catalog_shim.py",
+        "quickstart_src/py/20_platform_gpu.py",
+        "quickstart_src/py/30_qwen4_pack_bridge.py",
+        "quickstart_src/py/40_harness_bridge.py",
+        "quickstart_src/py/50_installer_pipeline.py",
+        "quickstart_src/py/60_web_server.py",
+        "quickstart_src/py/70_cli_main.py"
+      ],
+      "embedded_modules": {
+        "@EMBEDDED_QWEN4_PACK@": "python/yasakani/qwen4_pack.py",
+        "@EMBEDDED_HARNESS_RUNTIME@": "python/yasakani/harness_runtime.py"
+      }
+    },
+    "chat_html": {
+      "output": "quickstart/chat.html",
+      "template": "quickstart_src/web/template.html",
+      "css": [
+        "quickstart_src/web/css/00_tokens.css",
+        "quickstart_src/web/css/10_layout.css",
+        "quickstart_src/web/css/20_components.css"
+      ],
+      "js": [
+        "quickstart_src/web/js/00_catalog_data.js",
+        "quickstart_src/web/js/10_pure_helpers.js",
+        "quickstart_src/web/js/20_dom_state.js",
+        "quickstart_src/web/js/30_api_stream.js",
+        "quickstart_src/web/js/40_main.js"
+      ]
+    }
+  }
+}

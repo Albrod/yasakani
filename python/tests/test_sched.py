@@ -1266,6 +1266,44 @@ class SchedTests(unittest.TestCase):
         self.assertNotIn("rows", kinds[i0:i1])                                     # nobody else ran meanwhile
         self.assertIn("rows", kinds[i1:])
 
+    def test_parallel_regular_and_exclusive_logits_bit_exact(self):
+        """Regular multi-slot requests keep bit-exact parity with single-path while a concurrent request runs exclusive logits."""
+        self.assertIsInstance(self.e, S.SlotEngineProtocol)
+        self.model(eos_every=0)
+        self.stub.draft_mode(self.e, 0)
+        self.stub.delay_us(300)
+        trace = []
+        s = self.sched(3, trace=trace)
+        bg = [Job([70 + i, 71, 72], 120, MIXED[i]) for i in range(2)]
+        out = {}
+
+        def logits_worker():
+            with bg[0].progress:
+                bg[0].progress.wait_for(lambda: bg[0].seen >= 8, 30)
+            with ScheduledEngine(s) as se:
+                self.assertTrue(se.supports_logits)
+                lg0 = se.prefill_logits([100, 101, 102], reset=True)
+                lg1 = se.step_logits(103)
+                lg2 = se.step_logits(104)
+                se.end_logits()
+                out["shapes"] = (lg0.shape, lg1.shape, lg2.shape)
+                out["dtypes"] = (lg0.dtype, lg1.dtype, lg2.dtype)
+
+        th = threading.Thread(target=logits_worker, daemon=True)
+        th.start()
+        self.run_jobs(s, bg)
+        th.join(30)
+        self.assertFalse(th.is_alive())
+        self.check_same(bg)
+        self.assertEqual(out["dtypes"], (np.float32, np.float32, np.float32))
+        self.assertTrue(all(len(sh) == 1 and sh[0] > 0 for sh in out["shapes"]))
+        kinds = [t[0] for t in trace]
+        i0, i1 = kinds.index("logits_prefill"), kinds.index("logits_end")
+        self.assertNotIn("rows", kinds[i0:i1])
+        self.assertIsNone(s._excl)
+        self.assertFalse(s._excl_vis)
+        self.assertFalse(s._excl_logits)
+
     def test_older_library_has_no_parallel(self):
         stub = support.Stub(no_ms=True)
         e = support.open_engine(Path(self.tmp.name), stub, name="old")
@@ -1469,6 +1507,505 @@ class VisualCancellationTests(unittest.TestCase):
                 self.assertIs(sched._excl, se2)
         self.assertIsNone(sched._excl)
         self.assertEqual(st, {"entered": 2, "exited": 2})
+
+
+class _FakeSlotEngine:
+    """Deterministic CPU-only SlotEngineProtocol implementation (runs on Windows and Linux)."""
+
+    def __init__(self, *, max_ctx: int = 4096, default_stop_ids=(77,), context_margin: int = 16,
+                 read_speed_profile=None, full_sampling: bool = True, pass_delay_s: float = 0.002,
+                 prefill_hook=None, step_hook=None, step_error_at: int = 0):
+        from types import SimpleNamespace
+        self.max_ctx = int(max_ctx)
+        self.ms_drafter = False
+        self.supports_visual = True
+        self.supports_save = False
+        self.supports_logits = True
+        self.default_stop_ids = tuple(default_stop_ids)
+        self.context_margin = int(context_margin)
+        if read_speed_profile is not None:
+            self.read_speed_profile = tuple(read_speed_profile)
+        self._full_sampling = bool(full_sampling)
+        self.pack = SimpleNamespace(eos_ids=self.default_stop_ids, vocab_size=128, padded_vocab_size=128)
+        self.suppressed_ids = frozenset()
+        self.sampling = Sampling()
+        self._cancelled = False
+        self._pass_delay_s = float(pass_delay_s)
+        self._prefill_hook = prefill_hook
+        self._step_hook = step_hook
+        self._step_error_at = int(step_error_at)
+        self._carrier_seq: list = []
+        self._carrier_smp: Sampling = Sampling()
+        self._slots: dict = {}
+        self._logits_buf = np.zeros(128, dtype=np.float32)
+        self._logits_step_n = 0
+        self.ms_flush_calls = 0
+        self.live_drop_calls = 0
+        self.clear_visual_calls = 0
+        self.visual_entered = 0
+        self.visual_exited = 0
+        self.visual_active = False
+        self.logits_threads: list = []
+        self.prefill_calls = 0
+        self.step_calls = 0
+
+    def normalize_sampling(self, s: Sampling) -> Sampling:
+        return s.normalized_full() if self._full_sampling else s.normalized()
+
+    def resolve_stop_pair(self, stop_ids):
+        if stop_ids is None:
+            return ()
+        s = [int(x) for x in stop_ids]
+        if not s:
+            d = self.default_stop_ids
+            return (d[0], d[1] if len(d) > 1 else d[0])
+        return (s[0], s[1] if len(s) > 1 else s[0])
+
+    def _next_tok(self, seq, smp: Sampling) -> int:
+        h = (int(smp.seed) * 1315423911 + int(round(smp.temperature * 100)) * 31 + len(seq) * 17) & 0xFFFFFFFF
+        for x in seq[-8:]:
+            h = ((h * 16777619) ^ int(x)) & 0xFFFFFFFF
+        return 100 + (h % 64)
+
+    def ms_open(self, n_slots: int, *, drafter: bool = True):
+        from types import SimpleNamespace
+        self._slots = {i: None for i in range(int(n_slots))}
+        self.ms_drafter = False
+        return SimpleNamespace(max_rows=16, drafter=False, max_ctx=self.max_ctx, unsupported=0)
+
+    def ms_load(self, slot: int) -> None:
+        self._slots[int(slot)] = (list(self._carrier_seq), self._carrier_smp)
+
+    def ms_unload(self, slot: int, ids) -> None:
+        _, smp = self._slots[int(slot)]
+        self._carrier_seq = [int(x) for x in ids]
+        self._carrier_smp = smp
+        self.sampling = smp
+
+    def ms_pass(self, slots, toks, dev=None, *, tops: bool = False):
+        from yasakani.engine import MsPass
+        if self._pass_delay_s > 0:
+            time.sleep(self._pass_delay_s)
+        argmax = []
+        for sl, tk in zip(slots, toks):
+            seq, smp = self._slots[int(sl)]
+            nxt = self._next_tok(seq + [int(tk)], smp)
+            seq.append(int(tk))
+            argmax.append(nxt)
+        return MsPass(argmax=argmax, toks=[int(x) for x in toks])
+
+    def ms_commit(self, slots, n_accept) -> None:
+        pass
+
+    def ms_flush(self) -> None:
+        self.ms_flush_calls += 1
+
+    def live_drop(self) -> None:
+        self.live_drop_calls += 1
+        self._carrier_seq = []
+
+    def clear_visual(self) -> None:
+        self.clear_visual_calls += 1
+
+    def set_sampling(self, s: Sampling) -> Sampling:
+        self.sampling = self.normalize_sampling(s)
+        self._carrier_smp = self.sampling
+        return self.sampling
+
+    def plan(self, n_prompt: int, max_new: int) -> int:
+        room = self.max_ctx - int(n_prompt) - self.context_margin
+        if room < 1:
+            raise ValueError("prompt does not fit")
+        return max(0, min(int(max_new) - 1, room))
+
+    def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001, frontier=False):
+        from yasakani.engine import GenResult
+        self._cancelled = False
+        seq = [int(x) for x in prompt]
+        stops = set(self.resolve_stop_pair(stop_ids))
+        out = []
+        limit = self.plan(len(seq), max_new) + 1
+        for _ in range(limit):
+            if self._pass_delay_s > 0:
+                time.sleep(self._pass_delay_s)
+            nxt = self._next_tok(seq, self.sampling)
+            out.append(nxt)
+            if on_tokens is not None:
+                on_tokens(np.asarray(out, dtype=np.int32))
+            if nxt in stops:
+                self._carrier_seq = seq
+                self._carrier_smp = self.sampling
+                return GenResult(ids=out, finish="stop", prompt_tokens=len(prompt), cached_tokens=0,
+                                 snap_mode=0, passes=len(out), prefill_ms=0.5, gen_ms=1.0)
+            seq.append(nxt)
+            if self._cancelled:
+                self._carrier_seq = seq[:-1]
+                self._carrier_smp = self.sampling
+                return GenResult(ids=out, finish="cancelled", prompt_tokens=len(prompt), cached_tokens=0,
+                                 snap_mode=0, passes=len(out), prefill_ms=0.5, gen_ms=1.0)
+        self._carrier_seq = seq[:-1]
+        self._carrier_smp = self.sampling
+        return GenResult(ids=out, finish="length", prompt_tokens=len(prompt), cached_tokens=0,
+                         snap_mode=0, passes=len(out), prefill_ms=0.5, gen_ms=1.0)
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def reset(self) -> None:
+        self._carrier_seq = []
+
+    def visual_input(self, **kw):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _cm():
+            self.visual_entered += 1
+            self.visual_active = True
+            try:
+                yield
+            finally:
+                self.visual_active = False
+                self.visual_exited += 1
+        return _cm()
+
+    def prefill_logits(self, ids, *, reset: bool = True) -> np.ndarray:
+        self.prefill_calls += 1
+        self.logits_threads.append(threading.current_thread().name)
+        if self._prefill_hook is not None:
+            self._prefill_hook(ids, reset)
+        self._logits_step_n = 0
+        self._logits_buf.fill(0.0)
+        self._logits_buf[int(ids[-1]) % len(self._logits_buf)] = 7.5
+        return self._logits_buf
+
+    def step_logits(self, token_id: int) -> np.ndarray:
+        self.step_calls += 1
+        self._logits_step_n += 1
+        self.logits_threads.append(threading.current_thread().name)
+        if self._step_hook is not None:
+            self._step_hook(token_id, self._logits_step_n)
+        if self._step_error_at and self._logits_step_n == self._step_error_at:
+            raise RuntimeError("injected step_logits failure")
+        self._logits_buf.fill(0.0)
+        self._logits_buf[(int(token_id) + self._logits_step_n) % len(self._logits_buf)] = 9.25
+        return self._logits_buf
+
+
+class SlotProtocolAndExclusiveLogitsTests(unittest.TestCase):
+    """Cross-platform tests for SlotEngineProtocol decoupling and re-entrant exclusive carrier logits."""
+
+    def test_slot_engine_protocol_decoupling_and_fallbacks(self):
+        custom_profile = ((0, 0.0), (100, 2.0))
+        eng = _FakeSlotEngine(default_stop_ids=(77,), context_margin=16, read_speed_profile=custom_profile, full_sampling=True)
+        self.assertIsInstance(eng, S.SlotEngineProtocol)
+        self.assertIs(S.SlotScheduler, S.Scheduler)
+        sched = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(sched.close)
+
+        # Custom read_speed_profile overrides module READ_S
+        self.assertAlmostEqual(sched.turn_keep_s(250), 5.0)
+        self.assertAlmostEqual(sched.turn_wait_s(250), S.WAIT_FLOOR_S + 5.0)
+
+        with ScheduledEngine(sched) as se:
+            # Custom normalize_sampling allows top_k > 20 without clamping
+            smp = se.set_sampling(Sampling(temperature=0.8, top_p=0.95, top_k=50, min_p=0.0, seed=4))
+            self.assertEqual(smp.top_k, 50)
+            self.assertEqual(se.default_stop_ids, (77,))
+            self.assertEqual(se.context_margin, 16)
+            self.assertEqual(se.resolve_stop_pair(()), (77, 77))
+            self.assertEqual(se.resolve_stop_pair(None), ())
+
+        # Fallback helpers on minimal engine without any optional hooks
+        class BareEngine:
+            max_ctx = 512
+
+        bare = BareEngine()
+        self.assertEqual(S._engine_default_stop_ids(bare), EOS_IDS)
+        self.assertEqual(S._engine_context_margin(bare), CONTEXT_MARGIN)
+        self.assertEqual(S._engine_normalize_sampling(bare, Sampling(1.0, 0.95, 50, 0.0, 1)).top_k, 20)
+        self.assertEqual(S._engine_resolve_stop_pair(bare, ()), EOS_IDS)
+        self.assertEqual(S._engine_resolve_stop_pair(bare, (42,)), (42, 42))
+
+    def test_parallel_regular_and_concurrent_logits_bit_exact(self):
+        eng = _FakeSlotEngine(pass_delay_s=0.004)
+        ref = _FakeSlotEngine(pass_delay_s=0.0)
+        trace = []
+        sched = Scheduler(eng, 2, drafter=False, back_to_one=False, trace=trace)
+        self.addCleanup(sched.close)
+
+        prompt_a = [10, 20, 30, 40]
+        smp_a = Sampling(temperature=0.7, top_p=0.9, top_k=32, min_p=0.0, seed=9)
+        ref.set_sampling(smp_a)
+        expected_a = ref.generate(prompt_a, 24, stop_ids=None)
+
+        got_a = {}
+        got_b = {}
+        a_started = threading.Event()
+
+        def run_a():
+            with ScheduledEngine(sched) as se_a:
+                se_a.set_sampling(smp_a)
+                got_a["res"] = se_a.generate(prompt_a, 24, stop_ids=None, on_tokens=lambda ids: a_started.set() if len(ids) >= 3 else None)
+
+        def run_b():
+            self.assertTrue(a_started.wait(10))
+            with ScheduledEngine(sched) as se_b:
+                self.assertTrue(se_b.supports_logits)
+                lg0 = se_b.prefill_logits([5, 6, 7], reset=True)
+                # Mutating returned logits must not alias the engine's internal buffer
+                lg0[7] = -999.0
+                self.assertEqual(float(eng._logits_buf[7]), 7.5)
+                lg1 = se_b.step_logits(10)
+                lg2 = se_b.step_logits(11)
+                se_b.end_logits()
+                got_b["vals"] = (float(lg1[11]), float(lg2[13]))
+
+        ta = threading.Thread(target=run_a, daemon=True)
+        tb = threading.Thread(target=run_b, daemon=True)
+        ta.start()
+        tb.start()
+        ta.join(20)
+        tb.join(20)
+        self.assertFalse(ta.is_alive() or tb.is_alive())
+        self.assertEqual(got_a["res"].ids, expected_a.ids)
+        self.assertEqual(got_a["res"].finish, expected_a.finish)
+        self.assertEqual(got_b["vals"], (9.25, 9.25))
+        self.assertEqual(set(eng.logits_threads), {"yasakani-scheduler"})
+        self.assertGreaterEqual(eng.ms_flush_calls, 1)
+        self.assertGreaterEqual(eng.live_drop_calls, 1)
+        self.assertGreaterEqual(eng.clear_visual_calls, 1)
+        kinds = [t[0] for t in trace]
+        i0, i1 = kinds.index("logits_prefill"), kinds.index("logits_end")
+        self.assertNotIn("rows", kinds[i0:i1])
+        self.assertIsNone(sched._excl)
+        self.assertFalse(sched._excl_vis)
+        self.assertFalse(sched._excl_logits)
+
+    def test_logits_fifo_queue_and_c7_cancel_while_waiting(self):
+        eng = _FakeSlotEngine(pass_delay_s=0.0)
+        sched = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(sched.close)
+
+        se1, se2, se3 = ScheduledEngine(sched), ScheduledEngine(sched), ScheduledEngine(sched)
+        self.addCleanup(se1.close)
+        self.addCleanup(se2.close)
+        self.addCleanup(se3.close)
+
+        # Owner 1 acquires exclusive logits lock
+        se1.prefill_logits([1, 2, 3])
+        self.assertIs(sched._excl, se1)
+        self.assertTrue(sched._excl_logits)
+
+        out2, out3 = {}, {}
+        t2 = threading.Thread(target=lambda: self._capture(out2, lambda: se2.prefill_logits([4, 5])), daemon=True)
+        t3 = threading.Thread(target=lambda: self._capture(out3, lambda: se3.prefill_logits([6, 7])), daemon=True)
+        t2.start()
+        wait_for(lambda: sched.status()["queued"] == 1, what="se2 queued")
+        t3.start()
+        wait_for(lambda: sched.status()["queued"] == 2, what="se3 queued")
+
+        # Cancel se2 while waiting behind se1: must unblock immediately without releasing se1's lock
+        se2.cancel()
+        t2.join(5)
+        self.assertFalse(t2.is_alive())
+        self.assertIsInstance(out2.get("err"), YasakaniError)
+        self.assertIn("cancelled", str(out2["err"]))
+        self.assertIs(sched._excl, se1)
+        self.assertTrue(sched._excl_logits)
+        self.assertTrue(t3.is_alive())
+
+        # Release se1 -> se3 acquires FIFO immediately
+        se1.end_logits()
+        t3.join(5)
+        self.assertFalse(t3.is_alive())
+        self.assertNotIn("err", out3)
+        self.assertIs(sched._excl, se3)
+        self.assertTrue(sched._excl_logits)
+
+        se3.end_logits()
+        self.assertIsNone(sched._excl)
+        self.assertFalse(sched._excl_logits)
+
+    def test_logits_mid_step_cancel_exception_and_safety_nets_no_leak(self):
+        # 1) Mid-step cancellation
+        se_ref = []
+        eng = _FakeSlotEngine(pass_delay_s=0.0, step_hook=lambda tok, n: se_ref[0].cancel() if n == 1 else None)
+        sched = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(sched.close)
+        with ScheduledEngine(sched) as se:
+            se_ref.append(se)
+            se.prefill_logits([1, 2])
+            with self.assertRaisesRegex(YasakaniError, "cancelled"):
+                se.step_logits(5)
+        self.assertIsNone(sched._excl)
+        self.assertFalse(sched._excl_logits)
+        self.assertGreaterEqual(eng.live_drop_calls, 1)
+
+        # 2) Mid-step exception does not crash scheduler or leak _excl
+        eng2 = _FakeSlotEngine(pass_delay_s=0.0, step_error_at=2)
+        sched2 = Scheduler(eng2, 2, drafter=False)
+        self.addCleanup(sched2.close)
+        with ScheduledEngine(sched2) as se:
+            se.prefill_logits([1, 2])
+            se.step_logits(3)
+            with self.assertRaisesRegex(RuntimeError, "injected step_logits failure"):
+                se.step_logits(4)
+        self.assertIsNone(sched2._excl)
+        self.assertFalse(sched2._excl_logits)
+        self.assertEqual(sched2.status()["state"], "ok")
+        # Subsequent regular + logits requests succeed cleanly
+        with ScheduledEngine(sched2) as se_ok:
+            r = se_ok.generate([8, 9], 4, stop_ids=None)
+            self.assertEqual(len(r.ids), 4)
+            se_ok.prefill_logits([1, 2])
+            se_ok.end_logits()
+        self.assertIsNone(sched2._excl)
+
+        # 3) step_logits without prefill_logits raises RuntimeError
+        with ScheduledEngine(sched2) as se_bad:
+            with self.assertRaisesRegex(RuntimeError, "step_logits without prefill_logits"):
+                se_bad.step_logits(1)
+        self.assertIsNone(sched2._excl)
+
+        # 4) C-7 interrupt right after prefill_logits acquires _excl_logits
+        se_int = ScheduledEngine(sched2)
+        orig_wait = se_int._wait
+        tripped = [False]
+
+        def interrupt_after(t, *a, **kw):
+            res = orig_wait(t, *a, **kw)
+            if t.stage.kind == "logits_prefill" and not tripped[0]:
+                tripped[0] = True
+                raise KeyboardInterrupt("simulated interrupt after acquire")
+            return res
+
+        se_int._wait = interrupt_after
+        with self.assertRaises(KeyboardInterrupt):
+            se_int.prefill_logits([1, 2, 3])
+        se_int.close()
+        self.assertIsNone(sched2._excl)
+        self.assertFalse(sched2._excl_logits)
+
+        # 5) Double safety nets: close(), reset(), cancel(), and generate() auto-release held logits
+        for mode in ("close", "reset", "cancel", "generate"):
+            with self.subTest(auto_release=mode):
+                se_auto = ScheduledEngine(sched2)
+                se_auto.prefill_logits([1, 2])
+                self.assertIs(sched2._excl, se_auto)
+                if mode == "close":
+                    se_auto.close()
+                elif mode == "reset":
+                    se_auto.reset()
+                    se_auto.close()
+                elif mode == "cancel":
+                    se_auto.cancel()
+                    wait_for(lambda: sched2._excl is None, timeout=5, what="cancel to release _excl")
+                    se_auto.close()
+                else:
+                    se_auto.generate([3, 4], 3, stop_ids=None)
+                    se_auto.close()
+                self.assertIsNone(sched2._excl)
+                self.assertFalse(sched2._excl_logits)
+
+        # 6) Scheduler.close() wakes waiting prefill_logits cleanly
+        eng3 = _FakeSlotEngine(pass_delay_s=0.0)
+        sched3 = Scheduler(eng3, 2, drafter=False)
+        se_hold = ScheduledEngine(sched3)
+        se_wait = ScheduledEngine(sched3)
+        se_hold.prefill_logits([1, 2])
+        out_w = {}
+        tw = threading.Thread(target=lambda: self._capture(out_w, lambda: se_wait.prefill_logits([3, 4])), daemon=True)
+        tw.start()
+        wait_for(lambda: sched3.status()["queued"] == 1, what="waiting prefill before close")
+        sched3.close()
+        tw.join(5)
+        self.assertFalse(tw.is_alive())
+        self.assertIsInstance(out_w.get("err"), YasakaniError)
+        self.assertIsNone(sched3._excl)
+        se_hold.close()
+        se_wait.close()
+
+    def test_nested_visual_input_and_logits_reentrant_lock(self):
+        eng = _FakeSlotEngine(pass_delay_s=0.0)
+        sched = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(sched.close)
+
+        other_done = threading.Event()
+        other_out = {}
+
+        def other_req():
+            with ScheduledEngine(sched) as se2:
+                other_out["res"] = se2.generate([9, 10], 4, stop_ids=None)
+            other_done.set()
+
+        with ScheduledEngine(sched) as se1:
+            with se1.visual_input(features=1, slots=1):
+                self.assertIs(sched._excl, se1)
+                self.assertTrue(sched._excl_vis)
+                self.assertFalse(sched._excl_logits)
+                self.assertTrue(eng.visual_active)
+
+                th = threading.Thread(target=other_req, daemon=True)
+                th.start()
+                wait_for(lambda: sched.status()["queued"] == 1, what="other request queued behind visual")
+
+                # Nested logits_prefill -> step_logits -> end_logits on SAME owner
+                lg0 = se1.prefill_logits([1, 2, 3], reset=True)
+                self.assertEqual(float(lg0[3]), 7.5)
+                self.assertIs(sched._excl, se1)
+                self.assertTrue(sched._excl_vis)
+                self.assertTrue(sched._excl_logits)
+
+                lg1 = se1.step_logits(4)
+                self.assertEqual(float(lg1[5]), 9.25)
+
+                clear_vis_before = eng.clear_visual_calls
+                live_drop_before = eng.live_drop_calls
+                se1.end_logits()
+
+                # Visual lock MUST remain held after end_logits(); clear_visual must NOT be called!
+                self.assertGreater(eng.live_drop_calls, live_drop_before)
+                self.assertEqual(eng.clear_visual_calls, clear_vis_before)
+                self.assertIs(sched._excl, se1)
+                self.assertTrue(sched._excl_vis)
+                self.assertFalse(sched._excl_logits)
+                self.assertTrue(eng.visual_active)
+                time.sleep(0.05)
+                self.assertFalse(other_done.is_set())
+
+            # Exiting visual_input releases the lock completely -> other request runs immediately
+            self.assertFalse(eng.visual_active)
+            self.assertEqual((eng.visual_entered, eng.visual_exited), (1, 1))
+            self.assertIsNone(sched._excl)
+            self.assertFalse(sched._excl_vis)
+            self.assertFalse(sched._excl_logits)
+            th.join(5)
+            self.assertTrue(other_done.is_set())
+            self.assertEqual(len(other_out["res"].ids), 4)
+
+        # Nested exception during step_logits inside visual_input preserves visual lock until visual_input exits
+        eng_err = _FakeSlotEngine(pass_delay_s=0.0, step_error_at=1)
+        sched_err = Scheduler(eng_err, 2, drafter=False)
+        self.addCleanup(sched_err.close)
+        with ScheduledEngine(sched_err) as se_e:
+            with se_e.visual_input(features=1, slots=1):
+                se_e.prefill_logits([1, 2])
+                with self.assertRaisesRegex(RuntimeError, "injected step_logits failure"):
+                    se_e.step_logits(3)
+                self.assertIs(sched_err._excl, se_e)
+                self.assertTrue(sched_err._excl_vis)
+                self.assertFalse(sched_err._excl_logits)
+                self.assertTrue(eng_err.visual_active)
+        self.assertIsNone(sched_err._excl)
+        self.assertFalse(sched_err._excl_vis)
+        self.assertFalse(eng_err.visual_active)
+
+    @staticmethod
+    def _capture(box: dict, fn):
+        try:
+            box["val"] = fn()
+        except BaseException as ex:                                          # noqa: BLE001
+            box["err"] = ex
 
 
 if __name__ == "__main__":

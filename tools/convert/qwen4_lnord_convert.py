@@ -59,41 +59,24 @@ import torch
 import torch.nn.functional as F
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+if __package__:
+    from . import lnord_codec as _lcodec
+    from . import trellis_search as TS
+else:
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import lnord_codec as _lcodec
+    import trellis_search as TS
 
-import trellis_search as TS
-from lnord_codec import (
-    DT_F16,
-    DT_I64,
-    DT_U8,
-    E4M3_MAX,
-    PROFILES,
-    SEQ_WEIGHTS,
-    SIGN_SEED,
-    STEPS,
-    TAPS,
-    PleSidecarReader,
-    ProfileSpec,
-    Yqk4Reader,
-    Yqk4Writer,
-    compute_profile_bytes,
-    decode_block,
-    encode_matrix_lnord,
-    encode_rows,
-    fwht512_rows,
-    input_side,
-    load_value_tables,
-    lut_to_torch_f32,
-    pack_lno_from_sym,
-    pack_ple_header,
-    pack_row_words,
-    quantize_ple4_chunk,
-    rotate_stat,
-    rotate_weight,
-    row_scale16,
-    sign_vectors,
-)
+DT_F16, DT_I64, DT_U8, E4M3_MAX = _lcodec.DT_F16, _lcodec.DT_I64, _lcodec.DT_U8, _lcodec.E4M3_MAX
+PROFILES, SEQ_WEIGHTS, SIGN_SEED, STEPS, TAPS = _lcodec.PROFILES, _lcodec.SEQ_WEIGHTS, _lcodec.SIGN_SEED, _lcodec.STEPS, _lcodec.TAPS
+PleSidecarReader, ProfileSpec, Yqk4Reader, Yqk4Writer = _lcodec.PleSidecarReader, _lcodec.ProfileSpec, _lcodec.Yqk4Reader, _lcodec.Yqk4Writer
+compute_profile_bytes, decode_block, encode_matrix_lnord = _lcodec.compute_profile_bytes, _lcodec.decode_block, _lcodec.encode_matrix_lnord
+encode_rows, fwht512_rows, input_side = _lcodec.encode_rows, _lcodec.fwht512_rows, _lcodec.input_side
+load_value_tables, lut_to_torch_f32, pack_lno_from_sym = _lcodec.load_value_tables, _lcodec.lut_to_torch_f32, _lcodec.pack_lno_from_sym
+pack_ple_header, pack_row_words, quad_error = _lcodec.pack_ple_header, _lcodec.pack_row_words, _lcodec.quad_error
+quantize_ple4_chunk, rotate_stat, rotate_weight = _lcodec.quantize_ple4_chunk, _lcodec.rotate_stat, _lcodec.rotate_weight
+row_scale16, sign_vectors = _lcodec.row_scale16, _lcodec.sign_vectors
 
 PREFIX = "model.language_model."
 
@@ -1197,10 +1180,6 @@ def regularize_expert_hessian_w2(
     H_reg = lam * H_raw + (1.0 - lam) * H_diag
     damp = damp_base + damp_cold * (prior_tokens / (float(n_e) + prior_tokens))
     return H_reg, damp
-
-
-def quad_error(D: torch.Tensor, H: torch.Tensor) -> float:
-    return float(((D.float() @ H.float()) * D.float()).sum(dtype=torch.float64).item())
 
 
 # ============================================================================

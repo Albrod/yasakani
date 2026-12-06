@@ -6,41 +6,15 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import json
 import os
-import platform
-import threading
 import time
 from pathlib import Path
-from typing import List
 
 from . import __version__
+from . import cli_common
 from . import inkling2 as ink
+from . import runtime as _runtime
 from ._native import YasakaniError
-
-QWEN_VISION = ("--mmproj, --llama-dir and --vision-model are for Qwen3.8 model folders; Inkling-2 Mini reads images with the image "
-               "tower of its own folder (--vision auto|on|off)")
-QWEN_VISION_ENV = dict(mmproj="YASAKANI_MMPROJ", llama_dir="YASAKANI_LLAMA_DIR", vision_model="YASAKANI_VISION_MODEL")
-UNSUPPORTED = {
-    "parallel": "--parallel (several requests at once) is not supported for Inkling-2 models yet",
-    "concurrency": "--concurrency is not supported for Inkling-2 models yet",
-    "edit": "--edit (the edit tasks of the speed tables) is not supported for Inkling-2 models yet",
-    "mmproj": QWEN_VISION,
-    "llama_dir": QWEN_VISION,
-    "vision_model": QWEN_VISION,
-    "vision_threads": "--vision-threads is for the CPU image encoder of Qwen3.8 model folders; Inkling-2 Mini encodes images on the GPU",
-    "vision_cache": "--vision-cache (a folder of image features) is for Qwen3.8 model folders; Inkling-2 Mini keeps the image vectors "
-                    "of recent images in memory",
-    "image": "--image is taken by yasakani chat only (serve reads the images inside the requests)",
-    "write": "selfcheck --write is not supported for Inkling-2 models yet",
-    "suppress_tokens": "--suppress-tokens is not supported for Inkling-2 models yet (it masks Qwen3.8 token IDs)",
-    "yarn2": "--yarn2 is not supported for Inkling-2 models (it scales the rotary table of Qwen3.8 models)",
-    "loop": "--loop is for Qwen3.8-27B model folders only (not for Inkling-2)",
-    "loop_adapter": "--loop-adapter is for Qwen3.8-27B model folders only (not for Inkling-2)",
-    "loop_omega": "--loop-omega is for Qwen3.8-27B model folders only (not for Inkling-2)",
-    "loop_all_tokens": "--loop-all-tokens is for Qwen3.8-27B model folders only (not for Inkling-2)",
-    "steer": "--steer is for Qwen4-35B-A3B model folders only (not for Inkling-2)",
-}
 
 
 def _say(*a) -> None:
@@ -54,32 +28,7 @@ def _gb(n: float) -> str:
 
 def refuse_unsupported(args, images: bool = False) -> None:
     """A YasakaniError for an option an Inkling-2 folder does not take.  ``images``: the command takes images (chat)."""
-    if getattr(args, "dflash_dir", None) is not None:
-        raise YasakaniError("--dflash-dir is for HF Inkling-2 Mini model folders only")
-    for key, why in UNSUPPORTED.items():
-        if key == "image" and images:
-            continue
-        v = getattr(args, key, None)
-        env = QWEN_VISION_ENV.get(key)
-        if env and v and v == os.environ.get(env):          # set for Qwen3.8 folders in the environment, not on this command line
-            if not getattr(args, "qwen_vision_env_noted", False):
-                args.qwen_vision_env_noted = True
-                _say("note: ignoring %s: the Qwen3.8 image encoder is not used for Inkling-2 models" % env)
-            continue
-        if key in ("parallel", "concurrency", "loop"):
-            bad = v not in (None, 1)
-        elif key == "loop_omega":
-            bad = v is not None
-        else:
-            bad = bool(v)
-        if bad:
-            raise YasakaniError(why)
-    if (os.environ.get("YASAKANI_SUPPRESS_TOKENS") or "").strip() and not getattr(args, "suppress_env_noted", False):
-        args.suppress_env_noted = True           # serve and bench come here twice
-        _say("note: ignoring YASAKANI_SUPPRESS_TOKENS: output token suppression is not supported for Inkling-2 models yet")
-    if (os.environ.get("YASAKANI_STEER") or "").strip() and not getattr(args, "steer_env_noted", False):
-        args.steer_env_noted = True
-        _say("note: ignoring YASAKANI_STEER: directional steering is for Qwen4-35B-A3B model folders only")
+    cli_common.validate_family_options("inkling2", getattr(args, "cmd", None), args, say=_say, allow_image=images)
 
 
 def context_of(args, pack: ink.Ink2Pack) -> int:
@@ -226,68 +175,80 @@ def open_stack(args, warm: bool = True, images: bool = False, image_option: bool
 
 # ---- info / verify ---------------------------------------------------------------------------------------------------------------
 def cmd_info(args) -> int:
-    from .cli import _gpu_lines, _human
-    ok = True
-    print("yasakani", __version__)
-    print("python  ", platform.python_version(), platform.system(), platform.machine())
-    for mod in ("numpy", "tokenizers", "jinja2"):
+    hooks = cli_common.hooks_from_cli_module()
+
+    def _engine_section(_found) -> bool:
         try:
-            m = importlib.import_module(mod)
-            print("%-8s %s" % (mod, getattr(m, "__version__", "?")))
-        except ImportError:
-            print("%-8s MISSING  (pip install %s)" % (mod, mod))
-            ok = False
-    try:
-        dll = ink.find_dll(getattr(args, "dll", None))
-        binding = ink.find_binding(dll)
-        mod = ink.load_binding(binding)
-        lib = ink.open_library(mod, dll)
-        lib_info = "%s, interface version %d" % (lib.ink2_build_info().decode("utf-8", "replace"), lib.abi)
-        print("engine   %s  %s  sha256 %s  (%s; uses the %s backend)" % (dll.name, _human(dll.stat().st_size),
-              hashlib.sha256(dll.read_bytes()).hexdigest()[:16], lib_info, ink.backend_of(lib_info)))
-        print("binding  %s  (drafter calls: %s)" % (binding.name, "yes" if all(callable(getattr(mod.Ink2Native, n, None))
-                                                                             for n in ink.DRAFT_CALLS) else "no, drafting not available"))
-        caps = int(getattr(lib, "caps", 0) or 0)
-        names = [n for bit, n in ((1, "packed dense matrices"), (2, "drafter"), (4, "converted drafter files"),
-                                  (8, "3-bit drafter matrices"), (16, "8-bit key/value cache"),
-                                  (32, "image input")) if caps & bit]
-        print("         engine capabilities: %s" % (", ".join(names) if names else "none"))
-    except (YasakaniError, OSError, AttributeError) as ex:
-        print("engine   NOT FOUND:", ex)
-        ok = False
-    for ln in _gpu_lines():
-        print("gpu      " + ln)
-    try:
-        pack = ink.Ink2Pack.load(args.model_dir_path)
-        src = pack.meta.get("source") or {}
-        print("model    %s  (id %s, architecture inkling2, context up to %d tokens, %d by default)"
-              % (pack.root.name, pack.model_id, pack.max_ctx, pack.default_ctx))
-        print("  source     %s @ %s, licence %s" % (src.get("repository"), str(src.get("revision"))[:12], src.get("license")))
-        wmeta = pack.meta.get("weights") or {}
-        print("  weights    %-36s %s  (%s%s)" % (pack.weights.name, _human(pack.weights.stat().st_size), pack.weights_format,
-                                                ", version %s, scheme %s" % (wmeta.get("version", 2), wmeta.get("scheme"))
-                                                if pack.weights_format == "yskn" else ""))
-        d = pack.drafter_entry
-        if not d:
-            print("  drafter    none (generation without drafting)")
-        else:
-            print("  drafter    %-36s %s  (%s%s)%s" % (d["file"], _human((pack.root / d["file"]).stat().st_size) if pack.drafter else "-",
-                                                   d.get("format", "hf-safetensors"),
-                                                   ", version %s, scheme %s" % (d.get("version", 2), d.get("scheme"))
-                                                   if pack.drafter_format == "yskn" else "",
-                                                   "  PROBLEM: " + pack.drafter_problem if pack.drafter_problem else ""))
-        print("  images     %s" % vision_line(pack))
-        print("  sampling   temperature %g, top_p %g, top_k %d (generation_config.json); stop ids %s"
-              % (pack.sampling["temperature"], pack.sampling["top_p"], pack.sampling["top_k"], pack.stop_ids))
-        print("  checksums  %d files listed in yasakani.json" % len(pack.sha256))
-        fmt = ink.Ink2Formatter(pack.root)
-        ids, _ = fmt.prompt([{"role": "user", "content": "hello"}])
-        print("  tokenizer  ok (chat template renders a %d-id prompt)" % len(ids))
-        print("  selfcheck  %s" % ("%d case(s)" % len(ink.selfcheck_cases(pack)) if (pack.root / "selfcheck.json").is_file() else "no selfcheck.json"))
-    except (YasakaniError, ImportError, OSError, ValueError) as ex:
-        print("model    PROBLEM:", ex)
-        ok = False
-    return 0 if ok else 1
+            dll = ink.find_dll(getattr(args, "dll", None))
+            binding = ink.find_binding(dll)
+            mod = ink.load_binding(binding)
+            lib = ink.open_library(mod, dll)
+            lib_info = "%s, interface version %d" % (lib.ink2_build_info().decode("utf-8", "replace"), lib.abi)
+            print("engine   %s  %s  sha256 %s  (%s; uses the %s backend)" % (dll.name, hooks.human(dll.stat().st_size),
+                  hashlib.sha256(dll.read_bytes()).hexdigest()[:16], lib_info, ink.backend_of(lib_info)))
+            print("binding  %s  (drafter calls: %s)" % (binding.name, "yes" if all(callable(getattr(mod.Ink2Native, n, None))
+                                                                                 for n in ink.DRAFT_CALLS) else "no, drafting not available"))
+            caps = int(getattr(lib, "caps", 0) or 0)
+            names = [n for bit, n in ((1, "packed dense matrices"), (2, "drafter"), (4, "converted drafter files"),
+                                      (8, "3-bit drafter matrices"), (16, "8-bit key/value cache"),
+                                      (32, "image input")) if caps & bit]
+            print("         engine capabilities: %s" % (", ".join(names) if names else "none"))
+            return True
+        except (YasakaniError, OSError, AttributeError) as ex:
+            print("engine   NOT FOUND:", ex)
+            return False
+
+    def _model_section(_found) -> bool:
+        try:
+            pack = ink.Ink2Pack.load(args.model_dir_path)
+            src = pack.meta.get("source") or {}
+            print("model    %s  (id %s, architecture inkling2, context up to %d tokens, %d by default)"
+                  % (pack.root.name, pack.model_id, pack.max_ctx, pack.default_ctx))
+            print("  source     %s @ %s, licence %s" % (src.get("repository"), str(src.get("revision"))[:12], src.get("license")))
+            wmeta = pack.meta.get("weights") or {}
+            print("  weights    %-36s %s  (%s%s)" % (pack.weights.name, hooks.human(pack.weights.stat().st_size), pack.weights_format,
+                                                    ", version %s, scheme %s" % (wmeta.get("version", 2), wmeta.get("scheme"))
+                                                    if pack.weights_format == "yskn" else ""))
+            d = pack.drafter_entry
+            if not d:
+                print("  drafter    none (generation without drafting)")
+            else:
+                print("  drafter    %-36s %s  (%s%s)%s" % (d["file"], hooks.human((pack.root / d["file"]).stat().st_size) if pack.drafter else "-",
+                                                       d.get("format", "hf-safetensors"),
+                                                       ", version %s, scheme %s" % (d.get("version", 2), d.get("scheme"))
+                                                       if pack.drafter_format == "yskn" else "",
+                                                       "  PROBLEM: " + pack.drafter_problem if pack.drafter_problem else ""))
+            print("  images     %s" % vision_line(pack))
+            print("  sampling   temperature %g, top_p %g, top_k %d (generation_config.json); stop ids %s"
+                  % (pack.sampling["temperature"], pack.sampling["top_p"], pack.sampling["top_k"], pack.stop_ids))
+            print("  checksums  %d files listed in yasakani.json" % len(pack.sha256))
+            fmt = ink.Ink2Formatter(pack.root)
+            ids, _ = fmt.prompt([{"role": "user", "content": "hello"}])
+            print("  tokenizer  ok (chat template renders a %d-id prompt)" % len(ids))
+            sc_path = pack.root / "selfcheck.json"
+            if sc_path.is_file():
+                from . import selfcheck as sc
+                try:
+                    sc_count = len(sc.load_reference(sc_path).cases)
+                    print("  selfcheck  %d case(s)" % sc_count)
+                except (OSError, ValueError):
+                    print("  selfcheck  %d case(s)" % len(ink.selfcheck_cases(pack)))
+            else:
+                print("  selfcheck  no selfcheck.json")
+            return True
+        except (YasakaniError, ImportError, OSError, ValueError) as ex:
+            print("model    PROBLEM:", ex)
+            return False
+
+    return cli_common.run_info(
+        modules=("numpy", "tokenizers", "jinja2"),
+        engine_fn=_engine_section,
+        model_fn=_model_section,
+        hooks=hooks,
+        import_module=importlib.import_module,
+        show_build_note=False,
+        show_gpu_details=False,
+    )
 
 
 def vision_line(pack: ink.Ink2Pack) -> str:
@@ -311,6 +272,9 @@ def cmd_verify(args) -> int:
         return 2
     print("checking %d files (reads about %s) ..." % (len(pack.sha256), _human(sum(pack.sizes.values()))))
     res = pack.verify(progress=lambda n, ok: print("  %-36s %s" % (n, "OK" if ok else "DIFFERENT"), flush=True))
+    drop_fn = getattr(_runtime, "drop_page_cache", lambda _p: None)
+    for n in pack.sha256:
+        drop_fn(pack.root / n)
     bad = [n for n, ok in res.items() if not ok]
     print("all files match." if not bad else "%d file(s) differ: %s  (convert the folder again)" % (len(bad), ", ".join(bad)))
     if pack.weights_format == "yskn" and pack.weights.is_file():
@@ -339,6 +303,26 @@ def cmd_verify(args) -> int:
 
 
 # ---- selfcheck --------------------------------------------------------------------------------------------------------------------
+INK2_SELFCHECK_CASES = (
+    {
+        "name": "english",
+        "messages": [{"role": "user", "content": "How many days are there in a week? Answer in one sentence."}],
+        "template_kwargs": {"reasoning_effort": "none"},
+    },
+    {
+        "name": "japanese",
+        "messages": [{"role": "user", "content": "日本で一番高い山は何ですか。理由も一文で教えてください。"}],
+        "template_kwargs": {"reasoning_effort": "none"},
+    },
+    {
+        "name": "code",
+        "messages": [{"role": "user", "content": "Write a Python function is_even(n) that returns True when n is even."}],
+        "template_kwargs": {"reasoning_effort": "none"},
+    },
+)
+INK2_SELFCHECK_TOKENS = 48
+
+
 def selfcheck_fast(args) -> str:
     """The --fast value of the self-check: the one given on its command line, else "off".  The reference tokens are those of the
     standard path.  The fast path can pick another token at a near tie, and its order of sums depends on the GPU, so a self-check
@@ -347,23 +331,169 @@ def selfcheck_fast(args) -> str:
     return v if v not in (None, "") else "off"
 
 
+def _ink2_greedy_case(eng, fmt, messages, template_kwargs, n_tokens: int):
+    import numpy as np
+    p_ids = [int(x) for x in fmt.encode(fmt.render(messages, **(template_kwargs or {})))]
+    eng.reset()
+    t0 = time.perf_counter()
+    logits, _ = eng.read_prompt(p_ids)
+    got_ids = []
+
+    def on_token(tok: int):
+        got_ids.append(int(tok))
+        return ink.END if len(got_ids) >= n_tokens else None
+
+    passes = ink.generate(eng, int(np.argmax(logits)), on_token)
+    dt = time.perf_counter() - t0
+    eng.reset()
+    return p_ids, got_ids, passes, dt
+
+
 def cmd_selfcheck(args) -> int:
+    from . import gpu as gpus
+    from . import selfcheck as sc
+
     refuse_unsupported(args)
     pack = ink.Ink2Pack.load(args.model_dir_path)
-    cases = ink.selfcheck_cases(pack, getattr(args, "reference", None))
-    if not cases:
-        print("the reference file has no cases")
-        return 2
+    write_path = getattr(args, "write", None)
+
+    ref_obj = None
+    if not write_path:
+        ref_path = Path(args.reference) if getattr(args, "reference", None) else pack.root / "selfcheck.json"
+        if not ref_path.is_file():
+            print("no reference file (%s).  Pass --reference FILE or generate one with --write FILE." % ref_path)
+            return sc.RC_INVALID
+        try:
+            ref_obj = sc.load_reference(ref_path)
+        except (OSError, ValueError) as ex:
+            print("cannot read the reference file %s: %s" % (ref_path, ex))
+            return sc.RC_INVALID
+        if ref_obj.architecture != ink.ARCHITECTURE:
+            print("%s is not an Inkling-2 reference file" % ref_path)
+            return sc.RC_INVALID
+        if not ref_obj.cases:
+            print("the reference file has no cases")
+            return sc.RC_INVALID
+
     if getattr(args, "fast", None) in (None, ""):
         args.fast = selfcheck_fast(args)
         _say("self-check: comparing the standard path (the reference is of this path; --fast on compares the fast path instead)")
-    pack, eng, fmt, runner = open_stack(args, warm=False)
+
+    det = None
     try:
-        rc = ink.run_selfcheck(eng, fmt, cases)
+        det = gpus.detect(getattr(args, "device", 0) or 0)
+    except Exception:
+        det = None
+
+    pack, eng, fmt, _runner = open_stack(args, warm=False)
+    try:
+        if write_path:
+            source_cases = []
+            if getattr(args, "reference", None):
+                try:
+                    src_ref = sc.load_reference(args.reference)
+                    for cref in src_ref.cases:
+                        if cref.messages is not None:
+                            source_cases.append((cref.name, cref.messages, cref.template_kwargs, cref.token_count or INK2_SELFCHECK_TOKENS))
+                except (OSError, ValueError):
+                    source_cases = []
+            if not source_cases:
+                source_cases = [
+                    (c["name"], c["messages"], c["template_kwargs"], INK2_SELFCHECK_TOKENS)
+                    for c in INK2_SELFCHECK_CASES
+                ]
+            got = []
+            for name, messages, tkw, n_toks in source_cases:
+                p_ids, got_ids, _passes, _dt = _ink2_greedy_case(eng, fmt, messages, tkw, max(1, int(n_toks)))
+                got.append({
+                    "name": name,
+                    "messages": messages,
+                    "template_kwargs": dict(tkw or {}),
+                    "_prompt": p_ids,
+                    "_ids": got_ids,
+                })
+            gpu_name = det.gpu.name if (det is not None and getattr(det, "gpu", None) is not None) else None
+            rec = sc.ink2_reference_record(eng, got, model_id=pack.model_id, version=__version__, gpu=gpu_name)
+            Path(write_path).write_text(sc.dumps(rec) + "\n", encoding="utf-8")
+            print("wrote %d Inkling-2 self-check reference record(s) to %s" % (len(got), write_path))
+            return sc.RC_EXACT_PASS
+
+        assert ref_obj is not None
+        want_map = ref_obj.case_map()
+        has_forced = all(sc.forced_data_of(c) is not None for c in ref_obj.cases)
+        other = det is not None and bool(getattr(det, "untested", False))
+
+        got = []
+        bad = differs = 0
+        for cref in ref_obj.cases:
+            msgs = cref.messages or []
+            tkw = cref.template_kwargs or {}
+            p_ids = [int(x) for x in fmt.encode(fmt.render(msgs, **tkw))]
+            if cref.prompt_ids is not None:
+                prompt_ok = (p_ids == list(cref.prompt_ids))
+            elif cref.prompt_sha256:
+                prompt_ok = (sc.ids_sha(p_ids) == cref.prompt_sha256)
+            else:
+                prompt_ok = True
+            if not prompt_ok:
+                print("  %-10s FAIL  the prompt ids differ (tokenizer or chat template are not the reference ones)" % cref.name)
+                bad += 1
+                continue
+            want_ids = list(cref.ids or [])
+            n_toks = max(1, len(want_ids) or cref.token_count or INK2_SELFCHECK_TOKENS)
+            _, got_ids, passes, dt = _ink2_greedy_case(eng, fmt, msgs, tkw, n_toks)
+            got.append({
+                "name": cref.name,
+                "tokens": len(got_ids),
+                "sha256": sc.ids_sha(got_ids),
+                "head": got_ids[:16],
+                "_prompt": p_ids,
+                "_ids": got_ids,
+            })
+            per_pass = ", %.2f tokens per pass" % (len(got_ids) / passes) if getattr(eng, "drafting", False) and passes else ""
+            if want_ids and got_ids == want_ids:
+                print("  %-10s PASS  (%d prompt ids, %d tokens equal to the reference, %.2f s%s)" % (
+                    cref.name, len(p_ids), len(want_ids), dt, per_pass))
+            else:
+                n = next((i for i, (a, b) in enumerate(zip(got_ids, want_ids)) if a != b), min(len(got_ids), len(want_ids)))
+                print("  %-10s %s  the output differs from token #%d on: %r" % (
+                    cref.name, "DIFF" if has_forced else "FAIL", n + 1, fmt.decode(got_ids)))
+                differs += 1
+
+        if bad or (differs and not has_forced):
+            print("self-check FAILED.")
+            return sc.RC_FAIL
+
+        rc = sc.RC_EXACT_PASS
+        if (differs or other) and has_forced:
+            cr = sc.ink2_close_check(eng, got, ref_obj)
+            for line in sc.close_lines(cr):
+                print(line)
+            tol = sc.thresholds_to_tolerance(ref_obj.thresholds)
+            fails = cr.failures(tol)
+            if fails:
+                print("self-check FAILED: %s." % "; ".join(fails))
+                return sc.RC_FAIL
+            rc = sc.RC_CLOSE_PASS if differs else sc.RC_EXACT_PASS
+
+        cons_spec = ref_obj.consistency if isinstance(ref_obj.consistency, dict) else None
+        probe_prompt = (cons_spec.get("prompt_ids") if cons_spec else None) or (got[0]["_prompt"] if got else [])
+        probe_tokens = (cons_spec.get("probe_tokens") if cons_spec else None) or (got[0]["_ids"][:sc.M8_ROWS] if got else [])
+        bc = sc.ink2_m1_vs_m8_consistency(eng, probe_prompt, probe_tokens)
+        for line in sc.batch_consistency_lines(bc):
+            print(line)
+        bc_fails = bc.failures(ref_obj.thresholds)
+        if bc_fails:
+            print("self-check FAILED: %s." % "; ".join(bc_fails))
+            return sc.RC_FAIL
+
+        if rc == sc.RC_CLOSE_PASS:
+            print("self-check passed within the tolerances (exit code 3): Inkling-2 predictions match the reference.")
+        else:
+            print("self-check passed: the output equals the reference.")
+        return rc
     finally:
         eng.close()
-    print("self-check passed: the output equals the reference." if rc == 0 else "self-check FAILED.")
-    return rc
 
 
 # ---- chat -------------------------------------------------------------------------------------------------------------------------
@@ -431,8 +561,6 @@ def _chat_params(args, pack, messages, kw):
 
 
 def cmd_chat(args) -> int:
-    from .chat import RequestError
-    from .cli import _use_color
     if getattr(args, "effort", None) and args.effort not in ink.EFFORTS:
         raise YasakaniError("--effort for Inkling-2 must be one of %s" % ", ".join(ink.EFFORTS))
     pending = [read_image_file(x) for x in (getattr(args, "image", None) or [])]     # a bad file fails before the long load
@@ -442,122 +570,64 @@ def cmd_chat(args) -> int:
     except YasakaniError:
         eng.close()
         raise
-    color = _use_color()
-    dim = (lambda s: "\x1b[2m%s\x1b[0m" % s) if color else (lambda s: s)
     kw = {}
     if args.no_think:
         kw["enable_thinking"] = False
     if args.effort:
         kw["reasoning_effort"] = args.effort
-    base: List[dict] = [{"role": "system", "content": args.system}] if args.system else []
-    messages = list(base)
-    one_shot = getattr(args, "ask", None)
-    if not one_shot:
-        print("YASAKANI chat (%s) - type /help for commands, /exit to quit." % pack.model_id)
-    try:
-        while True:
-            if one_shot:
-                line = one_shot
-            else:
-                try:
-                    line = input("\n> ").strip()
-                except (EOFError, KeyboardInterrupt):
-                    print()
-                    return 0
-                if not line:
-                    continue
-                if line.startswith("/"):
-                    cmd, _, rest = line[1:].partition(" ")
-                    rest = rest.strip().lower()
-                    if cmd in ("exit", "quit", "q"):
-                        return 0
-                    if cmd == "reset":
-                        messages = list(base)
-                        print("(conversation cleared)")
-                    elif cmd == "think" and rest in ("on", "off"):
-                        kw["enable_thinking"] = rest == "on"
-                        print("(thinking %s)" % rest)
-                    elif cmd == "effort" and rest in ink.EFFORTS:
-                        kw["reasoning_effort"] = rest
-                        print("(reasoning effort %s)" % rest)
-                    elif cmd == "image" and line[1:].partition(" ")[2].strip():
-                        try:
-                            data, name = read_image_file(line[1:].partition(" ")[2])
-                            pending.append(prepare_image(runner, data, name))
-                            print("(%d image%s for the next message)" % (len(pending), "" if len(pending) == 1 else "s"))
-                        except YasakaniError as ex:
-                            print("cannot do that: %s" % ex)
-                    else:
-                        print(CHAT_HELP)
-                    continue
-            messages.append(user_message(line, pending))
-            sent, pending = pending, []
-            params = _chat_params(args, pack, messages, kw)
-            parts = {"reasoning": [], "content": []}
-            last = [None]
+    s = pack.sampling
+    sampling = {
+        "temperature": s["temperature"] if args.temperature is None else args.temperature,
+        "top_p": s["top_p"] if args.top_p is None else args.top_p,
+        "top_k": s["top_k"] if args.top_k is None else args.top_k,
+    }
 
-            def emit(kind: str, text: str) -> None:
-                parts[kind].append(text)
-                if kind == "reasoning" and args.hide_thinking:
-                    return
-                if last[0] != kind:
-                    if kind == "reasoning":
-                        print(dim("[thinking]"), flush=True)
-                    elif last[0] == "reasoning":
-                        print(dim("\n[/thinking]\n"), flush=True)
-                    last[0] = kind
-                print(dim(text) if kind == "reasoning" else text, end="", flush=True)
+    def _attach(raw_path: str):
+        data, name = read_image_file(raw_path)
+        return prepare_image(runner, data, name)
 
-            try:
-                u = runner.run(params, emit)
-            except KeyboardInterrupt:
-                print("\n[stopped]")
-                messages.pop()
-                pending = sent
-                eng.reset()
-                if one_shot:
-                    return 130
-                continue
-            except RequestError as ex:
-                print("cannot do that: %s" % ex)
-                messages.pop()
-                if sent:                                 # a refused image is not sent again
-                    print("(the image of that message was dropped)" if len(sent) == 1 else "(the images of that message were dropped)")
-                if one_shot:
-                    return 1
-                continue
-            if parts["reasoning"] and not parts["content"] and u.finish != "stop":
-                print(dim("\n(the limit of %d tokens was reached while the model was still thinking, so no answer was written.  "
-                          "/effort low shortens the thinking, /think off skips it, --max-tokens raises the limit)" % args.max_tokens))
-            tps = (u.completion_tokens / (u.gen_ms / 1000.0)) if u.gen_ms > 0 else 0.0
-            vis = getattr(u, "vision", None) or {}
-            print(dim("\n\n[%d tokens, %.1f tokens/s%s, prompt %d tokens%s in %.2f s%s, %s]" % (
-                u.completion_tokens, tps, ", %.2f tokens per pass" % u.spec["tokens_per_pass"] if u.spec else "",
-                u.prompt_tokens, " (%d image tokens)" % vis["image_tokens"] if vis.get("image_tokens") else "", u.prompt_ms / 1000.0,
-                " (%d kept from the last turn)" % u.cached_tokens if u.cached_tokens else "",
-                "complete" if u.finish == "stop" else "hit the length limit")))
-            if one_shot:
-                return 0
-            msg = {"role": "assistant", "content": "".join(parts["content"])}
-            if parts["reasoning"]:
-                msg["reasoning_content"] = "".join(parts["reasoning"])
-            messages.append(msg)
-    finally:
-        eng.close()
+    def _format_stats(u, _parts, _args) -> str:
+        tps = (u.completion_tokens / (u.gen_ms / 1000.0)) if u.gen_ms > 0 else 0.0
+        vis = getattr(u, "vision", None) or {}
+        return "\n\n[%d tokens, %.1f tokens/s%s, prompt %d tokens%s in %.2f s%s, %s]" % (
+            u.completion_tokens, tps, ", %.2f tokens per pass" % u.spec["tokens_per_pass"] if u.spec else "",
+            u.prompt_tokens, " (%d image tokens)" % vis["image_tokens"] if vis.get("image_tokens") else "", u.prompt_ms / 1000.0,
+            " (%d kept from the last turn)" % u.cached_tokens if u.cached_tokens else "",
+            "complete" if u.finish == "stop" else "hit the length limit")
+
+    def _on_trunc(_u, _parts) -> str:
+        return ("\n(the limit of %d tokens was reached while the model was still thinking, so no answer was written.  "
+                "/effort low shortens the thinking, /think off skips it, --max-tokens raises the limit)" % args.max_tokens)
+
+    return cli_common.run_chat(
+        args,
+        family="inkling2",
+        eng=eng,
+        runner=runner,
+        sampling=sampling,
+        chat_help=CHAT_HELP,
+        banner="YASAKANI chat (%s) - type /help for commands, /exit to quit." % pack.model_id,
+        initial_kw=kw,
+        initial_images=pending,
+        supports_images=True,
+        no_image_reason=getattr(eng, "vision_problem", "") or "image input is off",
+        attach_image=_attach,
+        build_user_message=user_message,
+        format_stats=_format_stats,
+        on_thinking_truncated=_on_trunc,
+        one_shot=getattr(args, "ask", None),
+        strip_assistant=False,
+        drop_images_on_request_error=True,
+    )
 
 
 # ---- serve ------------------------------------------------------------------------------------------------------------------------
 def cmd_serve(args) -> int:
-    from .cli import _serve_default_seed, _stop_on_signals
-    from .server import ApiState, ServerConfig, bind
+    from .cli import _serve_default_seed
+    from .server import ServerConfig
     refuse_unsupported(args)
     default_seed = _serve_default_seed(args)
-    local = args.host in ("127.0.0.1", "localhost", "::1")
-    if not local and not args.api_key:
-        raise YasakaniError("refusing to listen on %s without --api-key: anyone who can reach this computer could use the GPU" % args.host)
-    prefix_cache_mb = int(getattr(args, "prefix_cache_mb", 512))
-    if prefix_cache_mb < 0:
-        raise YasakaniError("--prefix-cache-mb must be 0 or more")
+    _, prefix_cache_mb = cli_common.validate_serve_args(args)
     args.ink2_images = True
     vision_options(args)                         # wrong image options fail before the server starts
     pack = ink.Ink2Pack.load(args.model_dir_path)
@@ -565,45 +635,22 @@ def cmd_serve(args) -> int:
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, model_id=pack.model_id,
                        default_max_tokens=args.default_max_tokens, max_tokens_cap=args.max_tokens_cap,
                        hf_inkling2=True, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed)
-    cfg.no_response_format = True                # converted Inkling-2 rejects response_format with HTTP 400
     cfg.sampling_defaults = dict(pack.sampling)
     cfg.effort_aliases = dict(ink.EFFORT_ALIASES)
     cfg.keep_tool_ids = True                     # the chat template finds the function of a tool result through its tool_call_id
     cfg.vision_parts = True                      # image parts go to the runner, which checks them (and refuses them without the tower)
-    state = ApiState(cfg)
-    state.version = __version__
-    try:
-        httpd = bind(state)
-    except OSError as ex:
-        raise YasakaniError("cannot listen on %s:%d (%s).  Is another server already using this port?  Use --port to pick another."
-                            % (args.host, args.port, ex.strerror or type(ex).__name__))
-    cfg.port = httpd.server_address[1]
-    _stop_on_signals()
-    threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.2), name="http", daemon=True).start()
-    base = "http://%s:%d" % ("[%s]" % args.host if ":" in args.host else args.host, cfg.port)
-    _say("listening on %s  (answers /health while the model loads)" % base)
-    eng = None
-    try:
-        pack, eng, fmt, runner = open_stack(args, warm=not args.no_warmup, images=True)
-        cfg.vision_problem = getattr(eng, "vision_problem", "") or ""
-        state.runner = runner
-        _say("ready: OpenAI-compatible API at %s/v1   (model id %r%s; one request at a time, text, tool calls%s)"
-             % (base, cfg.model_id, ", API key required" if cfg.api_key else "",
-                " and images" if runner.vision is not None else ""))
-        _say("stop with Ctrl+C")
-        while True:
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        _say("stopping ...")
-        return 0
-    finally:
-        state.runner = None
-        httpd.shutdown()
-        if eng is not None:
-            eng.cancel()
-            with state.gen_lock:
-                eng.close()
-        httpd.server_close()
+
+    def _setup(_state, cur_cfg, base: str):
+        _pack, eng, _fmt, runner = open_stack(args, warm=not args.no_warmup, images=True)
+        cur_cfg.vision_problem = getattr(eng, "vision_problem", "") or ""
+        ready = [
+            "ready: OpenAI-compatible API at %s/v1   (model id %r%s; one request at a time, text, tool calls%s)"
+            % (base, cur_cfg.model_id, ", API key required" if cur_cfg.api_key else "",
+               " and images" if runner.vision is not None else "")
+        ]
+        return eng, runner, None, ready
+
+    return cli_common.run_serve(args, cfg, _setup, thread_name="http")
 
 
 # ---- bench ------------------------------------------------------------------------------------------------------------------------
@@ -621,47 +668,82 @@ def _cc_text(cc):
     return "%d.%d" % tuple(cc) if cc and tuple(cc) != ink.CAP_UNKNOWN else None
 
 
+def _bench_edit(args) -> int:
+    from . import editbench
+    from . import gpu as gpus
+    hooks = cli_common.hooks_from_cli_module()
+    if getattr(args, "prompts_file", None) or getattr(args, "n", None) is not None:
+        raise YasakaniError("--prompts-file and --n do not apply to --edit: each edit task has its own prompt and output limit")
+    tasks = editbench.load_tasks()
+    pack, eng, _fmt, runner = open_stack(args, warm=True)
+    gpu_info = None
+    try:
+        det = gpus.detect(getattr(args, "device", 0) or 0)
+        gpu_info = det.gpu if det is not None else None
+    except Exception:
+        gpu_info = None
+    return editbench.run_cli(
+        args,
+        version=__version__,
+        pack=pack,
+        eng=eng,
+        runner=runner,
+        tasks=tasks,
+        gpu=gpu_info,
+        gpu_lines=hooks.gpu_lines(),
+        architecture="inkling2",
+    )
+
+
 def cmd_bench(args) -> int:
-    from .chat import ChatParams
-    from .cli import _gpu_lines, _load_prompts, _validate_bench_args
+    from .cli import _load_prompts, _validate_bench_args
     refuse_unsupported(args)
     _validate_bench_args(args)
+    if getattr(args, "edit", False):
+        return _bench_edit(args)
     n_tokens = 256 if args.n is None else args.n
     prompts = _load_prompts(args.prompts_file)
-    pack, eng, fmt, runner = open_stack(args, warm=True)
-    rows = []
-    try:
-        _say("GPU: " + "; ".join(_gpu_lines()))
-        kw = {} if args.think else {"enable_thinking": False}
-        for name, text in prompts:
-            for run in range(args.runs):
-                eng.reset()
-                p = ChatParams(messages=[{"role": "user", "content": text}], max_tokens=n_tokens, temperature=0.0, ignore_eos=True,
-                               loop_guard=False, template_kwargs=dict(kw))
-                u = runner.run(p, lambda kind, t: None)
-                tps = u.completion_tokens / (u.gen_ms / 1000.0) if u.gen_ms > 0 else 0.0
-                rows.append(dict(test=name, run=run + 1, prompt_tokens=u.prompt_tokens, tokens=u.completion_tokens,
-                                 seconds=round(u.gen_ms / 1000.0, 3), prompt_seconds=round(u.prompt_ms / 1000.0, 3), tokens_per_s=round(tps, 1)))
-                if u.spec:
-                    rows[-1].update(tokens_per_pass=round(u.spec["tokens_per_pass"], 2), draft_n=u.draft_n, draft_n_accepted=u.draft_n_accepted)
-                if not args.json:
-                    r = rows[-1]
-                    print("%-12s run %d  prompt %5d (%.2f s)  generated %5d  %7.1f tokens/s%s" %
-                          (name, r["run"], r["prompt_tokens"], r["prompt_seconds"], r["tokens"], r["tokens_per_s"],
-                           "  %.2f tokens per pass" % r["tokens_per_pass"] if "tokens_per_pass" in r else ""), flush=True)
-    finally:
-        eng.close()
-    mean = sum(r["tokens_per_s"] for r in rows) / len(rows)
-    if args.json:
-        print(json.dumps(dict(version=__version__, model=pack.model_id, gpu=_gpu_lines(), tokens_per_test=n_tokens, runs=rows,
-                              mean_tokens_per_s=round(mean, 1), drafter=eng.draft_note, **bench_settings(eng)), indent=1))
-    else:
-        print("mean over %d run(s): %.1f tokens/s   (greedy, thinking %s, %d tokens each; %s)" % (
-            len(rows), mean, "on" if args.think else "off", n_tokens, eng.draft_note))
-    return 0
+    pack, eng, _fmt, runner = open_stack(args, warm=True)
+    hooks = cli_common.hooks_from_cli_module()
+
+    def _row_builder(name: str, run_no: int, u) -> dict:
+        tps = u.completion_tokens / (u.gen_ms / 1000.0) if u.gen_ms > 0 else 0.0
+        row = dict(test=name, run=run_no, prompt_tokens=u.prompt_tokens, tokens=u.completion_tokens,
+                   seconds=round(u.gen_ms / 1000.0, 3), prompt_seconds=round(u.prompt_ms / 1000.0, 3), tokens_per_s=round(tps, 1))
+        if u.spec:
+            row.update(tokens_per_pass=round(u.spec["tokens_per_pass"], 2), draft_n=u.draft_n, draft_n_accepted=u.draft_n_accepted)
+        return row
+
+    def _row_printer(r: dict) -> str:
+        return "%-12s run %d  prompt %5d (%.2f s)  generated %5d  %7.1f tokens/s%s" % (
+            r["test"], r["run"], r["prompt_tokens"], r["prompt_seconds"], r["tokens"], r["tokens_per_s"],
+            "  %.2f tokens per pass" % r["tokens_per_pass"] if "tokens_per_pass" in r else "")
+
+    return cli_common.run_bench(
+        args,
+        eng=eng,
+        runner=runner,
+        prompts=prompts,
+        n_tokens=n_tokens,
+        row_builder=_row_builder,
+        row_printer=_row_printer,
+        json_payload_fn=lambda rows, mean: dict(
+            version=__version__, model=pack.model_id, gpu=hooks.gpu_lines(), tokens_per_test=n_tokens,
+            runs=rows, mean_tokens_per_s=round(mean, 1), drafter=eng.draft_note, **bench_settings(eng),
+        ),
+        summary_fn=lambda rows, mean: "mean over %d run(s): %.1f tokens/s   (greedy, thinking %s, %d tokens each; %s)" % (
+            len(rows), mean, "on" if args.think else "off", n_tokens, eng.draft_note),
+        hooks=hooks,
+    )
 
 
-COMMANDS = dict(info=cmd_info, verify=cmd_verify, selfcheck=cmd_selfcheck, chat=cmd_chat, serve=cmd_serve, bench=cmd_bench)
+def cmd_report(args) -> int:
+    from . import report
+    return report.run_report(args)
+
+
+COMMANDS = dict(info=cmd_info, verify=cmd_verify, selfcheck=cmd_selfcheck, chat=cmd_chat, serve=cmd_serve, bench=cmd_bench,
+                report=cmd_report)
 
 
 def dispatch(name: str, args):

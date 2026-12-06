@@ -14,7 +14,7 @@ import platform
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from ._native import YasakaniError
 
@@ -321,20 +321,44 @@ class ModelPack:
                         h.update(b)
                         _drop_page_cache(f, done, len(b))
                         done += len(b)
+                drop_page_cache(p)
                 res[name] = h.hexdigest() == want
             if progress:
                 progress(name, res[name])
         return res
 
 
+def _is_arm64_linux() -> bool:
+    return (
+        sys.platform.startswith("linux")
+        and platform.machine() in ("aarch64", "arm64")
+        and hasattr(os, "posix_fadvise")
+    )
+
+
 def _drop_page_cache(f, offset: int, length: int) -> None:
     """On Arm64 Linux (the RTX Spark / DGX Spark, also under WSL2), drop a part of a model file that has been read from the page
     cache.  There host memory is short beside the GPU's share, and under WSL2 the page cache of a 12-16 GB model is memory that
     Windows does not get back (the engine does the same when it loads the weights: devmem.cpp).  A no-op elsewhere."""
-    if not (sys.platform.startswith("linux") and platform.machine() in ("aarch64", "arm64")) or not hasattr(os, "posix_fadvise"):
+    if not _is_arm64_linux():
         return
     try:
-        os.posix_fadvise(f.fileno(), offset, length, os.POSIX_FADV_DONTNEED)
+        os.posix_fadvise(f.fileno(), offset, length, getattr(os, "POSIX_FADV_DONTNEED", 4))
+    except OSError:
+        pass
+
+
+def drop_page_cache(path: Path) -> None:
+    """Drop OS page cache for ``path`` on Arm64 Linux (DGX Spark / Jetson / WSL2 Arm64).
+
+    Safe no-op on non-Arm64 / non-POSIX platforms or if the file cannot be opened / advised.
+    Shared by ``ModelPack.verify``, ``Ink2Pack.verify``, and ``qwen4_cli.cmd_verify``.
+    """
+    if not _is_arm64_linux():
+        return
+    try:
+        with open(Path(path), "rb") as fh:
+            os.posix_fadvise(fh.fileno(), 0, 0, getattr(os, "POSIX_FADV_DONTNEED", 4))
     except OSError:
         pass
 
@@ -348,21 +372,19 @@ HF_INKLING2_BUILD_FLAG = "ink2=1"           # in yskn_build_info of a library bu
 LOOP_BUILD_FLAG = "loop=1"                  # in yskn_build_info of a library with native Looped Qwen3.8 support
 
 
+def _registry():
+    """Return the global ModelRegistry with built-in families registered (lazy import avoids cycles)."""
+    from . import families as _families  # noqa: F401 - ensures built-in specs are registered
+    from .core.registry import REGISTRY
+    return REGISTRY
+
+
 def _hf_inkling2_config(root) -> Optional[dict]:
     """config.json of a folder of the published Inkling-2 safetensors that has no yasakani.json; None for every other folder (also
     when config.json cannot be read: such a folder gets the usual error of a model folder)."""
-    root = Path(root)
-    if (root / "yasakani.json").exists():
-        return None
-    try:
-        cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None
-    if not isinstance(cfg, dict):
-        return None
-    tcfg = cfg.get("text_config")
-    if cfg.get("model_type") == HF_INKLING2_ARCH or (isinstance(tcfg, dict) and tcfg.get("model_type") == "inkling2_loop_text"):
-        return cfg
+    hit = _registry().detect(root, allow_hf_inkling2=True)
+    if hit is not None and hit.spec.name == "inkling2_hf" and hit.hf_config:
+        return hit.hf_config
     return None
 
 
@@ -373,17 +395,8 @@ def is_hf_inkling2_folder(root) -> bool:
 
 def is_gemma4_folder(root, meta: Optional[dict] = None) -> bool:
     """True when ``root`` is a Gemma 4 YASAKANI model pack."""
-    root = Path(root)
-    if meta is None:
-        mf = root / "yasakani.json"
-        if mf.is_file():
-            try:
-                meta = json.loads(mf.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError):
-                meta = None
-    if isinstance(meta, dict) and str(meta.get("architecture") or meta.get("arch") or "").lower() == GEMMA4_ARCH:
-        return True
-    return False
+    hit = _registry().detect(root, allow_hf_inkling2=False, meta=meta)
+    return hit is not None and hit.spec.name == "gemma4"
 
 
 def _read_magic4(path: Path) -> bytes:
@@ -402,42 +415,11 @@ def is_qwen4_weights_file(path) -> bool:
 
 def is_qwen4_folder(root, meta: Optional[dict] = None) -> bool:
     """True when ``root`` is a Qwen4-35B-A3B (``qwen4_moe``) model pack, HF folder, or holds a ``YQK4``/``YQ4\\0`` container."""
-    root = Path(root)
-    if meta is None:
-        mf = root / "yasakani.json"
-        if mf.is_file():
-            try:
-                meta = json.loads(mf.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError):
-                meta = None
-    if isinstance(meta, dict):
-        arch = str(meta.get("architecture") or meta.get("arch") or "").lower()
-        if arch == QWEN4_ARCH:
-            return True
-        if arch:
-            return False
-    cf = root / "config.json"
-    if cf.is_file():
-        try:
-            cfg = json.loads(cf.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            cfg = None
-        if isinstance(cfg, dict):
-            mt = str(cfg.get("model_type") or "").lower()
-            tcfg = cfg.get("text_config")
-            tmt = str(tcfg.get("model_type") or "").lower() if isinstance(tcfg, dict) else ""
-            if mt in (QWEN4_ARCH, "qwen4_moe_text") or tmt in (QWEN4_ARCH, "qwen4_moe_text"):
-                return True
-    # Binary magic auto-detection: supports unified `.yskn` (and `.yq4`) containers carrying `YQK4` / `YQ4\0` magic.
-    # Never matches existing `YSKN` models (Qwen3.8 / Gemma 4 / Inkling-2) or sidecars (`YQD2` / `YQV4`).
-    if root.is_dir():
-        try:
-            for p in sorted(root.iterdir()):
-                if p.is_file() and p.suffix.lower() in (".yskn", ".yq4") and _read_magic4(p) in QWEN4_CONTAINER_MAGICS:
-                    return True
-        except OSError:
-            pass
-    return False
+    root_path = Path(root)
+    if meta is None and root_path.is_file():
+        return False
+    hit = _registry().detect(root_path, allow_hf_inkling2=False, meta=meta)
+    return hit is not None and hit.spec.name == "qwen4"
 
 
 def lib_has_hf_inkling2(lib) -> bool:
@@ -571,34 +553,26 @@ def _active_qwen4_tokenizer_hash(
     return None
 
 
-def load_qwen4_suppress_tokens(
+def _parse_suppress_files(
     paths: Sequence[Path],
     *,
-    vocab_size: int = QWEN4_VOCAB_SIZE,
-    tok: Any = None,
-    tok_root: Optional[Path] = None,
-    tokenizer_path: Optional[Path] = None,
+    vocab_size: int,
+    allowed_vocab_sizes: Tuple[int, ...],
+    special_ids: Set[int],
+    get_tokenizer_sha256: Callable[[], Optional[str]],
+    lookup_token: Optional[Callable[[str], Optional[int]]],
+    sha_label: str,
+    vocab_label: str,
+    missing_vocab_msg: str,
+    strict_sha_type: bool,
     allow_special: bool = False,
 ) -> Tuple[int, ...]:
-    """Load and validate output-token suppression JSON files against Qwen4's vocabulary."""
+    """Shared parser/validator for output-token suppression JSON files (Qwen3.8, Gemma 4, Qwen4)."""
     if not paths:
         return ()
     vsize = int(vocab_size)
+    sha_loaded = False
     tok_sha: Optional[str] = None
-    special_ids: Set[int] = set(range(248044, vsize))
-    if tok is not None:
-        raw_sp = getattr(tok, "special_tokens", None)
-        if isinstance(raw_sp, dict):
-            for sid in raw_sp.values():
-                if isinstance(sid, int) and not isinstance(sid, bool) and 0 <= sid < vsize:
-                    special_ids.add(sid)
-        tok_fn = getattr(tok, "token_to_id", None)
-        if callable(tok_fn):
-            for cname in PROTECTED_CONTROL_TOKENS:
-                ctid = tok_fn(cname)
-                if isinstance(ctid, int) and not isinstance(ctid, bool) and 0 <= ctid < vsize:
-                    special_ids.add(ctid)
-
     merged: Set[int] = set()
     for p in paths:
         path = Path(p)
@@ -613,7 +587,7 @@ def load_qwen4_suppress_tokens(
             raise YasakaniError("%s: expected a JSON array or object" % path)
         if "vocab_size" in data:
             vs = data["vocab_size"]
-            if isinstance(vs, bool) or vs != vsize:
+            if isinstance(vs, bool) or vs not in allowed_vocab_sizes:
                 raise YasakaniError("%s: vocab_size %r does not match %d" % (path, vs, vsize))
         if "tokenizer_sha256" in data:
             want = data["tokenizer_sha256"]
@@ -622,18 +596,17 @@ def load_qwen4_suppress_tokens(
                 if isinstance(want, str)
                 else (want if isinstance(want, list) and all(isinstance(s, str) for s in want) else None)
             )
-            if allowed is None:
+            if strict_sha_type and allowed is None:
                 raise YasakaniError("%s: tokenizer_sha256 must be a string or JSON array of strings" % path)
-            if tok_sha is None:
-                tok_sha = _active_qwen4_tokenizer_hash(tok_root=tok_root, tokenizer_path=tokenizer_path, tok=tok)
-            if tok_sha is None:
+            if not sha_loaded:
+                tok_sha = get_tokenizer_sha256()
+                sha_loaded = True
+            if strict_sha_type and tok_sha is None:
                 raise YasakaniError(
                     "%s: tokenizer_sha256 specified but no active tokenizer file was found to verify against" % path
                 )
-            if tok_sha not in allowed:
-                raise YasakaniError(
-                    "%s: tokenizer SHA-256 (%s) does not match expected %r" % (path, tok_sha, want)
-                )
+            if allowed is None or tok_sha not in allowed:
+                raise YasakaniError("%s: %s SHA-256 (%s) does not match expected %r" % (path, sha_label, tok_sha, want))
         found = False
         for key in ("target_token_ids", "suppress_tokens", "token_ids"):
             if key in data:
@@ -650,13 +623,12 @@ def load_qwen4_suppress_tokens(
             raw_toks = data["tokens"]
             if not isinstance(raw_toks, list) or not all(isinstance(t, str) for t in raw_toks):
                 raise YasakaniError("%s: 'tokens' must be a JSON array of strings" % path)
-            tok_fn = getattr(tok, "token_to_id", None) if tok is not None else None
-            if not callable(tok_fn):
-                raise YasakaniError("%s: 'tokens' requires a Qwen4 tokenizer vocabulary" % path)
+            if lookup_token is None:
+                raise YasakaniError("%s: %s" % (path, missing_vocab_msg))
             for t in raw_toks:
-                tid = tok_fn(t)
+                tid = lookup_token(t)
                 if tid is None or isinstance(tid, bool) or not isinstance(tid, int):
-                    raise YasakaniError("%s: token %r not found as a single token in Qwen4 vocabulary" % (path, t))
+                    raise YasakaniError("%s: token %r not found as a single token in %s" % (path, t, vocab_label))
                 if tid < 0 or tid >= vsize:
                     raise YasakaniError("%s: token %r maps to out-of-range ID %d" % (path, t, tid))
                 merged.add(tid)
@@ -682,6 +654,49 @@ def load_qwen4_suppress_tokens(
     return tuple(sorted(merged))
 
 
+def load_qwen4_suppress_tokens(
+    paths: Sequence[Path],
+    *,
+    vocab_size: int = QWEN4_VOCAB_SIZE,
+    tok: Any = None,
+    tok_root: Optional[Path] = None,
+    tokenizer_path: Optional[Path] = None,
+    allow_special: bool = False,
+) -> Tuple[int, ...]:
+    """Load and validate output-token suppression JSON files against Qwen4's vocabulary."""
+    if not paths:
+        return ()
+    vsize = int(vocab_size)
+    special_ids: Set[int] = set(range(248044, vsize))
+    tok_fn = getattr(tok, "token_to_id", None) if tok is not None else None
+    if tok is not None:
+        raw_sp = getattr(tok, "special_tokens", None)
+        if isinstance(raw_sp, dict):
+            for sid in raw_sp.values():
+                if isinstance(sid, int) and not isinstance(sid, bool) and 0 <= sid < vsize:
+                    special_ids.add(sid)
+        if callable(tok_fn):
+            for cname in PROTECTED_CONTROL_TOKENS:
+                ctid = tok_fn(cname)
+                if isinstance(ctid, int) and not isinstance(ctid, bool) and 0 <= ctid < vsize:
+                    special_ids.add(ctid)
+    return _parse_suppress_files(
+        paths,
+        vocab_size=vsize,
+        allowed_vocab_sizes=(vsize,),
+        special_ids=special_ids,
+        get_tokenizer_sha256=lambda: _active_qwen4_tokenizer_hash(
+            tok_root=tok_root, tokenizer_path=tokenizer_path, tok=tok
+        ),
+        lookup_token=tok_fn if callable(tok_fn) else None,
+        sha_label="tokenizer",
+        vocab_label="Qwen4 vocabulary",
+        missing_vocab_msg="'tokens' requires a Qwen4 tokenizer vocabulary",
+        strict_sha_type=True,
+        allow_special=allow_special,
+    )
+
+
 def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_special: bool = False) -> Tuple[int, ...]:
     """Read one or more suppression JSON files (ID array, target_token_ids/suppress_tokens/token_ids, or exact tokens)."""
     if not paths:
@@ -693,66 +708,16 @@ def load_suppress_tokens(paths: Sequence[Path], pack: ModelPack, *, allow_specia
         special_ids = (special_ids - set(EOS_IDS) - {IM_START}) | set(pack.eos_ids)
         if getattr(pack, "is_gemma4", False):
             special_ids = special_ids | {getattr(pack, "snap_tok", GEMMA4_TURN_START)}
-    merged: Set[int] = set()
-    for p in paths:
-        path = Path(p)
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            raise YasakaniError("cannot read suppression mask %s: %s" % (path, exc)) from exc
-        if isinstance(data, list):
-            merged.update(_validate_int_ids(data, path, vsize))
-            continue
-        if not isinstance(data, dict):
-            raise YasakaniError("%s: expected a JSON array or object" % path)
-        if "vocab_size" in data:
-            vs = data["vocab_size"]
-            if isinstance(vs, bool) or vs not in (vsize, pvsize):
-                raise YasakaniError("%s: vocab_size %r does not match %d" % (path, vs, vsize))
-        if "tokenizer_sha256" in data:
-            want = data["tokenizer_sha256"]
-            allowed = [want] if isinstance(want, str) else (want if isinstance(want, list) and all(isinstance(s, str) for s in want) else None)
-            if allowed is None or tok_sha not in allowed:
-                raise YasakaniError("%s: tokenizer.json SHA-256 (%s) does not match expected %r" % (path, tok_sha, want))
-        found = False
-        for key in ("target_token_ids", "suppress_tokens", "token_ids"):
-            if key in data:
-                ids = _validate_int_ids(data[key], path, vsize)
-                if key == "target_token_ids" and "n_target" in data:
-                    nt = data["n_target"]
-                    if isinstance(nt, bool) or not isinstance(nt, int) or len(ids) != nt:
-                        raise YasakaniError("%s: n_target (%r) does not match target_token_ids length (%d)" % (path, nt, len(ids)))
-                merged.update(ids)
-                found = True
-        if "tokens" in data:
-            raw_toks = data["tokens"]
-            if not isinstance(raw_toks, list) or not all(isinstance(t, str) for t in raw_toks):
-                raise YasakaniError("%s: 'tokens' must be a JSON array of strings" % path)
-            if not vocab:
-                raise YasakaniError("%s: 'tokens' requires a valid tokenizer.json vocabulary" % path)
-            for tok in raw_toks:
-                if tok not in vocab:
-                    raise YasakaniError("%s: token %r not found as a single token in tokenizer.json" % (path, tok))
-                tid = vocab[tok]
-                if tid < 0 or tid >= vsize:
-                    raise YasakaniError("%s: token %r maps to out-of-range ID %d" % (path, tok, tid))
-                merged.add(tid)
-            found = True
-        if not found:
-            raise YasakaniError(
-                "%s: expected a JSON array of IDs or an object with 'target_token_ids', 'suppress_tokens', 'token_ids', or 'tokens'" % path
-            )
-    remaining = vsize - len(merged)
-    if remaining < MIN_UNSUPPRESSED_TOKENS:
-        raise YasakaniError(
-            "suppression mask must leave at least %d unmasked token IDs (got %d)" % (MIN_UNSUPPRESSED_TOKENS, remaining)
-        )
-    if not allow_special:
-        blocked = sorted(merged & special_ids)
-        if blocked:
-            sample = ", ".join(str(i) for i in blocked[:5])
-            extra = " (+%d more)" % (len(blocked) - 5) if len(blocked) > 5 else ""
-            raise YasakaniError(
-                "suppression mask includes special/control/EOS token ID(s) %s%s; pass --allow-suppress-special to override" % (sample, extra)
-            )
-    return tuple(sorted(merged))
+    return _parse_suppress_files(
+        paths,
+        vocab_size=vsize,
+        allowed_vocab_sizes=(vsize, pvsize),
+        special_ids=special_ids,
+        get_tokenizer_sha256=lambda: tok_sha,
+        lookup_token=vocab.get if vocab else None,
+        sha_label="tokenizer.json",
+        vocab_label="tokenizer.json",
+        missing_vocab_msg="'tokens' requires a valid tokenizer.json vocabulary",
+        strict_sha_type=False,
+        allow_special=allow_special,
+    )

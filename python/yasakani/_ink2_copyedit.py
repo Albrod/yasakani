@@ -3,7 +3,7 @@
 """Copy decoding as the main path for edits (Inkling-2 binding; greedy and seeded sampling; opt-in, "off" leaves the engine as it was).
 
     from yasakani import _ink2_copyedit as ce
-    ce.enable(native, "auto", min_match=8)   # "off": the class spec_step again, nothing of this module on the instance
+    ce.enable(native, "auto", min_match=8)   # "off" / ce.disable(native): clears native._copy_controller
     accepted, nxt, _ = native.spec_step(anchor, pick)       # unchanged call
     ce.stats(native, reset=False)
 
@@ -29,7 +29,6 @@ Greedy and sampled steps learn separate acceptance rates (sampling at temperatur
 
 import os
 import time
-import types
 
 from . import _ink2_copy as base
 
@@ -129,11 +128,11 @@ class Spec(base.CopySpec):
         return p + 1, chain, ln, cursor
 
 
-def _copy_pass(self, anchor, chain, W, pick):
+def _copy_pass(native, anchor, chain, W, pick):
     """One copy pass of the anchor and chain[:W] -> (accepted count, next token).  The positions after the kept ones are dropped."""
-    F = len(self.seen_ids)
+    F = len(native.seen_ids)
     ids = [anchor] + chain[:W]
-    _, top, _ = self.step_many(ids, logits=False)
+    _, top, _ = native.step_many(ids, logits=False)
     acc = 0
     if pick is None:
         while acc < W and int(top[acc]) == chain[acc]:
@@ -141,129 +140,119 @@ def _copy_pass(self, anchor, chain, W, pick):
         nxt = int(top[acc])
     else:
         while True:
-            y = int(pick(self._row_logits(acc)))      # one draw per emitted token, in output order
+            y = int(pick(native._row_logits(acc)))      # one draw per emitted token, in output order
             if acc < W and y == chain[acc]:
                 acc += 1
                 continue
             nxt = y
             break
     if acc < W:
-        self.truncate(F + 1 + acc)
+        native.truncate(F + 1 + acc)
     return acc, nxt
 
 
-def _spec_step(self, anchor, pick=None, want_logits=False):
-    cp = self.__dict__.get("_copy")
-    orig = type(self).spec_step
-    if cp is None or want_logits:
-        return orig(self, anchor, pick, want_logits)
-    anchor = int(anchor)
-    sampled = pick is not None
-    ctl = cp.ctl_s if sampled else cp.ctl
-    st = cp.stats
-    st["steps"] += 1
-    st["sampled_steps"] += 1 if sampled else 0
-    th = time.perf_counter()
-    seen = self.seen_ids
-    F = len(seen)
-    prop = cp.lookup(seen, anchor)
-    W, long_ = 0, False
-    if prop is not None:
-        src, chain, ln, cursor = prop
-        bucket = base.bucket_of(ln)
-        st["proposals"] += 1
-        st["cursor"] += 1 if cursor else 0
-        if ln >= cp.min_match:                         # fresh lookup or cursor: a match of at least min_match ids
-            long_ = ln >= LONG_MATCH
-            count = min(len(chain), self.max_step_rows - 1, self.rollback)
-            if long_:
-                W = ctl.choose(count, bucket, cursor, LONG_W_DRAFTING if base._drafting_now(self) else 1, MARGIN_LONG)
+class CopyEditController(Spec):
+    """Per-instance copy-edit controller owned via native._copy_controller (no class or method monkey-patching)."""
+
+    def __init__(self, max_w, min_match=DEFAULT_MIN, *, max_pos=1 << 30):
+        super().__init__(max_w, min_match=min_match)
+        self.max_pos = int(max_pos)
+
+    def on_reset(self):
+        self.reset()
+
+    def on_truncate(self, seen, n):
+        n = int(n)
+        if 0 <= n <= len(seen):
+            self.truncate(seen, n)
+
+    def step(self, native, anchor, pick=None, fallback_step=None):
+        """Run one spec_step with copy-edit proposals, falling back to fallback_step (or native._drafter_spec_step)."""
+        if fallback_step is None:
+            fallback_step = native._drafter_spec_step
+        anchor = int(anchor)
+        sampled = pick is not None
+        ctl = self.ctl_s if sampled else self.ctl
+        st = self.stats
+        st["steps"] += 1
+        st["sampled_steps"] += 1 if sampled else 0
+        th = time.perf_counter()
+        seen = native.seen_ids
+        F = len(seen)
+        prop = self.lookup(seen, anchor)
+        W, long_ = 0, False
+        if prop is not None:
+            src, chain, ln, cursor = prop
+            bucket = base.bucket_of(ln)
+            st["proposals"] += 1
+            st["cursor"] += 1 if cursor else 0
+            if ln >= self.min_match:                         # fresh lookup or cursor: a match of at least min_match ids
+                long_ = ln >= LONG_MATCH
+                count = min(len(chain), native.max_step_rows - 1, native.rollback)
+                if long_:
+                    W = ctl.choose(count, bucket, cursor, LONG_W_DRAFTING if base._drafting_now(native) else 1, MARGIN_LONG)
+                else:
+                    W = ctl.choose(count, bucket, cursor, MIN_W_DRAFTER if base._drafting_now(native) else 1, MARGIN)
+                if W and F + W + 1 > self.max_pos:
+                    W = 0
             else:
-                W = ctl.choose(count, bucket, cursor, MIN_W_DRAFTER if base._drafting_now(self) else 1, MARGIN)
-            if W and F + W + 1 > self._copy_maxpos:
-                W = 0
-        else:
-            st["skipped_short"] += 1
-    if W:
+                st["skipped_short"] += 1
+        if W:
+            host = time.perf_counter() - th
+            t0 = time.perf_counter()
+            acc, nxt = _copy_pass(native, anchor, chain, W, pick)
+            dt = time.perf_counter() - t0
+            th = time.perf_counter()
+            ctl.time_pass(W + 1, 1e3 * dt)
+            ctl.learn(acc, W, bucket, cursor)
+            self.follow(src, native.seen_ids, nxt, F, acc + 1)
+            st["copy_passes"] += 1
+            st["long_copy_passes"] += 1 if long_ else 0
+            st["sampled_copy_passes"] += 1 if sampled else 0
+            st["sampled_copy_accepted"] += acc if sampled else 0
+            st["copy_rows"] += W
+            st["copy_accepted"] += acc
+            st["copy_tokens"] += acc + 1
+            st["copy_ms"] += 1e3 * dt
+            st["w_hist"][W] = st["w_hist"].get(W, 0) + 1
+            ss = getattr(native, "_sstats", None)
+            if ss is not None:
+                ss["passes"] += 1
+                ss["tokens"] += 1 + acc
+                ss["copy_passes"] = ss.get("copy_passes", 0) + 1
+                ss["copy_tokens"] = ss.get("copy_tokens", 0) + 1 + acc
+            st["host_ms"] += 1e3 * (host + time.perf_counter() - th)
+            return chain[:acc], nxt, None
+        ss = getattr(native, "_sstats", None)
+        a0 = ss["active_passes"] if ss is not None else 0
         host = time.perf_counter() - th
         t0 = time.perf_counter()
-        acc, nxt = _copy_pass(self, anchor, chain, W, pick)
+        accepted, nxt, lg = fallback_step(anchor, pick, False)
         dt = time.perf_counter() - t0
         th = time.perf_counter()
-        ctl.time_pass(W + 1, 1e3 * dt)
-        ctl.learn(acc, W, bucket, cursor)
-        cp.follow(src, self.seen_ids, nxt, F, acc + 1)
-        st["copy_passes"] += 1
-        st["long_copy_passes"] += 1 if long_ else 0
-        st["sampled_copy_passes"] += 1 if sampled else 0
-        st["sampled_copy_accepted"] += acc if sampled else 0
-        st["copy_rows"] += W
-        st["copy_accepted"] += acc
-        st["copy_tokens"] += acc + 1
-        st["copy_ms"] += 1e3 * dt
-        st["w_hist"][W] = st["w_hist"].get(W, 0) + 1
-        ss = getattr(self, "_sstats", None)
-        if ss is not None:
-            ss["passes"] += 1
-            ss["tokens"] += 1 + acc
-            ss["copy_passes"] = ss.get("copy_passes", 0) + 1
-            ss["copy_tokens"] = ss.get("copy_tokens", 0) + 1 + acc
+        ne = len(accepted) + 1
+        ss = getattr(native, "_sstats", None)
+        ctl.time_other(1e3 * dt, ne, ss is not None and ss["active_passes"] > a0)
+        st["other_steps"] += 1
+        st["other_tokens"] += ne
+        st["other_ms"] += 1e3 * dt
+        if prop is not None:
+            emitted = list(accepted) + [nxt]
+            n = min(ne, len(chain))
+            m = 0
+            while m < n and emitted[m] == chain[m]:
+                m += 1
+            ctl.learn(m, n if m == n else m + 1, bucket, cursor)
+            st["shadow_trials"] += n if m == n else m + 1
+            st["shadow_matched"] += m
+            self.follow(src, native.seen_ids, nxt, F, ne)
+        else:
+            self.cur = -1
         st["host_ms"] += 1e3 * (host + time.perf_counter() - th)
-        return chain[:acc], nxt, None
-    ss = getattr(self, "_sstats", None)
-    a0 = ss["active_passes"] if ss is not None else 0
-    host = time.perf_counter() - th
-    t0 = time.perf_counter()
-    accepted, nxt, lg = orig(self, anchor, pick, False)
-    dt = time.perf_counter() - t0
-    th = time.perf_counter()
-    ne = len(accepted) + 1
-    ss = getattr(self, "_sstats", None)
-    ctl.time_other(1e3 * dt, ne, ss is not None and ss["active_passes"] > a0)
-    st["other_steps"] += 1
-    st["other_tokens"] += ne
-    st["other_ms"] += 1e3 * dt
-    if prop is not None:
-        emitted = list(accepted) + [nxt]
-        n = min(ne, len(chain))
-        m = 0
-        while m < n and emitted[m] == chain[m]:
-            m += 1
-        ctl.learn(m, n if m == n else m + 1, bucket, cursor)
-        st["shadow_trials"] += n if m == n else m + 1
-        st["shadow_matched"] += m
-        cp.follow(src, self.seen_ids, nxt, F, ne)
-    else:
-        cp.cur = -1
-    st["host_ms"] += 1e3 * (host + time.perf_counter() - th)
-    return accepted, nxt, lg
-
-
-def _install(cls):
-    """Keeps the index in step with reset / truncate (once per class)."""
-    if getattr(cls, "_copyedit_hooks", False):
-        return
-    orig_reset, orig_truncate = cls.reset, cls.truncate
-
-    def reset(self):
-        cp = self.__dict__.get("_copy")
-        if cp is not None:
-            cp.reset()
-        return orig_reset(self)
-
-    def truncate(self, n):
-        cp = self.__dict__.get("_copy")
-        if cp is not None and 0 <= int(n) <= len(self.seen_ids):
-            cp.truncate(self.seen_ids, int(n))
-        return orig_truncate(self, n)
-
-    reset.__doc__, truncate.__doc__ = orig_reset.__doc__, orig_truncate.__doc__
-    cls.reset, cls.truncate = reset, truncate
-    cls._copyedit_hooks = True
+        return accepted, nxt, lg
 
 
 def mode_of(value=None, environ=None):
-    import os
     env = os.environ if environ is None else environ
     v = value if value not in (None, "") else env.get(ENV, "")
     v = (v or DEFAULT_MODE).strip().lower()
@@ -273,7 +262,6 @@ def mode_of(value=None, environ=None):
 
 
 def min_of(value=None, environ=None):
-    import os
     env = os.environ if environ is None else environ
     v = value if value not in (None, "") else (env.get(MIN_ENV) or "").strip()
     if v in (None, ""):
@@ -293,26 +281,31 @@ def max_rows_of(native):
     return FLASH_SAFE_ROWS if getattr(native, "flash_attn", 0) else 1 << 20
 
 
+def disable(native):
+    """Disable copy decoding on this engine instance (leaves class and other instances untouched)."""
+    if getattr(native, "_copy_controller", None) is not None:
+        native._copy_controller = None
+    return {"mode": "off"}
+
+
 def enable(native, mode, min_match=DEFAULT_MIN):
-    """mode "auto": copy passes on this engine instance; "off": the instance's spec_step is the class method again."""
+    """mode "auto": attach a CopyEditController on this engine instance; "off": clear it."""
     mode = str(mode).strip().lower()
     if mode not in MODES:
         raise ValueError("copy mode must be auto or off")
     if mode == "off":
-        native.__dict__.pop("_copy", None)
-        native.__dict__.pop("spec_step", None)
-        return {"mode": "off"}
+        return disable(native)
     if int(getattr(native, "abi", 0)) < 2 or native.max_step_rows < 2:
         raise RuntimeError("copy decoding needs passes of several rows (DLL version 2)")
-    _install(type(native))
-    native._copy = Spec(max(1, min(native.max_step_rows - 1, native.rollback, max_rows_of(native) - 1)), min_match)
-    native._copy_maxpos = int(native.lib_max_positions())
-    native.spec_step = types.MethodType(_spec_step, native)
-    return {"mode": "auto", "min_match": int(min_match), "ladder": native._copy.ctl.ladder}
+    max_w = max(1, min(native.max_step_rows - 1, native.rollback, max_rows_of(native) - 1))
+    max_pos = int(native.lib_max_positions())
+    ctl = CopyEditController(max_w, min_match, max_pos=max_pos)
+    native._copy_controller = ctl
+    return {"mode": "auto", "min_match": int(min_match), "ladder": ctl.ctl.ladder}
 
 
 def stats(native, reset=False):
-    cp = native.__dict__.get("_copy")
+    cp = getattr(native, "_copy_controller", None)
     if not isinstance(cp, Spec):
         return {}
     out = dict(cp.stats)
@@ -327,16 +320,17 @@ def stats(native, reset=False):
 
 def calibrate(native, reps=2):
     """Measures the pass sizes of the ladder on the current state (unchanged afterwards) for both controllers -> {R: ms}."""
-    cp = native.__dict__.get("_copy")
+    cp = getattr(native, "_copy_controller", None)
     if not isinstance(cp, Spec):
         raise RuntimeError("enable(native, 'auto') first")
     if native.position() < 1:
         raise RuntimeError("calibrate needs a position seen")
     pos = native.position()
+    max_pos = getattr(cp, "max_pos", 1 << 30)
     out = {}
     for W in cp.ctl.ladder:
         R = W + 1
-        if R > native.max_step_rows or pos + R > native._copy_maxpos:
+        if R > native.max_step_rows or pos + R > max_pos:
             continue
         ts = []
         for k in range(reps + 1):

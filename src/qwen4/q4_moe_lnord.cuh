@@ -144,15 +144,6 @@ inline size_t q4_lnord_matrix_bytes(int N, int Kc, int K) {
   return static_cast<size_t>(N) * static_cast<size_t>(Kc) * static_cast<size_t>(K) / 16u;
 }
 
-// Pack row-major trellis code stream `words[rows, Kc/256, 4*K]` (FORMAT.md layout="row")
-// directly into YASAKANI LNORD `lno` uint4 layout matching `lnord.cu::lnord_build_kernel`.
-// Works for a single matrix [N, Kc] or an expert stack [E, N, Kc] (call per expert or batched).
-void launch_q4_lnord_pack_from_row(
-    const uint32_t* d_row_words,  // [E, N, Kc/256, 4*K]
-    int E, int N, int Kc, int K,
-    uint4* d_lno_out,             // [E, (N/16) * (Kc/512) * 2 * (K/2) * 32]
-    cudaStream_t s);
-
 struct Q4MoeLnordWeights {
   int K = 6;        // Legacy symmetric default: 4 (2-bit), 6 (3-bit), or 8 (4-bit)
   int K_w13 = 0;    // Optional asymmetric W13 trellis width in {4, 6, 8}; 0 -> falls back to K
@@ -209,16 +200,6 @@ struct Q4MoeLnordWorkspace {
   cudaError_t allocate(int max_tokens, int H = 2048, int I = 512);
   void free_all();
 };
-
-void launch_q4_moe_lnord(
-    const float* x,                // [T, H]
-    const uint32_t* d_eid,         // [T, 8]
-    const float* d_ew,             // [T, 8]
-    const Q4MoeLnordWeights& W,
-    float* out,                    // [T, H]
-    int T, int K_top,
-    Q4MoeLnordWorkspace& ws,
-    cudaStream_t s);
 
 // Ultra-Fast Fused-9 Single-Wave M=1 & 170-CTA Persistent M=2..32 LNORD MoE + Shared + MLP HC_combine_norm!
 //   - If `pre_rotated_in == true`, consumes ws.d_qx_in / ws.d_alpha_in directly (skips rot_in_a8!).

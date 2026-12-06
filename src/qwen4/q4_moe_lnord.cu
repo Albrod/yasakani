@@ -482,52 +482,6 @@ __device__ __forceinline__ void lno_mma_s8(int* d, const unsigned* a, uint2 b) {
 }
 
 // ============================================================================
-// Packer: row-major trellis code stream [E, N, Kc/256, 4*K] -> LNORD `lno`
-// Exact same mapping as `repack.cu` + `lnord.cu::lnord_build_kernel`!
-// ============================================================================
-template <int K>
-__global__ void k_q4_lnord_pack_row(
-    const uint32_t* __restrict__ row_words, int E, int N, int Kc, uint4* __restrict__ out) {
-  constexpr int NU = K / 2;
-  const int G  = Kc / 512;
-  const int KS = Kc / 256;
-  const int ntiles = N / 16;
-  const long long per_e = static_cast<long long>(ntiles) * G * 2 * 32;
-  const long long id    = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (id >= static_cast<long long>(E) * per_e) return;
-
-  const int e = static_cast<int>(id / per_e);
-  long long rem = id % per_e;
-  const int lane = static_cast<int>(rem & 31); rem >>= 5;
-  const int blk  = static_cast<int>(rem & 1);  rem >>= 1;
-  const int g    = static_cast<int>(rem % G);
-  const int tile16 = static_cast<int>(rem / G);
-  const int gi  = lane >> 2;
-  const int tig = lane & 3;
-  const int ks  = 2 * g + blk;
-  const int wps = 4 * K;
-
-  const uint32_t* ew = row_words + static_cast<size_t>(e) * N * KS * wps;
-  unsigned w[2 * K];
-  #pragma unroll
-  for (int rr = 0; rr < 2; ++rr) {
-    const int row = tile16 * 16 + gi + 8 * rr;
-    const uint32_t* seqp = ew + (static_cast<size_t>(row) * KS + ks) * wps;
-    #pragma unroll
-    for (int k = 0; k < K; ++k) {
-      w[rr * K + k] = seqp[K * tig + k];
-    }
-  }
-  const size_t e_lno_stride = static_cast<size_t>(ntiles) * G * 2 * NU * 32;
-  uint4* o = out + static_cast<size_t>(e) * e_lno_stride
-                 + ((static_cast<size_t>(tile16) * G + g) * 2 + blk) * NU * 32 + lane;
-  #pragma unroll
-  for (int u = 0; u < NU; ++u) {
-    o[32 * u] = make_uint4(w[4 * u], w[4 * u + 1], w[4 * u + 2], w[4 * u + 3]);
-  }
-}
-
-// ============================================================================
 // Stage 0: Token-Shared Input H512 Rotation + INT8 Group-512 Quantization
 //   Executed STRICTLY ONCE per token, shared across all 8 active experts!
 //   Grid: (T), Block: 128 (4 warps = 4 blocks of 512 for H=2048!)
@@ -4721,18 +4675,6 @@ void dispatch_lnord_prefill(
 
 }  // namespace
 
-void launch_q4_lnord_pack_from_row(
-    const uint32_t* d_row_words, int E, int N, int Kc, int K, uint4* d_lno_out, cudaStream_t s) {
-  const long long total = static_cast<long long>(E) * (N / 16) * (Kc / 512) * 2 * 32;
-  const unsigned nb = static_cast<unsigned>((total + 255) / 256);
-  switch (K) {
-    case 4: k_q4_lnord_pack_row<4><<<nb, 256, 0, s>>>(d_row_words, E, N, Kc, d_lno_out); break;
-    case 6: k_q4_lnord_pack_row<6><<<nb, 256, 0, s>>>(d_row_words, E, N, Kc, d_lno_out); break;
-    case 8: k_q4_lnord_pack_row<8><<<nb, 256, 0, s>>>(d_row_words, E, N, Kc, d_lno_out); break;
-    default: throw std::runtime_error("launch_q4_lnord_pack_from_row: K must be 4, 6, or 8");
-  }
-}
-
 void launch_q4_moe_lnord_fused9(
     const float* x, const uint32_t* d_eid, const float* d_ew,
     const Q4MoeLnordWeights& W, const Q4MoeLnordShared* sh_opt, const Q4MoeLnordHcDesc* hc_opt,
@@ -4763,13 +4705,6 @@ void launch_q4_moe_lnord_fused9(
   } else {
     dispatch_lnord_fused_sh<0>(x, d_eid, d_ew, W, k_w13, k_w2, nullptr, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
   }
-}
-
-void launch_q4_moe_lnord(
-    const float* x, const uint32_t* d_eid, const float* d_ew,
-    const Q4MoeLnordWeights& W, float* out, int T, int K_top,
-    Q4MoeLnordWorkspace& ws, cudaStream_t s) {
-  launch_q4_moe_lnord_fused9(x, d_eid, d_ew, W, nullptr, nullptr, out, T, K_top, false, ws, s, false);
 }
 
 }  // namespace yskn_q4

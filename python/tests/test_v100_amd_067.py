@@ -164,7 +164,7 @@ class TestGpuRocmSysfsFallback(unittest.TestCase):
 class TestInkling2AmdFastAuto(unittest.TestCase):
     def test_fast_auto_caps_and_rocm_arches(self):
         # Preserve exact NVIDIA FAST_AUTO_CAPS contract
-        self.assertEqual(ink.FAST_AUTO_CAPS, ((7, 0), (8, 6), (8, 9), (12, 0)))
+        self.assertEqual(ink.FAST_AUTO_CAPS, ((7, 0), (8, 6), (8, 9), (12, 0), (12, 1)))
 
         for arch in ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "GFX1201"):
             self.assertTrue(ink.is_fast_rocm_arch(arch), arch)
@@ -271,10 +271,13 @@ class TestCmakeAndHipSourceGuards(unittest.TestCase):
         self.assertIn('YSKN_Q4_COMPILED_ARCHS="${_yskn_q4_compiled_archs}"', cm)
         self.assertIn("YSKN_Q4_HAS_PDL=${_yskn_q4_has_pdl}", cm)
         self.assertIn("CMAKE_MATCH_1 GREATER_EQUAL 90", cm)
-        # 4. YSKN_HIP_INK2 target and preserved YSKN_WITH_INK2 error message
+        # 4. Unified cuBLAS-free yskn_inkling2 target (CUDA/HIP/Host) and retired YSKN_WITH_INK2 guard
+        self.assertIn("option(YSKN_BUILD_INK2", cm)
         self.assertIn("option(YSKN_HIP_INK2", cm)
+        self.assertIn("option(YSKN_INK2_HOST_ONLY", cm)
         self.assertIn("add_library(yskn_inkling2 SHARED", cm)
-        self.assertIn("YSKN_WITH_INK2 builds on Linux CUDA only", cm)
+        self.assertIn("YSKN_WITH_INK2 has been retired", cm)
+        self.assertNotIn("CUDA::cublas", cm)
         # 5. YSKN_Q4_EMBED_PTX option (ON by default, gates compute_89 PTX)
         self.assertIn('option(YSKN_Q4_EMBED_PTX "Embed compute_89 forward-compatibility PTX in yskn_qwen4" ON)', cm)
         self.assertIn('if(YSKN_Q4_EMBED_PTX AND ("89" IN_LIST YSKN_Q4_CUDA_ARCHITECTURES', cm)

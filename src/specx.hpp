@@ -17,7 +17,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "engine.hpp"
 #include "engine35.hpp"
 #include "engine_gemma4.hpp"
 #include "copy_index.hpp"
@@ -158,7 +157,6 @@ private:
   uint64_t tkey(int32_t a, int32_t b, int32_t c) const { return ((uint64_t)(uint32_t)a * (uint64_t)V_ + (uint64_t)(uint32_t)b) * (uint64_t)V_ + (uint64_t)(uint32_t)c; }
   uint64_t bkey(int32_t a, int32_t b) const { return (uint64_t)(uint32_t)a * (uint64_t)V_ + (uint64_t)(uint32_t)b; }
 };
-using Specx = SpecxT<Engine>;
 using Specx35 = SpecxT<Engine35>;
 using SpecxGemma4 = SpecxT<EngineGemma4>;
 }

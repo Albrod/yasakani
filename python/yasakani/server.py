@@ -46,8 +46,9 @@ import numpy as np
 
 from . import anthropic, grammar, responses, steer
 from ._native import YasakaniError
+from .api_common import SamplingAndLimits, SingleToolGate, make_tool_call_id, parse_sampling_and_limits
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
-                   clean_tools, parse_num as _num, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P)
+                   clean_tools, parse_num as _num)
 
 MAX_BODY = 64 * 1024 * 1024
 LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
@@ -276,6 +277,11 @@ class ServerConfig:
             from .qwen4_runner import configure_server_config
             configure_server_config(self)
 
+    @property
+    def supports_response_format(self) -> bool:
+        """Whether ``response_format`` / ``output_config.format`` constrained decoding is supported."""
+        return not self.hf_inkling2
+
 
 class ApiState:
     def __init__(self, cfg: ServerConfig):
@@ -300,7 +306,8 @@ class SingleServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> ChatParams:
+def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
+                       _limits: Optional[SamplingAndLimits] = None) -> ChatParams:
     """``images``: image input is configured.  Without it an image part is refused here, before the request waits for the GPU."""
     if not isinstance(body, dict):
         raise RequestError("the request body must be a JSON object")
@@ -338,16 +345,11 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
         response_format = grammar.validate_response_format(rf_raw)
     except ValueError as ex:
         raise RequestError(str(ex)) from ex
-    if response_format is not None and getattr(cfg, "hf_inkling2", False):
+    if response_format is not None and not getattr(cfg, "supports_response_format", not getattr(cfg, "hf_inkling2", False)):
         raise RequestError("response_format %r is not supported for Inkling-2" % response_format.get("type"))
     messages = clean_messages(body.get("messages"), images=images, tool_ids=bool(getattr(cfg, "keep_tool_ids", False)),
                               vision_parts=bool(getattr(cfg, "vision_parts", False)), vision_problem=getattr(cfg, "vision_problem", ""))
-    mt = body.get("max_completion_tokens")
-    if mt is None:
-        mt = body.get("max_tokens")
-    max_tokens = cfg.default_max_tokens if mt is None else _num({"v": mt}, "v", None, 1, None, int)
-    if cfg.max_tokens_cap:
-        max_tokens = min(max_tokens, int(cfg.max_tokens_cap))
+    limits = _limits if _limits is not None else parse_sampling_and_limits(body, cfg)
     stream_opts = body.get("stream_options")
     if stream_opts is not None and not isinstance(stream_opts, dict):
         raise RequestError("stream_options must be an object")
@@ -398,16 +400,14 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
     if tb is None:
         tb = kw_tb
     thinking_budget = cfg.default_thinking_budget if tb is None else _num({"thinking_budget": tb}, "thinking_budget", 0, 0, None, int)
-    seed = body.get("seed")
-    d = getattr(cfg, "sampling_defaults", None) or {}
     return ChatParams(
-        messages=messages, max_tokens=max_tokens,
-        temperature=_num(body, "temperature", d.get("temperature", DEFAULT_TEMPERATURE), 0.0, 2.0),
-        top_p=_num(body, "top_p", d.get("top_p", DEFAULT_TOP_P), 1e-6, 1.0),
-        top_k=_num(body, "top_k", d.get("top_k", DEFAULT_TOP_K), None, None, int),
-        min_p=_num(body, "min_p", 0.0, 0.0, 1.0),
-        seed=cfg.default_seed if seed is None else _num(body, "seed", 0, None, None, int),
-        stop=list(stop), ignore_eos=bool(body.get("ignore_eos", False)), loop_guard=body.get("loop_guard", True) is not False,
+        messages=messages, max_tokens=limits.max_tokens,
+        temperature=limits.temperature,
+        top_p=limits.top_p,
+        top_k=limits.top_k,
+        min_p=limits.min_p,
+        seed=limits.seed,
+        stop=list(stop), ignore_eos=limits.ignore_eos, loop_guard=limits.loop_guard,
         thinking_budget=thinking_budget, template_kwargs=kw, tools=tools,
         tool_choice="required" if tools and (choice == "required" or forced) else None,
         response_format=response_format,
@@ -416,18 +416,14 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False) -> C
 
 def seeded_tool_call_id(seed: int, index: int = 0) -> str:
     """Deterministic tool-call ID derived from ``seed`` and call ``index``."""
-    digest = hashlib.sha256(f"{int(seed)}:{int(index)}".encode("utf-8")).hexdigest()[:16]
-    return "call_" + digest
+    return make_tool_call_id("call_", seed, index)
 
 
 def tool_call_json(call: dict, index: Optional[int] = None, *, seed: Optional[int] = None,
                    call_index: Optional[int] = None) -> dict:
     """{"name", "arguments"} from the chat runner -> an OpenAI tool call (the arguments as a JSON string)."""
-    if seed is None:
-        call_id = "call_" + uuid.uuid4().hex[:24]
-    else:
-        slot = call_index if call_index is not None else (0 if index is None else index)
-        call_id = seeded_tool_call_id(seed, slot)
+    slot = call_index if call_index is not None else (0 if index is None else index)
+    call_id = make_tool_call_id("call_", seed, slot)
     d = dict(id=call_id, type="function",
              function=dict(name=call["name"], arguments=json.dumps(call["arguments"], ensure_ascii=False)))
     return d if index is None else dict(index=index, **d)
@@ -1048,9 +1044,12 @@ def make_handler(state: ApiState):
                     except Exception:
                         pass
 
+            single_tool_gate = SingleToolGate(enabled=not params.parallel_tool_calls, on_limit=cancel_active)
+
             class _ChatResponder:
-                def __init__(self, handler):
+                def __init__(self, handler, gate: SingleToolGate):
                     self.handler = handler
+                    self._gate = gate
                     self.cid = "chatcmpl-" + uuid.uuid4().hex[:24]
                     self.created = int(time.time())
                     self.stream = bool(body.get("stream"))
@@ -1081,17 +1080,24 @@ def make_handler(state: ApiState):
                             self._write_chunk_locked(delta=dict(role="assistant"))
 
                 def on_event(self, kind, item):
+                    if not self._gate.allow(kind):
+                        return
                     if not self.stream:
                         self.parts[kind].append(item)
+                        if kind == "tool_call":
+                            self._gate.after_tool_call()
                         return
                     self.start()
                     if kind == "tool_call":
                         self._chunk(delta={"tool_calls": [tool_call_json(item, self.n_calls, seed=params.seed)]})
                         self.n_calls += 1
+                        self._gate.after_tool_call()
                     else:
                         self._chunk(delta={"reasoning_content" if kind == "reasoning" else "content": item})
 
                 def finish(self, u):
+                    has_tools = (self.n_calls > 0) if self.stream else bool(self.parts["tool_call"])
+                    finish_reason = "tool_calls" if (self._gate.fired and has_tools) else u.finish
                     if self.stream:
                         self.start()
                         # the timings go with the last chunk, as with the llama.cpp server: the usage chunk when it is asked for,
@@ -1099,10 +1105,10 @@ def make_handler(state: ApiState):
                         stream_opts = body.get("stream_options")
                         with write_lock:
                             if isinstance(stream_opts, dict) and stream_opts.get("include_usage"):
-                                self._write_chunk_locked(delta={}, finish=u.finish)
+                                self._write_chunk_locked(delta={}, finish=finish_reason)
                                 self._write_chunk_locked(usage=usage_json(u), timings=timings_json(u))
                             else:
-                                self._write_chunk_locked(delta={}, finish=u.finish, timings=timings_json(u))
+                                self._write_chunk_locked(delta={}, finish=finish_reason, timings=timings_json(u))
                             self.handler.wfile.write(b"data: [DONE]\n\n")
                             self.handler.wfile.flush()
                             note_write()
@@ -1116,7 +1122,7 @@ def make_handler(state: ApiState):
                             if not msg["content"]:
                                 msg["content"] = None
                         self.handler._json(200, dict(id=self.cid, object="chat.completion", created=self.created, model=cfg.model_id,
-                                                     choices=[dict(index=0, message=msg, finish_reason=u.finish)], usage=usage_json(u),
+                                                     choices=[dict(index=0, message=msg, finish_reason=finish_reason)], usage=usage_json(u),
                                                      timings=timings_json(u)))
 
                 def stream_error(self, code, msg):
@@ -1129,79 +1135,25 @@ def make_handler(state: ApiState):
                         note_write()
                     self.handler.close_connection = True
 
-            class _AnthropicResponder:
-                def __init__(self, handler, opts):
-                    self.handler = handler
-                    self.msg_id = "msg_" + uuid.uuid4().hex[:24]
-                    self.stream = bool(opts.get("stream"))
-                    self.started = False
-                    omitted = bool(opts.get("omitted_thinking"))
-                    disable_parallel = bool(opts.get("disable_parallel_tool_use"))
-                    prompt_tokens = len(prepared[0]) if prepared is not None else 0
-                    if self.stream:
-                        self._sw = anthropic.AnthropicStream(
-                            self._write_sse, msg_id=self.msg_id, model=cfg.model_id,
-                            prompt_tokens=prompt_tokens, seed=params.seed,
-                            omitted_thinking=omitted, disable_parallel_tool_use=disable_parallel,
-                            on_tool_limit=cancel_active,
-                        )
-                        self._collector = None
-                    else:
-                        self._sw = None
-                        self._collector = anthropic.AnthropicCollector(
-                            msg_id=self.msg_id, model=cfg.model_id, seed=params.seed,
-                            omitted_thinking=omitted, disable_parallel_tool_use=disable_parallel,
-                            on_tool_limit=cancel_active,
-                        )
-
-                def _write_sse(self, event: str, payload: dict) -> None:
-                    data = json.dumps({"type": event, **payload}, ensure_ascii=False)
-                    raw = f"event: {event}\ndata: {data}\n\n".encode("utf-8")
-                    with write_lock:
-                        self.handler.wfile.write(raw)
-                        self.handler.wfile.flush()
-                        note_write()
-
-                def start(self) -> None:
-                    with write_lock:
-                        if self.stream and not self.started:
-                            self.started = True
-                            self.handler._start_sse()
-                            self._sw.start()
-                            note_write()
-
-                def on_event(self, kind, item) -> None:
-                    if not self.stream:
-                        self._collector.emit(kind, item)
-                        return
-                    self.start()
-                    self._sw.emit(kind, item)
-
-                def finish(self, u) -> None:
-                    if self.stream:
-                        self.start()
-                        with write_lock:
-                            self._sw.finish(u)
-                            self.handler.wfile.flush()
-                        self.handler.close_connection = True
-                    else:
-                        self.handler._json(200, self._collector.message(u))
-
-                def stream_error(self, code, msg) -> None:
-                    with write_lock:
-                        self._write_sse("error", {"error": anthropic.error_payload(code, msg)["error"]})
-                        self.handler.wfile.flush()
-                    self.handler.close_connection = True
-
             if anthropic_opts is not None:
-                responder = _AnthropicResponder(self, anthropic_opts)
+                responder = anthropic.AnthropicResponder(
+                    self,
+                    stream=bool(anthropic_opts.get("stream")),
+                    model=cfg.model_id,
+                    prompt_tokens=len(prepared[0]) if prepared is not None else 0,
+                    seed=params.seed,
+                    omitted_thinking=bool(anthropic_opts.get("omitted_thinking")),
+                    single_tool_gate=single_tool_gate,
+                    write_lock=write_lock,
+                    on_write=note_write,
+                )
             elif resp_ctx is not None:
                 responder = responses.ResponsesResponder(
                     self, state, resp_ctx, stream=bool(body.get("stream")), timings_fn=timings_json,
-                    write_lock=write_lock, on_write=note_write,
+                    write_lock=write_lock, on_write=note_write, single_tool_gate=single_tool_gate,
                 )
             else:
-                responder = _ChatResponder(self)
+                responder = _ChatResponder(self, single_tool_gate)
 
             def generated(u):
                 """The request generates nothing more: its view of the scheduler is closed before the end of the answer goes out (the
@@ -1210,7 +1162,7 @@ def make_handler(state: ApiState):
                 ScheduledEngine.close and Scheduler.turn_keep_s."""
                 if eng is not None and not closed[0]:
                     closed[0] = True
-                    eng.close(next_turn=not disconnected.is_set() and u.finish == "tool_calls")
+                    eng.close(next_turn=not disconnected.is_set() and (u.finish == "tool_calls" or single_tool_gate.fired))
 
             def _reset_single_engine() -> None:
                 if eng is None:

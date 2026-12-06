@@ -35,15 +35,15 @@ import json
 import math
 import os
 import struct
-import threading
 import warnings
-from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote, urlsplit
 
 import numpy as np
+
+from .core.image_cache import CachedVisualEntry, UnifiedImageCache
 
 # The Pillow readers an image may use (STILL_FORMATS: no EPS, WMF, PDF, ...), and still_formats(Image): those this Pillow has.
 # One list for both image paths; .vision imports only the standard library and numpy, and nothing there imports this module.
@@ -470,48 +470,40 @@ def native_patches(pv: np.ndarray) -> np.ndarray:
 # ---- host cache of image vectors ------------------------------------------------------------------------------------------------------
 class FeatureCache:
     """LRU cache: image key -> bfloat16 image vectors (uint16 [tokens, 2304]) in host memory, at most ``max_bytes`` in all.
-    Thread-safe; it stores its own copy of what it is given."""
+    Thread-safe; backed by :class:`yasakani.core.image_cache.UnifiedImageCache` (stores its own read-only copy)."""
 
     def __init__(self, max_bytes: int = MEMORY_CACHE_BYTES):
-        self.max_bytes = max(0, int(max_bytes))
-        self.bytes = 0
-        self._items: "OrderedDict[str, np.ndarray]" = OrderedDict()
-        self._lock = threading.Lock()
+        self._cache = UnifiedImageCache(max_bytes=max_bytes, copy_on_put=True)
+
+    @property
+    def max_bytes(self) -> int:
+        return self._cache.max_bytes
+
+    @max_bytes.setter
+    def max_bytes(self, value: int) -> None:
+        self._cache.max_bytes = max(0, int(value))
+
+    @property
+    def bytes(self) -> int:
+        return self._cache.bytes
 
     def __len__(self) -> int:
-        return len(self._items)
+        return len(self._cache)
 
     def get(self, key: str, tokens: Optional[int] = None) -> Optional[np.ndarray]:
-        with self._lock:
-            a = self._items.get(key)
-            if a is None or (tokens is not None and a.shape[0] != tokens):
-                return None
-            self._items.move_to_end(key)
-            return a
+        entry = self._cache.get(key, expected_tokens=tokens)
+        return None if entry is None else entry.features
 
     def put(self, key: str, features: np.ndarray) -> bool:
         a = np.asarray(features)
         if a.dtype != np.uint16 or a.ndim != 2 or a.shape[1] != TEXT_HIDDEN or a.shape[0] < 1:
             raise VisionError("image vectors must be bfloat16 bits (uint16) [tokens, %d]" % TEXT_HIDDEN)
-        if a.nbytes > self.max_bytes:
+        if a.nbytes > self._cache.max_bytes:
             return False
-        a = np.array(a, copy=True)
-        a.setflags(write=False)
-        with self._lock:
-            old = self._items.pop(key, None)
-            if old is not None:
-                self.bytes -= old.nbytes
-            while self._items and self.bytes + a.nbytes > self.max_bytes:
-                _, gone = self._items.popitem(last=False)
-                self.bytes -= gone.nbytes
-            self._items[key] = a
-            self.bytes += a.nbytes
-        return True
+        return self._cache.put(key, CachedVisualEntry(features=a), write_disk=False)
 
     def clear(self) -> None:
-        with self._lock:
-            self._items.clear()
-            self.bytes = 0
+        self._cache.clear()
 
 
 # ---- the tower's weights --------------------------------------------------------------------------------------------------------------

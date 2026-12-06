@@ -52,6 +52,7 @@ MS_UNSUPPORTED = {                         # yskn_ms_info out[1]: why the multi-
     10: "the pass tables are not made for 16 rows",
     11: "the attention settings of this process (environment) are not the package's",
     12: "looped reasoning is on (--loop)",
+    13: "this model architecture does not support multi-stream passes yet",
 }
 
 
@@ -479,8 +480,29 @@ class Engine:
             finally:
                 self._check(f(self._e, None, None, 0, None, 0, 0))
 
+    @property
+    def default_stop_ids(self) -> Tuple[int, ...]:
+        """Default stop token IDs for this model (used by :class:`yasakani.sched.Scheduler`)."""
+        eos = getattr(self.pack, "eos_ids", EOS_IDS)
+        return tuple(int(x) for x in eos) if eos else EOS_IDS
+
+    @property
+    def context_margin(self) -> int:
+        """Tokens kept free at the end of the context window."""
+        return CONTEXT_MARGIN
+
+    def normalize_sampling(self, s: Sampling) -> Sampling:
+        """Normalize sampling parameters according to this model's sampler constraints."""
+        return s.normalized_full() if getattr(self.pack, "is_hf_inkling2", False) else s.normalized()
+
+    def resolve_stop_pair(self, stop_ids: Optional[Sequence[int]]) -> Tuple[int, ...]:
+        """Resolve ``stop_ids`` into the exact stop-ID pair enforced by this engine."""
+        if stop_ids is EOS_IDS and self.pack.eos_ids != EOS_IDS:
+            stop_ids = self.pack.eos_ids
+        return stop_pair(stop_ids, self.spec)
+
     def set_sampling(self, s: Sampling) -> Sampling:
-        s = s.normalized_full() if self.pack.is_hf_inkling2 else s.normalized()
+        s = self.normalize_sampling(s)
         with self._lock:
             self._need_open()
             f, e = self._f["yskn_set_opt"], self._e
@@ -801,7 +823,7 @@ class Engine:
     def ms_set_sampling(self, slot: int, s: Sampling) -> Sampling:
         """The sampling of one slot from its next pass on (the values :meth:`set_sampling` gives the carrier)."""
         self._need_bound()
-        s = s.normalized()
+        s = self.normalize_sampling(s)
         with self._lock:
             self._need_open()
             self._check(self._f["yskn_ms_set_sampling"](self._e, int(slot), int(round(s.temperature * 1000)), int(round(s.top_p * 1000)),

@@ -355,6 +355,35 @@ SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
 }
 
+# Additive selfcheck v2 verification C ABI extensions (bound optionally so legacy 31-export DLLs
+# keep supports_verify_nll=False / supports_verify_batch_logits=False and trigger Python fallbacks).
+VERIFY_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_verify_nll": (
+        [
+            P,
+            C.POINTER(I32),
+            I32,
+            I32,
+            C.POINTER(F32),
+            C.POINTER(I32),
+            C.POINTER(F32),
+            C.POINTER(I32),
+        ],
+        I32,
+    ),
+    "yskn_q4_verify_batch_logits": (
+        [
+            P,
+            C.POINTER(I32),
+            I32,
+            C.POINTER(F32),
+            C.POINTER(I32),
+            C.POINTER(F32),
+        ],
+        I32,
+    ),
+}
+
 
 MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so", "libyskn_hip.so")
 QWEN4_LIBRARY_NAME = "yskn_qwen4.dll" if sys.platform == "win32" else "libyskn_qwen4.so"
@@ -563,7 +592,13 @@ class Qwen4NativeLib:
         if missing:
             raise Qwen4Error("Qwen4 library is missing required C ABI exports: " + ", ".join(missing))
 
-        for sig_map in (OPTIONAL_SIGNATURES, LOOP_SIGNATURES, STEER_SIGNATURES, SUPPRESS_SIGNATURES):
+        for sig_map in (
+            OPTIONAL_SIGNATURES,
+            LOOP_SIGNATURES,
+            STEER_SIGNATURES,
+            SUPPRESS_SIGNATURES,
+            VERIFY_SIGNATURES,
+        ):
             for name, (argtypes, restype) in sig_map.items():
                 f = getattr(self.dll, name, None)
                 if f is None:
@@ -613,6 +648,14 @@ class Qwen4NativeLib:
     @property
     def supports_suppress(self) -> bool:
         return all(name in self.fn for name in SUPPRESS_SIGNATURES)
+
+    @property
+    def supports_verify_nll(self) -> bool:
+        return "yskn_q4_verify_nll" in self.fn
+
+    @property
+    def supports_verify_batch_logits(self) -> bool:
+        return "yskn_q4_verify_batch_logits" in self.fn
 
     def last_error(self) -> str:
         f = self.fn.get("yskn_q4_last_error")
@@ -821,6 +864,14 @@ class Qwen4Engine:
     @property
     def supports_suppress(self) -> bool:
         return self.lib.supports_suppress
+
+    @property
+    def supports_verify_nll(self) -> bool:
+        return self.lib.supports_verify_nll
+
+    @property
+    def supports_verify_batch_logits(self) -> bool:
+        return self.lib.supports_verify_batch_logits
 
     def suppressed_count(self) -> int:
         return len(self._suppress_ids)
@@ -1417,6 +1468,216 @@ class Qwen4Engine:
         with self._lock:
             self.step(tok_id, use_graph=use_graph)
             return self.get_logits(copy=True)
+
+    def verify_nll(
+        self,
+        tokens: Sequence[int] | np.ndarray,
+        eval_start: int = 0,
+        *,
+        return_margins: bool = True,
+        reset: bool = False,
+    ) -> Dict[str, Any]:
+        """Teacher-forcing NLL evaluation over ``tokens`` starting from current KV pos (or pos=0 if ``reset=True``).
+
+        Evaluates transitions ``tokens[p] -> tokens[p + 1]`` for ``p in range(eval_start, len(tokens) - 1)``.
+        Automatically falls back to ``prefill_logits`` + sequential ``step_logits`` on legacy 31-export DLLs
+        that do not export ``yskn_q4_verify_nll``.
+        """
+        arr = np.ascontiguousarray(np.asarray(tokens, dtype=np.int32).ravel())
+        n_tokens = int(arr.size)
+        ev_start = int(eval_start)
+        if n_tokens < 2:
+            raise ValueError(f"verify_nll requires at least 2 tokens, got {n_tokens}")
+        if ev_start < 0 or ev_start >= n_tokens - 1:
+            raise ValueError(f"verify_nll eval_start={ev_start} out of range [0, {n_tokens - 2}]")
+        if np.any((arr < 0) | (arr >= int(self.vocab_size))):
+            raise ValueError(f"verify_nll token ID out of range [0, {self.vocab_size})")
+        n_eval = n_tokens - ev_start - 1
+
+        with self._lock:
+            self._need_open()
+            if reset:
+                self._reset_locked()
+            if len(self._fed_ids) + (n_tokens - 1) > self.max_ctx:
+                raise Qwen4Error(
+                    f"verify_nll overflow: pos={len(self._fed_ids)} + {n_tokens - 1} > max_ctx={self.max_ctx}"
+                )
+
+            nll_arr = np.empty(n_eval, dtype=np.float32)
+            argmax_arr = np.empty(n_eval, dtype=np.int32)
+            margin_arr = np.empty(n_eval, dtype=np.float32) if return_margins else None
+
+            if "yskn_q4_verify_nll" in self._f:
+                nonfinite = C.c_int32(0)
+                margin_ptr = _f32_ptr(margin_arr) if margin_arr is not None else C.POINTER(C.c_float)()
+                try:
+                    rc = int(
+                        self._f["yskn_q4_verify_nll"](
+                            self._handle,
+                            _i32_ptr(arr),
+                            n_tokens,
+                            ev_start,
+                            _f32_ptr(nll_arr),
+                            _i32_ptr(argmax_arr),
+                            margin_ptr,
+                            C.byref(nonfinite),
+                        )
+                    )
+                    self._check(rc, "yskn_q4_verify_nll")
+                except Exception:
+                    self._reset_after_error()
+                    raise
+                self._fed_ids.extend(int(x) for x in arr[:-1].tolist())
+                self._last_pred = int(argmax_arr[-1])
+                self._had_cancel = False
+                return {
+                    "nll": nll_arr,
+                    "argmax": argmax_arr,
+                    "margin": margin_arr,
+                    "nonfinite": int(nonfinite.value),
+                    "used_fallback": False,
+                }
+
+            # Legacy 31-export DLL fallback via prefill_logits + sequential step_logits.
+            total_nf = 0
+            try:
+                for i in range(n_eval):
+                    p = ev_start + i
+                    if i == 0:
+                        logits = self.prefill_logits(arr[: ev_start + 1], reset=False)
+                    else:
+                        logits = self.step_logits(int(arr[p]), use_graph=False)
+                    target = int(arr[p + 1])
+                    fin = np.isfinite(logits)
+                    row_nf = int(logits.size - int(np.count_nonzero(fin)))
+                    if row_nf > 0:
+                        total_nf = min(0x7FFFFFFF, total_nf + row_nf)
+                        nll_arr[i] = np.nan
+                        if np.any(fin):
+                            masked = np.where(fin, logits, -np.inf)
+                            argmax_arr[i] = int(np.argmax(masked))
+                        else:
+                            argmax_arr[i] = 0
+                        if margin_arr is not None:
+                            margin_arr[i] = np.nan
+                        continue
+                    z = logits.astype(np.float64, copy=False)
+                    top1_id = int(np.argmax(z))
+                    top1_val = float(z[top1_id])
+                    lse = top1_val + float(np.log(np.sum(np.exp(z - top1_val))))
+                    nll_val = lse - float(z[target])
+                    if -1e-6 < nll_val < 0.0:
+                        nll_val = 0.0
+                    nll_arr[i] = np.float32(nll_val)
+                    argmax_arr[i] = top1_id
+                    if margin_arr is not None:
+                        if z.size >= 2:
+                            top2 = np.partition(z, -2)[-2:]
+                            margin_arr[i] = np.float32(float(top2.max() - top2.min()))
+                        else:
+                            margin_arr[i] = np.float32(0.0)
+            except Exception:
+                self._reset_after_error()
+                raise
+            return {
+                "nll": nll_arr,
+                "argmax": argmax_arr,
+                "margin": margin_arr,
+                "nonfinite": int(total_nf),
+                "used_fallback": True,
+            }
+
+    def verify_batch_logits(
+        self,
+        tokens: Sequence[int] | np.ndarray,
+        *,
+        return_logits: bool = True,
+        return_top1_val: bool = True,
+        allow_fallback: bool = True,
+    ) -> Dict[str, Any]:
+        """Evaluate ``1 <= n <= 8`` tokens in a single verify_m8 batch from current KV pos.
+
+        Returns a dict with ``logits`` (``[n, vocab_size]`` or ``None``), ``argmax`` (``[n]``),
+        ``top1_val`` (``[n]`` or ``None``), and ``used_fallback`` (``True`` on legacy 31-export DLLs
+        when ``allow_fallback=True``).
+        """
+        arr = np.ascontiguousarray(np.asarray(tokens, dtype=np.int32).ravel())
+        n = int(arr.size)
+        if n < 1 or n > 8:
+            raise ValueError(f"verify_batch_logits requires 1 <= len(tokens) <= 8, got {n}")
+        if np.any((arr < 0) | (arr >= int(self.vocab_size))):
+            raise ValueError(f"verify_batch_logits token ID out of range [0, {self.vocab_size})")
+
+        with self._lock:
+            self._need_open()
+            if len(self._fed_ids) + n > self.max_ctx:
+                raise Qwen4Error(
+                    f"verify_batch_logits overflow: pos={len(self._fed_ids)} + {n} > max_ctx={self.max_ctx}"
+                )
+
+            logits_arr = np.empty((n, int(self.vocab_size)), dtype=np.float32) if return_logits else None
+            argmax_arr = np.empty(n, dtype=np.int32)
+            top1_arr = np.empty(n, dtype=np.float32) if return_top1_val else None
+
+            if "yskn_q4_verify_batch_logits" in self._f:
+                logits_ptr = _f32_ptr(logits_arr) if logits_arr is not None else C.POINTER(C.c_float)()
+                top1_ptr = _f32_ptr(top1_arr) if top1_arr is not None else C.POINTER(C.c_float)()
+                try:
+                    rc = int(
+                        self._f["yskn_q4_verify_batch_logits"](
+                            self._handle,
+                            _i32_ptr(arr),
+                            n,
+                            logits_ptr,
+                            _i32_ptr(argmax_arr),
+                            top1_ptr,
+                        )
+                    )
+                    self._check(rc, "yskn_q4_verify_batch_logits")
+                except Exception:
+                    self._reset_after_error()
+                    raise
+                self._fed_ids.extend(int(x) for x in arr.tolist())
+                self._last_pred = int(argmax_arr[-1])
+                self._had_cancel = False
+                return {
+                    "logits": logits_arr,
+                    "argmax": argmax_arr,
+                    "top1_val": top1_arr,
+                    "used_fallback": False,
+                }
+
+            if not allow_fallback:
+                raise Qwen4Error("loaded yskn_qwen4 library does not export yskn_q4_verify_batch_logits")
+
+            try:
+                for k in range(n):
+                    if return_logits or return_top1_val:
+                        row = self.step_logits(int(arr[k]), use_graph=False)
+                        if logits_arr is not None:
+                            logits_arr[k] = row
+                        fin = np.isfinite(row)
+                        if np.any(fin):
+                            masked = np.where(fin, row, -np.inf)
+                            best_id = int(np.argmax(masked))
+                            best_val = float(row[best_id])
+                        else:
+                            best_id = 0
+                            best_val = float(row[0]) if row.size > 0 else float("nan")
+                        argmax_arr[k] = best_id
+                        if top1_arr is not None:
+                            top1_arr[k] = np.float32(best_val)
+                    else:
+                        argmax_arr[k] = int(self.step(int(arr[k]), use_graph=False))
+            except Exception:
+                self._reset_after_error()
+                raise
+            return {
+                "logits": logits_arr,
+                "argmax": argmax_arr,
+                "top1_val": top1_arr,
+                "used_fallback": True,
+            }
 
     def selfcheck(
         self,

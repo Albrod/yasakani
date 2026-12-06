@@ -450,8 +450,8 @@ class PageTests(unittest.TestCase):
 
     def test_size_limits_and_messages(self):
         p = self.page
-        self.assertIn("const IMG_MAX = 11 * 1024 * 1024, IMG_COUNT = 4, BODY_MAX = 16 * 1024 * 1024;", p)
-        self.assertLess(4 * ((11 * 1024 * 1024 + 2) // 3), 16 * 1024 * 1024)      # one image in base64 fits the launcher's body limit
+        self.assertIn("const IMG_MAX = 11 * 1024 * 1024, IMG_COUNT = 4, BODY_MAX = 64 * 1024 * 1024;", p)
+        self.assertLess(4 * ((11 * 1024 * 1024 + 2) // 3), 64 * 1024 * 1024)      # one image in base64 fits the launcher's body limit
         ja, en = p.index("  ja: {"), p.index("  en: {")
         for part in (p[ja:en], p[en:]):
             for key in ("attach", "attach_title", "img_remove", "img_big", "img_type", "img_many", "img_read", "img_total", "img_sent"):
@@ -463,7 +463,7 @@ class PageTests(unittest.TestCase):
 
     def test_launcher_body_limit_matches(self):
         qs = (PAGE.parent / "quickstart.py").read_text(encoding="utf-8")
-        self.assertIn("MAX_BODY = 16 << 20", qs)
+        self.assertIn("MAX_BODY = 64 << 20", qs)
 
 
 if __name__ == "__main__":

@@ -80,9 +80,9 @@ def one_gpu(cc, total=24564, used=1100, name="NVIDIA GeForce RTX 3090 Ti"):
 # ---- the rule ---------------------------------------------------------------------------------------------------------------------
 class RuleTests(unittest.TestCase):
     def test_the_caps(self):
-        self.assertEqual(ink.FAST_AUTO_CAPS, ((7, 0), (8, 6), (8, 9), (12, 0)))
+        self.assertEqual(ink.FAST_AUTO_CAPS, ((7, 0), (8, 6), (8, 9), (12, 0), (12, 1)))
         for cc in CAPS:
-            self.assertEqual(ink.fast_expected("auto", cc), cc in ((7, 0), (8, 6), (8, 9), (12, 0)), cc)
+            self.assertEqual(ink.fast_expected("auto", cc), cc in ((7, 0), (8, 6), (8, 9), (12, 0), (12, 1)), cc)
             self.assertTrue(ink.fast_expected("on", cc), cc)
             self.assertFalse(ink.fast_expected("off", cc), cc)
         self.assertTrue(ink.fast_expected("auto", [8, 6]))                         # a list from JSON counts as well
@@ -102,7 +102,7 @@ class EngineTests(unittest.TestCase):
     def test_planning_and_engine_agree(self):
         for cc in CAPS:
             for mode in MODES:
-                nvfp4 = cc == (12, 0)                                               # where the real library reports NVFP4
+                nvfp4 = cc in ((12, 0), (12, 1))                                    # where the real library reports NVFP4
                 eng = engine(mode, cap=cc if cc is not None else ink.CAP_UNKNOWN, nvfp4=nvfp4)
                 self.assertEqual(eng.fast, ink.fast_expected(mode, cc), (cc, mode))
                 self.assertEqual(eng.fast_nvfp4, eng.fast and nvfp4, (cc, mode))

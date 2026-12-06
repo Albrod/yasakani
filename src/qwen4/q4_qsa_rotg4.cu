@@ -2341,40 +2341,6 @@ __global__ void k_qsa_restore_all10(const Q4QsaVerifyMeta* __restrict__ metas,
     }
   }
 }
-
-__global__ void k_qsa_rotg4_snap8(Q4RotG4Layer rotg4, int pos0, int32_t* snap_rtag8,
-                                  uint16_t* snap_rk8, uint16_t* snap_rv8) {
-  const int t = blockIdx.x;   // 0..7
-  const int kh = blockIdx.y;  // 0..1
-  const int d = threadIdx.x;  // 0..255
-  const int rslot = (pos0 + t) & Q4RotG4Layer::kRingMask;
-  if (kh == 0 && d == 0) snap_rtag8[t] = rotg4.rtag[rslot];
-  snap_rk8[(t * 2 + kh) * 256 + d] = rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d];
-  snap_rv8[(t * 2 + kh) * 256 + d] = rotg4.vring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d];
-}
-
-__global__ void k_qsa_rotg4_restore8(Q4RotG4Layer rotg4, int pos0, int n_commit,
-                                     const int32_t* snap_rtag8, const uint16_t* snap_rk8,
-                                     const uint16_t* snap_rv8) {
-  const int t = blockIdx.x;   // 0..7
-  if (t < n_commit) return;
-  const int kh = blockIdx.y;  // 0..1
-  const int d = threadIdx.x;  // 0..255
-  const int rslot = (pos0 + t) & Q4RotG4Layer::kRingMask;
-  if (kh == 0 && d == 0) rotg4.rtag[rslot] = snap_rtag8[t];
-  rotg4.kring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = snap_rk8[(t * 2 + kh) * 256 + d];
-  rotg4.vring[(size_t(kh) * Q4RotG4Layer::kRing + rslot) * 256 + d] = snap_rv8[(t * 2 + kh) * 256 + d];
-}
-
-__global__ void k_qsa_idx_restore_slot(const float* snap_k8, const int32_t* snap_m8, int slot,
-                                       float* tail_k, int32_t* tail_pos0, int32_t* tail_len) {
-  const int d = threadIdx.x;
-  if (d < 128) tail_k[d] = snap_k8[slot * 128 + d];
-  if (d == 0) {
-    *tail_pos0 = snap_m8[slot * 2 + 0];
-    *tail_len = snap_m8[slot * 2 + 1];
-  }
-}
 }  // namespace
 
 void launch_q4_qsa_rotg4_snap_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_pos0,
@@ -2387,26 +2353,6 @@ void launch_q4_qsa_restore_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_
                                const int32_t* d_n_commit, int n_qsa, cudaStream_t s) {
   if (n_qsa <= 0) return;
   k_qsa_restore_all10<<<dim3(9, 2, n_qsa), 256, 0, s>>>(d_metas, d_pos0, d_n_commit);
-}
-
-void launch_q4_qsa_rotg4_snap8(Q4RotG4Layer rotg4, int pos0, int32_t* snap_rtag8,
-                               uint16_t* snap_rk8, uint16_t* snap_rv8, cudaStream_t s) {
-  if (!rotg4.enabled) return;
-  k_qsa_rotg4_snap8<<<dim3(8, 2), 256, 0, s>>>(rotg4, pos0, snap_rtag8, snap_rk8, snap_rv8);
-}
-
-void launch_q4_qsa_rotg4_restore8(Q4RotG4Layer rotg4, int pos0, int n_commit,
-                                  const int32_t* snap_rtag8, const uint16_t* snap_rk8,
-                                  const uint16_t* snap_rv8, cudaStream_t s) {
-  if (!rotg4.enabled || n_commit >= 8) return;
-  k_qsa_rotg4_restore8<<<dim3(8, 2), 256, 0, s>>>(rotg4, pos0, n_commit, snap_rtag8, snap_rk8, snap_rv8);
-}
-
-void launch_q4_qsa_idx_restore_slot(
-    const float* idx_tail_k_snap8, const int32_t* idx_tail_meta_snap8, int slot_idx,
-    float* idx_tail_k, int32_t* idx_tail_pos0, int32_t* idx_tail_len, cudaStream_t s) {
-  k_qsa_idx_restore_slot<<<1, 128, 0, s>>>(idx_tail_k_snap8, idx_tail_meta_snap8, slot_idx,
-                                           idx_tail_k, idx_tail_pos0, idx_tail_len);
 }
 
 void launch_q4_qsa_index_select(

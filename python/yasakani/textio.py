@@ -263,167 +263,48 @@ class OutputStream:
 
 
 class Inkling2OutputStream:
-    """Incremental parser for Inkling-2 structured message blocks (thinking, text, and JSON tool invocations)."""
+    """Incremental parser for Inkling-2 structured message blocks (thin shim over :class:`Inkling2BlockStream`)."""
 
     def __init__(self, fmt: ChatFormatter, hidden_ids: Sequence[int] = (200006, 199999), tools: bool = True):
+        from .families.inkling2 import Inkling2BlockStream
+
         self.fmt = fmt
         self.hidden = frozenset(int(i) for i in hidden_ids)
         self.tools = bool(tools)
-        self.reason = StreamDecoder(fmt.tok)
-        self.answer = StreamDecoder(fmt.tok)
-        self.tool = StreamDecoder(fmt.tok)
-        self.tool_parts: List[str] = []
-        self.tool_name: str = ""
-        self.hdr_ids: List[int] = []
-        self.state = "header"
-        self.seen = 0
-        self.reasoning_tokens = 0
-        self.in_reasoning = False
-        self.think_end_at: Optional[int] = None
+        self._stream = Inkling2BlockStream(fmt, mode="hf", hidden_ids=self.hidden, tools=self.tools)
 
-    def _emit_tool(self, events: List[Tuple[str, object]], *, allow_text_fallback: bool = True) -> None:
-        header_name = self.tool_name
-        self.tool_name = ""
-        tail = self.tool.flush()
-        if tail:
-            self.tool_parts.append(tail)
-        raw = "".join(self.tool_parts).strip()
-        self.tool_parts.clear()
-        if not raw:
-            return
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            if allow_text_fallback:
-                events.append(("content", raw))
-            return
-        if not isinstance(obj, dict):
-            if allow_text_fallback:
-                events.append(("content", raw))
-            return
-        name = obj.get("name") if isinstance(obj.get("name"), str) and obj.get("name") else header_name
-        if not name:
-            if allow_text_fallback:
-                events.append(("content", raw))
-            return
-        if "args" in obj or "arguments" in obj:
-            args = obj.get("args", obj.get("arguments"))
-        elif "name" not in obj:
-            args = obj
-        else:
-            args = {}
-        if isinstance(args, str):
-            try:
-                args = json.loads(args) if args.strip() else {}
-            except ValueError:
-                args = {"raw": args}
-        if not isinstance(args, dict):
-            args = {}
-        events.append(("tool_call", {"name": name, "arguments": args}))
+    @property
+    def seen(self) -> int:
+        return self._stream.seen
+
+    @property
+    def reasoning_tokens(self) -> int:
+        return self._stream.reasoning_tokens
+
+    @property
+    def in_reasoning(self) -> bool:
+        return self._stream.in_reasoning
+
+    @property
+    def think_start_at(self) -> Optional[int]:
+        return self._stream.think_start_at
+
+    @property
+    def think_end_at(self) -> Optional[int]:
+        return self._stream.think_end_at
+
+    @property
+    def tool_calls(self) -> int:
+        return self._stream.tool_calls
+
+    def feed_token(self, token_id: int) -> List[Tuple[str, object]]:
+        return self._stream.feed_token(token_id)
 
     def feed(self, ids: np.ndarray, final: bool = False) -> List[Tuple[str, object]]:
-        events: List[Tuple[str, object]] = []
-        new = [int(x) for x in ids[self.seen:]]
-        self.seen = len(ids)
+        return self._stream.feed(ids, final=final)
 
-        def push_token(tok_id: int) -> None:
-            if self.state == "thinking":
-                self.reasoning_tokens += 1
-                piece = self.reason.push((tok_id,))
-                if piece:
-                    events.append(("reasoning", piece))
-            elif self.state == "text" or self.state == "idle":
-                piece = self.answer.push((tok_id,))
-                if piece:
-                    events.append(("content", piece))
-            elif self.state == "tool":
-                piece = self.tool.push((tok_id,))
-                if piece:
-                    self.tool_parts.append(piece)
-            elif self.state == "header":
-                self.hdr_ids.append(tok_id)
-
-        for t in new:
-            if t in self.hidden:
-                if self.state == "tool":
-                    self._emit_tool(events, allow_text_fallback=False)
-                    self.state = "idle"
-                continue
-            if t == self.fmt.msg_model:
-                if self.state == "tool":
-                    self._emit_tool(events, allow_text_fallback=not self.tools)
-                elif self.state == "thinking":
-                    tail = self.reason.flush()
-                    if tail:
-                        events.append(("reasoning", tail))
-                elif self.state in ("text", "idle"):
-                    tail = self.answer.flush()
-                    if tail:
-                        events.append(("content", tail))
-                elif self.state == "header" and self.hdr_ids:
-                    txt = self.fmt.decode(self.hdr_ids)
-                    if txt:
-                        events.append(("content", txt))
-                self.hdr_ids.clear()
-                self.state = "header"
-                self.in_reasoning = False
-                continue
-            if t == self.fmt.think_start:
-                self.hdr_ids.clear()
-                self.reason = StreamDecoder(self.fmt.tok)
-                self.state = "thinking"
-                self.in_reasoning = True
-                continue
-            if t == self.fmt.content_text:
-                self.hdr_ids.clear()
-                self.answer = StreamDecoder(self.fmt.tok)
-                self.state = "text"
-                self.in_reasoning = False
-                continue
-            if t == self.fmt.tool_call_open:
-                self.tool_name = self.fmt.decode(self.hdr_ids).strip() if self.hdr_ids else ""
-                self.hdr_ids.clear()
-                self.tool = StreamDecoder(self.fmt.tok)
-                self.tool_parts.clear()
-                self.state = "tool"
-                self.in_reasoning = False
-                continue
-            if t == self.fmt.im_end:
-                if self.state == "thinking":
-                    tail = self.reason.flush()
-                    if tail:
-                        events.append(("reasoning", tail))
-                    self.think_end_at = self.seen
-                elif self.state == "text" or self.state == "idle":
-                    tail = self.answer.flush()
-                    if tail:
-                        events.append(("content", tail))
-                elif self.state == "tool":
-                    self._emit_tool(events, allow_text_fallback=not self.tools)
-                elif self.state == "header" and self.hdr_ids:
-                    txt = self.fmt.decode(self.hdr_ids)
-                    if txt:
-                        events.append(("content", txt))
-                self.hdr_ids.clear()
-                self.state = "idle"
-                self.in_reasoning = False
-                continue
-            push_token(t)
-
-        if final:
-            if self.state == "thinking":
-                tail = self.reason.flush()
-                if tail:
-                    events.append(("reasoning", tail))
-            elif self.state in ("text", "idle"):
-                tail = self.answer.flush()
-                if tail:
-                    events.append(("content", tail))
-            elif self.state == "tool":
-                self._emit_tool(events, allow_text_fallback=False)
-            self.hdr_ids.clear()
-            self.state = "idle"
-        return events
+    def flush(self) -> List[Tuple[str, object]]:
+        return self._stream.flush()
 
 
 # ---- tool calls -------------------------------------------------------------------------------------------------------------------

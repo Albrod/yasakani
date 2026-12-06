@@ -817,11 +817,23 @@ class PackageTests(unittest.TestCase):
             if p.name == "update.py":
                 continue
             s = p.read_text(encoding="utf-8")
-            for bad in ("urllib.request", "http.client", "create_connection", "urlopen"):
+            banned = (
+                ("urllib.request", "create_connection", "urlopen")
+                if p.name == "harness_runtime.py"
+                else ("urllib.request", "http.client", "create_connection", "urlopen")
+            )
+            for bad in banned:
                 self.assertNotIn(bad, s, "%s uses %s" % (p.name, bad))
         cli = (pkg / "cli.py").read_text(encoding="utf-8")
         self.assertEqual(cli.count("from .update import"), 1)
         self.assertIn("def cmd_update(args) -> int:\n    from .update import", cli)
+        self.assertNotIn("harness_runtime", cli)
+        from yasakani import harness_runtime as HR
+        for host in ("example.com", "10.0.0.1", "192.168.1.1", "0.0.0.0"):
+            with self.assertRaises(ValueError):
+                HR.NoDelayHTTPConnection(host, 80)
+            with self.assertRaises(ValueError):
+                HR.DshRelay(host, 80)
 
 
 class RemoveTreeTests(unittest.TestCase):

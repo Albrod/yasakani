@@ -156,13 +156,4 @@ void launch_q4_moe_nvfp4_turbo(
     int tc_planes = 2,
     Q4MoeForcePath force_path = Q4MoeForcePath::AUTO);
 
-// Stage-only helpers for microbenchmark breakdown (W13 vs W2 at M=1)
-void launch_q4_moe_m1_stage_bench(
-    int stage,  // 0 = W13 only, 1 = W2 only
-    Q4MoeForcePath path,
-    const float* x, const uint32_t* d_eid, const float* d_ew,
-    const uint8_t* w13, const uint8_t* w13_sc, const float* w13_outer2,
-    const uint8_t* w2, const uint8_t* w2_sc, const float* w2_outer,
-    float* out, Q4MoeTurboWorkspace& ws, cudaStream_t s);
-
 }  // namespace yskn_q4

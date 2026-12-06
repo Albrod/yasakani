@@ -97,11 +97,39 @@ def sampling_of(think: bool, seed: int = 0):
     return Sampling(THINK_TEMPERATURE, THINK_TOP_P, THINK_TOP_K, 0.0, int(seed))
 
 
+def _engine_dll_info(engine) -> Dict[str, str]:
+    """Extract ``{"file", "sha256"}`` safely across Engine, Qwen4Engine, Ink2Engine, and mock engines."""
+    cand = getattr(getattr(engine, "lib", None), "path", None) or getattr(engine, "dll", None)
+    if not cand:
+        return dict(file="(unknown)", sha256="")
+    p = Path(str(cand))
+    if p.is_file():
+        return dict(file=p.name, sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+    return dict(file=p.name, sha256="")
+
+
+def _pack_identity(pack) -> Tuple[str, str]:
+    """Extract ``(model_id, weights_name)`` from a ModelPack, Ink2Pack, Qwen4 info dict, or stub."""
+    if isinstance(pack, dict):
+        model_id = str(pack.get("model_id") or "unknown")
+        w = pack.get("weights")
+    else:
+        model_id = str(getattr(pack, "model_id", "unknown"))
+        w = getattr(pack, "weights", None)
+    weights_name = Path(w).name if w else model_id
+    return model_id, weights_name
+
+
 def wide_status(engine, gpu) -> Tuple[str, str]:
     """("on" | "off" | "unknown", one line): does the engine use wide copy passes on this GPU?  ``gpu`` is the GpuInfo of nvidia-smi
     (None when it is not known which GPU the engine uses)."""
-    rows = int(engine.spec.get("copy_rows", 16))
-    if "yskn_prepare_wide" not in engine.lib.fn or rows <= 16:
+    spec = getattr(engine, "spec", None)
+    lib = getattr(engine, "lib", None)
+    fn = getattr(lib, "fn", None) if lib is not None else None
+    if not isinstance(spec, dict) or not isinstance(fn, dict):
+        return "off", "wide copy passes: not applicable for this model architecture"
+    rows = int(spec.get("copy_rows", 16))
+    if "yskn_prepare_wide" not in fn or rows <= 16:
         return "off", "wide copy passes: off (this engine library or setting copies with passes of up to 16 tokens)"
     st = engine.wide_state() if callable(getattr(engine, "wide_state", None)) else None
     if st is not None:                                           # 0.1.7: what the engine has open (yasakani/widecheck.py)
@@ -123,20 +151,46 @@ def wide_status(engine, gpu) -> Tuple[str, str]:
                    "only; this GPU copies with passes of up to 16 tokens" % cc)
 
 
-def header(version: str, pack, engine, gpu, gpu_lines: Sequence[str], think: bool, runs: int, seed0: int = 1) -> Dict[str, object]:
+def header(
+    version: str,
+    pack,
+    engine,
+    gpu,
+    gpu_lines: Sequence[str],
+    think: bool,
+    runs: int,
+    seed0: int = 1,
+    *,
+    architecture: Optional[str] = None,
+) -> Dict[str, object]:
     """What a pasted result needs to say about itself: package, engine library, GPU, model, wide copy passes, settings (with
     ``--think``: the sampling, the first seed ``seed0`` and the output limit)."""
-    dll = Path(engine.lib.path)
     status, line = wide_status(engine, gpu)
     g = None
     if gpu is not None:
         g = dict(index=gpu.index, name=gpu.name, compute_capability=gpu.cc_text if gpu.compute_cap else None, driver=gpu.driver)
-    return dict(test="edit", version=version, engine=dict(file=dll.name, sha256=hashlib.sha256(dll.read_bytes()).hexdigest()),
-                gpu=g, gpu_lines=list(gpu_lines), model=pack.model_id, weights=pack.weights.name, context=engine.max_ctx,
-                wide_copy_passes=status, wide_copy_passes_note=line, thinking=bool(think), runs_per_task=int(runs), greedy=not think,
-                sampling=None if not think else dict(temperature=THINK_TEMPERATURE, top_p=THINK_TOP_P, top_k=THINK_TOP_K, min_p=0.0,
-                                                     first_seed=int(seed0)),
-                output_limit=THINK_MAX_TOKENS if think else None)          # None: greedy, and each task's own limit (rows: max_tokens)
+    model_id, weights_name = _pack_identity(pack)
+    out: Dict[str, object] = dict(
+        test="edit",
+        version=version,
+        engine=_engine_dll_info(engine),
+        gpu=g,
+        gpu_lines=list(gpu_lines),
+        model=model_id,
+        weights=weights_name,
+        context=int(getattr(engine, "max_ctx", 0) or 0),
+        wide_copy_passes=status,
+        wide_copy_passes_note=line,
+        thinking=bool(think),
+        runs_per_task=int(runs),
+        greedy=not think,
+        sampling=None if not think else dict(temperature=THINK_TEMPERATURE, top_p=THINK_TOP_P, top_k=THINK_TOP_K, min_p=0.0,
+                                             first_seed=int(seed0)),
+        output_limit=THINK_MAX_TOKENS if think else None,          # None: greedy, and each task's own limit (rows: max_tokens)
+    )
+    if architecture:
+        out["architecture"] = str(architecture)
+    return out
 
 
 def header_lines(h: Dict[str, object]) -> List[str]:
@@ -152,9 +206,10 @@ def header_lines(h: Dict[str, object]) -> List[str]:
     else:
         how = "greedy, thinking off"
     n = h["runs_per_task"]
+    sha_prefix = (h["engine"].get("sha256") or "")[:16] or "-"
     return ["yasakani bench --edit: the 3 edit tasks of the speed tables (%s, %d run%s each)" % (how, n, "" if n == 1 else "s"),
             "package  yasakani %s" % h["version"],
-            "engine   %s  sha256 %s" % (h["engine"]["file"], h["engine"]["sha256"][:16]),
+            "engine   %s  sha256 %s" % (h["engine"]["file"], sha_prefix),
             "gpu      " + gl,
             "model    %s  (context %d tokens)" % (h["weights"], h["context"]),
             h["wide_copy_passes_note"],
@@ -170,14 +225,132 @@ def row_line(r: Dict[str, object]) -> str:
                                                            r["tokens_per_s"], r["tokens_per_pass"], r["wide_passes"], ans)
 
 
+def _uses_direct_yskn_engine(runner) -> bool:
+    """True for Qwen3.8 / Gemma 4 ``ChatRunner`` backed by ``Engine`` (exposes raw ``r.ids`` and wide-copy stats)."""
+    eng = getattr(runner, "engine", None)
+    fmt = getattr(runner, "fmt", None)
+    if eng is None or fmt is None:
+        return False
+    return (
+        callable(getattr(eng, "generate", None))
+        and callable(getattr(eng, "set_sampling", None))
+        and callable(getattr(runner, "prepare_checked", None))
+        and hasattr(fmt, "think_end")
+    )
+
+
+def _next_seed_of(runner, default: int) -> int:
+    fn = getattr(runner, "next_seed", None)
+    return int(fn()) if callable(fn) else int(default)
+
+
+def _run_task_via_runner(runner, task: EditTask, think: bool, run: int) -> Dict[str, object]:
+    """Universal edit task runner using ``runner.run(ChatParams, emit) -> Usage`` across all 4 model families."""
+    import numpy as np
+    from .chat import ChatParams
+
+    eng = getattr(runner, "engine", None)
+    limit = max_tokens_of(task, think)
+    seed = _next_seed_of(runner, run) if think else 0
+    s = sampling_of(think, seed)
+    params = ChatParams(
+        messages=[dict(m) for m in task.messages],
+        max_tokens=limit,
+        temperature=0.0 if not think else s.temperature,
+        top_p=1.0 if not think else s.top_p,
+        top_k=1 if not think else s.top_k,
+        min_p=0.0,
+        seed=s.seed if think else None,
+        loop_guard=False,
+        template_kwargs={"enable_thinking": bool(think)},
+    )
+    if eng is not None and callable(getattr(eng, "reset", None)):
+        eng.reset()
+    content_chunks: List[str] = []
+    reasoning_chunks: List[str] = []
+
+    def emit(kind: str, data) -> None:
+        if kind == "content" and isinstance(data, str):
+            content_chunks.append(data)
+        elif kind == "reasoning" and isinstance(data, str):
+            reasoning_chunks.append(data)
+
+    usage = runner.run(params, emit)
+    content = "".join(content_chunks)
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    n = int(getattr(usage, "completion_tokens", 0) or 0)
+    reasoning = int(getattr(usage, "reasoning_tokens", 0) or 0)
+    secs = float(getattr(usage, "gen_ms", 0.0) or 0.0) / 1000.0
+    passes = int(getattr(usage, "passes", 0) or 0)
+    finish = str(getattr(usage, "finish", "stop") or "stop")
+    cached_tokens = int(getattr(usage, "cached_tokens", 0) or 0)
+    spec = getattr(usage, "spec", None)
+    draft_n = int(getattr(usage, "draft_n", 0) or 0)
+    draft_n_accepted = int(getattr(usage, "draft_n_accepted", 0) or 0)
+    wide_passes = int(getattr(usage, "wide_passes", 0) or 0)
+
+    raw_ids = getattr(usage, "ids", None)
+    if raw_ids is not None:
+        ids_sha = hashlib.sha256(np.asarray(raw_ids, "<i4").tobytes()).hexdigest()
+    else:
+        ids_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+    if n > 1 and secs > 0:
+        tps = round((n - 1) / secs, 1)
+    elif n == 1 and secs > 0:
+        tps = round(n / secs, 1)
+    else:
+        tps = 0.0
+
+    if isinstance(spec, dict) and spec.get("tokens_per_pass"):
+        tpp = round(float(spec["tokens_per_pass"]), 2)
+    else:
+        tpp = round(n / max(1, passes if passes > 0 else n), 2) if n > 0 else 0.0
+
+    same, diff_lines = compare(task.expected, content)
+    row: Dict[str, object] = dict(
+        task=task.name,
+        title=task.title,
+        run=run,
+        prompt_tokens=prompt_tokens,
+        tokens=n,
+        reasoning_tokens=reasoning,
+        seconds=round(secs, 3),
+        tokens_per_s=tps,
+        tokens_per_pass=tpp,
+        passes=passes if passes > 0 else n,
+        wide_passes=wide_passes,
+        finish=finish,
+        max_tokens=limit,
+        seed=s.seed if think else None,
+        same=same,
+        diff_lines=diff_lines,
+        ids_sha256=ids_sha,
+        wide_backoffs=0,
+        t_copy=[0.0, 0.0, 0.0, 0.0],
+        cached_tokens=cached_tokens,
+    )
+    if isinstance(spec, dict):
+        row["spec"] = dict(spec)
+    if draft_n > 0:
+        row["draft_n"] = draft_n
+        row["draft_n_accepted"] = draft_n_accepted
+    return row
+
+
 def run_task(runner, task: EditTask, think: bool, run: int) -> Dict[str, object]:
     """One generation of one task from a fresh engine state (the prompt is read in full): greedy with the task's limit, or with
-    ``--think`` sampled with the next seed of the runner (``--seed0``, then one more per run) and the limit 32,768."""
+    ``--think`` sampled with the next seed of the runner (``--seed0``, then one more per run) and the limit 32,768.
+
+    Uses the direct ``Engine`` path for Qwen3.8 / Gemma 4 ``ChatRunner`` (preserving raw token ID hashes and wide-copy timing
+    counters), and the unified ``runner.run(ChatParams, emit) -> Usage`` interface for Qwen4, Inkling-2, and generic runners."""
+    if not _uses_direct_yskn_engine(runner):
+        return _run_task_via_runner(runner, task, think, run)
     import numpy as np
     from .chat import ChatParams
     from .textio import OutputStream
     eng, fmt = runner.engine, runner.fmt
-    limit, s = max_tokens_of(task, think), sampling_of(think, runner.next_seed() if think else 0)
+    limit, s = max_tokens_of(task, think), sampling_of(think, _next_seed_of(runner, run) if think else 0)
     params = ChatParams(messages=[dict(m) for m in task.messages], max_tokens=limit, temperature=s.temperature, top_p=s.top_p,
                         top_k=s.top_k, min_p=s.min_p, seed=s.seed, loop_guard=False, template_kwargs={"enable_thinking": bool(think)})
     prompt, in_reasoning = runner.prepare_checked(params)
@@ -205,8 +378,14 @@ def needed_context(runner, task: EditTask, think: bool) -> int:
     """Tokens of context the task needs: its prompt, its output limit (32,768 with ``--think``) and the engine's margin."""
     from .chat import ChatParams
     from .engine import CONTEXT_MARGIN
-    prompt, _ = runner.prepare(ChatParams(messages=[dict(m) for m in task.messages], template_kwargs={"enable_thinking": bool(think)}))
-    return len(prompt) + max_tokens_of(task, think) + CONTEXT_MARGIN
+    prep_fn = getattr(runner, "prepare", None)
+    if callable(prep_fn):
+        prepared = prep_fn(ChatParams(messages=[dict(m) for m in task.messages], template_kwargs={"enable_thinking": bool(think)}))
+        prompt = prepared[0] if isinstance(prepared, tuple) else prepared
+        prompt_len = len(prompt)
+    else:
+        prompt_len = sum(len(str(m.get("content", ""))) for m in task.messages) // 4 + 16
+    return int(prompt_len) + max_tokens_of(task, think) + CONTEXT_MARGIN
 
 
 def run(runner, tasks: Sequence[EditTask], *, think: bool = False, runs: int = 1,
@@ -215,9 +394,10 @@ def run(runner, tasks: Sequence[EditTask], *, think: bool = False, runs: int = 1
     """Every task ``runs`` times.  A task whose prompt and output limit do not fit the engine's context is skipped.
     Returns (rows, skipped)."""
     rows, skipped = [], []
+    max_ctx = getattr(getattr(runner, "engine", None), "max_ctx", None)
     for task in tasks:
         need = needed_context(runner, task, think)
-        if need > runner.engine.max_ctx:
+        if max_ctx is not None and need > max_ctx:
             skipped.append(dict(task=task.name, title=task.title, needs_context=need))
             if on_skip:
                 on_skip(task, need)
@@ -228,6 +408,59 @@ def run(runner, tasks: Sequence[EditTask], *, think: bool = False, runs: int = 1
             if on_row:
                 on_row(row)
     return rows, skipped
+
+
+def run_cli(
+    args,
+    *,
+    version: str,
+    pack,
+    eng,
+    runner,
+    tasks: Sequence[EditTask],
+    gpu=None,
+    gpu_lines: Sequence[str] = (),
+    architecture: Optional[str] = None,
+) -> int:
+    """Shared CLI execution and output formatter for ``yasakani bench --edit`` across all 4 model families."""
+    try:
+        head = header(
+            version,
+            pack,
+            eng,
+            gpu,
+            gpu_lines,
+            args.think,
+            args.runs,
+            seed0=getattr(args, "seed0", 1),
+            architecture=architecture,
+        )
+        if not args.json:
+            for line in header_lines(head):
+                print(line, flush=True)
+
+        def skip(task, need):
+            if not args.json:
+                print("%-17s skipped: needs a context of %d tokens, the engine has %d (--max-ctx)" % (task.title, need, eng.max_ctx), flush=True)
+
+        rows, skipped = run(
+            runner,
+            tasks,
+            think=args.think,
+            runs=args.runs,
+            on_skip=skip,
+            on_row=None if args.json else (lambda r: print(row_line(r), flush=True)),
+        )
+    finally:
+        eng.close()
+    mean = means(rows)
+    if args.json:
+        print(json.dumps(dict(head, runs=rows, skipped=skipped, mean_tokens_per_s=mean), indent=1))
+    else:
+        if args.runs > 1 and rows:
+            print("mean tok/s: " + ", ".join("%s %.1f" % (t.title, mean[t.name]) for t in tasks if t.name in mean))
+        print(footer(args.think))
+    return 1 if skipped else 0
 
 
 def means(rows: Sequence[Dict[str, object]]) -> Dict[str, float]:

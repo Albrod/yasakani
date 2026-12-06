@@ -21,8 +21,6 @@ size records its graph and is not counted), before that prior costs scaled by th
 drafts, only W >= MIN_W_DRAFTER copies: a shorter copy pass competes with a drafter pass of about the same rows.
 """
 
-import time
-
 N = 4
 MAX_CAND, MAX_BACK = 256, 64        # candidates looked at, longest backward match
 AFTER_SPAN = 256                    # `after` only while the last stop is at most this far behind the frontier
@@ -284,12 +282,13 @@ def new_stats():
             "shadow_matched": 0, "w_hist": {}}
 
 
-# ---- the hook on the binding ------------------------------------------------------------------------------------------------------
-def _drafting_now(self):
+# ---- drafter state helper ---------------------------------------------------------------------------------------------------------
+def _drafting_now(native):
     """The drafter drafts at this step: loaded, and mode "on", or "auto" with its governor on (probes aside)."""
-    mode = getattr(self, "_d_mode", None)
-    if mode in (None, "off") or not self.draft_loaded():
+    mode = getattr(native, "_d_mode", None)
+    draft_loaded = getattr(native, "draft_loaded", None)
+    if mode in (None, "off") or not callable(draft_loaded) or not draft_loaded():
         return False
     if mode == "on":
         return True
-    return bool(self._cgov.active if getattr(self, "_cut", None) else self._gov.active)
+    return bool(native._cgov.active if getattr(native, "_cut", None) else native._gov.active)

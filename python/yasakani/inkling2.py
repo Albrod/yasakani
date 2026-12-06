@@ -96,6 +96,17 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ._native import YasakaniError
+from .core.orchestrator import TurnOrchestrator
+from .core.sampler import AllowSet, SamplingConfig, UnifiedSampler
+from .core.types import (
+    ChatParams,
+    ContextLengthError,
+    RequestError,
+    StopFilter,
+    Usage,
+    context_length_error,
+)
+from .textio import StreamDecoder
 
 IMAGE_TOKEN = 200054                   # the image placeholder of the template (<|unused_200054|>): one id per image position
 
@@ -147,7 +158,7 @@ def fast_mode_of(value: Optional[str] = None, environ=None) -> str:
 # auto turns the fast path on for these compute capabilities (0.3.4: RTX 30 8.6, RTX 40 8.9, RTX 50 12.0; 0.3.3: 12.0 only).  The
 # context planned before the load (fast_expected) and the engine (Ink2Engine through fast_choice) use this one rule;
 # quickstart/quickstart.py keeps a copy of it (INK2_FAST_AUTO_CAPS).
-FAST_AUTO_CAPS = ((7, 0), (8, 6), (8, 9), (12, 0))
+FAST_AUTO_CAPS = ((7, 0), (8, 6), (8, 9), (12, 0), (12, 1))
 FAST_AUTO_ROCM_PREFIXES = ("gfx11", "gfx12")   # AMD Radeon RDNA 3 / RDNA 4 (Wave32) HIP fast path
 CAP_UNKNOWN = (0, 0)                   # a caller asked nvidia-smi and got no answer: auto = off, and the engine does not ask again
 
@@ -334,8 +345,7 @@ ANSWER_OPENERS = ("<|content_text|>", "<|content_tool_error|>", "<|content_invok
 T_CALL = "<|content_invoke_tool_json|>"          # the block of one tool call (JSON {"name": ..., "args": {...}})
 
 
-class Allow(frozenset):
-    """Ids that are the only ones that may be picked (``masked`` keeps these and masks every other id); a plain list masks its ids."""
+Allow = AllowSet
 
 
 class NameTrie:
@@ -457,10 +467,15 @@ class Ink2Pack:
             p = self.root / name
             ok = p.is_file() and (name not in sizes or p.stat().st_size == sizes[name])
             if ok:
+                from . import runtime as _rt
                 h = hashlib.sha256()
                 with open(p, "rb") as f:
+                    done = 0
                     for b in iter(lambda: f.read(1 << 24), b""):
                         h.update(b)
+                        _rt._drop_page_cache(f, done, len(b))
+                        done += len(b)
+                _rt.drop_page_cache(p)
                 ok = h.hexdigest() == want
             res[name] = ok
             if progress:
@@ -600,38 +615,6 @@ class Ink2Formatter:
         return ids + [i[T_MODEL], i[T_THINKING]], "reasoning", []
 
 
-class StreamDecoder:
-    """Incremental detokenizer (as yasakani.textio.StreamDecoder): ``push`` returns the text that became complete."""
-
-    def __init__(self, tok):
-        self.tok = tok
-        self.ids: List[int] = []
-        self.prefix = 0
-        self.read = 0
-
-    def _dec(self, a: int, b: Optional[int] = None) -> str:
-        return self.tok.decode(self.ids[a:b], skip_special_tokens=False)
-
-    def push(self, new_ids) -> str:
-        self.ids.extend(int(i) for i in new_ids)
-        if len(self.ids) == self.read:
-            return ""
-        old = self._dec(self.prefix, self.read)
-        new = self._dec(self.prefix)
-        if len(new) > len(old) and not new.endswith("�"):
-            self.prefix, self.read = self.read, len(self.ids)
-            return new[len(old):]
-        return ""
-
-    def flush(self) -> str:
-        if len(self.ids) == self.read:
-            return ""
-        old = self._dec(self.prefix, self.read)
-        new = self._dec(self.prefix)
-        self.prefix = self.read = len(self.ids)
-        return new[len(old):]
-
-
 def parse_call(text: str, header_name: str = "") -> Optional[dict]:
     """The inside of one call block -> {"name", "arguments"}, or None when it is not a call.  The model writes
     ``{"name": NAME, "args": {...}}`` (the template's form); ``arguments`` instead of ``args``, arguments given as a JSON string,
@@ -664,187 +647,120 @@ def parse_call(text: str, header_name: str = "") -> Optional[dict]:
 
 
 class OutputStream:
-    """Reply ids -> ``("reasoning", text)`` / ``("content", text)`` pieces, one piece per id that completes some text, and with
-    ``tools`` ``("tool_call", {"name", "arguments"})`` items.
+    """Reply ids -> ``("reasoning", text)`` / ``("content", text)`` / ``("tool_call", {...})`` pieces.
 
-    Text inside ``<|content_thinking|>`` blocks is reasoning; text inside ``<|content_text|>`` (and the other answer blocks) is the
-    answer; the block headers (``<|message_model|>`` and the name after it), ``<|end_message|>``, the stop token and every other
-    special token are not shown.  With ``tools`` a ``<|content_invoke_tool_json|>`` block is a call: it is read whole and becomes one
-    item when the next special id (normally ``<|end_message|>``) or the end of the reply closes it; one that cannot be read as a call
-    comes back as answer text (nothing the model wrote is lost).  Without ``tools`` it is answer text, as before.
-    ``start``: "head" / "free" (between blocks, the default), "content" (``in_answer``), "reasoning" (the prompt opened a thinking
-    block) or "call" (the prompt holds the header of a call of ``call_name``)."""
+    Thin backward-compatible shim over :class:`yasakani.families.inkling2.Inkling2BlockStream` (``mode="pack"``).
+    """
 
     def __init__(self, fmt: Ink2Formatter, in_answer: bool = False, tools: bool = False, start: Optional[str] = None,
                  call_name: str = "", pin_names: Sequence[str] = ()):
-        self.fmt = fmt
-        i = fmt.ids
-        self.opens = {i[T_THINKING]: "reasoning"}
-        self.opens.update({i[n]: "content" for n in ANSWER_OPENERS})
-        self.tools = bool(tools)
-        if self.tools:
-            self.opens[i[T_CALL]] = "call"
-        self.t_model, self.t_end = i[T_MODEL], i[T_END]
-        start = start or ("content" if in_answer else "head")
-        self.mode = {"free": "head"}.get(start, start)      # head: between blocks (headers and names are not shown)
-        if self.mode not in ("head", "content", "reasoning", "call"):
-            raise ValueError("unknown start %r" % start)
-        self.dec = StreamDecoder(fmt.tok)
-        self.n = 0
-        self.reasoning_tokens = 0
-        self.answer_at: Optional[int] = 0 if self.mode in ("content", "call") else None
-        self.saw_reasoning = self.mode == "reasoning"
-        self.head: List[int] = []                            # the ids after <|message_model|> (the name of the block)
-        self.call_ids: List[int] = []
-        self.call_name = call_name if self.mode == "call" else ""
-        self.pin_names = frozenset(pin_names)               # a header with one of these names names the call (tool_choice forced)
-        self.calls = 0
+        from .families.inkling2 import Inkling2BlockStream
 
-    def _end_call(self, out: List[Tuple[str, object]]) -> None:
-        text = self.fmt.decode(self.call_ids)
-        call = parse_call(text, self.call_name)
-        if call is not None and self.call_name in self.pin_names:
-            call["name"] = self.call_name
-        if call is None:
-            if text:
-                out.append(("content", text))
-        else:
-            self.calls += 1
-            out.append(("tool_call", call))
-        self.call_ids, self.call_name = [], ""
+        norm = {"free": "head"}.get(start or ("content" if in_answer else "head"),
+                                    start or ("content" if in_answer else "head"))
+        if norm not in ("head", "content", "reasoning", "call"):
+            raise ValueError("unknown start %r" % start)
+        self.fmt = fmt
+        self.tools = bool(tools)
+        self._stream = Inkling2BlockStream(
+            fmt,
+            mode="pack",
+            hidden_ids=(),
+            tools=self.tools,
+            in_answer=in_answer,
+            start=start,
+            call_name=call_name,
+            pin_names=pin_names,
+        )
+
+    @property
+    def mode(self) -> str:
+        return self._stream.mode
+
+    @property
+    def n(self) -> int:
+        return self._stream.seen
+
+    @property
+    def reasoning_tokens(self) -> int:
+        return self._stream.reasoning_tokens
+
+    @property
+    def answer_at(self) -> Optional[int]:
+        return self._stream.answer_at
+
+    @property
+    def saw_reasoning(self) -> bool:
+        return self._stream.saw_reasoning
+
+    @property
+    def head(self) -> List[int]:
+        return self._stream.head
+
+    @property
+    def call_ids(self) -> List[int]:
+        return self._stream.call_ids
+
+    @property
+    def call_name(self) -> str:
+        return self._stream.call_name
+
+    @property
+    def pin_names(self):
+        return self._stream.pin_names
+
+    @property
+    def calls(self) -> int:
+        return self._stream.tool_calls
 
     def feed(self, token: int) -> List[Tuple[str, object]]:
-        token = int(token)
-        out: List[Tuple[str, object]] = []
-        k = self.n
-        self.n += 1
-        if token in self.fmt.special:
-            if self.mode in ("reasoning", "content"):
-                tail = self.dec.flush()
-                if tail:
-                    out.append((self.mode, tail))
-            elif self.mode == "call":
-                self._end_call(out)
-            if token in self.opens:
-                if self.opens[token] == "call":
-                    self.call_name = self.fmt.decode(self.head).strip() if self.mode == "head" else ""
-                    self.call_ids = []
-                self.mode = self.opens[token]
-                if self.mode == "reasoning":
-                    self.saw_reasoning = True
-                elif self.answer_at is None:
-                    self.answer_at = k
-            elif token in (self.t_model, self.t_end):
-                self.mode = "head"
-            elif self.mode == "call":
-                self.mode = "head"                           # a call block closed by another special id
-            self.head = []
-            self.dec = StreamDecoder(self.fmt.tok)
-            if self.answer_at is None:
-                self.reasoning_tokens = self.n
-            return out
-        if self.answer_at is None:
-            self.reasoning_tokens = self.n
-        if self.mode in ("reasoning", "content"):
-            piece = self.dec.push((token,))
-            if piece:
-                out.append((self.mode, piece))
-        elif self.mode == "call":
-            self.call_ids.append(token)
-        elif self.mode == "head":
-            self.head.append(token)
-        return out
+        return self._stream.feed_token(token)
 
     def flush(self) -> List[Tuple[str, object]]:
-        if self.mode in ("reasoning", "content"):
-            tail = self.dec.flush()
-            if tail:
-                return [(self.mode, tail)]
-        elif self.mode == "call":
-            out: List[Tuple[str, object]] = []
-            self._end_call(out)
-            self.mode = "head"
-            return out
-        return []
+        return self._stream.flush()
 
     @property
     def reasoning_count(self) -> int:
-        return self.reasoning_tokens if self.saw_reasoning else 0
+        return self._stream.reasoning_count
 
 
 # ---- sampling ---------------------------------------------------------------------------------------------------------------------
 class Sampler:
-    """Greedy (temperature 0) or temperature / top-k / top-p / min-p sampling with a seeded generator (numpy).  Exact: the
-    vocabulary is cut only where the rule says so; the draw goes through block sums so that a token costs well under a
-    millisecond on 200,000 entries."""
+    """Greedy (temperature 0) or temperature / top-k / top-p / min-p sampling with a seeded generator (numpy).
 
-    BLOCK = 1024
+    Thin backward-compatible shim over :class:`yasakani.core.sampler.UnifiedSampler` (``draw_mode="block_sum"``).
+    """
+
+    BLOCK = UnifiedSampler.BLOCK
 
     def __init__(self, temperature: float = 1.0, top_p: float = 1.0, top_k: int = 0, min_p: float = 0.0, seed: int = 0):
-        self.t, self.top_p, self.top_k, self.min_p = float(temperature), float(top_p), int(top_k or 0), float(min_p or 0.0)
-        self.rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
-        self._state0 = self.rng.bit_generator.state
-        self._k = 0                                          # draws made since the seed
+        cfg = SamplingConfig(
+            temperature=float(temperature),
+            top_p=float(top_p),
+            top_k=max(0, int(top_k or 0)),
+            min_p=float(min_p or 0.0),
+            seed=int(seed),
+            top_k_cap=None,
+        )
+        self._sampler = UnifiedSampler(cfg, draw_mode="block_sum")
+        self.t = self._sampler.temperature
+        self.top_p = self._sampler.top_p
+        self.top_k = self._sampler.top_k
+        self.min_p = self._sampler.min_p
+
+    @property
+    def rng(self) -> np.random.Generator:
+        return self._sampler.rng
+
+    @property
+    def _k(self) -> int:
+        return self._sampler.draw_index
 
     def seek(self, k: int) -> None:
-        """The next draw is draw number ``k`` of the seed (one draw per token): the token at output index k is drawn with the same
-        random number whether earlier draws were made for drafted rows that were not kept, or not."""
-        k = int(k)
-        if k != self._k:
-            bg = self.rng.bit_generator
-            bg.state = self._state0
-            if k:
-                bg.advance(k)                                # PCG64: random() takes one 64-bit output
-            self._k = k
-
-    def _draw(self, p: np.ndarray) -> int:
-        """Index drawn with probability p[i] / sum(p) (p >= 0, float32)."""
-        n, B = p.size, self.BLOCK
-        nb = -(-n // B)
-        if nb * B != n:
-            p = np.concatenate([p, np.zeros(nb * B - n, p.dtype)])
-        cb = np.cumsum(p.reshape(nb, B).sum(axis=1, dtype=np.float64))
-        r = self.rng.random() * cb[-1]
-        self._k += 1
-        b = min(int(np.searchsorted(cb, r, side="right")), nb - 1)
-        while b > 0 and cb[b] == cb[b - 1]:                 # an empty block (rounding at its edge): the one before
-            b -= 1
-        r -= cb[b - 1] if b else 0.0
-        blk = p[b * B:(b + 1) * B]
-        c = np.cumsum(blk, dtype=np.float64)
-        j = min(int(np.searchsorted(c, r, side="right")), B - 1)
-        while j > 0 and blk[j] == 0.0:
-            j -= 1
-        return b * B + j
+        self._sampler.seek(k)
 
     def __call__(self, logits: np.ndarray) -> int:
-        if self.t <= 0.0:
-            return int(np.argmax(logits))
-        x = np.asarray(logits, np.float32)
-        idx = None
-        if 0 < self.top_k < x.size:
-            idx = np.argpartition(x, -self.top_k)[-self.top_k:]
-            x = x[idx]
-        p = np.exp((x - x.max()) * np.float32(1.0 / self.t))      # the most likely token has p = 1
-        if self.min_p > 0.0:
-            p[p < self.min_p] = 0.0
-        if self.top_p < 1.0:
-            total = float(p.sum(dtype=np.float64))
-            want = self.top_p * total
-            thr = 1e-4
-            while True:                                      # every token above thr: if they hold top_p, the nucleus is among them
-                cand = np.flatnonzero(p >= thr) if thr > 0 else np.arange(p.size)
-                if thr <= 0 or float(p[cand].sum(dtype=np.float64)) >= want:
-                    break
-                thr = thr * 1e-4 if thr > 1e-30 else 0.0
-            cand = cand[np.argsort(-p[cand], kind="stable")]
-            cum = np.cumsum(p[cand], dtype=np.float64)
-            keep = max(1, min(int(np.searchsorted(cum - p[cand], want, side="left")), cand.size))
-            cand = cand[:keep]
-            j = int(cand[self._draw(p[cand])])
-        else:
-            j = self._draw(p)
-        return int(idx[j]) if idx is not None else j
+        return self._sampler.sample(logits)
 
 
 # ---- engine ------------------------------------------------------------------------------------------------------------------------
@@ -1313,8 +1229,7 @@ class Ink2Engine:
             return {}
 
     def _load_yskn(self, pack: "Ink2Pack", lib, log):
-        """Check the tensors of the .yskn file, then let the binding load it through a CheckpointView: the binding opens its weights
-        with ``ink2_ckpt.Checkpoint(path)``, which is pointed at the view for this one path while ``load`` runs."""
+        """Check the tensors of the .yskn file, then pass a CheckpointView directly to ``Ink2Native().load(..., checkpoint=view)``."""
         from . import ink2_yskn as Y
         t0 = time.perf_counter()
         yf = Y.YsknFile(pack.weights)
@@ -1338,29 +1253,7 @@ class Ink2Engine:
         view = Y.CheckpointView(yf, dense="packed" if packed else "bf16")
         kw = dict(backend=self.backend, max_positions=self.max_ctx, dll=str(self.dll), weights=pack.weights.name, log=log,
                   **self._load_options())
-        try:
-            takes_reader = "checkpoint" in inspect.signature(self.mod.Ink2Native.load).parameters
-        except (TypeError, ValueError):
-            takes_reader = False
-        if takes_reader:                                     # a binding that accepts a reader object
-            native = self.mod.Ink2Native().load(str(pack.root), checkpoint=view, **kw)
-        else:                                                # else: its ink2_ckpt.Checkpoint gives the view for this one path
-            ckpt_mod = getattr(self.mod, "ink2_ckpt", None)
-            if ckpt_mod is None or not hasattr(ckpt_mod, "Checkpoint"):
-                raise RuntimeError("this binding has no ink2_ckpt.Checkpoint to give the .yskn file to")
-            original = ckpt_mod.Checkpoint
-            target = os.path.normcase(os.path.abspath(str(pack.weights)))
-
-            def checkpoint(path, *a, **k):
-                if os.path.normcase(os.path.abspath(str(path))) == target:
-                    return view
-                return original(path, *a, **k)
-
-            ckpt_mod.Checkpoint = checkpoint
-            try:
-                native = self.mod.Ink2Native().load(str(pack.root), **kw)
-            finally:
-                ckpt_mod.Checkpoint = original
+        native = self.mod.Ink2Native().load(str(pack.root), checkpoint=view, **kw)
         n_packed = int(getattr(native, "packed_dense", 0) or 0)
         if packed and n_packed == 0 and any(yf.entry(n)["encoding"] in ("nvfp4", "mxfp8") and yf.entry(n).get("role") != "experts"
                                             for n in yf.tensors):
@@ -1682,11 +1575,45 @@ def _part_kind(q) -> str:
     return "image" if t in IMAGE_PARTS else ("video" if t in VIDEO_PARTS else "")
 
 
+def _coerce_ink2_params(p) -> ChatParams:
+    if isinstance(p, ChatParams):
+        return p
+    return ChatParams(
+        messages=list(p.messages),
+        max_tokens=int(getattr(p, "max_tokens", 32768)),
+        temperature=float(getattr(p, "temperature", 1.0)),
+        top_p=float(getattr(p, "top_p", 1.0)),
+        top_k=int(getattr(p, "top_k", 0) or 0),
+        min_p=float(getattr(p, "min_p", 0.0) or 0.0),
+        seed=getattr(p, "seed", None),
+        stop=list(getattr(p, "stop", None) or ()),
+        ignore_eos=bool(getattr(p, "ignore_eos", False)),
+        loop_guard=bool(getattr(p, "loop_guard", False)),
+        thinking_budget=int(getattr(p, "thinking_budget", 0) or 0),
+        template_kwargs=dict(getattr(p, "template_kwargs", None) or {}),
+        tools=getattr(p, "tools", None),
+        tool_choice=getattr(p, "tool_choice", None),
+        response_format=getattr(p, "response_format", None),
+        parallel_tool_calls=bool(getattr(p, "parallel_tool_calls", True)),
+    )
+
+
+def _make_ink2_components(engine: Ink2Engine, fmt: Ink2Formatter, stop_ids: Sequence[int]):
+    """Build Ink2 adapter/dialect/draft_policy lazily (avoids circular import with ``families.inkling2``)."""
+    from .families.inkling2 import Ink2GovernorDraftPolicy, Ink2WinEngineAdapter, Inkling2Dialect
+
+    eos_tuple = tuple(int(x) for x in stop_ids)
+    adapter = Ink2WinEngineAdapter(engine, stop_ids=eos_tuple)
+    dialect = Inkling2Dialect(fmt, mode="pack", eos_ids=eos_tuple, enable_loop_guard=False)
+    policy = Ink2GovernorDraftPolicy(mode="auto")
+    return adapter, dialect, policy
+
+
 class Ink2Runner:
-    """Chat requests on one Inkling-2 engine, one at a time; the same calls as yasakani.chat.ChatRunner (prepare_checked, run,
-    close), so the server and the terminal chat use it unchanged.  ``vision``: the engine's Ink2VisionState when it reads
-    images, else None; ``vision_allow_local_files``: False (data URIs and bytes only), True, or the folder local image files
-    must be in."""
+    """Chat requests on one Inkling-2 engine, one at a time; thin shim over :class:`TurnOrchestrator`.
+
+    Preserves the exact interface consumed by ``yasakani.server`` and CLI tools (``prepare``, ``prepare_checked``,
+    ``run``, ``warmup``, ``close``, ``vision``, ``stop_ids``, ``vision_allow_local_files``)."""
 
     vision_allow_local_files = False
 
@@ -1698,16 +1625,24 @@ class Ink2Runner:
         self.engine = engine
         self.fmt = fmt
         self.pack = pack
-        self._seed = int(seed0)
-        self._seed_lock = threading.Lock()
         self.stop_ids = frozenset(pack.stop_ids or [fmt.ids[T_STOP]])
         self._prepared: Dict[Tuple[str, int], object] = {}
+        self._adapter, self._dialect, self._draft_policy = _make_ink2_components(engine, fmt, self.stop_ids)
+        self._orch = TurnOrchestrator(
+            self._adapter,
+            self._dialect,
+            draft_policy=self._draft_policy,
+            seed0=seed0,
+            context_margin=CONTEXT_MARGIN,
+            min_output_room=0,
+            min_tool_output_room=0,
+            full_vocab_sampling=True,
+            sampler_draw_mode="block_sum",
+            supports_response_format=False,
+        )
 
     def next_seed(self) -> int:
-        with self._seed_lock:
-            s = self._seed
-            self._seed += 1
-            return s
+        return self._orch.next_seed()
 
     def warmup(self, say=None) -> None:
         ids, _ = self.fmt.prompt([{"role": "user", "content": "warm-up"}], {"enable_thinking": False})
@@ -1724,48 +1659,14 @@ class Ink2Runner:
     def prepare(self, p):
         """-> (prompt ids, the reply starts inside the answer) for a request without tools, as before; with ``p.tools``
         (prompt ids, start, plan) where plan says which call must be made and which ids are masked first (Ink2Formatter.tool_prompt)."""
-        from .chat import RequestError
         if any(isinstance(m.get("content"), list) and any(_part_kind(q) for q in m["content"]) for m in p.messages):
             return self._prepare_images(p)
-        for i, m in enumerate(p.messages):
-            if isinstance(m.get("content"), list):
-                if any(isinstance(q, dict) and q.get("type") not in ("text", None) for q in m["content"]):
-                    raise RequestError("messages[%d]: only text content is supported for this model" % i)
-                m = dict(m, content="".join(str(q.get("text", "")) for q in m["content"] if isinstance(q, dict)))
-                p.messages[i] = m
-            if m.get("tool_calls"):                          # the template reads the arguments as an object, not as JSON text
-                calls = []
-                for k, c in enumerate(m["tool_calls"]):
-                    f = c.get("function") if isinstance(c, dict) else None
-                    args = f.get("arguments") if isinstance(f, dict) else None
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args) if args.strip() else {}
-                        except ValueError:
-                            raise RequestError("messages[%d].tool_calls[%d]: arguments is not valid JSON" % (i, k))
-                        c = dict(c, function=dict(f, arguments=args))
-                    calls.append(c)
-                p.messages[i] = m = dict(m, tool_calls=calls)
-        try:
-            from jinja2.exceptions import TemplateError
-            if not p.tools:
-                return self.fmt.prompt(p.messages, p.template_kwargs)
-            call = None
-            if getattr(p, "tool_choice", None) == "required":
-                call = p.tools[0]["function"]["name"] if len(p.tools) == 1 else ""
-            ids, start, ban_first = self.fmt.tool_prompt(p.messages, p.tools, p.template_kwargs, call)
-            trie = self.fmt.name_trie(p.tools) if call == "" else None
-            return ids, start, dict(call=call, ban_first=ban_first, trie=trie)
-        except TemplateError as ex:
-            raise RequestError("the chat template does not accept these messages: %s" % ex)
-        except YasakaniError as ex:
-            raise RequestError(str(ex))
+        return self._dialect.prepare_turn(_coerce_ink2_params(p), max_ctx=self.engine.max_ctx).legacy_tuple
 
     def _prepare_images(self, p):
         """prepare() of a request with image parts: the messages are rendered with their parts in order (an image part becomes
         the template's placeholder), every image is read, checked and, above the per-image cap, shrunk; then each placeholder
         is replaced by the image's rows x cols ids.  Nothing is encoded here.  -> as prepare, the ids being a PromptIds."""
-        from .chat import RequestError
         from . import inkling2_vision as V
         messages, sources = [], []
         for i, m in enumerate(p.messages):
@@ -1884,12 +1785,10 @@ class Ink2Runner:
         return im
 
     def prepare_checked(self, p):
-        from .chat import context_length_error
         prepared = self.prepare(p)
         if len(prepared[0]) >= self.engine.max_ctx - CONTEXT_MARGIN:
             images = getattr(prepared[0], "images", ())
             if images:
-                from .chat import ContextLengthError
                 raise ContextLengthError("the input is too long: %d tokens (%d of them image tokens of %d image%s) exceeds the "
                                          "model's maximum context length of %d tokens (input, thinking and answer together)"
                                          % (len(prepared[0]), prepared[0].image_tokens, len(images), "" if len(images) == 1 else "s",
@@ -1902,152 +1801,23 @@ class Ink2Runner:
 
     def run(self, p, emit: Callable[[str, str], None], prepared=None, eng=None):
         """Generate the reply, calling ``emit("reasoning" | "content", text)``; returns yasakani.chat.Usage."""
-        from .chat import StopFilter, Usage
-        eng = self.engine
         prepared = prepared if prepared is not None else self.prepare_checked(p)
-        prompt, in_answer = prepared[0], prepared[1]
-        plan = prepared[2] if len(prepared) > 2 else None    # a request with tools (prepare)
-        eng._cancel.clear()
-        seed = p.seed if p.seed is not None else self.next_seed()
-        sample = Sampler(p.temperature, p.top_p, p.top_k, p.min_p, seed)
-        stops = frozenset() if p.ignore_eos else self.stop_ids
-        max_new = max(1, int(p.max_tokens))
-        usage = Usage(prompt_tokens=len(prompt))
-        ids = self.fmt.ids
-        if plan is None:
-            stream = OutputStream(self.fmt, in_answer)
-        else:
-            stream = OutputStream(self.fmt, tools=True, start=in_answer, call_name=plan["call"] or "",
-                                  pin_names=[t["function"]["name"] for t in p.tools] if plan["call"] is not None else ())
-        stopf = StopFilter(p.stop)
-        budget = max(0, int(getattr(p, "thinking_budget", 0) or 0))
-        ban_state = dict(pending=None, now=None)             # the mask of the pick after a forced <|message_model|>, and of the next
-        trie = None                                          # tool_choice required / a named function: the names a call may take
-        name = dict(node=None)                               # the node of the trie while the model writes the name of a call
-        more = dict(stage=None)                              # after a call: "end" (its <|end_message|>), "head" (then <|message_model|>)
-        if plan is not None and plan["call"] is not None:
-            trie = plan.get("trie") or (self.fmt.name_trie(p.tools) if plan["call"] == "" else NameTrie(self.fmt, [plan["call"]]))
-            if in_answer == "head":                          # thinking off, several: the prompt ends with <|message_model|>
-                name["node"] = trie.root
-
-        single_tool = not bool(getattr(p, "parallel_tool_calls", True))
-        single_tool_stop = [False]
-
-        def deliver(events):
-            for kind, text in events:
-                if single_tool_stop[0]:
-                    break
-                if kind == "tool_call":
-                    usage.tool_calls += 1
-                    emit("tool_call", text)
-                    if single_tool:
-                        single_tool_stop[0] = True
-                        break
-                    continue
-                if kind == "content":
-                    text = stopf.push(text)
-                if text:
-                    emit(kind, text)
-
-        t0 = time.perf_counter()
-        logits, usage.cached_tokens = eng.read_prompt(prompt)
-        t1 = time.perf_counter()
-        usage.prefill_ms = usage.prompt_ms = (t1 - t0) * 1000.0
-        if getattr(prompt, "images", None):
-            usage.vision = dict(eng.last_vision)
-        st0 = eng.draft_stats()
-        pick_at = None if sample.t <= 0.0 else sampler_picks(sample)     # greedy: arg-max on the device, no logits copied
-        if plan is not None and plan["ban_first"]:
-            logits = masked(logits, plan["ban_first"])
-        first = int(np.argmax(logits)) if pick_at is None else pick_at(0)(logits)
-        state = dict(finish="length", n=0)
-        force = [ids[T_END], ids[T_MODEL], ids[T_TEXT]]
-        if plan is not None:                                 # after the thinking: a call (tool_choice required) or any block
-            call = plan["call"]
-            after_thinking = self.fmt.call_header(call) if call else [ids[T_MODEL]]
-            after_ban = None if call else (NAME if call == "" else [ids[T_THINKING]])
-            force = [ids[T_END]] + after_thinking
-
-        def on_token(tok: int):
-            if eng._cancel.is_set():
-                return DROP
-            if more["stage"] == "head":                      # after a call and <|message_model|>: another call, or the reply ends
-                more["stage"] = None                         # (the template writes text and thinking before the calls, not after)
-                if tok not in trie.root:
-                    state["finish"] = "stop"
-                    return DROP
-            state["n"] += 1
-            was = stream.mode
-            ban_state["now"] = None
-            if name["node"] is not None:                     # inside the name: the next id goes on with one of the names
-                node = name["node"].get(tok) if tok != trie.end else None
-                name["node"] = node
-                if node is not None:
-                    ban_state["now"] = trie.allowed(node)
-            elif tok == ids[T_MODEL] and ban_state["pending"] is not None:
-                if ban_state["pending"] is NAME:
-                    name["node"] = trie.root
-                    ban_state["now"] = trie.allowed(trie.root)
-                else:
-                    ban_state["now"] = ban_state["pending"]
-                ban_state["pending"] = None
-            deliver(stream.feed(tok))
-            if single_tool_stop[0]:
-                state["finish"] = "stop"
-                return END
-            if more["stage"] == "end":
-                more["stage"] = None
-                if tok == ids[T_MODEL]:
-                    more["stage"] = "head"
-                    name["node"] = trie.root
-                    ban_state["now"] = Allow(set(trie.root) | self.fmt.special)
-            if tok in stops or stopf.hit:
-                state["finish"] = "stop"
-                return END
-            if state["n"] >= max_new:
-                return END
-            if trie is not None and was == "call" and tok == ids[T_END]:
-                if stream.calls:                             # the call is made: the turn ends (the template's stop token)
-                    return [ids[T_STOP]]
-                more["stage"] = "end"                        # it could not be read: only another call header or the stop token
-                ban_state["now"] = Allow({ids[T_MODEL], ids[T_STOP]})
-                return None
-            if plan is not None and plan["call"] is not None and was == "reasoning" and tok == ids[T_END] and not stream.calls:
-                ban_state["pending"] = after_ban             # tool_choice required: the thinking has ended, the call comes next
-                return list(after_thinking)
-            if plan is not None and plan["call"] is not None and was == "reasoning" and tok == ids[T_MODEL] and not stream.calls:
-                if plan["call"]:                             # the thinking ended without <|end_message|>: the header goes on
-                    return list(self.fmt.call_header(plan["call"])[1:])
-                name["node"] = trie.root
-                ban_state["now"] = trie.allowed(trie.root)
-            if budget and stream.mode == "reasoning" and stream.answer_at is None and stream.n >= budget:
-                if plan is not None:
-                    ban_state["pending"] = after_ban
-                return list(force)
-            return None
-
-        passes = generate(eng, first, on_token, pick_at, ban=(lambda: ban_state["now"]) if plan is not None else None)
-        n_out, finish = state["n"], state["finish"]
-        if not single_tool_stop[0]:
-            deliver(stream.flush())
-            if single_tool_stop[0]:
-                finish = "stop"
-            else:
-                tail = stopf.flush()
-                if tail:
-                    emit("content", tail)
-        usage.gen_ms = (time.perf_counter() - t1) * 1000.0
-        usage.completion_tokens = n_out
-        usage.passes = n_out
-        if eng.drafting:
+        eos_tuple = tuple(int(x) for x in self.stop_ids)
+        self._adapter.eos_ids = eos_tuple
+        self._dialect.eos_ids = eos_tuple
+        usage = self._orch.run(_coerce_ink2_params(p), emit, prepared=prepared)
+        engine = self.engine
+        if engine.drafting:
+            passes = usage.passes + (1 if usage.completion_tokens > 0 else 0)
             usage.passes = passes
-            usage.draft_n, usage.draft_n_accepted = _spec_delta(st0, eng.draft_stats())
-            usage.spec = dict(draft_mode=eng.draft_mode, draft_passes=passes,
-                              tokens_per_pass=round(n_out / passes, 3) if passes else 0.0)
-        usage.reasoning_tokens = stream.reasoning_count
-        usage.finish = "tool_calls" if (finish == "stop" and usage.tool_calls) else finish
-        if stopf.hit and usage.finish == "stop":
-            usage.stop_sequence = stopf.hit_sequence
+            usage.spec = dict(
+                draft_mode=engine.draft_mode,
+                draft_passes=passes,
+                tokens_per_pass=round(usage.completion_tokens / passes, 3) if passes else 0.0,
+            )
+        else:
+            usage.passes = usage.completion_tokens
+            usage.spec = None
         return usage
 
 

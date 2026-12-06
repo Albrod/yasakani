@@ -1480,5 +1480,221 @@ class CliParallelTests(unittest.TestCase):
         self.assertIn("--concurrency 2 cannot run here", r.stderr)
 
 
+class ParallelConstrainedServerTests(unittest.TestCase):
+    """End-to-end HTTP tests for --parallel 2 handling constrained response_format and tool_choice='required' (Windows + Linux)."""
+
+    def _make_parallel_mock_engine(self, tok, *, spec_script, preferred_target, adversarial_logits=True, pass_delay_s=0.002):
+        from types import SimpleNamespace
+        from tests.test_grammar import MockEngine
+        from yasakani.engine import MsPass, Sampling
+
+        class _ParallelMockEngine(MockEngine):
+            def __init__(self):
+                super().__init__(tok, is_gemma4=False, spec_script=spec_script,
+                                 preferred_target=preferred_target, adversarial_logits=adversarial_logits)
+                self.ms_drafter = False
+                self.supports_save = False
+                self._slots = {}
+                self._carrier_pos = 0
+                self.live_drop_calls = 0
+                self.ms_flush_calls = 0
+                self._delay = float(pass_delay_s)
+
+            @property
+            def default_stop_ids(self):
+                return self.eos_ids
+
+            @property
+            def context_margin(self):
+                return 64
+
+            def normalize_sampling(self, s: Sampling) -> Sampling:
+                return s.normalized()
+
+            def resolve_stop_pair(self, stop_ids):
+                if stop_ids is None:
+                    return ()
+                s = [int(x) for x in stop_ids]
+                if not s:
+                    return (self.eos_ids[0], self.eos_ids[1] if len(self.eos_ids) > 1 else self.eos_ids[0])
+                return (s[0], s[1] if len(s) > 1 else s[0])
+
+            def plan(self, n_prompt: int, max_new: int) -> int:
+                room = self.max_ctx - int(n_prompt) - self.context_margin
+                if room < 1:
+                    raise ValueError("prompt does not fit")
+                return max(0, min(int(max_new) - 1, room))
+
+            def ms_open(self, n_slots: int, *, drafter: bool = True):
+                self._slots = {i: 0 for i in range(int(n_slots))}
+                return SimpleNamespace(max_rows=16, drafter=False, max_ctx=self.max_ctx, unsupported=0)
+
+            def ms_load(self, slot: int) -> None:
+                self._slots[int(slot)] = self._carrier_pos
+
+            def ms_unload(self, slot: int, ids) -> None:
+                self._carrier_pos = self._slots[int(slot)]
+
+            def ms_pass(self, slots, toks, dev=None, *, tops: bool = False):
+                if self._delay > 0:
+                    time.sleep(self._delay)
+                argmax = []
+                for sl in slots:
+                    idx = self._slots[int(sl)]
+                    tok_id = self.spec_script[idx] if idx < len(self.spec_script) else self.eos_ids[0]
+                    self._slots[int(sl)] = idx + 1
+                    argmax.append(tok_id)
+                return MsPass(argmax=argmax, toks=[int(x) for x in toks])
+
+            def ms_commit(self, slots, n_accept) -> None:
+                pass
+
+            def ms_flush(self) -> None:
+                self.ms_flush_calls += 1
+
+            def live_drop(self) -> None:
+                self.live_drop_calls += 1
+                self._carrier_pos = 0
+
+            def reset(self) -> None:
+                self._carrier_pos = 0
+
+            def generate(self, prompt, max_new, *, stop_ids=None, on_tokens=None, spec=None, poll_s=0.001, frontier=False):
+                self.generate_calls += 1
+                self._cancelled = False
+                start = self._carrier_pos if frontier else 0
+                script = self.spec_script[start:]
+                limit = min(int(max_new), len(script))
+                stop_set = set(self.resolve_stop_pair(stop_ids))
+                out = []
+                for tid in script[:limit]:
+                    if self._delay > 0:
+                        time.sleep(self._delay)
+                    out.append(int(tid))
+                    self._carrier_pos = start + len(out)
+                    if on_tokens is not None:
+                        on_tokens(np.asarray(out, dtype=np.int32))
+                    if int(tid) in stop_set:
+                        return GenResult(ids=out, finish="stop", prompt_tokens=len(prompt), cached_tokens=0,
+                                         snap_mode=0, passes=len(out), prefill_ms=1.0, gen_ms=2.0)
+                    if self._cancelled:
+                        return GenResult(ids=out, finish="cancelled", prompt_tokens=len(prompt), cached_tokens=0,
+                                         snap_mode=0, passes=len(out), prefill_ms=1.0, gen_ms=2.0)
+                return GenResult(ids=out, finish="length", prompt_tokens=len(prompt), cached_tokens=0,
+                                 snap_mode=0, passes=max(1, len(out)), prefill_ms=1.0, gen_ms=2.0)
+
+        return _ParallelMockEngine()
+
+    def test_parallel_server_json_object_and_json_schema_200(self):
+        from tests.test_grammar import MockFormatter, MockTokenizer
+
+        tok = MockTokenizer()
+        fmt = MockFormatter(tok, is_gemma4=False)
+        target = '{"city": "Osaka", "days": 3, "weather": "sunny"}'
+        eng = self._make_parallel_mock_engine(
+            tok,
+            spec_script=tok.encode_chars("Hello world") + [tok.str_to_id["<|im_end|>"]],
+            preferred_target=target,
+            adversarial_logits=True,
+        )
+        srv = Server(eng, fmt, parallel=2)
+        self.addCleanup(srv.close)
+
+        # 1) response_format = json_object (non-stream + stream)
+        for stream in (False, True):
+            st, _, data = srv.chat({
+                "messages": [{"role": "user", "content": "json object please"}],
+                "temperature": 0.0,
+                "enable_thinking": False,
+                "stream": stream,
+                "response_format": {"type": "json_object"},
+            })
+            self.assertEqual(st, 200)
+            content = data["content"] if stream else data["choices"][0]["message"]["content"]
+            self.assertEqual(json.loads(content), {"city": "Osaka", "days": 3, "weather": "sunny"})
+            self.assertIsNone(srv.sched._excl)
+
+        # 2) response_format = json_schema (strict schema overriding adversarial logits)
+        schema = {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "days": {"type": "integer"},
+                "weather": {"enum": ["sunny", "rainy"]},
+            },
+            "required": ["city", "days", "weather"],
+            "additionalProperties": False,
+        }
+        st, _, data = srv.chat({
+            "messages": [{"role": "user", "content": "schema please"}],
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "weather", "schema": schema}},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(data["choices"][0]["message"]["content"]),
+                         {"city": "Osaka", "days": 3, "weather": "sunny"})
+        self.assertEqual(data["choices"][0]["finish_reason"], "stop")
+        self.assertIsNone(srv.sched._excl)
+        self.assertGreaterEqual(eng.live_drop_calls, 3)
+
+    def test_parallel_server_tool_choice_required_and_concurrent_regular_200(self):
+        from tests.test_grammar import TOOLS, MockFormatter, MockTokenizer
+
+        tok = MockTokenizer()
+        fmt = MockFormatter(tok, is_gemma4=False)
+        target_call = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Osaka", "days": 3}}\n</tool_call>'
+        # Speculative path outputs plain text without a tool call -> triggers constrained logits fallback!
+        eng = self._make_parallel_mock_engine(
+            tok,
+            spec_script=tok.encode_chars("Hello world") + [tok.str_to_id["<|im_end|>"]],
+            preferred_target=target_call,
+            adversarial_logits=True,
+            pass_delay_s=0.004,
+        )
+        srv = Server(eng, fmt, parallel=2)
+        self.addCleanup(srv.close)
+
+        results = {}
+
+        def req_regular():
+            results["reg"] = srv.chat({
+                "messages": [{"role": "user", "content": "say hello"}],
+                "temperature": 0.0,
+                "enable_thinking": False,
+            })
+
+        def req_tool_required():
+            results["tool"] = srv.chat({
+                "messages": [{"role": "user", "content": "weather in Osaka?"}],
+                "temperature": 0.0,
+                "enable_thinking": False,
+                "tools": TOOLS,
+                "tool_choice": "required",
+            })
+
+        t1 = threading.Thread(target=req_regular, daemon=True)
+        t2 = threading.Thread(target=req_tool_required, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(20)
+        t2.join(20)
+        self.assertFalse(t1.is_alive() or t2.is_alive())
+
+        st_r, _, body_r = results["reg"]
+        self.assertEqual(st_r, 200)
+        self.assertEqual(body_r["choices"][0]["message"]["content"], "Hello world")
+
+        st_t, _, body_t = results["tool"]
+        self.assertEqual(st_t, 200)
+        self.assertEqual(body_t["choices"][0]["finish_reason"], "tool_calls")
+        tcalls = body_t["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(tcalls), 1)
+        self.assertEqual(tcalls[0]["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(tcalls[0]["function"]["arguments"]), {"city": "Osaka", "days": 3})
+        self.assertIsNone(srv.sched._excl)
+        self.assertFalse(srv.sched._excl_logits)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -61,11 +61,6 @@ void launch_q4_lnord_rot_out_gdn_ab(
     const uint16_t* w_ab_bf16, const float* x_2048, float* ab_out_64,
     int T, cudaStream_t s);
 
-// Standalone 64-CTA 1x-read 8-token-reuse FP32-exact gdn.ab [64, 2048] for T=2..8 (p1_max32 & non-LNORD paths!)
-void launch_q4_gdn_ab_bf16_tc_m8(
-    const uint16_t* w_ab_bf16, const float* x_2048, float* ab_out_64,
-    int T, cudaStream_t s);
-
 // Fused 1x-FWHT 16-warp float4 H512 rot_out(y_rot[T, 2048]) + HC_combine + next HC_norm (PDL!)
 void launch_q4_lnord_rot_out_hc_combine_norm(
     const float* y_rot, const int8_t* sg_out,

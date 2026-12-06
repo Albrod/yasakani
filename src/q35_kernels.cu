@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
-#include "kvx_codec.cuh"
 #include "pdl.cuh"
 #include "gpu_caps.hpp"
 #include "volta_compat.cuh"
@@ -8,12 +7,8 @@
 #include <cuda_bf16.h>
 #include "a8_prologue.cuh"
 #include "q35.hpp"
-#include "kz_common.cuh"
 #include "pm_math.cuh"
 #include "prefill_mode.hpp"
-#if YSKN_KVX_MODE == 3
-#include "kvq_fast.cuh"   
-#endif
 #include <stdexcept>
 #include <cstdlib>
 #include <algorithm>
@@ -660,99 +655,6 @@ void launch_q35_state_nb(const Q35StateArgs& A, cudaStream_t st) {
 }
 static bool q35_pf_launch(int M) { return M > 64 && q35_pfalt() != 0; }
 
-
-
-
-__device__ __forceinline__ uint16_t q35_f2kv16(float x, int fp16) {
-  return fp16 ? __half_as_ushort(__float2half_rn(x)) : f2bf(x);
-}
-__global__ void __launch_bounds__(256) q35_attn_post_pf_kernel(Q35AttnPostArgs A) {
-  pdl_wait(); pdl_trigger();
-  const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
-  const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
-  const int kvb = kvh_n / 2;
-  const int NB = nh + 2 * kvb;
-  const int lane = threadIdx.x & 31, task = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-  const int ntt = (A.M + Q35_PF_TPW - 1) / Q35_PF_TPW; if (task >= NB * ntt) return;
-  const int blk = task % NB, t0 = (task / NB) * Q35_PF_TPW;
-  const float* part; const float* tau; const int8_t* sgp; int N, nb0;
-  if (blk < nh) { part = A.part_q; tau = A.tau_q; N = 2 * nh * Q35_HD; nb0 = blk * 512; sgp = A.sg_q + blk * 512; }
-  else if (blk < nh + kvb) { part = A.part_k; tau = A.tau_k; N = kvh_n * Q35_HD; nb0 = (blk - nh) * 512; sgp = A.sg_k + (blk - nh) * 512; }
-  else { part = A.part_v; tau = A.tau_v; N = kvh_n * Q35_HD; nb0 = (blk - nh - kvb) * 512; sgp = A.sg_v + (blk - nh - kvb) * 512; }
-  const bool isv = blk >= nh + kvb, isq = blk < nh;
-  float ta[16], sg[16], w1[16];
-  #pragma unroll
-  for (int i = 0; i < 16; ++i) { const int p = lane + 32 * i, d = p & (Q35_HD - 1);
-    ta[i] = tau[nb0 + p]; sg[i] = (float)sgp[p]; w1[i] = isv ? 0.f : __fadd_rn(1.f, bf2f((isq ? A.qn_w : A.kn_w)[d])); }
-  for (int tk = t0; tk < min(A.M, t0 + Q35_PF_TPW); ++tk) {
-    const int pos = *A.d_pos + tk;
-    const float* pr = part + (size_t)tk * N + nb0;
-    float y[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) y[i] = __fmul_rn(__ldcg(pr + lane + 32 * i), ta[i]);
-    q35_wfwht512(y);
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) y[i] = rbf(__fmul_rn(__fmul_rn(y[i], Q35_K512), sg[i]));
-    auto kv8 = [&](const float (&x)[16], int8_t* q8, float* qs, int kvb0, uint16_t* kv16, int stg) {
-      if (!q8) {
-        #pragma unroll
-        for(int i=0;i<16;++i) kv16[((size_t)(kvb0+(i>>3))*A.max_ctx+pos)*Q35_HD+lane+32*(i&7)]=q35_f2kv16(x[i],A.kv_fp16);
-        return;
-      }   
-      #pragma unroll
-      for (int hf = 0; hf < 2; ++hf) {
-        unsigned m = 0u;
-        #pragma unroll
-        for (int i = 8 * hf; i < 8 * hf + 8; ++i) m = max(m, __float_as_uint(fabsf(x[i])));
-        for (int o = 16; o; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
-        const float sc = __fdiv_rn(__uint_as_float(m), 127.f);
-        const size_t row = q35_kvrow(stg, A.max_ctx, kvb0 + hf, pos, tk);
-        #pragma unroll
-        for (int i = 8 * hf; i < 8 * hf + 8; ++i) { int q = sc > 0.f ? __float2int_rn(__fdiv_rn(x[i], sc)) : 0; q = q < -127 ? -127 : (q > 127 ? 127 : q);
-                                                    q8[row * Q35_HD + lane + 32 * (i & 7)] = (int8_t)q; }
-        if (lane == 0) qs[row] = sc;
-      }
-    };
-    if (isv) {
-#if YSKN_KVX_ROT
-      kvx_rotate_warp16(y);
-#endif
-      kv8(y, A.v8, A.vs, (blk - nh - kvb) * 2, A.vc, A.vstg); continue; }
-    if (isq) {
-      #pragma unroll
-      for (int i = 8; i < 16; ++i) A.gate16[((size_t)tk * nh + blk) * Q35_HD + lane + 32 * (i - 8)] = f2bf(y[i]);
-    }
-    float t[16];                                                           
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) { t[i] = __fmul_rn(y[i], y[i]); for (int o = 16; o; o >>= 1) t[i] = __fadd_rn(t[i], __shfl_xor_sync(0xffffffffu, t[i], o)); }
-    float r[2];
-    #pragma unroll
-    for (int hf = 0; hf < 2; ++hf) { float tot = 0.f;
-      #pragma unroll
-      for (int w = 0; w < 8; ++w) tot = __fadd_rn(tot, t[8 * hf + w]);
-      r[hf] = q35_rsqrt(__fadd_rn(__fdiv_rn(tot, (float)Q35_HD), A.eps)); }
-    float xn[16], out[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) xn[i] = rbf(__fmul_rn(__fmul_rn(y[i], r[i >> 3]), w1[i]));
-    const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + lane];           
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      if ((i & 7) == 0) out[i] = rbf(__fadd_rn(rbf(__fmul_rn(xn[i], cs.x)), rbf(__fmul_rn(-xn[i + 1], cs.y))));
-      else if ((i & 7) == 1) out[i] = rbf(__fadd_rn(rbf(__fmul_rn(xn[i], cs.x)), rbf(__fmul_rn(xn[i - 1], cs.y))));
-      else out[i] = xn[i];
-    }
-#if YSKN_KVX_ROT
-    kvx_rotate_warp16(out);
-#endif
-    if (isq) {
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) A.q16[((size_t)tk * nh + blk) * Q35_HD + lane + 32 * i] = f2bf(out[i]);
-    } else kv8(out, A.k8, A.ks, (blk - nh) * 2, A.kc, A.kstg);
-  }
-}
-
-
-
 constexpr int Q35_CONV_TPW = 16;
 __global__ void __launch_bounds__(256) q35_conv_pf_kernel(Q35ConvArgs A) {
   pdl_wait(); pdl_trigger();
@@ -1088,25 +990,6 @@ void launch_q35_gdn_out(const Q35GdnOutArgs& A, cudaStream_t st) {
 
 
 
-__device__ __forceinline__ void q35_kv8_store(float x, int8_t* q8, float* qs, size_t row, int d) {
-#if YSKN_KVX_MODE != 0
-  kvx_store(x,q8,qs,row,d); return;
-#endif
-  __shared__ unsigned s_mx[16];
-  const int tid = threadIdx.x;
-  unsigned m = __float_as_uint(fabsf(x));
-  for (int o = 16; o; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
-  if ((tid & 31) == 0) s_mx[tid >> 5] = m;
-  __syncthreads();
-  const int w0 = (tid >> 8) * 8; unsigned mm = 0u;
-  #pragma unroll
-  for (int w = 0; w < 8; ++w) mm = max(mm, s_mx[w0 + w]);
-  const float sc = __fdiv_rn(__uint_as_float(mm), 127.f);
-  int q = sc > 0.f ? __float2int_rn(__fdiv_rn(x, sc)) : 0; q = q < -127 ? -127 : (q > 127 ? 127 : q);
-  q8[row * Q35_HD + d] = (int8_t)q;
-  if (d == 0) qs[row] = sc;
-}
-
 __global__ void __launch_bounds__(512) q35_attn_post_kernel(Q35AttnPostArgs A) {
   __shared__ float buf[512], s_red[16];
   const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
@@ -1129,8 +1012,7 @@ __global__ void __launch_bounds__(512) q35_attn_post_kernel(Q35AttnPostArgs A) {
   q35_inv_h512s(buf, (float)c_sg);
   const float* lptr = blk < nh ? A.lora_q : (blk < nh + kvb ? A.lora_k : A.lora_v);
   const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
-  if (blk >= nh + kvb) {                                                  
-    const int kvh = (blk - nh - kvb) * 2 + (tid >> 8);
+  if (blk >= nh + kvb) {
     if (A.kvx.enabled && A.vp && A.vps_bf16) {
       const int kvh0 = (blk - nh - kvb) * 2;
       const size_t row0 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 0, pos, tok);
@@ -1138,19 +1020,11 @@ __global__ void __launch_bounds__(512) q35_attn_post_kernel(Q35AttnPostArgs A) {
       const int stride = (A.kvx.flags & 4u) ? 96 : 128;
       __syncthreads();
       yskn_kvx::kvx_post_encode_store_v(y, kvh0, row0, row1, stride, A.kvx, buf, A.vp, A.vps_bf16, pos, pos, tok);
-      return;
     }
-    if (A.v8) {
-      float vy=y;
-#if YSKN_KVX_ROT
-      vy=kvx_rotate(vy,buf,false);
-#endif
-      q35_kv8_store(vy,A.v8,A.vs,q35_kvrow(A.vstg,A.max_ctx,kvh,pos,tok),d); return; }   
-    A.vc[((size_t)kvh * A.max_ctx + pos) * Q35_HD + d] = q35_f2kv16(y, A.kv_fp16);
     return;
   }
-  if (blk < nh && tid >= Q35_HD) A.gate16[((size_t)tok * nh + blk) * Q35_HD + d] = f2bf(y);   
-  float ss = __fmul_rn(y, y);                                               
+  if (blk < nh && tid >= Q35_HD) A.gate16[((size_t)tok * nh + blk) * Q35_HD + d] = f2bf(y);
+  float ss = __fmul_rn(y, y);
   for (int o = 16; o; o >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, o));
   if (lane == 0) s_red[warp] = ss;
   __syncthreads();
@@ -1160,7 +1034,7 @@ __global__ void __launch_bounds__(512) q35_attn_post_kernel(Q35AttnPostArgs A) {
   const float xn = rbf(__fmul_rn(__fmul_rn(y, r), __fadd_rn(1.f, bf2f(c_nw))));
   buf[tid] = xn;
   __syncthreads();
-  float out = xn;                                                           
+  float out = xn;
   if (d < Q35_RD / 2) { const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + d];
     out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(-buf[tid + Q35_RD / 2], cs.y)))); }
   else if (d < Q35_RD) { const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + d - Q35_RD / 2];
@@ -1178,273 +1052,6 @@ __global__ void __launch_bounds__(512) q35_attn_post_kernel(Q35AttnPostArgs A) {
       const size_t row1 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 1, pos, tok);
       const int stride = (A.kvx.flags & 4u) ? 96 : 128;
       yskn_kvx::kvx_post_encode_store_k(out, kvh0, row0, row1, stride, A.kvx, buf, A.kp, A.kps_bf16, pos, pos, tok);
-    }
-    return;
-  }
-#if YSKN_KVX_ROT
-  __syncthreads();
-  out=kvx_rotate(out,buf,false);
-#endif
-  if (blk < nh) { if (tid < Q35_HD) A.q16[((size_t)tok * nh + blk) * Q35_HD + d] = f2bf(out); }
-  else { const int kvh = (blk - nh) * 2 + (tid >> 8);
-         if (A.k8) q35_kv8_store(out, A.k8, A.ks, q35_kvrow(A.kstg, A.max_ctx, kvh, pos, tok), d); else A.kc[((size_t)kvh * A.max_ctx + pos) * Q35_HD + d] = q35_f2kv16(out, A.kv_fp16); }
-}
-
-__global__ void __launch_bounds__(512) q35_kvx_extract_raw_kernel(
-    Q35AttnPostArgs A, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, uint16_t* d_g) {
-  __shared__ float buf[512], s_red[16];
-  const int blk = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const float* part; const float* tau; const int8_t* sg; int nw, N, n;
-  if (blk < Q35_NH) { part = A.part_q; tau = A.tau_q; nw = A.nw_q; N = 2 * Q35_NH * Q35_HD; n = blk * 512 + tid; sg = A.sg_q + blk * 512; }
-  else if (blk < Q35_NH + 2) { part = A.part_k; tau = A.tau_k; nw = A.nw_k; N = Q35_KVH * Q35_HD; n = (blk - Q35_NH) * 512 + tid; sg = A.sg_k + (blk - Q35_NH) * 512; }
-  else { part = A.part_v; tau = A.tau_v; nw = A.nw_v; N = Q35_KVH * Q35_HD; n = (blk - Q35_NH - 2) * 512 + tid; sg = A.sg_v + (blk - Q35_NH - 2) * 512; }
-  const int d = tid & (Q35_HD - 1);
-  const float c_tau = tau[n]; const int8_t c_sg = sg[tid]; const uint16_t c_nw = blk < Q35_NH + 2 ? (blk < Q35_NH ? A.qn_w : A.kn_w)[d] : 0;
-  const int pos = *A.d_pos + tok;
-  long long acc = 0; float2 nrs = make_float2(0.f, 0.f);
-  if (A.xsm.us) { acc = q35_xsm_ld(part, A.xsm.mode, nw, A.M, N, tok, n); if (A.xsm.mode != 3) nrs = q35_xsm_row(A.xsm.us, A.xsm.S, A.xsm.eps, tok); }
-  buf[tid] = A.xsm.us ? (A.xsm.mode == 3 ? __fmul_rn(__uint_as_float((unsigned)acc), c_tau) : __fmul_rn(__fmul_rn(q35_xsm_fin(acc, A.xsm.mode, nrs.x), nrs.y), c_tau))
-                      : __fmul_rn(c_tau, q35_combine(part, nw, A.M, N, tok, n));
-  __syncthreads();
-  q35_inv_h512s(buf, (float)c_sg);
-  const float* lptr = blk < Q35_NH ? A.lora_q : (blk < Q35_NH + 2 ? A.lora_k : A.lora_v);
-  const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
-  if (blk >= Q35_NH + 2) {
-    const int kvh = (blk - Q35_NH - 2) * 2 + (tid >> 8);
-    d_v[((size_t)tok * Q35_KVH + kvh) * Q35_HD + d] = f2bf(y);
-    return;
-  }
-  if (blk < Q35_NH && tid >= Q35_HD) {
-    const float gsig = 1.0f / (1.0f + expf(-bf2f(f2bf(y))));
-    d_g[((size_t)tok * Q35_NH + blk) * Q35_HD + d] = f2bf(gsig);
-  }
-  float ss = __fmul_rn(y, y);
-  for (int o = 16; o; o >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, o));
-  if (lane == 0) s_red[warp] = ss;
-  __syncthreads();
-  const int w0 = (tid >> 8) * 8; float tot = 0.f;
-  for (int w = 0; w < 8; ++w) tot = __fadd_rn(tot, s_red[w0 + w]);
-  const float r = q35_rsqrt(__fadd_rn(__fdiv_rn(tot, (float)Q35_HD), A.eps));
-  const float xn = rbf(__fmul_rn(__fmul_rn(y, r), __fadd_rn(1.f, bf2f(c_nw))));
-  buf[tid] = xn;
-  __syncthreads();
-  float out = xn;
-  if (d < Q35_RD / 2) { const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + d];
-    out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(-buf[tid + Q35_RD / 2], cs.y)))); }
-  else if (d < Q35_RD) { const float2 cs = A.rope[(size_t)pos * (Q35_RD / 2) + d - Q35_RD / 2];
-    out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(buf[tid - Q35_RD / 2], cs.y)))); }
-  if (blk < Q35_NH) {
-    if (tid < Q35_HD) d_q[((size_t)tok * Q35_NH + blk) * Q35_HD + d] = f2bf(out);
-  } else {
-    const int kvh = (blk - Q35_NH) * 2 + (tid >> 8);
-    d_k[((size_t)tok * Q35_KVH + kvh) * Q35_HD + d] = f2bf(out);
-  }
-}
-void launch_q35_kvx_extract_raw(const Q35AttnPostArgs& A, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, uint16_t* d_g, cudaStream_t st) {
-  q35_kvx_extract_raw_kernel<<<dim3(Q35_NH + 4, A.M), dim3(512), 0, st>>>(A, d_q, d_k, d_v, d_g);
-}
-__global__ void __launch_bounds__(512) q35_attn_post_kvx_pf_kernel(Q35AttnPostArgs A, const uint8_t* wk) {
-  __shared__ float s_x[16][512];
-  __shared__ float buf[512], s_red[16];
-  const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
-  const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
-  const int kvb = kvh_n / 2;
-  const int blk  = blockIdx.x;
-  const int t0   = blockIdx.y * 16;
-  const int nt   = min(16, A.M - t0);
-  const int tid  = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int half = tid & ~255;
-  const int h_loc = tid >> 8;
-  const int d    = tid & (Q35_HD - 1);
-
-  const float* part; const float* tau; const int8_t* sg; int nw, N, n;
-  if (blk < nh) { part = A.part_q; tau = A.tau_q; nw = A.nw_q; N = 2 * nh * Q35_HD; n = blk * 512 + tid; sg = A.sg_q + blk * 512; }
-  else if (blk < nh + kvb) { part = A.part_k; tau = A.tau_k; nw = A.nw_k; N = kvh_n * Q35_HD; n = (blk - nh) * 512 + tid; sg = A.sg_k + (blk - nh) * 512; }
-  else { part = A.part_v; tau = A.tau_v; nw = A.nw_v; N = kvh_n * Q35_HD; n = (blk - nh - kvb) * 512 + tid; sg = A.sg_v + (blk - nh - kvb) * 512; }
-  const float c_tau = tau[n];
-  const int8_t c_sg = sg[tid];
-  const uint16_t c_nw = blk < nh + kvb ? (blk < nh ? A.qn_w : A.kn_w)[d] : 0;
-
-  pdl_wait(); pdl_trigger();
-  if (tid == 0 && A.pf.p[0]) q35_l2pf(A.pf, blk + blockIdx.y * gridDim.x, gridDim.x * gridDim.y);
-  const int base_pos = *A.d_pos;
-  const float* lptr = blk < nh ? A.lora_q : (blk < nh + kvb ? A.lora_k : A.lora_v);
-
-  const int kvh = (blk < nh)
-                ? (blk / (Q35_NH / Q35_KVH))
-                : (((blk < nh + kvb) ? (blk - nh) : (blk - nh - kvb)) * 2 + h_loc);
-
-  // Phase 1: Per-token projections, RMSNorm, RoPE, mean subtraction & pre-KLT gain
-  for (int u = 0; u < nt; ++u) {
-    const int tok = t0 + u;
-    const int pos = base_pos + tok;
-    const int rpos = base_pos + (wk ? (int)wk[tok] : tok);
-    long long acc_ld = 0;
-    float2 nrs = make_float2(0.f, 0.f);
-    if (A.xsm.us) {
-      acc_ld = q35_xsm_ld(part, A.xsm.mode, nw, A.M, N, tok, n);
-      if (A.xsm.mode != 3) nrs = q35_xsm_row(A.xsm.us, A.xsm.S, A.xsm.eps, tok);
-    }
-    buf[tid] = A.xsm.us
-        ? (A.xsm.mode == 3 ? __fmul_rn(__uint_as_float((unsigned)acc_ld), c_tau)
-                           : __fmul_rn(__fmul_rn(q35_xsm_fin(acc_ld, A.xsm.mode, nrs.x), nrs.y), c_tau))
-        : __fmul_rn(c_tau, q35_combine(part, nw, A.M, N, tok, n));
-    __syncthreads();
-    q35_inv_h512s(buf, (float)c_sg);
-    const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
-
-    if (blk >= nh + kvb) {
-      float xv = __fadd_rn(y, -__ldg(A.kvx.d_mu_v + kvh * 256 + d));
-      xv = __fmul_rn(xv, __ldg(A.kvx.d_wv_gain + kvh * 256 + d));
-      s_x[u][tid] = xv;
-    } else {
-      if (blk < nh && tid >= Q35_HD) {
-        A.gate16[((size_t)tok * nh + blk) * Q35_HD + d] = f2bf(y);
-      }
-      float ss = __fmul_rn(y, y);
-      for (int o = 16; o; o >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, o));
-      if (lane == 0) s_red[warp] = ss;
-      __syncthreads();
-      const int w0 = h_loc * 8;
-      float tot = 0.f;
-      for (int w = 0; w < 8; ++w) tot = __fadd_rn(tot, s_red[w0 + w]);
-      const float r = q35_rsqrt(__fadd_rn(__fdiv_rn(tot, (float)Q35_HD), A.eps));
-      const float xn = rbf(__fmul_rn(__fmul_rn(y, r), __fadd_rn(1.f, bf2f(c_nw))));
-      buf[tid] = xn;
-      __syncthreads();
-      float out = xn;
-      if (d < Q35_RD / 2) {
-        const float2 cs = A.rope[(size_t)rpos * (Q35_RD / 2) + d];
-        out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(-buf[tid + Q35_RD / 2], cs.y))));
-      } else if (d < Q35_RD) {
-        const float2 cs = A.rope[(size_t)rpos * (Q35_RD / 2) + d - Q35_RD / 2];
-        out = rbf(__fadd_rn(rbf(__fmul_rn(xn, cs.x)), rbf(__fmul_rn(buf[tid - Q35_RD / 2], cs.y))));
-      }
-      if (blk < nh) {
-        s_x[u][tid] = (tid < Q35_HD) ? __fmul_rn(out, __ldg(A.kvx.d_wq_gain + kvh * 256 + d)) : 0.f;
-      } else {
-        float xk = out;
-        if (d >= Q35_RD) xk = __fadd_rn(xk, -__ldg(A.kvx.d_mu_k_nope + kvh * 192 + (d - Q35_RD)));
-        s_x[u][tid] = __fmul_rn(xk, __ldg(A.kvx.d_wk_gain + kvh * 256 + d));
-      }
-    }
-    __syncthreads();
-  }
-
-  // Phase 2: 16-Token Register-Tiled KLT Matmul (16x L2/DRAM reuse, bit-exact k = 0..255!)
-  float acc[16];
-  #pragma unroll
-  for (int u = 0; u < 16; ++u) acc[u] = 0.f;
-  if (blk >= nh || tid < Q35_HD) {
-    const uint16_t* U_ptr = ((blk >= nh + kvb) ? A.kvx.d_uv_bf16 : A.kvx.d_uk_bf16) + (size_t)kvh * 65536;
-    if ((A.kvx.flags & yskn_kvx::KVX_FLAG_BASIS_Q14) != 0u) {
-      const int16_t* U_q14 = reinterpret_cast<const int16_t*>(U_ptr);
-      for (int k = 0; k < 256; ++k) {
-        const float ukd = (float)__ldg(U_q14 + k * 256 + d) * (1.0f / 16384.0f);
-        #pragma unroll
-        for (int u = 0; u < 16; ++u) {
-          if (u < nt) acc[u] = __fmaf_rn(s_x[u][half + k], ukd, acc[u]);
-        }
-      }
-    } else {
-      for (int k = 0; k < 256; ++k) {
-        const float ukd = yskn_kvx::kvx_bf16_bits_to_f32(__ldg(U_ptr + k * 256 + d));
-        #pragma unroll
-        for (int u = 0; u < 16; ++u) {
-          if (u < nt) acc[u] = __fmaf_rn(s_x[u][half + k], ukd, acc[u]);
-        }
-      }
-    }
-  }
-  __syncthreads();
-
-  // Phase 3: Post-KLT Companding + Adaptive FWHT + Store (Q -> bf16, K/V -> E8 Gosset)
-  const bool has_post = (A.kvx.flags & yskn_kvx::KVX_FLAG_POST_COMPAND) != 0u;
-  const int stride = (A.kvx.flags & yskn_kvx::KVX_FLAG_ULTRA_96B) ? 96 : 128;
-
-  if (blk < nh) {
-    const float gpost = (has_post && A.kvx.d_gq_post) ? __ldg(A.kvx.d_gq_post + kvh * 256 + d) : 1.0f;
-    const yskn_kvx::KvxProfile kp = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_k_prof + kvh);
-    for (int u = 0; u < nt; ++u) {
-      float x = acc[u];
-      if (has_post && A.kvx.d_gq_post) {
-        x = __fmul_rn(x, gpost);
-        x = yskn_kvx::kvx_fwht_adaptive_halfblk(x, kp == yskn_kvx::KVX_PROF_4444, buf);
-      } else {
-        x = yskn_kvx::kvx_fwht64_halfblk(x, buf);
-      }
-      if (tid < Q35_HD) A.q16[((size_t)(t0 + u) * nh + blk) * Q35_HD + d] = f2bf(x);
-      __syncthreads();
-    }
-  } else if (blk < nh + kvb) {
-    const int kvh0 = (blk - nh) * 2;
-    const yskn_kvx::KvxProfile p0 = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_k_prof + kvh0 + 0);
-    const yskn_kvx::KvxProfile p1 = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_k_prof + kvh0 + 1);
-    const yskn_kvx::KvxProfile mp = h_loc ? p1 : p0;
-    const float gpost = (has_post && A.kvx.d_gk_post) ? __ldg(A.kvx.d_gk_post + kvh * 256 + d) : 1.0f;
-    for (int u = 0; u < nt; ++u) {
-      const int tok = t0 + u;
-      const int pos = base_pos + tok;
-      float x = acc[u];
-      if (has_post && A.kvx.d_gk_post) {
-        x = __fmul_rn(x, gpost);
-        x = yskn_kvx::kvx_fwht_adaptive_halfblk(x, mp == yskn_kvx::KVX_PROF_4444, buf);
-      } else {
-        x = yskn_kvx::kvx_fwht64_halfblk(x, buf);
-      }
-      const size_t row0 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 0, pos, tok);
-      const size_t row1 = q35_kvrow(A.kstg, A.max_ctx, kvh0 + 1, pos, tok);
-#ifdef KVX_ROTG4
-      const int rpos = base_pos + (wk ? (int)wk[tok] : tok);
-      const uint16_t x_bf16 = yskn_kvx::kvx_f32_to_bf16_bits(x);
-      if (A.kvx.sink_n > 0 && A.kvx.d_ksink && rpos < A.kvx.sink_n && pos < A.kvx.sink_cap) {
-        A.kvx.d_ksink[((size_t)kvh * A.kvx.sink_cap + pos) * 256 + d] = x_bf16;
-      }
-      if (A.kvx.ring_cap > 0 && A.kvx.d_kring) {
-        const int rslot = (A.kvx.ring_mask < 0) ? tok : (pos % A.kvx.ring_cap);
-        A.kvx.d_kring[((size_t)kvh * A.kvx.ring_cap + rslot) * 256 + d] = x_bf16;
-      }
-      yskn_kvx::rotg4_store_two_heads_512(x, true, A.kvx.rotg4_opts, row0, row1, stride, A.kp, A.kps_bf16);
-#else
-      yskn_kvx::kvx_store_two_heads_512(x, p0, p1, row0, row1, stride, A.kp, A.kps_bf16);
-#endif
-      __syncthreads();
-    }
-  } else {
-    const int kvh0 = (blk - nh - kvb) * 2;
-    const yskn_kvx::KvxProfile p0 = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_v_prof + kvh0 + 0);
-    const yskn_kvx::KvxProfile p1 = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_v_prof + kvh0 + 1);
-    const yskn_kvx::KvxProfile mp = h_loc ? p1 : p0;
-    const float gpost = (has_post && A.kvx.d_gv_post) ? __ldg(A.kvx.d_gv_post + kvh * 256 + d) : 1.0f;
-    for (int u = 0; u < nt; ++u) {
-      const int tok = t0 + u;
-      const int pos = base_pos + tok;
-      float x = acc[u];
-      if (has_post && A.kvx.d_gv_post) {
-        x = __fmul_rn(x, gpost);
-        x = yskn_kvx::kvx_fwht_adaptive_halfblk(x, mp == yskn_kvx::KVX_PROF_4444, buf);
-      } else {
-        x = yskn_kvx::kvx_fwht64_halfblk(x, buf);
-      }
-      const size_t row0 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 0, pos, tok);
-      const size_t row1 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 1, pos, tok);
-#ifdef KVX_ROTG4
-      const int rpos = base_pos + (wk ? (int)wk[tok] : tok);
-      const uint16_t x_bf16 = yskn_kvx::kvx_f32_to_bf16_bits(x);
-      if (A.kvx.sink_n > 0 && A.kvx.d_vsink && rpos < A.kvx.sink_n && pos < A.kvx.sink_cap) {
-        A.kvx.d_vsink[((size_t)kvh * A.kvx.sink_cap + pos) * 256 + d] = x_bf16;
-      }
-      if (A.kvx.ring_cap > 0 && A.kvx.d_vring) {
-        const int rslot = (A.kvx.ring_mask < 0) ? tok : (pos % A.kvx.ring_cap);
-        A.kvx.d_vring[((size_t)kvh * A.kvx.ring_cap + rslot) * 256 + d] = x_bf16;
-      }
-      yskn_kvx::rotg4_store_two_heads_512(x, false, A.kvx.rotg4_opts, row0, row1, stride, A.vp, A.vps_bf16);
-#else
-      yskn_kvx::kvx_store_two_heads_512(x, p0, p1, row0, row1, stride, A.vp, A.vps_bf16);
-#endif
-      __syncthreads();
     }
   }
 }
@@ -1608,12 +1215,6 @@ void launch_q35_attn_post(const Q35AttnPostArgs& A, cudaStream_t st) {
   const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
   const int kvb = kvh_n / 2;
   const int nb_tot = nh + 2 * kvb;
-  if (A.kvx.enabled && A.kvx.mode == yskn_kvx::KVX_MODE_B_SPECT && A.M >= 16 &&
-      A.kp && A.vp && A.kps_bf16 && A.vps_bf16 &&
-      (A.kvx.flags & yskn_kvx::KVX_FLAG_WV_PREFUSED) == 0u) {
-    launch_k(q35_attn_post_kvx_pf_kernel, dim3(nb_tot, (A.M + 15) / 16), dim3(512), 0, st, A, (const uint8_t*)nullptr);
-    return;
-  }
   if (q35_prefill_v2() && q35_pf_launch(A.M) && A.kvx.enabled && A.kvx.mode == yskn_kvx::KVX_MODE_A_LITE &&
       A.xsm.us && A.xsm.mode == 3 && A.kp && A.vp && A.kps_bf16 && A.vps_bf16 &&
       !A.pf.p[0] && !A.lora_q && !A.lora_k && !A.lora_v &&
@@ -1623,34 +1224,8 @@ void launch_q35_attn_post(const Q35AttnPostArgs& A, cudaStream_t st) {
     launch_k(q35_attn_post_lite_kv_pf_kernel, dim3(2 * kvb, (A.M + 15) / 16), dim3(512), 0, st, A);
     return;
   }
-  if (q35_pf_launch(A.M) && A.xsm.us && A.xsm.mode == 3 && ((A.k8 && A.v8) || (A.kc && A.vc)) && !A.pf.p[0] && !A.lora_q && !A.lora_k && !A.lora_v) {   
-    const int tasks = nb_tot * ((A.M + Q35_PF_TPW - 1) / Q35_PF_TPW); launch_k(q35_attn_post_pf_kernel, dim3((tasks + 7) / 8), dim3(256), 0, st, A); return; } launch_k(q35_attn_post_kernel, dim3(nb_tot, A.M), dim3(512), 0, st, A); }
-
-#if YSKN_KVX_MODE == 3
-
-
-
-__global__ void __launch_bounds__(512) tb_requant_kernel(Q35AttnPostArgs A) {
-  const int kind = blockIdx.x >> 1, hp = blockIdx.x & 1, tok = blockIdx.y, tid = threadIdx.x, d = tid & (Q35_HD - 1);
-  const int kvh = hp * 2 + (tid >> 8);
-  const int pos = *A.d_pos + tok;                                           
-  int8_t* const q8 = kind ? A.v8 : A.k8; float* const qs = kind ? A.vs : A.ks;
-  const size_t row = (size_t)kvh * A.max_ctx + pos;
-  float v = __fmul_rn(kvx_scalar(q8[row * Q35_HD + d]), qs[row]);
-  v = tb_fakequant(v, A.tb, (A.tb_layer * Q35_KVH + kvh) * 2 + kind, pos);
-  kvx_store(v, q8, qs, row, d);
+  launch_k(q35_attn_post_kernel, dim3(nb_tot, A.M), dim3(512), 0, st, A);
 }
-void launch_tb_requant(const Q35AttnPostArgs& A, cudaStream_t st) {
-  const TbHost& H = tbf_host();
-  if (!H.scr) { tb_requant_kernel<<<dim3(4, A.M), dim3(512), 0, st>>>(A); return; }      
-  TbFastArgs F{};                                                                         
-  F.blob = A.tb; F.nm = H.nm; F.has_cdq = H.has_cdq; F.q8_0 = A.k8; F.q8_1 = A.v8; F.qs_0 = A.ks; F.qs_1 = A.vs;
-  F.max_ctx = A.max_ctx; F.d_pos = A.d_pos; F.layer = A.tb_layer; F.scr = A.tb_scr ? A.tb_scr : H.scr;
-  F.stg_k = A.kstg; F.stg_v = A.vstg; F.pk_pay = A.kp; F.pk_pay1 = A.vp; F.pk_scl0 = A.kps; F.pk_scl1 = A.vps; F.pk_stride = A.pks;   
-  for (int t0 = 0; t0 < A.M; t0 += TBF_TILE) { F.tok0 = t0; F.nrow = 8 * std::min(TBF_TILE, A.M - t0); launch_tb_fast(F, st); }
-}
-#endif
-
 
 __constant__ unsigned q35_inv_freq[32] = {
   0x3f800000u, 0x3f1ab32bu, 0x3ebaf81bu, 0x3e61f835u, 0x3e088d77u, 0x3da50956u, 0x3d47763fu, 0x3cf11177u, 0x3c91ad39u, 0x3c301052u, 0x3bd4ca15u,
@@ -1719,152 +1294,6 @@ void launch_q35_visual_embed(uint16_t* rows, const uint16_t* table, const int* i
 }
 void q35_set_pm(int on, cudaStream_t st) { cudaMemcpyToSymbolAsync(q35_pm_on, &on, sizeof(int), 0, cudaMemcpyHostToDevice, st); }
 
-
-
-
-
-
-template <int G>
-__device__ __forceinline__ void q35_softmax(float s, float& mh, float& lh, float (&acc)[G][8], const float (&vd)[8]) {
-  const float mn = fmaxf(mh, s);
-  const bool gt = s > mh;
-  const float e = expf((gt ? mh : s) - mn);
-  const float a = gt ? e : 1.f, b = gt ? 1.f : e;
-  lh = lh * a + b; mh = mn;
-  #pragma unroll
-  for (int i = 0; i < G; ++i) {
-    const float ai = __shfl_sync(0xffffffffu, a, 4 * i), bi = __shfl_sync(0xffffffffu, b, 4 * i);
-    #pragma unroll
-    for (int e2 = 0; e2 < 8; ++e2) acc[i][e2] = acc[i][e2] * ai + bi * vd[e2];
-  }
-}
-template <int G>
-__device__ __forceinline__ void q35_softmax8(float s, float& mh, float& lh, float (&acc)[G][8], const float (&vd)[8], float vs) {   
-  const float mn = fmaxf(mh, s);
-  const bool gt = s > mh;
-  const float e = expf((gt ? mh : s) - mn);
-  const float a = gt ? e : 1.f, b = gt ? 1.f : e;
-  lh = lh * a + b; mh = mn;
-  #pragma unroll
-  for (int i = 0; i < G; ++i) {
-    const float ai = __shfl_sync(0xffffffffu, a, 4 * i), bi = __fmul_rn(__shfl_sync(0xffffffffu, b, 4 * i), vs);
-    #pragma unroll
-    for (int e2 = 0; e2 < 8; ++e2) acc[i][e2] = acc[i][e2] * ai + bi * vd[e2];
-  }
-}
-
-
-template <bool KV8>
-__global__ void __launch_bounds__(128) q35_attention_kernel(Q35AttnArgs A) {
-  constexpr int G = Q35_NH / Q35_KVH, PF = 4;                             
-  __shared__ float sm[4][G], sl[4][G], sacc[4][G][Q35_HD];
-  const int kvh = blockIdx.x, split = blockIdx.y, tok = blockIdx.z, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const uint16_t* kb = A.kc + (size_t)kvh * A.max_ctx * Q35_HD + 8 * lane;
-  const uint16_t* vb = A.vc + (size_t)kvh * A.max_ctx * Q35_HD + 8 * lane;
-  const int8_t* const kb8 = KV8 ? A.k8 + (size_t)kvh * A.max_ctx * Q35_HD + 8 * lane : nullptr;   
-  const int8_t* const vb8 = KV8 ? A.v8 + (size_t)kvh * A.max_ctx * Q35_HD + 8 * lane : nullptr;
-  const float* const ksb = KV8 ? A.ks + (size_t)kvh * A.max_ctx : nullptr; const float* const vsb = KV8 ? A.vs + (size_t)kvh * A.max_ctx : nullptr;
-  auto ldkv = [&](uint4& kk, uint4& vv, float& ss, float& tt, size_t t) {
-    if constexpr (KV8) { const uint2 k = __ldcg(reinterpret_cast<const uint2*>(kb8 + t * Q35_HD)), v = __ldcg(reinterpret_cast<const uint2*>(vb8 + t * Q35_HD));
-                         kk = make_uint4(k.x, k.y, 0u, 0u); vv = make_uint4(v.x, v.y, 0u, 0u); ss = __ldcg(ksb + t); tt = __ldcg(vsb + t); }
-    else { kk = __ldcg(reinterpret_cast<const uint4*>(kb + t * Q35_HD)); vv = __ldcg(reinterpret_cast<const uint4*>(vb + t * Q35_HD)); (void)ss; (void)tt; }
-  };
-  uint4 kq[PF], vq[PF]; float ksq[PF], vsq[PF];
-  #pragma unroll
-  for (int i = 0; i < PF; ++i) { kq[i] = vq[i] = make_uint4(0u, 0u, 0u, 0u); ksq[i] = vsq[i] = 0.f; }
-  int base = 0;
-  if (A.early) {                                                           
-    base = *A.d_pos; const int len = base + tok + 1, per = (len + A.splits - 1) / A.splits, t0 = split * per, t1 = min(len, t0 + per);
-    #pragma unroll
-    for (int i = 0; i < PF; ++i) { const int t = t0 + warp + 4 * i;
-      if (t < t1 && t < base) { ldkv(kq[i], vq[i], ksq[i], vsq[i], (size_t)t); } }
-  }
-  pdl_wait(); pdl_trigger();
-  if (!A.early) base = *A.d_pos;
-  const int pos = base + tok, len = pos + 1, per = (len + A.splits - 1) / A.splits, t0 = split * per, t1 = min(len, t0 + per);
-  #pragma unroll
-  for (int i = 0; i < PF; ++i) { const int t = t0 + warp + 4 * i;              
-    if (t < t1 && (t >= base || !A.early)) { ldkv(kq[i], vq[i], ksq[i], vsq[i], (size_t)t); } }
-  const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
-  float q[G][8];
-  #pragma unroll
-  for (int i = 0; i < G; ++i) { const uint4 u = *reinterpret_cast<const uint4*>(A.q16 + ((size_t)tok * nh + kvh * G + i) * Q35_HD + 8 * lane);
-    const unsigned uu[4] = {u.x, u.y, u.z, u.w};
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) { q[i][2 * e] = __fmul_rn(__uint_as_float(uu[e] << 16), 0.0625f); q[i][2 * e + 1] = __fmul_rn(__uint_as_float(uu[e] & 0xffff0000u), 0.0625f); } }
-  float mh = -1e30f, lh = 0.f, acc[G][8];                                 
-  #pragma unroll
-  for (int i = 0; i < G; ++i) {
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) acc[i][e] = 0.f; }
-  for (int tb = t0 + warp; tb < t1; tb += 4 * PF) {
-    uint4 kn[PF], vn[PF]; float ksn[PF], vsn[PF];
-    #pragma unroll
-    for (int i = 0; i < PF; ++i) { const int t = tb + 4 * PF + 4 * i; kn[i] = vn[i] = make_uint4(0u, 0u, 0u, 0u); ksn[i] = vsn[i] = 0.f;
-      if (t < t1) { ldkv(kn[i], vn[i], ksn[i], vsn[i], (size_t)t); } }
-    #pragma unroll
-    for (int i = 0; i < PF; ++i) {
-    if (tb + 4 * i >= t1) break;
-    const uint4 kc = kq[i], vc = vq[i];
-    const float ksc = KV8 ? ksq[i] : 0.f, vsc = KV8 ? vsq[i] : 0.f; (void)ksc; (void)vsc;
-    float kd[8], vd[8];
-    if constexpr (KV8) {                                                   
-      #pragma unroll
-      for (int e = 0; e < 8; ++e) { kd[e] = (float)(signed char)((e < 4 ? kc.x : kc.y) >> (8 * (e & 3))); vd[e] = (float)(signed char)((e < 4 ? vc.x : vc.y) >> (8 * (e & 3))); }
-    } else
-    { const unsigned ku[4] = {kc.x, kc.y, kc.z, kc.w}, vu[4] = {vc.x, vc.y, vc.z, vc.w};
-      #pragma unroll
-      for (int e = 0; e < 4; ++e) { kd[2 * e] = __uint_as_float(ku[e] << 16); kd[2 * e + 1] = __uint_as_float(ku[e] & 0xffff0000u);
-                                    vd[2 * e] = __uint_as_float(vu[e] << 16); vd[2 * e + 1] = __uint_as_float(vu[e] & 0xffff0000u); } }
-    float p[8];
-    #pragma unroll
-    for (int i = 0; i < G; ++i) { float s = __fmul_rn(q[i][0], kd[0]);
-      #pragma unroll
-      for (int e = 1; e < 8; ++e) s = __fadd_rn(s, __fmul_rn(q[i][e], kd[e]));
-      p[i] = s; }
-    #pragma unroll
-    for (int i = G; i < 8; ++i) p[i] = 0.f;
-    const bool b4 = (lane & 16) != 0, b3 = (lane & 8) != 0, b2 = (lane & 4) != 0;
-    float v4[4], v2[2], v1;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) { const float send = b4 ? p[k] : p[k + 4], keep = b4 ? p[k + 4] : p[k]; v4[k] = keep + __shfl_xor_sync(0xffffffffu, send, 16); }
-    #pragma unroll
-    for (int k = 0; k < 2; ++k) { const float send = b3 ? v4[k] : v4[k + 2], keep = b3 ? v4[k + 2] : v4[k]; v2[k] = keep + __shfl_xor_sync(0xffffffffu, send, 8); }
-    { const float send = b2 ? v2[0] : v2[1], keep = b2 ? v2[1] : v2[0]; v1 = keep + __shfl_xor_sync(0xffffffffu, send, 4); }
-    v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
-    v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
-    if constexpr (KV8) q35_softmax8<G>(__fmul_rn(v1, ksc), mh, lh, acc, vd, vsc); else q35_softmax<G>(v1, mh, lh, acc, vd);
-    }
-    #pragma unroll
-    for (int i = 0; i < PF; ++i) { kq[i] = kn[i]; vq[i] = vn[i]; ksq[i] = ksn[i]; vsq[i] = vsn[i]; }
-  }
-  if ((lane & 3) == 0 && lane < 4 * G) { sm[warp][lane >> 2] = mh; sl[warp][lane >> 2] = lh; }
-  #pragma unroll
-  for (int i = 0; i < G; ++i) {
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) sacc[warp][i][8 * lane + e] = acc[i][e]; }
-  __syncthreads();
-  for (int i = warp; i < G; i += 4) {                                      
-    float M2 = sm[0][i]; for (int w = 1; w < 4; ++w) M2 = fmaxf(M2, sm[w][i]);
-    float L2 = 0.f, o8[8];
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) o8[e] = 0.f;
-    for (int w = 0; w < 4; ++w) { const float sc = (sm[w][i] > -1e29f) ? expf(sm[w][i] - M2) : 0.f; L2 += sc * sl[w][i];
-      #pragma unroll
-      for (int e = 0; e < 8; ++e) o8[e] += sc * sacc[w][i][8 * lane + e]; }
-    const size_t pidx = ((size_t)tok * A.splits + split) * nh + kvh * G + i;
-    if (lane == 0) { A.pm[pidx] = M2; A.pl[pidx] = L2; }
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) A.pacc[pidx * Q35_HD + 8 * lane + e] = o8[e];
-  }
-}
-void launch_q35_attention(const Q35AttnArgs& A, cudaStream_t st) {
-  const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
-  if (A.k8) launch_k(q35_attention_kernel<true>, dim3(kvh_n, A.splits, A.M), dim3(128), 0, st, A);
-  else launch_k(q35_attention_kernel<false>, dim3(kvh_n, A.splits, A.M), dim3(128), 0, st, A); }
-
-
-
 // One block handles the same pair of heads as the general reduction.
 template <int Splits, bool HeadFirst>
 __device__ __forceinline__ float q35_prefill_combine_fixed(const Q35CombineArgs& A, int tok,
@@ -1932,9 +1361,6 @@ __global__ void __launch_bounds__(512) q35_combine_kernel(Q35CombineArgs A) {
   if constexpr (Fixed) {
     y = S == 31 ? q35_prefill_combine_fixed<31, HeadFirst>(A, tok, blk, tid, head, d)
                 : q35_prefill_combine_fixed<42, HeadFirst>(A, tok, blk, tid, head, d);
-    #if !YSKN_KVX_ROT
-    if (!A.kvx.enabled) y = rbf(y);
-    #endif
   } else if (S <= 32) {                                                    
     
     __shared__ float s_sc[2][32], s_L[2];                                  
@@ -1957,11 +1383,7 @@ __global__ void __launch_bounds__(512) q35_combine_kernel(Q35CombineArgs A) {
     const int hh = head - blk * 2; float o = 0.f;
     #pragma unroll
     for (int s = 0; s < 32; ++s) o += s_sc[hh][s] * pa[s];
-    #if YSKN_KVX_ROT
     y = __fdiv_rn(o, s_L[hh]);
-#else
-    y = A.kvx.enabled ? __fdiv_rn(o, s_L[hh]) : rbf(__fdiv_rn(o, s_L[hh]));
-#endif
   } else if (S <= 64) {                                           
     __shared__ float s_sc2[2][64], s_L2[2];
     float pa[64];
@@ -1986,29 +1408,17 @@ __global__ void __launch_bounds__(512) q35_combine_kernel(Q35CombineArgs A) {
     const int hh = head - blk * 2; float o = 0.f;
     #pragma unroll
     for (int s = 0; s < 64; ++s) o += s_sc2[hh][s] * pa[s];
-    #if YSKN_KVX_ROT
     y = __fdiv_rn(o, s_L2[hh]);
-#else
-    y = A.kvx.enabled ? __fdiv_rn(o, s_L2[hh]) : rbf(__fdiv_rn(o, s_L2[hh]));
-#endif
   } else {
     float M2 = -1e30f; for (int s = 0; s < A.splits; ++s) M2 = fmaxf(M2, A.pm[((size_t)tok * A.splits + s) * nh + head]);
     float L2 = 0.f, o = 0.f;
     for (int s = 0; s < A.splits; ++s) { const size_t p = ((size_t)tok * A.splits + s) * nh + head; const float sc = (A.pm[p] > -1e29f) ? expf(A.pm[p] - M2) : 0.f;
       L2 += sc * A.pl[p]; o += sc * A.pacc[p * Q35_HD + d]; }
-    #if YSKN_KVX_ROT
     y = __fdiv_rn(o, L2);
-#else
-    y = A.kvx.enabled ? __fdiv_rn(o, L2) : rbf(__fdiv_rn(o, L2));
-#endif
   }
   if (A.kvx.enabled) {
     const int kvh = head / (Q35_NH / Q35_KVH);
     y = rbf(yskn_kvx::kvx_combine_restore_v(y, head, kvh, d, A.kvx, buf));
-  } else {
-#if YSKN_KVX_ROT
-    y=rbf(kvx_rotate(y,buf,true));
-#endif
   }
   const float sg = rbf(q35_sigmoid(bf2f(A.gate16[((size_t)tok * nh + head) * Q35_HD + d])));
   const float y2 = rbf(__fmul_rn(y, sg));
@@ -2019,208 +1429,14 @@ __global__ void __launch_bounds__(512) q35_combine_kernel(Q35CombineArgs A) {
   a8_group512_tail(buf, &s_amax, A.lo ? A.qx + (size_t)blk * 4096 : A.qx + (size_t)tok * (nh * Q35_HD) + blk * 512, A.alpha + (size_t)tok * (nh * Q35_HD / 512) + blk, A.lo ? tok : -1);
 }
 
-
-__global__ void __launch_bounds__(512) q35_kz_combine_kernel(Q35CombineArgs A, float* dbg) {
-  __shared__ float buf[512]; __shared__ unsigned s_amax;
-  const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
-  const int blk = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x, e = blk * 512 + tid, head = e / Q35_HD, d = e % Q35_HD;
-  const int8_t c_si = A.sg_in[e];
-  pdl_wait(); pdl_trigger();
-  int S = A.splits;
-  if (A.splits_short > 0) { const int dp = A.wk ? (int)A.wk[tok] : tok; if (*A.d_pos + dp + 1 < A.long_len) S = A.splits_short; }
-  int RN = KZ_NONE, RD = KZ_NONE; float aN = 0.f, aD = 0.f;
-  for (int s = 0; s < S; ++s) {
-    const size_t p = ((size_t)tok * A.splits + s) * nh + head;
-    const unsigned pk = __float_as_uint(A.pm[p]);
-    if (pk == 0x80008000u) continue;
-    const int xn = (int)(short)(pk >> 16), xd = (int)(short)(pk & 0xffffu);
-    float rs, vs; bool use; kz_ref(RN, xn, rs, vs, use);
-    if (rs != 1.f) aN = __fmul_rn(aN, rs);
-    if (use) aN = __fadd_rn(aN, __fmul_rn(A.pacc[p * Q35_HD + d], vs));
-    kz_ref(RD, xd, rs, vs, use);
-    if (rs != 1.f) aD = __fmul_rn(aD, rs);
-    if (use) aD = __fadd_rn(aD, __fmul_rn(A.pl[p], vs));
-  }
-  const float o = __fmul_rn(__fdiv_rn(aN, aD), kz_p2(RN - RD));
-  if (dbg) dbg[((size_t)tok * nh + head) * Q35_HD + d] = o;
-  const float y = rbf(o);
-  const float sg = rbf(q35_sigmoid(bf2f(A.gate16[((size_t)tok * nh + head) * Q35_HD + d])));
-  const float y2 = rbf(__fmul_rn(y, sg));
-  if (A.x_out) A.x_out[(size_t)tok * (nh * Q35_HD) + e] = f2bf(y2);
-  if (tid == 0) s_amax = 0u;
-  buf[tid] = __fmul_rn(y2, (float)c_si);
-  __syncthreads();
-  a8_group512_tail(buf, &s_amax, A.lo ? A.qx + (size_t)blk * 4096 : A.qx + (size_t)tok * (nh * Q35_HD) + blk * 512, A.alpha + (size_t)tok * (nh * Q35_HD / 512) + blk, A.lo ? tok : -1);
-}
-void launch_q35_kz_combine(const Q35CombineArgs& A, float* dbg, cudaStream_t st) {
-  const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
-  launch_k(q35_kz_combine_kernel, dim3(nh * Q35_HD / 512, A.M), dim3(512), 0, st, A, dbg);
-}
 void launch_q35_head_first_combine(const Q35CombineArgs& A, cudaStream_t st) {
   const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
   const dim3 blocks(nh * Q35_HD / 512, A.M);
   launch_k(q35_combine_kernel<true,true>, blocks, dim3(512), 0, st, A);
 }
-__global__ void __launch_bounds__(512) q35_combine_kvx_pf_kernel(Q35CombineArgs A) {
-  __shared__ float s_x[16][512];
-  __shared__ float buf[512];
-  __shared__ float s_sc2[2][64], s_L2[2];
-  __shared__ unsigned s_amax;
-
-  const int nh   = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
-  const int blk  = blockIdx.x;
-  const int t0   = blockIdx.y * 16;
-  const int nt   = min(16, A.M - t0);
-  const int tid  = threadIdx.x;
-  const int half = tid & ~255;
-  const int e    = blk * 512 + tid;
-  const int head = e / Q35_HD;
-  const int d    = e % Q35_HD;
-  const int kvh  = head / (Q35_NH / Q35_KVH);
-  const int8_t c_si = A.sg_in[e];
-
-  pdl_wait(); pdl_trigger();
-  const int base_pos = *A.d_pos;
-  const bool has_post = (A.kvx.flags & yskn_kvx::KVX_FLAG_POST_COMPAND) != 0u && A.kvx.d_go_post != nullptr;
-  const yskn_kvx::KvxProfile vp = (yskn_kvx::KvxProfile)__ldg(A.kvx.d_v_prof + kvh);
-  const float gop = has_post ? __ldg(A.kvx.d_go_post + kvh * 256 + d) : 1.0f;
-
-  // Phase 1: Split-K Softmax reduction + Inverse FWHT + Inverse Post-Companding
-  for (int u = 0; u < nt; ++u) {
-    const int tok = t0 + u;
-    int S = A.splits;
-    if (A.splits_short > 0) {
-      const int dp = A.wk ? (int)A.wk[tok] : tok;
-      if (base_pos + dp + 1 < A.long_len) S = A.splits_short;
-    }
-    float y;
-    if (S <= 32) {
-      float pa[32];
-      #pragma unroll
-      for (int s = 0; s < 32; ++s) pa[s] = s < S ? A.pacc[(((size_t)tok * A.splits + s) * nh + head) * Q35_HD + d] : 0.f;
-      if (tid < 64) {
-        const int hh = tid >> 5, sp = tid & 31;
-        const size_t p = ((size_t)tok * A.splits + sp) * nh + blk * 2 + hh;
-        const float pmv = sp < S ? A.pm[p] : -1e30f, plv = sp < S ? A.pl[p] : 0.f;
-        float M2 = pmv;
-        for (int o2 = 16; o2; o2 >>= 1) M2 = fmaxf(M2, __shfl_xor_sync(0xffffffffu, M2, o2));
-        M2 = fmaxf(-1e30f, M2);
-        const float sc = (pmv > -1e29f) ? expf(pmv - M2) : 0.f;
-        s_sc2[hh][sp] = sc;
-        float L2 = 0.f;
-        for (int k = 0; k < 32; ++k) L2 += __shfl_sync(0xffffffffu, sc, k) * __shfl_sync(0xffffffffu, plv, k);
-        if (sp == 0) s_L2[hh] = L2;
-      }
-      __syncthreads();
-      const int hh = head - blk * 2;
-      float o = 0.f;
-      #pragma unroll
-      for (int s = 0; s < 32; ++s) o += s_sc2[hh][s] * pa[s];
-      y = __fdiv_rn(o, s_L2[hh]);
-    } else if (S <= 64) {
-      float pa[64];
-      #pragma unroll
-      for (int s = 0; s < 64; ++s) pa[s] = s < S ? A.pacc[(((size_t)tok * A.splits + s) * nh + head) * Q35_HD + d] : 0.f;
-      if (tid < 64) {
-        const int hh = tid >> 5, sp = tid & 31;
-        const size_t p0 = ((size_t)tok * A.splits + sp) * nh + blk * 2 + hh;
-        const size_t p1 = ((size_t)tok * A.splits + sp + 32) * nh + blk * 2 + hh;
-        const float pm0 = A.pm[p0], pl0 = A.pl[p0];
-        const float pm1 = sp + 32 < S ? A.pm[p1] : -1e30f, pl1 = sp + 32 < S ? A.pl[p1] : 0.f;
-        float M2 = fmaxf(pm0, pm1);
-        for (int o2 = 16; o2; o2 >>= 1) M2 = fmaxf(M2, __shfl_xor_sync(0xffffffffu, M2, o2));
-        M2 = fmaxf(-1e30f, M2);
-        const float sc0 = (pm0 > -1e29f) ? expf(pm0 - M2) : 0.f;
-        const float sc1 = (pm1 > -1e29f) ? expf(pm1 - M2) : 0.f;
-        s_sc2[hh][sp] = sc0;
-        s_sc2[hh][sp + 32] = sc1;
-        float L2 = 0.f;
-        for (int k = 0; k < 32; ++k) L2 += __shfl_sync(0xffffffffu, sc0, k) * __shfl_sync(0xffffffffu, pl0, k);
-        for (int k = 0; k < 32; ++k) L2 += __shfl_sync(0xffffffffu, sc1, k) * __shfl_sync(0xffffffffu, pl1, k);
-        if (sp == 0) s_L2[hh] = L2;
-      }
-      __syncthreads();
-      const int hh = head - blk * 2;
-      float o = 0.f;
-      #pragma unroll
-      for (int s = 0; s < 64; ++s) o += s_sc2[hh][s] * pa[s];
-      y = __fdiv_rn(o, s_L2[hh]);
-    } else {
-      float M2 = -1e30f;
-      for (int s = 0; s < A.splits; ++s) M2 = fmaxf(M2, A.pm[((size_t)tok * A.splits + s) * nh + head]);
-      float L2 = 0.f, o = 0.f;
-      for (int s = 0; s < A.splits; ++s) {
-        const size_t p = ((size_t)tok * A.splits + s) * nh + head;
-        const float sc = (A.pm[p] > -1e29f) ? expf(A.pm[p] - M2) : 0.f;
-        L2 += sc * A.pl[p];
-        o  += sc * A.pacc[p * Q35_HD + d];
-      }
-      y = __fdiv_rn(o, L2);
-    }
-    __syncthreads();
-    if (has_post) {
-      y = yskn_kvx::kvx_fwht_adaptive_halfblk(y, vp == yskn_kvx::KVX_PROF_4444, buf);
-      y = __fmul_rn(y, gop);
-    } else {
-      y = yskn_kvx::kvx_fwht64_halfblk(y, buf);
-    }
-    s_x[u][tid] = y;
-    __syncthreads();
-  }
-
-  // Phase 2: 16-Token Register-Tiled Inverse KLT Matmul (16x L2/DRAM reuse, bit-exact k = 0..255!)
-  float acc[16];
-  #pragma unroll
-  for (int u = 0; u < 16; ++u) acc[u] = 0.f;
-  const uint16_t* U_ptr = A.kvx.d_uv_inv + (size_t)kvh * 65536;
-  if ((A.kvx.flags & yskn_kvx::KVX_FLAG_BASIS_Q14) != 0u) {
-    const int16_t* U_q14 = reinterpret_cast<const int16_t*>(U_ptr);
-    for (int k = 0; k < 256; ++k) {
-      const float ukd = (float)__ldg(U_q14 + k * 256 + d) * (1.0f / 16384.0f);
-      #pragma unroll
-      for (int u = 0; u < 16; ++u) {
-        if (u < nt) acc[u] = __fmaf_rn(s_x[u][half + k], ukd, acc[u]);
-      }
-    }
-  } else {
-    for (int k = 0; k < 256; ++k) {
-      const float ukd = yskn_kvx::kvx_bf16_bits_to_f32(__ldg(U_ptr + k * 256 + d));
-      #pragma unroll
-      for (int u = 0; u < 16; ++u) {
-        if (u < nt) acc[u] = __fmaf_rn(s_x[u][half + k], ukd, acc[u]);
-      }
-    }
-  }
-  __syncthreads();
-
-  // Phase 3: Inverse Gain + Simplex Mean Restore + Output Gate + INT8 Activation Quantization
-  const float wo  = __ldg(A.kvx.d_wo_gain  + kvh * 256 + d);
-  const float mvr = __ldg(A.kvx.d_mu_v_raw + kvh * 256 + d);
-  for (int u = 0; u < nt; ++u) {
-    const int tok = t0 + u;
-    const float y  = rbf(__fadd_rn(__fmul_rn(acc[u], wo), mvr));
-    const float sg = rbf(q35_sigmoid(bf2f(A.gate16[((size_t)tok * nh + head) * Q35_HD + d])));
-    const float y2 = rbf(__fmul_rn(y, sg));
-    if (A.x_out) A.x_out[(size_t)tok * (nh * Q35_HD) + e] = f2bf(y2);
-    if (tid == 0) s_amax = 0u;
-    buf[tid] = __fmul_rn(y2, (float)c_si);
-    __syncthreads();
-    a8_group512_tail(
-        buf, &s_amax,
-        A.lo ? A.qx + (size_t)blk * 4096 : A.qx + (size_t)tok * (nh * Q35_HD) + blk * 512,
-        A.alpha + (size_t)tok * (nh * Q35_HD / 512) + blk,
-        A.lo ? tok : -1);
-    __syncthreads();
-  }
-}
 
 void launch_q35_combine(const Q35CombineArgs& A, cudaStream_t st) {
   const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
-  if (A.kvx.enabled && A.kvx.mode == yskn_kvx::KVX_MODE_B_SPECT &&
-      (A.kvx.flags & yskn_kvx::KVX_FLAG_UV_FUSED_WO) == 0u && !A.wk && A.M >= 16) {
-    launch_k(q35_combine_kvx_pf_kernel, dim3(nh * Q35_HD / 512, (A.M + 15) / 16), dim3(512), 0, st, A);
-    return;
-  }
   const dim3 blocks(nh * Q35_HD / 512, A.M);
   if (A.M == 64 && !A.wk && A.splits == 42 && (!A.splits_short || A.splits_short == 31) && q35_prefill_v2()) {
     launch_k(q35_combine_kernel<true>, blocks, dim3(512), 0, st, A);
@@ -2576,7 +1792,6 @@ __global__ void __launch_bounds__(512) q35_attn_post_ms_kernel(Q35AttnPostArgs A
   const float* lptr = blk < Q35_NH ? A.lora_q : (blk < Q35_NH + 2 ? A.lora_k : A.lora_v);
   const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
   if (blk >= Q35_NH + 2) {
-    const int kvh = (blk - Q35_NH - 2) * 2 + (tid >> 8);
     if (A.kvx.enabled && X.vp && X.vps_bf16) {
       const int sl = X.ms.slot[tok];
       const int kvh0 = (blk - Q35_NH - 2) * 2;
@@ -2588,16 +1803,7 @@ __global__ void __launch_bounds__(512) q35_attn_post_ms_kernel(Q35AttnPostArgs A
       L.ring_mask = 0;
       __syncthreads();
       yskn_kvx::kvx_post_encode_store_v(y, kvh0, row0, row1, 128, L, buf, X.vp[sl], X.vps_bf16[sl], pos, pos, tok);
-      return;
     }
-    if (A.v8) {
-      float vy=y;
-#if YSKN_KVX_ROT
-      vy=kvx_rotate(vy,buf,false);
-#endif
-      { const bool own = !A.vstg; const int sl = own ? X.ms.slot[tok] : 0;      // not staged: the stream's own container
-        q35_kv8_store(vy, own ? X.v8[sl] : A.v8, own ? X.vs[sl] : A.vs, q35_kvrow(A.vstg,A.max_ctx,kvh,pos,tok),d); } return; }
-    A.vc[((size_t)kvh * A.max_ctx + pos) * Q35_HD + d] = q35_f2kv16(y, A.kv_fp16);
     return;
   }
   if (blk < Q35_NH && tid >= Q35_HD) A.gate16[((size_t)tok * Q35_NH + blk) * Q35_HD + d] = f2bf(y);
@@ -2634,39 +1840,13 @@ __global__ void __launch_bounds__(512) q35_attn_post_ms_kernel(Q35AttnPostArgs A
       L.ring_mask = 0;
       yskn_kvx::kvx_post_encode_store_k(out, kvh0, row0, row1, 128, L, buf, X.kp[sl], X.kps_bf16[sl], pos, pos, tok);
     }
-    return;
   }
-#if YSKN_KVX_ROT
-  __syncthreads();
-  out=kvx_rotate(out,buf,false);
-#endif
-  if (blk < Q35_NH) { if (tid < Q35_HD) A.q16[((size_t)tok * Q35_NH + blk) * Q35_HD + d] = f2bf(out); }
-  else { const int kvh = (blk - Q35_NH) * 2 + (tid >> 8);
-         if (A.k8) { const bool own = !A.kstg; const int sl = own ? X.ms.slot[tok] : 0;
-                     q35_kv8_store(out, own ? X.k8[sl] : A.k8, own ? X.ks[sl] : A.ks, q35_kvrow(A.kstg, A.max_ctx, kvh, pos, tok), d); } else A.kc[((size_t)kvh * A.max_ctx + pos) * Q35_HD + d] = q35_f2kv16(out, A.kv_fp16); }
 }
 void launch_q35_attn_post_ms(const Q35AttnPostArgs& A, const Q35AttnPostMs& X, cudaStream_t st) {
   if (A.M < 1 || A.M > 16 || !X.ms.pos || !X.ms.slot) throw std::runtime_error("launch_q35_attn_post_ms: 1..16 rows and the stream tables");
-  if (A.kvx.enabled) {
-    if (!X.kp || !X.vp || !X.kps_bf16 || !X.vps_bf16)
-      throw std::runtime_error("launch_q35_attn_post_ms: RotG4 multi-stream pass needs the stream KV containers");
-  } else if ((A.k8 && !A.kstg && (!X.k8 || !X.ks)) || (A.v8 && !A.vstg && (!X.v8 || !X.vs)) || (!A.k8 || !A.v8)) {
-    throw std::runtime_error("launch_q35_attn_post_ms: needs INT8 KV and the containers of the streams");
-  }
+  if (!A.kvx.enabled || !X.kp || !X.vp || !X.kps_bf16 || !X.vps_bf16)
+    throw std::runtime_error("launch_q35_attn_post_ms: RotG4 multi-stream pass needs the stream KV containers");
   launch_k(q35_attn_post_ms_kernel, dim3(Q35_NH + 4, A.M), dim3(512), 0, st, A, X); }
-#if YSKN_KVX_MODE == 3
-void launch_tb_requant_ms(const Q35AttnPostArgs& A, const Q35AttnPostMs& X, cudaStream_t st) {
-  const TbHost& H = tbf_host();
-  if (!H.scr) throw std::runtime_error("launch_tb_requant_ms: a multi-stream pass needs the fast encoder");
-  TbFastArgs F{};
-  F.blob = A.tb; F.nm = H.nm; F.has_cdq = H.has_cdq; F.q8_0 = A.k8; F.q8_1 = A.v8; F.qs_0 = A.ks; F.qs_1 = A.vs;
-  F.max_ctx = A.max_ctx; F.d_pos = A.d_pos; F.layer = A.tb_layer; F.scr = A.tb_scr ? A.tb_scr : H.scr;
-  F.stg_k = A.kstg; F.stg_v = A.vstg; F.pk_pay = A.kp; F.pk_pay1 = A.vp; F.pk_scl0 = A.kps; F.pk_scl1 = A.vps; F.pk_stride = A.pks;
-  TbFastMs Y; Y.pos = X.ms.pos; Y.slot = X.ms.slot; Y.q8_0 = X.k8; Y.qs_0 = X.ks; Y.q8_1 = X.v8; Y.qs_1 = X.vs;
-  Y.pay0 = X.kp; Y.scl0 = X.kps; Y.pay1 = X.vp; Y.scl1 = X.vps;
-  for (int t0 = 0; t0 < A.M; t0 += TBF_TILE) { F.tok0 = t0; F.nrow = 8 * std::min(TBF_TILE, A.M - t0); launch_tb_fast_ms(F, Y, st); }
-}
-#endif
 
 __global__ void __launch_bounds__(512) q35_combine_ms_kernel(Q35CombineArgs A, const int* mpos) {
   __shared__ float buf[512]; __shared__ unsigned s_amax;
@@ -2698,11 +1878,7 @@ __global__ void __launch_bounds__(512) q35_combine_ms_kernel(Q35CombineArgs A, c
     const int hh = head - blk * 2; float o = 0.f;
     #pragma unroll
     for (int s = 0; s < 32; ++s) o += s_sc[hh][s] * pa[s];
-    #if YSKN_KVX_ROT
     y = __fdiv_rn(o, s_L[hh]);
-#else
-    y = A.kvx.enabled ? __fdiv_rn(o, s_L[hh]) : rbf(__fdiv_rn(o, s_L[hh]));
-#endif
   } else if (S <= 64) {
     __shared__ float s_sc2[2][64], s_L2[2];
     float pa[64];
@@ -2727,29 +1903,17 @@ __global__ void __launch_bounds__(512) q35_combine_ms_kernel(Q35CombineArgs A, c
     const int hh = head - blk * 2; float o = 0.f;
     #pragma unroll
     for (int s = 0; s < 64; ++s) o += s_sc2[hh][s] * pa[s];
-    #if YSKN_KVX_ROT
     y = __fdiv_rn(o, s_L2[hh]);
-#else
-    y = A.kvx.enabled ? __fdiv_rn(o, s_L2[hh]) : rbf(__fdiv_rn(o, s_L2[hh]));
-#endif
   } else {
     float M2 = -1e30f; for (int s = 0; s < A.splits; ++s) M2 = fmaxf(M2, A.pm[((size_t)tok * A.splits + s) * Q35_NH + head]);
     float L2 = 0.f, o = 0.f;
     for (int s = 0; s < A.splits; ++s) { const size_t p = ((size_t)tok * A.splits + s) * Q35_NH + head; const float sc = (A.pm[p] > -1e29f) ? expf(A.pm[p] - M2) : 0.f;
       L2 += sc * A.pl[p]; o += sc * A.pacc[p * Q35_HD + d]; }
-    #if YSKN_KVX_ROT
     y = __fdiv_rn(o, L2);
-#else
-    y = A.kvx.enabled ? __fdiv_rn(o, L2) : rbf(__fdiv_rn(o, L2));
-#endif
   }
   if (A.kvx.enabled) {
     const int kvh = head / (Q35_NH / Q35_KVH);
     y = rbf(yskn_kvx::kvx_combine_restore_v(y, head, kvh, d, A.kvx, buf));
-  } else {
-#if YSKN_KVX_ROT
-    y=rbf(kvx_rotate(y,buf,true));
-#endif
   }
   const float sg = rbf(q35_sigmoid(bf2f(A.gate16[((size_t)tok * Q35_NH + head) * Q35_HD + d])));
   const float y2 = rbf(__fmul_rn(y, sg));

@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>YASAKANI</title>
+<!--
+  YASAKANI quickstart: local browser workspace (single file, zero CDN, zero external network assets).
+  Served by quickstart.py on 127.0.0.1 only. Views: #chat, #diag (#speed), #agent (#api), #setup, plus #model drawer.
+  Apache License 2.0 - part of https://github.com/yasakani-dev/yasakani
+-->
+<style>
+@STYLE@
+</style>
+</head>
+<body>
+<svg class="sr" aria-hidden="true"><defs><symbol id="yskn-crest" viewBox="0 0 512 512"><path fill="currentColor" fill-rule="evenodd" d="M141.9 369C138.4 368.9 133.1 367 129.7 365.8C117.3 361.4 105.8 355.6 95.2 347.9C67.6 327.9 49.5 302.1 40.5 269.2C38.2 261.1 37 252.7 36.2 244.3C35.1 232.8 35.9 221.1 38 209.7C40.3 197.6 43.9 185.6 48.9 174.3C52.9 165.2 57.3 156.7 62.5 148.3C75.5 127.3 93.7 108.2 114.4 94.8C119.5 91.5 124.7 88.3 130.2 85.6C132.6 84.4 136.4 83 138.4 81.4C87.7 86 46.3 125.9 25.4 170.2C21.5 178.5 18 186.5 15.3 195.2C15 193.4 15.4 192.5 15.9 190.8C16.9 186.9 17.8 182.9 18.9 179.1C24.1 160.7 32.1 144 41.9 127.6C47.6 118.1 54.1 108.7 61.2 100.1C66.7 93.5 72.8 87.3 79 81.3C104.4 56.7 138.7 34.8 174 28.6C209.9 22.3 251.8 30.8 273 63.1C277 69.2 279.5 75.5 281.3 82.4C282.7 87.7 283.3 93.9 283 99.3C281 131.2 254.5 151.9 227.4 164.1C195.9 178.2 164.2 178.8 136.8 203.3C131.4 208.1 125.7 213.4 121.3 219.2C115.2 227.4 110 235.3 105.9 244.7C101.1 255.8 98.3 267.4 97.7 279.5C97 294.1 99.6 308.3 104.9 321.8C110.4 335.9 119.9 349.2 130.8 359.6C134.4 362.9 138.3 365.7 141.9 369ZM361.9 145.6C364.8 145.2 369.3 147.1 372.2 148.1C382.9 151.8 392.8 157 402.3 162.9C443.7 188.5 469.6 231.1 474.6 279.4C476 293.8 475.7 307.6 472.8 321.8C463.4 366.3 433.7 403.6 394.2 425.5C386.9 429.5 379.2 432.9 371.4 435.8C367.9 437.1 364.1 437.9 360.7 439.2C363.4 439.5 366.3 438.8 369 438.5C378.7 437.3 388.7 434.5 397.6 430.4C430.7 415.2 457.9 388.4 478.4 358.6C483 351.9 487.2 344.7 491 337.6C492.6 334.6 493.9 330.2 495.8 327.8C495.1 331.5 493.5 335.6 492.1 339.2C488.1 350.1 483 360.6 477.4 370.8C450.8 419.6 403.3 463.6 348.7 477.8C311 487.6 261.4 481.7 239 445.8C235.4 440.1 232.5 433.9 231 427.3C230 422.7 229.5 418.5 229.6 413.8C230.5 382 261 357 288.7 346.5C320.3 334.5 349.4 333.8 377 311C383.2 305.9 388.2 299.9 392.9 293.4C398.2 285.9 402.7 277 405.5 268.3C409 257.4 410.2 246.6 409.6 235.1C408.7 220.5 404.4 206.3 398.7 192.9C391.2 175.3 377.2 157.1 361.9 145.6ZM256.5 153.9C257.2 156.3 257.9 158.8 259.2 160.9C265.1 171.1 274.5 171.4 284.4 175C292.9 178.1 301.9 184.3 301.1 194.4C297.2 197 290.8 198.7 289 203.6C291.8 201.1 293.6 198.8 297.1 197.1C299.3 196 301.9 195.3 304.3 195.2C306.6 195 308.8 195.1 311 195.6C313.3 196.2 315.7 196.9 317.7 198.1C322.7 200.9 326.2 205.5 331.6 207.6C337.9 210.2 341.5 208.4 347.5 208.7C345.2 210.8 343.3 212.5 341.7 215.2C340.5 217.2 339.7 219.1 339.1 221.4C337.1 230.1 341.3 238.5 339.5 247.2C339.3 248.2 339 249.3 338.6 250.3C336.8 254.9 334.3 255.7 331.8 259.1C333.5 260.2 335 261.4 336.2 263C343.1 272.1 338 282.6 338.6 292.6C339.1 300.7 342.3 304.1 347.6 309.5C342.7 309.5 339.2 307.9 333.9 309.1C332.5 309.4 331.2 309.8 329.9 310.3C321.1 314 315.2 323.2 304.9 323.4C302 323.5 299.9 322.8 297.2 322.1C296.2 325.6 296 328 293.7 331.1C285.1 342.2 269.6 339.5 260.8 351.2C258.7 354 257.5 357.1 256.5 360.5C255.5 359.5 255.3 357.8 254.6 356.4C253.5 353.9 252.2 351.5 250.3 349.5C242.7 341.1 232 341.9 223.4 335.6C219.1 332.4 216 328.2 215.7 322.7C217.9 320.4 222.2 318.5 222.9 315.3C220.8 317.6 218.9 319.8 216.2 321.3C214.4 322.2 212.5 322.8 210.5 323.2C199 325.2 192.3 314.2 183.1 310.4C181.6 309.8 180.2 309.4 178.7 309C173.4 307.8 169.8 309.6 165.1 309.4C169.6 305.4 173.2 301 173.8 294.7C174.6 286.4 170.9 279.6 173.4 270.8C174 268.9 175 267.2 176.2 265.5C177.5 263.9 178.7 262.7 180.5 261.7C183 260.2 185.1 259.6 187.8 259C185.8 258.9 182.9 260 181.4 259.6C171.1 256.5 172.6 242 174 234.1C174.3 232.1 174.6 230.1 174.7 228C175.2 219.7 171.2 213.8 165.2 208.7C169.3 208.3 172.9 209.8 177.6 208.8C179 208.5 180.4 208 181.8 207.5C190.9 203.7 194.8 195.4 205.6 194.3C208.6 194 210.9 194.7 213.8 195.2C212.1 185.5 218.8 179.5 226.9 175.8C234.7 172.2 242.5 172.2 249.3 166.1C250.7 164.8 252 163.3 253 161.7C254.7 159.1 255.1 156.4 256.5 153.9ZM488.1 329.4C487.9 327.8 488.4 326.7 488.7 325.2C489.4 322.5 489.7 319.7 490.2 317C491.7 309.2 492.1 300.7 492.2 292.6C492.9 253.2 483.3 215.6 467.4 179.7C459.2 161.3 448.3 143.5 436.4 127.3C432.5 122 428.5 116.9 424.3 111.9C422.9 110.2 421 108.3 420.3 106.2C417.8 98.1 422.5 90.8 427.3 85C426.6 83.8 426 83.1 425 82.1C419.9 86.5 415 92.2 409.7 96.2C408.6 95.8 407.9 95.3 407.1 94.5C406.5 93.9 406 93.1 405.7 92.4C405.4 91.8 405.3 91.2 405.3 90.6C405.1 87.1 407.6 86.7 409.8 85C408 82.8 405.6 80.7 403.5 78.8C398.8 74.4 394.2 70 389.2 66.1C365.1 47 338.2 31.6 308 24.5C299.6 22.5 291.6 21.1 283 19.9C280 19.5 276.5 18.8 273.4 19.3C282.3 21.8 291.1 24 299.7 27.4C325.9 37.4 349.9 53.4 369.2 73.8C374.8 79.7 380.1 85.8 385 92.2C386.1 93.7 388.9 96.7 389.5 98.3C390 99.6 389.5 101.4 389.9 102.9C391.8 102 392.7 101.5 394.9 101.3C396.8 102.5 398.4 103.9 399.1 105.9C393.9 110.4 388.9 115 383.7 119.7C383 118.2 383.2 116.7 382.4 115.1C380.6 111.8 377.9 108.5 375.7 105.5C369.2 96.9 362.3 88.9 354.7 81.2C318.1 44.3 266.6 19.8 214.3 18.5C200.9 18.1 187.1 19.4 174.1 22.1C170 23 165.8 23.9 161.9 25.3C160.2 25.8 158.9 26.7 157.2 26.5C174.7 18.9 193.2 13.7 212 10.7C271.9 1.1 335.9 10 387.3 43.5C455.1 87.6 497.3 163.2 501.4 243.8C502.5 266.2 500.3 287.4 494.7 309.1C493 315.7 491 323.2 488.1 329.4ZM21.9 197.1C21.9 199.7 20.8 203.1 20.2 205.7C19.2 210.8 18.5 216.2 18.1 221.4C16.3 248.8 20.8 276.6 31 302.1C43.1 332.1 58.7 358.8 80.6 382.8C85.5 388.1 90.5 393.3 95.7 398.2C97.9 400.2 100.7 402 102.6 404.1C105 406.7 107.2 410.5 109.5 413.4C115.4 420.7 121.8 427.7 128.6 434C142 446.3 157.3 456.7 173.4 465C216 486.9 265.1 494.4 312.5 489.8C324.2 488.6 336.2 487 347.6 484.2C351.2 483.2 354.7 482.3 358.3 481.2C359.8 480.8 360.5 480.3 362 480.4C319 498.9 272.7 507 226 501.5C212 499.9 198.2 496.8 184.7 493C165.8 487.7 147.2 480.5 130.1 470.7C118.1 463.9 106.3 455.9 95.8 447C50.4 408.7 21.5 356 12.3 297.3C7.9 269.7 8.7 240.6 16.4 213.6C18 208 19.6 202.5 21.9 197.1ZM291.8 257C291.9 263 290.5 268.6 287.9 273.9C279.2 291.7 257.6 298.6 240 289.6C236.2 287.7 233 285.2 230.1 282.1C227.3 279 225.1 275.8 223.6 271.8C221.8 267.3 220.7 262.9 220.7 258C220.8 252.2 222.3 245.8 225.2 240.7C228.3 235.1 232.3 230.7 237.7 227.3C241.5 224.8 245.5 223.2 249.9 222.3C253.5 221.5 257 221.5 260.6 222C278.6 224.2 291.7 238.9 291.8 257ZM283.2 256C283.1 260.1 282.1 264.1 280.3 267.8C278.6 271.1 276.1 274.2 273.2 276.5C258.8 288 237.4 282.3 230.6 265.3C229.5 262.4 228.9 259.1 228.9 256C228.9 252 230 247.8 231.7 244.2C233.3 240.9 235.4 238.3 238.2 235.9C240.8 233.5 244.1 231.6 247.5 230.4C264.7 224.8 283.3 237.6 283.2 256ZM202.4 119.1C202.4 121.9 201.9 125.2 201 127.9C195.3 145.1 172.8 151.4 158.7 140.3C155.7 138 153.3 135 151.6 131.7C149.7 128 148.7 123.7 148.7 119.6C148.7 116.3 149.3 113.1 150.5 110C156.6 93.5 177.4 88.2 191.5 97.9C194.6 100 197.2 103.2 199.1 106.5C201.2 110.4 202.2 114.7 202.4 119.1ZM362.6 394.4C362.6 398.4 361.8 402.5 360 406.1C352 422.1 330.3 425.3 317.3 413.3C315 411.2 313.1 408.4 311.8 405.6C310.3 402.3 309.6 398.6 309.6 394.9C309.6 390.7 310.5 387 312.3 383.2C321.5 363.8 351.1 364.3 360.2 383.6C361.8 387 362.6 390.7 362.6 394.4ZM256.5 160.4C256.8 163.8 256.8 167.1 257.4 170.5C257.8 172.8 258.4 175.3 259.5 177.4C260.3 178.9 261.4 180.3 262.6 181.5C267.9 186.6 275.4 185.6 280.4 190.6C287.2 197.3 283.8 206.8 278.9 213.5C277.6 215.3 276 217.2 274.1 218.4C273.4 218.8 272.5 219.3 271.7 219.4C267.2 220.2 265 216.3 260.6 216.6C258.8 216.7 257.9 217.5 256.5 218.4C255.5 217.7 254.9 217.1 253.6 216.8C249.1 216 246.2 220.2 241.8 219.5C240.9 219.4 240 219.1 239.2 218.6C236.2 217 234 213.5 232.3 210.7C230.9 208.3 229.6 205.6 229 202.9C228.6 201.3 228.6 199.6 228.8 198C228.9 196.8 229.3 195.5 229.7 194.4C233.9 185.2 245.5 187.4 251.7 179.7C254.3 176.4 255.4 171.6 255.8 167.4C255.9 165 255.7 162.8 256.5 160.4ZM256.5 297.7C258.1 298.5 259.2 298.9 261.1 298.6C265 298.1 268.8 294.5 272.6 296.1C275.7 297.4 278 300.5 279.8 303.2C281.3 305.4 282.7 307.8 283.3 310.4C283.8 312.1 283.9 313.8 283.8 315.5C282.6 328 267.1 326.3 260.7 334.8C258.4 337.9 257.3 342.2 256.9 346.1C256.6 348.3 257 350.6 256 352.6C255.7 349.2 255.7 345.9 255.1 342.6C254.8 340.6 254 338.4 253 336.6C252.1 335 250.8 333.4 249.3 332.1C244.1 327.8 237 328 232.4 323.1C226 316.3 229.8 308.3 234.4 301.8C235.8 299.8 237.1 297.8 239.3 296.5C242.4 294.7 244.9 296.4 247.9 297.4C251.4 298.6 253 299.4 256.5 297.7ZM222.4 238.8C221.1 239.8 220.1 240.5 219.4 242C217.3 246.2 219.4 250.6 215.1 254C213.3 255.3 210.8 255.9 208.7 256.1C202.2 256.7 193.5 255 190.1 248.9C185.6 241 191.2 233.3 187.6 225.4C186.7 223.3 185.4 221.7 183.8 220.1C180.8 217.1 176.8 215.7 174.1 213.1C178.6 214 182.2 216.8 187.3 217.2C188.7 217.4 190 217.2 191.4 217C200.3 215.5 203.4 206.2 212.7 205.8C214.1 205.7 215.5 205.9 216.9 206.2C218.9 206.8 220.8 207.7 222.5 208.9C224.8 210.6 226.7 212.8 228.4 215.2C230.2 218 231.5 221 231.3 224.4C230.9 229.9 225.3 230.4 223.1 234.5C222.4 235.9 222.4 237.4 222.4 238.8ZM339.5 305.1C334.4 303.4 330.8 300.6 325.2 300C322.8 299.8 320.6 300 318.4 300.8C312 303.1 309 308.5 301.8 309.8C300.4 310 299 310.1 297.6 309.9C291.1 309 285.9 303.5 283.1 297.9C281.8 295.4 280.9 292.8 282.1 290C282.9 288.2 284.2 287.6 285.7 286.5C287.6 285.1 289.6 282.9 290.9 280.9C290.7 279.8 290.6 278.8 290.6 277.6C296.5 273.7 292.2 266.7 297.4 263C300.1 261.1 303.7 260.7 306.9 260.8C309.6 260.9 312.6 261.3 315.1 262.3C316.9 263 318.8 264 320.2 265.3C321.4 266.3 322.5 267.6 323.2 269C327.4 276.7 322.1 284.6 325.7 292.4C327.3 296 330.3 298.8 333.5 300.9C335.2 302.2 338.2 303.5 339.5 305.1ZM338.8 213.2C334.7 216 330.6 217.8 327.6 222C325.6 224.8 324.6 227.6 324.5 231.1C324.2 236.7 326.3 241.2 323.3 246.7C322.7 247.7 321.9 248.7 321.1 249.6C316.3 254.3 308.1 255 301.8 254.2C299.4 253.9 296.5 252.8 295.2 250.6C293.5 247.7 294.1 242.6 293.2 239.2C292.7 238.8 291.9 238.4 291.5 238C290.8 237.1 290.7 235.3 290.3 234.2C289.6 232.5 287.7 230.6 286.2 229.6C284.7 228.7 283.2 227.9 282.4 226.3C281 223.9 281.6 220.7 282.7 218.4C285.4 212.9 289.8 207.5 296 206.1C297.8 205.8 299.5 205.6 301.3 205.9C309.3 206.9 312.4 214.1 319.7 216.4C321.3 217 323 217.2 324.7 217.2C327.8 217 331 216.1 333.8 215C335.5 214.3 337 213.4 338.8 213.2ZM173.3 304.9C176.5 302.8 179.7 300.9 182.5 298.3C184.3 296.6 185.9 294.7 186.9 292.5C190.3 284.8 185.1 277.4 190.8 269.9C194.7 264.6 203 262.9 209.2 262.8C211.7 262.8 214.4 263.1 216.3 264.9C219.3 267.6 217.5 273 220 276.5C220.5 277.2 221.2 277.5 221.6 278C222 278.6 222 279.9 222.4 280.7C223.2 282.2 224.7 284.1 225.9 285.3C227.4 286.9 230.6 288.1 231.2 290.1C232.3 293.7 231 297.1 229.1 300.1C227.5 302.5 225.6 304.8 223.4 306.6C221.7 307.8 219.7 309 217.7 309.5C216.1 310 214.4 310.2 212.8 310C203.5 309.4 199.9 300.7 190.9 300C187.1 299.7 184 300.5 180.5 301.9C178.4 302.7 175.3 304.7 173.3 304.9ZM82.1 365.4C83.2 365.8 83.4 366.1 84.3 366.9C86.2 368.9 88.2 370.8 90.1 372.8C98.2 380.8 106.7 388.5 115 396.2C137.3 416.9 161 437 186.4 453.7C194.6 459.1 203.2 464.2 212 468.7C216.4 471 222.3 473.1 226.1 475.9C223.1 475.8 219.2 474.1 216.2 473.2C205.5 469.8 194.8 465.9 184.7 460.9C175.6 456.3 166.5 451.6 158.1 445.7C134.2 429.2 115.8 409.1 98 386.3C92.7 379.5 87 372.5 82.1 365.4ZM472.8 205.8C468.4 199.6 464.9 192.6 460.3 186.4C445.6 166.3 428.3 150.1 408 135.9C400.4 130.6 393.1 126.7 384.1 124.7C385.2 122.8 388.5 121.1 390.6 120.1C392.7 119.2 394.8 118.6 397 118.2C398.8 117.9 400.7 117.7 402.6 117.9C408.2 118.4 414.1 124.4 418.3 128.1C436.2 144 452.5 164.8 463.6 186C466.2 190.9 468.5 195.7 470.9 200.7C471.6 202.3 472.7 204.1 472.8 205.8Z"/></symbol></defs></svg>
+<header class="appbar">
+  <div class="brand-wrap">
+    <svg class="brand-logo" viewBox="0 0 512 512" aria-hidden="true"><use href="#yskn-crest"/></svg>
+    <div class="brand">YASAKANI</div>
+  </div>
+
+  <button class="pill model-pill" id="state" type="button" aria-haspopup="dialog">
+    <span class="st" id="st"></span>
+    <span class="subtag" id="st_more"></span>
+  </button>
+
+  <div class="loop-wrap" id="loop_pill_wrap" hidden>
+    <button class="pill" id="loop_pill" type="button" aria-expanded="false">
+      <span id="loop_pill_txt">T=1 · 64L</span>
+    </button>
+    <div class="loop-pop" id="loop_pop" hidden>
+      <h4><span id="lp_pop_title"></span></h4>
+      <div class="loop-quick" id="lp_quick"></div>
+      <div class="loop-pop-note" id="lp_pop_note"></div>
+    </div>
+  </div>
+
+  <nav class="tabs" id="tabs" role="tablist">
+    <button id="t_chat" type="button" role="tab" aria-controls="p_chat" aria-selected="true"></button>
+    <button id="t_diag" type="button" role="tab" aria-controls="p_diag" aria-selected="false" tabindex="-1"></button>
+    <button id="t_agent" type="button" role="tab" aria-controls="p_agent" aria-selected="false" tabindex="-1"></button>
+    <button id="t_setup" type="button" role="tab" aria-controls="p_setup" aria-selected="false" tabindex="-1"></button>
+  </nav>
+
+  <div class="bar-right">
+    <div class="speed-pill" title="tokens per second">
+      <span class="num" id="num">–</span><span class="unit">tok/s</span>
+      <span class="sr" id="what"></span>
+    </div>
+    <button class="vram-pill" id="vram_pill" type="button" title="VRAM">
+      <span class="vram-mini"><i id="vram_mini_fill"></i></span>
+      <span id="vram_pill_txt">VRAM –</span>
+    </button>
+    <button class="icon-btn" id="theme_btn" type="button" title="Theme">Dark</button>
+    <button class="icon-btn" id="lang_btn" type="button" title="Language">JA/EN</button>
+    <button class="icon-btn upd-badge" id="upd_pill" type="button" hidden></button>
+    <button class="icon-btn danger" id="quit" type="button" hidden></button>
+  </div>
+</header>
+
+<div class="banner-strip" id="upd" hidden>
+  <span id="upd_text"></span>
+  <button class="go" id="upd_go" type="button"></button>
+  <button class="link" id="upd_later" type="button"></button>
+</div>
+<div class="banner-strip" id="ask" hidden>
+  <span id="ask_text"></span>
+  <button class="go" id="ask_yes" type="button"></button>
+  <button class="link" id="ask_no" type="button"></button>
+</div>
+<div class="load-strip" id="load" hidden>
+  <div class="col-wide">
+    <div class="load-top">
+      <div class="lt" id="load_text"></div>
+      <button class="btn2 danger" id="load_cancel" type="button" hidden></button>
+    </div>
+    <div class="track" id="load_bar"><i></i></div>
+    <div class="load-pbar" id="load_pbar_wrap" hidden><i id="load_pbar"></i></div>
+    <div class="load-meta" id="load_meta" hidden></div>
+    <div class="lh" id="load_hint"></div>
+  </div>
+</div>
+
+<div class="views">
+  <!-- ============ VIEW 1: FIRST-RUN SETUP WIZARD (#setup) ============ -->
+  <section class="pane page" id="p_setup" role="tabpanel" aria-labelledby="t_setup" hidden>
+    <div class="col-wide">
+      <div class="wiz-head">
+        <div class="wiz-crest-box" aria-hidden="true"><svg viewBox="0 0 512 512"><use href="#yskn-crest"/></svg></div>
+        <div>
+          <h2 id="wiz_title"></h2>
+          <p id="wiz_lead"></p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span id="wiz_hw_title"></span>
+          <div class="line">
+            <button class="btn2" id="wiz_rescan_btn" type="button"></button>
+            <span class="badge green" id="wiz_drv_badge"></span>
+          </div>
+        </div>
+        <div class="hw-grid" id="wiz_hw_grid"></div>
+        <div class="storage-bar" id="wiz_storage_bar">
+          <span class="k" id="wiz_storage_lbl" style="font-weight:700;color:var(--ink2)"></span>
+          <code id="wiz_storage_path">–</code>
+          <span class="badge dim" id="wiz_storage_free" hidden></span>
+          <button class="btn2" id="wiz_storage_btn" type="button" style="font-size:12px;padding:4px 10px"></button>
+          <span class="hint bad" id="wiz_storage_err" style="margin:0"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span id="wiz_models_title"></span>
+          <span class="hint" id="wiz_models_sub" style="margin:0"></span>
+        </div>
+        <div class="model-grid" id="wiz_model_grid"></div>
+        <div class="wiz-opts">
+          <label class="wiz-check-label" id="wiz_loop_wrap">
+            <input type="checkbox" id="wiz_loop_chk">
+            <span id="wiz_loop_lbl"></span>
+          </label>
+          <span class="badge green" id="wiz_loop_done" hidden></span>
+          <div class="line">
+            <span class="hint bad" id="wiz_err" style="margin:0"></span>
+            <button class="btn" id="wiz_start_btn" type="button"></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="wiz_q4_card" hidden>
+        <div class="card-title">
+          <span id="wiz_q4_title"></span>
+          <span class="badge blue" id="wiz_q4_ple_badge"></span>
+        </div>
+        <p class="hint" id="wiz_q4_sub" style="margin:0 0 12px"></p>
+        <div class="model-grid" id="wiz_q4_grid"></div>
+        <p class="hint" id="wiz_q4_note" style="margin:10px 0 0"></p>
+      </div>
+
+      <div class="card" id="wiz_prog_card" hidden>
+        <div class="card-title">
+          <span id="wiz_prog_title"></span>
+          <button class="btn2" id="wiz_cancel_btn" type="button"></button>
+        </div>
+        <div class="stepper" id="wiz_stepper"></div>
+        <div class="pbar-wrap"><div class="pbar-fill" id="wiz_pbar"></div></div>
+        <div class="prog-stats">
+          <span id="wiz_prog_msg"></span>
+          <span id="wiz_prog_bytes"></span>
+          <span id="wiz_prog_speed"></span>
+        </div>
+        <div class="hint" id="wiz_prog_verify" style="font-family:var(--mono);margin-top:6px" hidden></div>
+        <div class="check-badges" id="wiz_checks"></div>
+        <div style="margin-top:14px" id="wiz_ready_bar" hidden>
+          <button class="btn" id="wiz_go_chat" type="button"></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ VIEW 2: PRO CHAT WORKSPACE (#chat) ============ -->
+  <section class="pane chat-workspace" id="p_chat" role="tabpanel" aria-labelledby="t_chat">
+    <aside class="sidebar" id="sidebar">
+      <div class="sb-top">
+        <button class="btn sb-new" id="fresh" type="button"></button>
+        <input class="sb-search" id="sb_search" type="text">
+        <div class="sb-filters" id="sb_filters"></div>
+      </div>
+      <div class="sb-list" id="sb_list"></div>
+      <div class="sb-foot">
+        <button class="btn2" id="btn_import" type="button"></button>
+        <input type="file" id="pick_import" accept=".json,.jsonl" hidden>
+        <button class="btn2" id="btn_exp_json" type="button"></button>
+        <button class="btn2" id="btn_exp_jsonl" type="button"></button>
+        <button class="btn2" id="export_md" type="button"></button>
+      </div>
+    </aside>
+
+    <div class="chat-stage">
+      <div class="chat-toolbar">
+        <button class="icon-btn" id="sb_toggle" type="button" title="Sidebar">☰</button>
+        <span class="chat-title-now" id="chat_title_now"></span>
+        <span class="preset-badge" id="preset_badge"></span>
+        <span class="badge blue" id="rf_badge" hidden>JSON</span>
+        <div class="chat-toolbar-right">
+          <div class="ctx-meter" id="ctx_meter" hidden>
+            <span class="ctx-bar"><i id="ctx_meter_bar"></i></span>
+            <span id="ctx_meter_txt">CTX 0</span>
+          </div>
+          <button class="icon-btn" id="open_settings" type="button"></button>
+        </div>
+      </div>
+
+      <main id="main"><div class="col" id="log"></div></main>
+      <button class="jump-bottom" id="jump_bottom" type="button" hidden><span aria-hidden="true">↓</span><span id="jump_bottom_txt"></span></button>
+
+      <div class="composer" id="composer">
+        <div class="col">
+          <div class="branch-banner" id="branch_banner" hidden>
+            <span id="branch_banner_txt"></span>
+            <button class="link" id="branch_cancel" type="button"></button>
+          </div>
+          <div class="vision-banner" id="vision_banner" role="status" hidden>
+            <span id="vision_banner_txt"></span>
+            <div class="vision-banner-acts">
+              <button class="btn2" id="vision_switch_btn" type="button" style="font-size:12px;padding:4px 10px"></button>
+              <button class="icon-btn" id="vision_banner_close" type="button" style="padding:3px 8px">✕</button>
+            </div>
+          </div>
+          <div class="imgnote" id="imgnote" role="status" hidden></div>
+          <div class="chips" id="chips" hidden></div>
+          <div class="row">
+            <button class="attach" id="attach" type="button" hidden></button>
+            <input type="file" id="pick" accept="image/*" multiple hidden>
+            <button class="attach" id="attach_file" type="button"></button>
+            <input type="file" id="pick_file" multiple hidden>
+            <textarea id="box" rows="1" autofocus></textarea>
+            <button class="send" id="send" type="button"></button>
+          </div>
+          <div class="opts">
+            <label><input type="checkbox" id="think" checked><span id="l_think"></span></label>
+            <label><span id="l_effort"></span><select id="effort"><option value="xhigh" selected></option><option value="medium"></option><option value="low"></option></select></label>
+            <label id="wrap_loop" hidden><span id="l_loop"></span><select id="loop_sel"><option value="1" selected></option><option value="2"></option><option value="3"></option></select></label>
+            <span class="local" id="l_local"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ VIEW 3: DIAGNOSTICS, TELEMETRY & SPEED BENCH (#diag) ============ -->
+  <section class="pane page" id="p_diag" role="tabpanel" aria-labelledby="t_diag" hidden>
+    <div class="col-wide">
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="k" id="dk_vram_l"></div>
+          <div class="val" id="dk_vram_v">–</div>
+          <div class="mem"><i id="dk_vram_bar"></i></div>
+          <div class="sub" id="dk_vram_sub"></div>
+        </div>
+        <div class="kpi accent">
+          <div class="k" id="dk_spd_l"></div>
+          <div class="val" id="dk_spd_v">–</div>
+          <div class="sub" id="dk_spd_sub"></div>
+        </div>
+        <div class="kpi">
+          <div class="k" id="dk_acc_l"></div>
+          <div class="ring-wrap">
+            <svg class="ring-svg" viewBox="0 0 44 44" aria-hidden="true">
+              <circle cx="22" cy="22" r="18" fill="none" stroke="var(--panel3)" stroke-width="5"/>
+              <circle id="acc_ring_fg" cx="22" cy="22" r="18" fill="none" stroke="var(--ok)" stroke-width="5" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="113.1" transform="rotate(-90 22 22)"/>
+            </svg>
+            <div>
+              <div class="val" style="font-size:22px" id="dk_acc_v">–</div>
+              <div class="sub" id="dk_acc_sub"></div>
+            </div>
+          </div>
+        </div>
+        <div class="kpi">
+          <div class="k" id="dk_tau_l"></div>
+          <div class="val" id="dk_tau_v">–</div>
+          <div class="sub" id="dk_tau_sub"></div>
+        </div>
+        <div class="kpi">
+          <div class="k" id="dk_cache_l"></div>
+          <div class="val" id="dk_cache_v">–</div>
+          <div class="sub" id="dk_cache_sub"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span id="spark_title"></span>
+          <span class="sub" id="spark_meta" style="font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums"></span>
+        </div>
+        <div class="spark-box"><svg class="spark-svg" id="vram_spark" viewBox="0 0 600 94" preserveAspectRatio="none"></svg></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span id="diag_run_title"></span>
+          <div class="line">
+            <button class="btn2" id="diag_copy" type="button" hidden></button>
+            <button class="btn" id="diag_run_btn" type="button"></button>
+          </div>
+        </div>
+        <div class="hint" id="diag_run_hint"></div>
+        <div class="diag-list" id="diag_cards"></div>
+      </div>
+
+      <div class="card" id="speed_card">
+        <div class="card-title">
+          <div class="line">
+            <span id="sp_title"></span>
+            <span class="badge blue" id="sp_q4_badge" hidden>Qwen4 MoE</span>
+          </div>
+          <span class="hint" id="sp_state" style="margin:0"></span>
+        </div>
+        <p class="hint" id="sp_lead" style="margin:0 0 12px"></p>
+        <div class="line">
+          <button class="btn" id="sp_go" type="button"></button>
+          <button class="btn2" id="sp_edit" type="button"></button>
+          <span class="hint bad" id="sp_why" style="margin:0"></span>
+        </div>
+        <div class="tiles">
+          <div class="tile main"><div class="k" id="sp_l_avg"></div><span class="n" id="sp_avg">–</span><span class="u">tok/s</span></div>
+          <div class="tile"><div class="k" id="sp_l_peak"></div><span class="n" id="sp_peak">–</span><span class="u">tok/s</span></div>
+          <div class="tile"><div class="k" id="sp_l_ttft"></div><span class="n" id="sp_ttft">–</span><span class="u" id="sp_u_sec"></span></div>
+          <div class="tile"><div class="k" id="sp_l_tok"></div><span class="n" id="sp_tok">–</span></div>
+        </div>
+        <p class="hint" id="sp_note"></p>
+        <p class="hint" id="sp_cond"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span id="req_hist_title"></span>
+          <div class="line">
+            <button class="btn2" id="req_hist_exp" type="button"></button>
+            <button class="btn2" id="req_hist_clr" type="button"></button>
+          </div>
+        </div>
+        <div class="hist-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th id="th_time"></th><th id="th_model"></th><th>T</th>
+                <th id="th_ptok"></th><th id="th_ctok"></th><th id="th_gtok"></th>
+                <th>TTFT</th><th>tok/s</th><th id="th_acc"></th><th>τ</th>
+              </tr>
+            </thead>
+            <tbody id="req_hist_body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <details class="card" id="metrics_card">
+        <summary style="cursor:pointer;font-weight:700;font-size:13px" id="metrics_summary"></summary>
+        <div class="line" style="margin:10px 0 6px">
+          <button class="btn2" id="metrics_refresh" type="button"></button>
+          <span class="hint" id="metrics_status" style="margin:0"></span>
+        </div>
+        <div id="metrics_box"></div>
+      </details>
+    </div>
+  </section>
+
+  <!-- ============ VIEW 4: AGENT / TOOL-USE PLAYGROUND & EXTERNAL APP CONNECT (#agent) ============ -->
+  <section class="pane page" id="p_agent" role="tabpanel" aria-labelledby="t_agent" hidden>
+    <div class="col-wide">
+      <div class="card" id="dsh_card" style="margin-bottom:14px">
+        <div class="card-title" style="flex-wrap:wrap;gap:8px">
+          <span id="dsh_title"></span>
+          <span class="badge green" id="dsh_priv_badge"></span>
+          <span class="badge" id="dsh_status_badge" style="margin-left:auto"></span>
+        </div>
+        <p class="hint" id="dsh_lead" style="margin:0 0 12px"></p>
+        <div class="line" style="flex-wrap:wrap;gap:8px;align-items:center">
+          <label for="dsh_think" id="dsh_think_lbl" style="font-size:12.5px;color:var(--ink2);font-weight:600"></label>
+          <select id="dsh_think" style="width:auto;min-width:110px">
+            <option value="high">high</option>
+            <option value="medium">medium</option>
+            <option value="low">low</option>
+            <option value="off">off</option>
+          </select>
+          <button class="btn" id="dsh_start_btn" type="button"></button>
+          <a class="btn2" id="dsh_open_link" target="_blank" rel="noopener noreferrer" hidden></a>
+          <button class="btn2" id="dsh_copy_btn" type="button" hidden></button>
+          <button class="btn2 danger" id="dsh_stop_btn" type="button" hidden></button>
+        </div>
+        <div class="hint" id="dsh_msg" style="margin:8px 0 0" hidden></div>
+        <div class="hint" id="dsh_meta" style="margin:6px 0 0;font-family:var(--mono);font-size:11.5px"></div>
+      </div>
+
+      <div class="agent-grid">
+        <div class="card">
+          <div class="card-title">
+            <span id="ag_title"></span>
+            <span class="badge blue">OpenAI Tools</span>
+          </div>
+          <p class="hint" id="ag_lead" style="margin:0 0 12px"></p>
+
+          <div class="tool-list" id="ag_tools"></div>
+
+          <details style="margin-bottom:12px">
+            <summary style="cursor:pointer;font-size:12.5px;color:var(--ink2);font-weight:600" id="ag_custom_lbl"></summary>
+            <div class="field" style="margin-top:8px">
+              <textarea id="ag_custom_json" placeholder='{"type":"function","function":{"name":"lookup","description":"Lookup item","parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}}'></textarea>
+              <div class="line">
+                <button class="btn2" id="ag_add_tool" type="button"></button>
+                <span class="hint bad" id="ag_custom_err" style="margin:0"></span>
+              </div>
+            </div>
+          </details>
+
+          <div class="field-grid" style="margin-bottom:10px">
+            <div class="field">
+              <label for="ag_choice" id="ag_choice_lbl"></label>
+              <select id="ag_choice">
+                <option value="auto">auto</option>
+                <option value="required">required</option>
+                <option value="none">none</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ag_temp" id="ag_temp_lbl"></label>
+              <input type="number" id="ag_temp" min="0" max="2" step="0.1" value="0">
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:10px">
+            <label for="ag_prompt" id="ag_prompt_lbl"></label>
+            <textarea id="ag_prompt" style="min-height:66px;font-family:var(--sans)"></textarea>
+          </div>
+
+          <div class="line">
+            <button class="btn" id="ag_send" type="button"></button>
+            <button class="btn stop" id="ag_stop" type="button" hidden></button>
+            <button class="btn2" id="ag_run_mock" type="button" hidden></button>
+            <button class="btn2" id="ag_clear" type="button"></button>
+            <span class="hint" id="ag_status" style="margin:0"></span>
+          </div>
+
+          <div class="trace-box" id="ag_trace"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span id="api_title"></span>
+            <span class="badge green">127.0.0.1</span>
+          </div>
+          <p class="hint" id="api_lead" style="margin:0 0 12px"></p>
+          <div class="kv"><div class="k" id="api_l_base"></div><div class="v line"><code id="api_base">–</code><button class="copy" id="c_base" type="button" data-from="api_base"></button></div></div>
+          <div class="kv"><div class="k" id="api_l_model"></div><div class="v line"><code id="api_model">–</code><button class="copy" id="c_model" type="button" data-from="api_model"></button></div></div>
+          <div class="kv"><div class="k" id="api_l_key"></div><div class="v" id="api_key_v"></div></div>
+          <p class="hint" id="api_note"></p>
+          <div class="snippet-tabs" id="api_snippet_tabs"></div>
+          <div id="api_samples"></div>
+          <p class="hint" id="api_local"></p>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- ============ SLIDE-OVER BACKDROP ============ -->
+<div class="drawer-backdrop" id="drawer_bg" hidden></div>
+
+<!-- ============ RIGHT DRAWER 1: SETTINGS, PRESETS & STRUCTURED OUTPUT ============ -->
+<aside class="drawer" id="settings_drawer" role="dialog" aria-modal="true" hidden>
+  <div class="drawer-head">
+    <h3 id="sd_title"></h3>
+    <button class="icon-btn" id="close_settings" type="button">✕</button>
+  </div>
+  <div class="drawer-body">
+    <div class="field">
+      <label id="sd_presets_lbl"></label>
+      <div class="preset-bar" id="preset_bar"></div>
+      <div class="line" style="margin-top:4px">
+        <input type="text" id="preset_name_in" style="flex:1;padding:5px 8px;font-size:12px">
+        <button class="btn2" id="preset_save_btn" type="button" style="font-size:12px"></button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="sys_prompt" id="l_sys"></label>
+      <textarea id="sys_prompt" style="font-family:var(--sans);min-height:84px"></textarea>
+    </div>
+
+    <div class="field-grid">
+      <div class="field">
+        <label for="temp_in"><span id="l_temp"></span><span id="temp_val_lbl">auto</span></label>
+        <input type="number" id="temp_in" min="0" max="2" step="0.05" placeholder="default">
+      </div>
+      <div class="field">
+        <label for="top_p_in">top_p</label>
+        <input type="number" id="top_p_in" min="0" max="1" step="0.05" placeholder="default">
+      </div>
+      <div class="field">
+        <label for="top_k_in">top_k</label>
+        <input type="number" id="top_k_in" min="0" max="200" step="1" placeholder="default">
+      </div>
+      <div class="field">
+        <label for="min_p_in">min_p</label>
+        <input type="number" id="min_p_in" min="0" max="1" step="0.01" placeholder="default">
+      </div>
+      <div class="field">
+        <label for="max_tok_in">max_tokens</label>
+        <input type="number" id="max_tok_in" min="16" max="262144" step="64" placeholder="default">
+      </div>
+      <div class="field">
+        <label for="seed_in">seed</label>
+        <input type="number" id="seed_in" step="1" placeholder="random">
+      </div>
+    </div>
+
+    <div class="field-grid">
+      <div class="field">
+        <label for="think_budget_in" id="sd_budget_lbl"></label>
+        <input type="number" id="think_budget_in" min="0" max="131072" step="256" value="0">
+      </div>
+      <div class="field">
+        <label for="stop_in" id="sd_stop_lbl"></label>
+        <input type="text" id="stop_in" placeholder="e.g. END, ###">
+      </div>
+    </div>
+
+    <div class="field">
+      <label id="sd_rf_lbl"></label>
+      <div class="rf-radios">
+        <label><input type="radio" name="rf_mode" value="text" checked><span id="rf_text_l"></span></label>
+        <label><input type="radio" name="rf_mode" value="json_object"><span id="rf_obj_l"></span></label>
+        <label><input type="radio" name="rf_mode" value="json_schema"><span id="rf_sch_l"></span></label>
+      </div>
+    </div>
+
+    <div class="field" id="rf_schema_box" hidden>
+      <label>
+        <span id="sd_schema_lbl"></span>
+        <span class="badge green" id="rf_valid_badge">Valid JSON</span>
+      </label>
+      <textarea id="rf_schema_in" style="min-height:130px"></textarea>
+      <div class="line">
+        <button class="btn2" id="rf_example_btn" type="button" style="font-size:12px"></button>
+        <span class="hint bad" id="rf_err" style="margin:0"></span>
+      </div>
+    </div>
+
+    <div class="line" style="justify-content:space-between;padding-top:8px;border-top:1px solid var(--line)">
+      <button class="btn2" id="sd_reset_btn" type="button"></button>
+      <button class="btn" id="sd_done_btn" type="button"></button>
+    </div>
+  </div>
+</aside>
+
+<!-- ============ RIGHT DRAWER 2: MODEL SWITCHER & RUNTIME STATUS ============ -->
+<aside class="drawer" id="model_drawer" role="dialog" aria-modal="true" hidden>
+  <div class="drawer-head">
+    <div class="drawer-title-wrap">
+      <svg class="drawer-crest" viewBox="0 0 512 512" aria-hidden="true"><use href="#yskn-crest"/></svg>
+      <h3 id="md_title"></h3>
+    </div>
+    <button class="icon-btn" id="close_model" type="button">✕</button>
+  </div>
+  <div class="drawer-body">
+    <div class="md-sw-box" id="md_sw_prog" hidden>
+      <div class="md-sw-top">
+        <span id="md_sw_msg"></span>
+        <button class="btn2 danger" id="md_sw_cancel" type="button" style="font-size:11.5px;padding:3px 9px"></button>
+      </div>
+      <div class="pbar-wrap" style="margin:2px 0"><div class="pbar-fill" id="md_sw_pbar"></div></div>
+      <div class="load-meta" id="md_sw_meta"></div>
+    </div>
+    <div class="kv"><div class="k" id="md_l_state"></div><div class="v" id="m_state"></div></div>
+    <div class="kv">
+      <div class="k">
+        <div id="md_l_models"></div>
+        <button class="btn2" id="md_rescan_btn" type="button" style="margin-top:8px;font-size:11.5px;padding:4px 9px"></button>
+      </div>
+      <div class="v"><div id="m_list"></div><p class="hint bad" id="m_note"></p><p class="hint" id="m_hint"></p></div>
+    </div>
+    <div class="kv" id="row_storage">
+      <div class="k" id="md_l_storage"></div>
+      <div class="v">
+        <div class="line">
+          <code id="md_storage_path">–</code>
+          <span class="badge dim" id="md_storage_free" hidden></span>
+          <button class="btn2" id="md_storage_btn" type="button" style="font-size:11.5px;padding:3px 9px"></button>
+        </div>
+        <p class="hint bad" id="md_storage_err"></p>
+      </div>
+    </div>
+    <div class="kv" id="row_loop" hidden><div class="k" id="md_l_loop"></div><div class="v"><div class="line" id="loop_btns"></div><p class="hint" id="loop_hint"></p></div></div>
+    <div class="kv"><div class="k" id="md_l_gpu"></div><div class="v"><span id="gpu_name"></span><span class="sub" id="gpu_drv"></span></div></div>
+    <div class="kv"><div class="k" id="md_l_mem"></div><div class="v"><div class="mem" id="mem_bar" hidden><i id="mem_fill"></i></div><span id="mem_text"></span></div></div>
+    <div class="kv" id="row_ram" hidden><div class="k" id="md_l_ram"></div><div class="v" id="ram_text"></div></div>
+    <div class="kv"><div class="k" id="md_l_ctx"></div><div class="v" id="ctx_v"></div></div>
+    <div class="kv"><div class="k" id="md_l_ver"></div><div class="v"><span id="ver_v"></span><button class="btn2" id="chk_upd" type="button" hidden></button><p class="hint" id="chk_note" aria-live="polite"></p></div></div>
+    <div class="kv" id="row_quit" hidden><div class="k" id="md_l_quit"></div><div class="v"><button class="btn2" id="quit2" type="button"></button><p class="hint" id="md_quit_hint"></p></div></div>
+  </div>
+</aside>
+
+<div class="modal-card" id="input_modal" role="dialog" aria-modal="true" hidden>
+  <h4 id="im_title"></h4>
+  <input type="text" id="im_input" autocomplete="off">
+  <div class="modal-chips" id="im_chips" hidden></div>
+  <div class="modal-acts">
+    <button class="btn2" id="im_cancel" type="button"></button>
+    <button class="btn" id="im_ok" type="button"></button>
+  </div>
+</div>
+<div class="modal-card" id="confirm_modal" role="dialog" aria-modal="true" hidden>
+  <h4 id="cm_title"></h4>
+  <p class="modal-msg" id="cm_msg"></p>
+  <div class="modal-acts">
+    <button class="btn2" id="cm_cancel" type="button"></button>
+    <button class="btn danger" id="cm_ok" type="button"></button>
+  </div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<footer id="support"></footer>
+<div class="sr" id="live" aria-live="polite"></div>
+
+<script>
+@SCRIPT@
+</script>
+</body>
+</html>

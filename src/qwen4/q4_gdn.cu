@@ -868,28 +868,6 @@ void launch_q4_gdn_prefill_chunk64(
 }
 
 namespace {
-__global__ void k_gdn_save_qkvz8(const float* __restrict__ qkvz, float* __restrict__ dst, int T) {
-  const int c4 = blockIdx.x * blockDim.x + threadIdx.x;  // 0..2047 (2048 float4 = 8192 floats)
-  const int t = blockIdx.y;
-  if (c4 >= 2048 || t >= T) return;
-  reinterpret_cast<float4*>(dst + size_t(t) * 8192)[c4] =
-      reinterpret_cast<const float4*>(qkvz + size_t(t) * 12288)[c4];
-}
-
-__global__ void k_gdn_conv_rollback(const float* __restrict__ orig_st, const float* __restrict__ qkvz8,
-                                    float* __restrict__ conv_st, int n_commit) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= 8192) return;
-  const float* o = orig_st + size_t(c) * 3;
-  float* d = conv_st + size_t(c) * 3;
-  auto pick = [&](int k) -> float {
-    const int r = n_commit - 3 + k;  // index into qkvz8 (if >= 0) else into orig_st[3 + r]
-    if (r >= 0) return qkvz8[size_t(r) * 8192 + c];
-    return o[3 + r];
-  };
-  const float s0 = pick(0), s1 = pick(1), s2 = pick(2);
-  d[0] = s0; d[1] = s1; d[2] = s2;
-}
 // (L2-writeback loads/stores keep 60 MiB S_pool hot in RTX 5090's 96 MB L2 cache.)
 
 // 1-Kernel All-30-Layer Device-Parameterized GDN S Commit (128B-Coalesced, BIT-EXACT w/ M=1 & M=8 Verify!):
@@ -1034,15 +1012,6 @@ void launch_q4_gdn_conv_commit_all(
     const float* qkvz8_pool, float* conv_pool, const int32_t* d_n_commit, int n_gdn, cudaStream_t s) {
   if (n_gdn <= 0) return;
   k_gdn_conv_commit_all30<<<dim3(8192 / 256, n_gdn), 256, 0, s>>>(qkvz8_pool, conv_pool, d_n_commit);
-}
-
-void launch_q4_gdn_verify_save_qkvz8(const float* qkvz_12288, float* dst_8x8192, int T, cudaStream_t s) {
-  k_gdn_save_qkvz8<<<dim3(2048 / 256, T), 256, 0, s>>>(qkvz_12288, dst_8x8192, T);
-}
-
-void launch_q4_gdn_conv_rollback_layer(const float* orig_conv_st, const float* qkvz_8x8192,
-                                       float* conv_state, int n_commit, cudaStream_t s) {
-  k_gdn_conv_rollback<<<8192 / 256, 256, 0, s>>>(orig_conv_st, qkvz_8x8192, conv_state, n_commit);
 }
 
 }  // namespace yskn_q4

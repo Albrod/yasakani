@@ -123,7 +123,8 @@ YSKN_API int yskn_ms_slot_hash(yskn_engine* e, int slot, uint64_t* out, int max_
      [0] layout of this list (1)
      [1] 0 = yskn_ms_bind2 takes this engine's settings; else why not: 1 16-bit KV, 2 8-bit KV (KV5 off: YSKN_TB_CAP=0), 3 image
          input on, 4 built-in draft head, 5 attention settings, 6 exact-sum GEMV off, 7 debug skips, 8 kept conv outputs off
-         (set_opt 5), 9 no shared weights, 10 rows of a pass, 11 attention profile of this process (environment)
+         (set_opt 5), 9 no shared weights, 10 rows of a pass, 11 attention profile of this process (environment),
+         12 looped reasoning on (--loop), 13 model architecture unsupported (e.g. Gemma 4)
      [2] KV format: 5 = KV5, 8 = 8-bit, 16 = 16-bit          [3] bits of a packed KV5 code (4 or 5; 0 when not KV5)
      [4] KV bytes of one position of one sequence (all attention layers, K and V with their scales; the carrier's own context
          and every slot take max_ctx positions of it)

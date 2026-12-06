@@ -17,26 +17,32 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
-import os
 import struct
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
 
 HERE = Path(__file__).resolve().parent
-DATA_DIR = HERE / "data"
+if __package__:
+    from . import lnord_common as _lc
+else:
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import lnord_common as _lc
+
+DATA_DIR = _lc.DATA_DIR
 
 # ---- YASAKANI Trellis / Rotation Constants ----
-SIGN_SEED = 7
-STATE_BITS = 12
-SEQ_WEIGHTS = 256
-STEPS = 128
-TAPS = 8
-SCALE512 = np.float32(0.04419417382415922)  # 1 / sqrt(512)
+SIGN_SEED = _lc.SIGN_SEED
+STATE_BITS = _lc.STATE_BITS
+SEQ_WEIGHTS = _lc.SEQ_WEIGHTS
+STEPS = _lc.STEPS
+TAPS = _lc.TAPS
+SCALE512 = _lc.SCALE512  # 1 / sqrt(512)
 
 # ---- Q4Dtype codes (strictly compatible with q4_format.hpp + Phase 2B LNORD extensions) ----
 DT_F32 = 0
@@ -56,12 +62,9 @@ K_TO_DT = {4: DT_LNORD_K4, 6: DT_LNORD_K6, 8: DT_LNORD_K8}
 DT_TO_K = {DT_LNORD_K4: 4, DT_LNORD_K6: 6, DT_LNORD_K8: 8}
 
 # ---- NVFP4 / E4M3 Constants ----
-E4M3_MAX = 448.0
-NVFP4_DEN = 2688.0
-E2M1_VALS = np.array(
-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
-    dtype=np.float32,
-)
+E4M3_MAX = _lc.E4M3_MAX
+NVFP4_DEN = _lc.NVFP4_DEN
+E2M1_VALS = _lc.E2M1_VALS
 
 
 @dataclass(frozen=True)
@@ -105,84 +108,22 @@ PROFILES: dict[str, ProfileSpec] = {
 
 
 # ============================================================================
-# 1. Signs & H512 Walsh-Hadamard Rotation
+# 1. Signs & H512 Walsh-Hadamard Rotation (delegated to lnord_common)
 # ============================================================================
-def sign_stream(n: int, offset: int = 0, seed: int = SIGN_SEED) -> np.ndarray:
-    """Exact `mulberry32_7919_13` sign vector (+1.0 / -1.0 float32) matching FORMAT.md §4.5."""
-    s0 = ((int(seed) & 0xFFFFFFFF) * 7919 + 13) & 0xFFFFFFFF
-    if s0 == 0:
-        s0 = 0x9E3779B9
-    k = np.arange(offset + 1, offset + n + 1, dtype=np.uint64)
-    with np.errstate(over="ignore"):
-        t = (np.uint32(s0) + k.astype(np.uint32) * np.uint32(0x6D2B79F5)).astype(np.uint32)
-        t = ((t ^ (t >> np.uint32(15))) * (t | np.uint32(1))).astype(np.uint32)
-        t = (t ^ (t + (t ^ (t >> np.uint32(7))) * (t | np.uint32(61)))).astype(np.uint32)
-        t = t ^ (t >> np.uint32(14))
-    return np.where(t < np.uint32(0x80000000), -1.0, 1.0).astype(np.float32)
-
-
-def sign_vectors(n_in: int, m_out: int, seed: int = SIGN_SEED) -> tuple[np.ndarray, np.ndarray]:
-    """Return `(s_in [n_in], s_out [m_out])` from one contiguous `mulberry32_7919_13` stream."""
-    both = sign_stream(n_in + m_out, offset=0, seed=seed)
-    return both[:n_in].copy(), both[n_in:].copy()
-
-
-def fwht512_rows(x: torch.Tensor, s: torch.Tensor, inverse: bool = False) -> torch.Tensor:
-    """Blockwise 512-pt Sylvester FWHT along last dim of float32 tensor `x`.
-
-    Forward: H_n (x * s).  Inverse: (H_n x) * s.
-    """
-    assert x.dtype == torch.float32 and x.shape[-1] % 512 == 0, (x.dtype, x.shape)
-    shp = x.shape
-    s_dev = s.to(device=x.device, dtype=torch.float32)
-    v = x if inverse else x * s_dev
-    v = v.reshape(-1, shp[-1] // 512, 512).clone()
-    h = 1
-    while h < 512:
-        v = v.view(-1, shp[-1] // 512, 512 // (2 * h), 2, h)
-        a, b = v[..., 0, :], v[..., 1, :]
-        v = torch.stack((a + b, a - b), dim=-2)
-        h *= 2
-    v = v.reshape(shp) * float(SCALE512)
-    return v * s_dev if inverse else v
-
-
-def rotate_weight(w: torch.Tensor, si: torch.Tensor, so: torch.Tensor | None = None) -> torch.Tensor:
-    """Transform `W` into stored rotated coordinates `M = H_n D_out W D_in H_n` (or `W D_in H_n` if `so is None`)."""
-    a = fwht512_rows(w.float().contiguous(), si, inverse=False)
-    if so is None:
-        return a.contiguous()
-    return fwht512_rows(a.t().contiguous(), so, inverse=False).t().contiguous()
-
-
-def inverse_rotate(q: torch.Tensor, si: torch.Tensor, so: torch.Tensor | None = None) -> torch.Tensor:
-    """Transform rotated matrix `M` ([R, C] or [B, R, C]) back to model coordinates `W = D_out H_n M H_n D_in`."""
-    a = fwht512_rows(q.transpose(-2, -1).contiguous(), so, inverse=True).transpose(-2, -1).contiguous() if so is not None else q.float().contiguous()
-    return fwht512_rows(a, si, inverse=True).contiguous()
-
-
-def rotate_stat(h: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    """Rotate symmetric covariance matrix `H` into stored coordinates: `H_n D H D H_n`."""
-    h = fwht512_rows(h.float().contiguous(), s, inverse=False)
-    h = fwht512_rows(h.t().contiguous(), s, inverse=False).t().contiguous()
-    return (h + h.t()) * 0.5
+sign_stream = _lc.sign_stream
+sign_vectors = _lc.sign_vectors
+fwht512_rows = _lc.fwht512_rows
+rotate_weight = _lc.rotate_weight
+inverse_rotate = _lc.inverse_rotate
+rotate_stat = _lc.rotate_stat
 
 
 # ============================================================================
 # 2. Value Tables & Engine INT8 LUT
 # ============================================================================
-def load_value_tables(data_dir: Path = DATA_DIR) -> dict[int, np.ndarray]:
-    """Load universal value tables for K in (4, 6, 8) as raw uint16 [8192] (IEEE fp16 pairs)."""
-    out: dict[int, np.ndarray] = {}
-    for K in (4, 6, 8):
-        p = data_dir / f"value_table_k{K}.bin"
-        if not p.is_file():
-            raise FileNotFoundError(f"Missing trellis value table: {p}")
-        raw = np.fromfile(p, dtype="<u2")
-        if raw.size != (2 << STATE_BITS):
-            raise ValueError(f"{p}: expected {2 << STATE_BITS} uint16 entries, got {raw.size}")
-        out[K] = raw
-    return out
+def load_value_tables(data_dir: Path = DATA_DIR, ks: Sequence[int] = (4, 6, 8)) -> dict[int, np.ndarray]:
+    """Load universal value tables for K in `ks` (default `(4, 6, 8)`) as raw uint16 [8192] (IEEE fp16 pairs)."""
+    return _lc.load_value_tables(data_dir, ks=ks)
 
 
 def build_lut8_and_gamma(raw_u16: np.ndarray) -> tuple[np.ndarray, np.float32]:
@@ -210,112 +151,23 @@ def lut_to_torch_f32(raw_u16: np.ndarray, device: str = "cuda", engine_table: bo
 
 
 # ============================================================================
-# 3. Trellis Rounding Primitives (LDLQ / Feedback + Block Decode)
+# 3. Trellis Rounding Primitives (delegated to lnord_common, auto_escalate=True)
 # ============================================================================
-def feedback_tables(Cb: np.ndarray, taps: int = TAPS) -> np.ndarray:
-    """2x2 error-feedback matrices `[128, taps, 2, 2]` flattened fp32 from upper triangular factor `Cb`."""
-    Cb = np.asarray(Cb, np.float32)
-    lam = np.zeros((STEPS, taps, 2, 2), np.float32)
-    d = np.diag(Cb)
-    for i in range(1, taps + 1):
-        j = np.arange(i, STEPS)
-        a = j - i
-        for rr in range(2):
-            row = 2 * a + rr
-            for cc in range(2):
-                lam[j, i - 1, rr, cc] = Cb[row, 2 * j + cc] / d[row]
-    return lam.reshape(-1)
+feedback_tables = _lc.feedback_tables
+row_scale16 = _lc.row_scale16
+decode_block = _lc.decode_block
+encode_rows = _lc.encode_rows
+quad_error = _lc.quad_error
 
 
 def upper_factor_of_inverse(H64: torch.Tensor, damp: float = 0.03) -> torch.Tensor:
     """Compute upper-triangular `C` with `(H + damp * mean(diag(H)) * I)^-1 = C^T C` in fp64 (auto-escalating damping on SPD failure)."""
-    H_orig = 0.5 * (H64 + H64.T)
-    diag_mean = float(H_orig.diagonal().mean())
-    if not math.isfinite(diag_mean) or diag_mean <= 1e-30:
-        return torch.eye(H64.shape[0], dtype=torch.float32, device=H64.device)
-    cur_damp = max(float(damp), 1e-4)
-    for _ in range(10):
-        H = H_orig.clone()
-        H.diagonal().add_(cur_damp * diag_mean)
-        try:
-            Lc = torch.linalg.cholesky(H)
-            Hinv = torch.cholesky_inverse(Lc)
-            Hinv = 0.5 * (Hinv + Hinv.T)
-            return torch.linalg.cholesky(Hinv, upper=True).float()
-        except RuntimeError:
-            cur_damp *= 2.0
-    # Final fallback: diagonal inverse Cholesky
-    d = H_orig.diagonal().clamp(min=diag_mean * 0.05)
-    return torch.diag(torch.rsqrt(d)).float()
+    return _lc.upper_factor_of_inverse(H64, damp=damp, auto_escalate=True)
 
 
 def input_side(HI64: torch.Tensor, taps: int = TAPS, damp: float = 0.03) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
     """Build upper factor `Cm` and per-256-col feedback tables `fbs`."""
-    Cm = upper_factor_of_inverse(HI64, damp=damp)
-    Ch = Cm.cpu().numpy()
-    n = Cm.shape[0]
-    fbs = [
-        torch.from_numpy(feedback_tables(Ch[b0 : b0 + SEQ_WEIGHTS, b0 : b0 + SEQ_WEIGHTS], taps)).to(Cm.device)
-        if taps > 0 else None
-        for b0 in range(0, n, SEQ_WEIGHTS)
-    ]
-    return Cm, fbs
-
-
-def row_scale16(W: torch.Tensor) -> torch.Tensor:
-    """FP16 RMS row scale matching `yskn_convert.py`."""
-    return torch.sqrt((W.double() ** 2).mean(dim=1)).to(torch.float16)
-
-
-def decode_block(sym: torch.Tensor, table: torch.Tensor, s: torch.Tensor, K: int) -> torch.Tensor:
-    """Decode one 256-col sequence block: `sym [R, 128]` int64 -> float32 `[R, 256]`."""
-    if K == 4:
-        prev1 = torch.zeros_like(sym)
-        prev1[:, 1:] = sym[:, :-1]
-        prev2 = torch.zeros_like(sym)
-        prev2[:, 2:] = sym[:, :-2]
-        state = prev2 | (prev1 << 4) | (sym << 8)
-    else:
-        assert 2 * K >= STATE_BITS
-        prev = torch.zeros_like(sym)
-        prev[:, 1:] = sym[:, :-1]
-        state = (prev >> (2 * K - STATE_BITS)) | (sym << (STATE_BITS - K))
-    return table[state].reshape(sym.shape[0], SEQ_WEIGHTS) * s[:, None]
-
-
-def encode_rows(
-    W: torch.Tensor,
-    Cm: torch.Tensor | None,
-    fbs: list[torch.Tensor | None] | None,
-    search,
-    table: torch.Tensor,
-    K: int,
-    taps: int,
-    s16: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """LDLQ column-block rounding of rotated matrix `W [R, n]`."""
-    R, n = W.shape
-    W_cur = W.clone()
-    s = s16.float()
-    inv = torch.where(s > 0, 1.0 / s, torch.zeros_like(s))
-    sym = torch.empty((R, n // 2), dtype=torch.int16, device=W.device)
-    Q = torch.empty_like(W)
-    for bi, b0 in enumerate(range(0, n, SEQ_WEIGHTS)):
-        z = (W_cur[:, b0 : b0 + SEQ_WEIGHTS] * inv[:, None]).contiguous()
-        fb = fbs[bi] if (fbs is not None and taps > 0) else None
-        sb = search(z, fb, table, K, taps if fb is not None else 0)
-        sym[:, b0 // 2 : b0 // 2 + STEPS] = sb
-        Qb = decode_block(sb.long(), table, s, K)
-        Q[:, b0 : b0 + SEQ_WEIGHTS] = Qb
-        if Cm is not None and b0 + SEQ_WEIGHTS < n:
-            E = torch.linalg.solve_triangular(
-                Cm[b0 : b0 + SEQ_WEIGHTS, b0 : b0 + SEQ_WEIGHTS],
-                W_cur[:, b0 : b0 + SEQ_WEIGHTS] - Qb,
-                upper=True,
-                left=False,
-            )
-            W_cur[:, b0 + SEQ_WEIGHTS :] -= E @ Cm[b0 : b0 + SEQ_WEIGHTS, b0 + SEQ_WEIGHTS :]
-    return sym, Q
+    return _lc.input_side(HI64, taps=taps, damp=damp, auto_escalate=True)
 
 
 def encode_matrix_lnord(
@@ -331,109 +183,32 @@ def encode_matrix_lnord(
     row_block: int = 256,
 ) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
     """Encode rotated matrix `Wrot [m, n]` -> `(sym_u8 [m, n/2], scale_f16_u16 [m], Q_rot [m, n])`."""
-    m, n = Wrot.shape
-    s16 = row_scale16(Wrot)
-    if HI64 is None:
-        sym, Q = encode_rows(Wrot, None, None, search, table, K, 0, s16)
-        return sym.cpu().numpy().astype(np.uint8), s16.cpu().numpy().view(np.uint16), Q
-
-    Cm, fbs = input_side(HI64, taps=taps, damp=damp)
-    if HO64 is None:
-        sym, Q = encode_rows(Wrot, Cm, fbs, search, table, K, taps, s16)
-        return sym.cpu().numpy().astype(np.uint8), s16.cpu().numpy().view(np.uint16), Q
-
-    # Two-sided LDLQ (when output Hessian HO64 is provided)
-    H = 0.5 * (HO64 + HO64.T).clone()
-    H.diagonal().add_(damp_out * float(H.diagonal().mean()))
-    U = torch.linalg.cholesky(H, upper=True).float()
-    dU = U.diagonal().clone()
-    F = torch.zeros_like(Wrot)
-    sym = torch.empty((m, n // 2), dtype=torch.int16, device=Wrot.device)
-    Q = torch.empty_like(Wrot)
-    for r1 in range(m, 0, -row_block):
-        r0 = max(0, r1 - row_block)
-        a, c = encode_rows(Wrot[r0:r1] + F[r0:r1], Cm, fbs, search, table, K, taps, s16[r0:r1])
-        sym[r0:r1] = a
-        Q[r0:r1] = c
-        if r0 > 0:
-            F[:r0] += (U[:r0, r0:r1] / dU[:r0, None]) @ (Wrot[r0:r1] - c)
-    return sym.cpu().numpy().astype(np.uint8), s16.cpu().numpy().view(np.uint16), Q
+    return _lc.encode_matrix(
+        Wrot,
+        HI64,
+        search,
+        table,
+        K,
+        taps=taps,
+        damp=damp,
+        HO64=HO64,
+        damp_out=damp_out,
+        row_block=row_block,
+        auto_escalate=True,
+        sym_as_uint8=True,
+        scales_as_u16=True,
+    )
 
 
 # ============================================================================
 # 4. Bit-Exact `row` & 16-Byte `lno` (`uint4`) Packing / Unpacking / Warp Sim
 # ============================================================================
-def pack_row_words(sym: np.ndarray, K: int) -> np.ndarray:
-    """Pack symbols `[..., rows, cols // 2]` uint8 -> row-major uint32 `[..., rows, cols // 256, 4 * K]`."""
-    assert K in (4, 6, 8)
-    *lead, rows, half_cols = sym.shape
-    cols = half_cols * 2
-    assert cols % SEQ_WEIGHTS == 0
-    ks = cols // SEQ_WEIGHTS
-    wps = 4 * K
-    s = np.asarray(sym, dtype=np.uint32).reshape(*lead, rows, ks, STEPS)
-    bits = ((s[..., None] >> np.arange(K, dtype=np.uint32)) & 1).astype(np.uint8).reshape(*lead, rows, ks, STEPS * K)
-    words = np.packbits(bits, axis=-1, bitorder="little").view("<u4").reshape(*lead, rows, ks, wps)
-    return np.ascontiguousarray(words, dtype="<u4")
-
-
-def unpack_row_words(row_words: np.ndarray, K: int) -> np.ndarray:
-    """Exact inverse of `pack_row_words`: `[..., rows, ks, 4 * K]` uint32 -> `[..., rows, ks * 128]` uint8."""
-    assert K in (4, 6, 8)
-    *lead, rows, ks, wps = row_words.shape
-    assert wps == 4 * K
-    u = np.ascontiguousarray(row_words, dtype="<u4")
-    bits = np.unpackbits(u.view(np.uint8).reshape(*lead, rows, ks, wps * 4), axis=-1, bitorder="little")
-    sym = np.packbits(bits.reshape(-1, K), axis=-1, bitorder="little")[:, 0]
-    return sym.reshape(*lead, rows, ks * STEPS).astype(np.uint8)
-
-
-def pack_lno_from_row(row_words: np.ndarray, K: int) -> np.ndarray:
-    """Pack row-major `[E, N, Kc/256, 4*K]` (or `[N, Kc/256, 4*K]`) uint32 into YASAKANI `lno` uint4 layout.
-
-    Bit-for-bit identical to `q4_moe_lnord.cu::k_q4_lnord_pack_row` & `lnord.cu::lnord_build_kernel`!
-    Returns contiguous `<u4` array of shape `[E, N/16, Kc/512, 2, K/2, 32, 4]` (or without `E` for 3D input).
-    Total bytes = `E * N * Kc * K / 16`.
-    """
-    assert K in (4, 6, 8)
-    squeeze = row_words.ndim == 3
-    rw = row_words[None] if squeeze else row_words
-    E, N, KS, wps = rw.shape
-    assert N % 16 == 0 and KS % 2 == 0 and wps == 4 * K, rw.shape
-    ntiles = N // 16
-    G = KS // 2
-    NU = K // 2
-    # [E, ntiles, rr=2, gi=8, g=G, blk=2, tig=4, k=K]
-    x = rw.reshape(E, ntiles, 2, 8, G, 2, 4, K)
-    # -> [E, ntiles, g=G, blk=2, gi=8, tig=4, rr=2, k=K]
-    x = x.transpose(0, 1, 4, 5, 3, 6, 2, 7)
-    # Merge (gi, tig) -> lane=32; merge (rr, k) -> (NU, 4)
-    x = x.reshape(E, ntiles, G, 2, 32, NU, 4)
-    # Swap (lane=32, NU) -> [E, ntiles, G, 2, NU, lane=32, 4]
-    out = np.ascontiguousarray(x.transpose(0, 1, 2, 3, 5, 4, 6), dtype="<u4")
-    return out[0] if squeeze else out
-
-
-def pack_lno_from_sym(sym: np.ndarray, K: int) -> np.ndarray:
-    """Direct `[..., N, Kc/2]` uint8 symbols -> YASAKANI `lno` uint4 layout (`<u4`)."""
-    return pack_lno_from_row(pack_row_words(sym, K), K)
-
-
-def unpack_lno_to_row(lno_u32: np.ndarray, E: int, N: int, Kc: int, K: int) -> np.ndarray:
-    """Exact inverse of `pack_lno_from_row`: flat or shaped `<u4` -> `[E, N, Kc/256, 4*K]` uint32."""
-    assert K in (4, 6, 8) and N % 16 == 0 and Kc % 512 == 0
-    ntiles = N // 16
-    G = Kc // 512
-    NU = K // 2
-    x = np.asarray(lno_u32, dtype="<u4").reshape(E, ntiles, G, 2, NU, 32, 4)
-    x = x.transpose(0, 1, 2, 3, 5, 4, 6).reshape(E, ntiles, G, 2, 8, 4, 2, K)
-    x = x.transpose(0, 1, 6, 4, 2, 3, 5, 7)
-    return np.ascontiguousarray(x.reshape(E, N, 2 * G, 4 * K), dtype="<u4")
-
-
-def unpack_lno_to_sym(lno_u32: np.ndarray, E: int, N: int, Kc: int, K: int) -> np.ndarray:
-    """Unpack `lno` buffer back to `[E, N, Kc/2]` uint8 symbols."""
-    return unpack_row_words(unpack_lno_to_row(lno_u32, E, N, Kc, K), K)
+pack_row_words = _lc.pack_row_words
+unpack_row_words = _lc.unpack_row_words
+pack_lno_from_row = _lc.pack_lno_from_row
+pack_lno_from_sym = _lc.pack_lno_from_sym
+unpack_lno_to_row = _lc.unpack_lno_to_row
+unpack_lno_to_sym = _lc.unpack_lno_to_sym
 
 
 def unpack_lno_to_sym_torch(lno_u32: torch.Tensor, E: int, N: int, Kc: int, K: int) -> torch.Tensor:
@@ -697,20 +472,11 @@ def simulate_a8_group512_linear(
 
 
 # ============================================================================
-# 5. HC / Auxiliary Codecs: NVFP4, MXFP8, Q8_32
+# 5. HC / Auxiliary Codecs: NVFP4, MXFP8, Q8_32 (quantizers delegated to lnord_common)
 # ============================================================================
 def quant_q8_32(w: torch.Tensor, chunk_rows: int = 16384) -> tuple[bytes, bytes]:
-    R, C = w.shape
-    assert C % 32 == 0, w.shape
-    q_parts, s_parts = [], []
-    for r0 in range(0, R, chunk_rows):
-        blk = w[r0 : r0 + chunk_rows].detach().float().cpu().reshape(-1, C // 32, 32)
-        sc_h = (blk.abs().amax(dim=-1) / 127.0).clamp_min(1e-12).to(torch.float16)
-        sc_eff = sc_h.float().clamp_min(1e-12)
-        q = torch.round(blk / sc_eff.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).reshape(-1, C)
-        q_parts.append(q.contiguous().numpy().tobytes())
-        s_parts.append(sc_h.contiguous().numpy().tobytes())
-    return b"".join(q_parts), b"".join(s_parts)
+    q, s = _lc.quant_q8_32(w.detach().cpu(), use_reciprocal=False, chunk_rows=chunk_rows)
+    return q.contiguous().numpy().tobytes(), s.contiguous().numpy().tobytes()
 
 
 def dequant_q8_32(q_bytes: bytes, s_bytes: bytes, R: int, C: int, device: str = "cpu") -> torch.Tensor:
@@ -721,18 +487,8 @@ def dequant_q8_32(q_bytes: bytes, s_bytes: bytes, R: int, C: int, device: str = 
 
 def quant_mxfp8(w: torch.Tensor, device: str = "cpu") -> tuple[bytes, bytes]:
     """MXFP8 (OCP): e4m3 [R, C] + u8 E8M0 exponent [R, C/32] (`val = e4m3 * 2^(e - 127)`)."""
-    wf = w.detach().to(device=device, dtype=torch.float32)
-    R, C = wf.shape
-    assert C % 32 == 0, wf.shape
-    blk = wf.reshape(R, C // 32, 32)
-    amax = blk.abs().amax(dim=-1).clamp_min(2.0**-126)
-    # E8M0 exponent: smallest power of 2 such that amax / 2^exp <= 448.0
-    exp_f = torch.ceil(torch.log2(amax / E4M3_MAX))
-    exp_i = torch.clamp(exp_f.to(torch.int32), -126, 127)
-    scale = torch.pow(2.0, exp_i.float())
-    q = (blk / scale.unsqueeze(-1)).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
-    e_u8 = (exp_i + 127).to(torch.uint8)
-    return q.reshape(R, C).view(torch.uint8).cpu().contiguous().numpy().tobytes(), e_u8.cpu().contiguous().numpy().tobytes()
+    q_u8, e_u8 = _lc.quant_mxfp8(w, search_exp=False, device=device)
+    return q_u8.cpu().contiguous().numpy().tobytes(), e_u8.cpu().contiguous().numpy().tobytes()
 
 
 def dequant_mxfp8(w_bytes: bytes, e_bytes: bytes, R: int, C: int, device: str = "cpu") -> torch.Tensor:
@@ -745,47 +501,14 @@ def dequant_mxfp8(w_bytes: bytes, e_bytes: bytes, R: int, C: int, device: str = 
 
 def quant_nvfp4_fast(w: torch.Tensor, device: str = "cpu", search: int = 6) -> tuple[bytes, bytes, bytes]:
     """ModelOpt NVFP4: u8 [R, C/2] + e4m3 [R, C/16] + f32 [1] outer scale with MSE block-scale search."""
-    wf = w.detach().to(device=device, dtype=torch.float32)
-    R, C = wf.shape
-    assert C % 16 == 0, wf.shape
-    amax = wf.abs().amax().clamp_min(1e-12)
-    f = (amax / NVFP4_DEN).float()
-    bounds = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=device, dtype=torch.float32)
-    grid = torch.tensor(E2M1_VALS, device=device, dtype=torch.float32)
-
-    ws_out, ss_out = [], []
-    step = max(1, (1 << 20) // (C * max(1, search + 2)))
-    for r0 in range(0, R, step):
-        blk = wf[r0 : r0 + step].reshape(-1, C // 16, 16)
-        per = (blk.abs().amax(dim=-1) / (6.0 * f)).clamp(2.0**-9, E4M3_MAX)
-        base = per.to(torch.float8_e4m3fn).view(torch.uint8).long()
-        be = bc = bq = None
-        for off in (range(-search, 2) if search > 0 else range(0, 1)):
-            code = (base + off).clamp(1, 126)
-            s = code.to(torch.uint8).view(torch.float8_e4m3fn).float()
-            inv = 1.0 / (s * f).clamp_min(1e-30)
-            x = blk * inv.unsqueeze(-1)
-            mag = x.abs()
-            idx = torch.searchsorted(bounds, mag, right=False)
-            idx = idx + ((mag == 0.75) | (mag == 1.75) | (mag == 3.5)).long()
-            q = (idx + 8 * (x < 0).long()).to(torch.uint8)
-            val = (grid[q.long()] * s.unsqueeze(-1)) * f
-            err = (val - blk).square().sum(dim=-1)
-            if be is None:
-                be, bc, bq = err, code, q
-            else:
-                better = err < be
-                be = torch.where(better, err, be)
-                bc = torch.where(better, code, bc)
-                bq = torch.where(better.unsqueeze(-1), q, bq)
-        qf = bq.reshape(-1, C)
-        ws_out.append(((qf[:, 1::2] << 4) | qf[:, 0::2]).to(torch.uint8).cpu())
-        ss_out.append(bc.to(torch.uint8).cpu())
-
-    packed = torch.cat(ws_out, dim=0).contiguous().numpy().tobytes()
-    sc_bytes = torch.cat(ss_out, dim=0).contiguous().numpy().tobytes()
-    f_bytes = struct.pack("<f", float(f.item()))
-    return packed, sc_bytes, f_bytes
+    packed, scales, outer = _lc.quant_nvfp4_fast(
+        w, search=search, use_halving_tree=False, zero_fallback="lnord", return_amax=False, device=device,
+    )
+    return (
+        packed.cpu().contiguous().numpy().tobytes(),
+        scales.cpu().contiguous().numpy().tobytes(),
+        struct.pack("<f", float(outer)),
+    )
 
 
 def dequant_nvfp4(w_bytes: bytes, s_bytes: bytes, o_bytes: bytes, R: int, C: int, device: str = "cpu") -> torch.Tensor:

@@ -1077,6 +1077,50 @@ void t_rotg4_kv(TB& t) {
   t.out("rotg4 flash1 out", a.out, (size_t)R * nh * hd);
 }
 
+void t_suppress_copy(TB& t) {
+  const int rows = 3, vocab = 4096;
+  float* lg = t.f((size_t)rows * vocab, -10.0f, 10.0f);
+  std::vector<u8> mask_h((size_t)vocab, 0u);
+  for (int i = 0; i < vocab; i += 3) mask_h[(size_t)i] = 1u;
+  u8* d_mask = (u8*)t.up(mask_h.data(), mask_h.size());
+
+  // 1. mask_logits writes -INFINITY at masked indices (verify via finite-friendly argmax + copy)
+  MaskLogitsArgs ma{lg, d_mask, vocab, rows};
+  t.b->run(KID_mask_logits, &ma, (rows * vocab + 255) / 256, 256);
+
+  // 2. argmax with suppress skips all masked indices
+  ArgmaxArgs aa{};
+  aa.logits = lg;
+  aa.idx = (int*)t.zf(rows);
+  aa.val = t.zf(rows);
+  aa.n = vocab;
+  aa.suppress = d_mask;
+  t.b->run(KID_argmax, &aa, rows, 1024);
+  t.out("suppress argmax idx", aa.idx, rows, true);
+  t.out("suppress argmax val", aa.val, rows);
+
+  // 3. pick_tile with suppress skips all masked indices on row 0
+  int tiles = (vocab + ink2_pick_tile - 1) / ink2_pick_tile;
+  float* pv = t.zf(tiles);
+  int* pi = (int*)t.zf(tiles);
+  float* mv = t.zf(1);
+  int* mi = (int*)t.zf(1);
+  PickArgs f1{lg, nullptr, pv, pi, vocab, d_mask};
+  t.b->run(KID_pick_tile, &f1, tiles, 256);
+  PickArgs f2{pv, pi, mv, mi, tiles, nullptr};
+  t.b->run(KID_pick_tile, &f2, 1, 256);
+  t.out("suppress pick winner", mi, 1, true);
+  t.out("suppress pick max", mv, 1);
+
+  // 4. copy_f32 (DFlash2 4-tap capture kernel)
+  const int ncopy = 2304;
+  float* src = t.f(ncopy, -5.0f, 5.0f);
+  float* dst = t.zf(ncopy);
+  CopyF32Args ca{src, dst, ncopy};
+  t.b->run(KID_copy_f32, &ca, (ncopy + 255) / 256, 256);
+  t.out("copy_f32", dst, ncopy);
+}
+
 }  // namespace
 
 int ink2_run_selftest(Backend* ref, Backend* dut, std::string& report) {
@@ -1087,7 +1131,7 @@ int ink2_run_selftest(Backend* ref, Backend* dut, std::string& report) {
                          "pgemvcm", "pgemvcm8", "pgemvcm4", "pgemvcm2",
                          "experts small nvfp4", "experts small mxfp8", "pgcm h2 (16 8 4 2 rows, R 2 and 5)",
                          "pgcm h4 (16 8 4 2 rows, R 3 and 4)", "pgemvcm8 R 6", "q3 products", "drafter head nvfp4",
-                         "drafter head mxfp8", "drafter head q3", "rotg4 kv + attn"};
+                         "drafter head mxfp8", "drafter head q3", "rotg4 kv + attn", "suppress + copy"};
   const int ntests = (int)(sizeof names / sizeof names[0]);
   int failures = 0;
   float t1[256], t2[256];
@@ -1156,6 +1200,7 @@ int ink2_run_selftest(Backend* ref, Backend* dut, std::string& report) {
         case 39: t_dhead(*t, INK2_DFMT_MXFP8); break;
         case 40: t_dhead(*t, INK2_DFMT_Q3); break;
         case 41: t_rotg4_kv(*t); break;
+        case 42: t_suppress_copy(*t); break;
       }
       t->b->sync();
     }

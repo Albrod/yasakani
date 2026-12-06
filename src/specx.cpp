@@ -750,7 +750,6 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
   if (blk_mode) { static const bool lg = std::getenv("YSKN_BLK16_LOG") != nullptr;
     if (lg) std::fprintf(stderr, "[blk16] mode %d: passes %lld, BDR_J-row passes %lld, ema16 %.2f ema8 %.2f probe %d full8 %.2f\n", blk_mode, b16_all, b16_passes, b16_ema, b8_ema, b16_probe_cur, full8_ema); }
 }
-template class SpecxT<Engine>;
 template class SpecxT<Engine35>;
 template class SpecxT<EngineGemma4>;
 }

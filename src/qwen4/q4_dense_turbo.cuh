@@ -98,7 +98,7 @@ struct Q4DenseTurboWorkspace {
 };
 
 // ============================================================================
-// Helper Launchers (Pre-quantize / H512 Rotate / LNORD Dense Packer)
+// Helper Launchers (Pre-quantize / H512 Rotate)
 // ============================================================================
 
 // Fast 1-pass per-32 Q8_32 activation quantizer: x_f32 [T, K] -> qx [T, K/4], xsc [T, K/32]
@@ -111,11 +111,6 @@ cudaError_t q4_dense_lnord_rot_in(
     const float* x_f32, const int8_t* sg_in,
     int8_t* qx_out, float* alpha_out,
     int T, int K, bool use_pdl, cudaStream_t stream);
-
-// Repack row-major trellis code stream [N, K/256, 4*K_bits] -> LNORD `lno`
-cudaError_t q4_dense_lnord_pack(
-    const uint32_t* row_words, int N, int K, int K_bits,
-    uint4* lno_out, cudaStream_t stream);
 
 // ============================================================================
 // Component 1: Ultra-Fast M=1 / M=8 Dense GEMV + Fused HC_combine_norm
@@ -163,28 +158,12 @@ cudaError_t q4_dense_gemv_lnord_ext(
     const int8_t* qx_ext, const float* alpha_ext, float* y_out, int T,
     bool use_pdl, cudaStream_t stream);
 
-// Split-K=2 (256-CTA) LNORD Dense GEMV for [2048, 4096] -> writes unscaled [2, T, 2048] partials for fused rot_out+HC!
-cudaError_t q4_dense_gemv_lnord_sk2(
-    Q4DenseTurboWorkspace& ws, const Q4LnordDenseWeightView& w,
-    const float* x_f32, float* y_part2_out, int T,
-    bool pre_rotated, bool use_pdl, cudaStream_t stream);
-
 // Standalone Ultra-Fast 64-CTA HC_combine_norm (outputs H', Hn_next, Hn_h_next, optional Q8 qx/xsc)
 cudaError_t q4_hc_combine_norm_turbo(
     Q4DenseTurboWorkspace& ws, const float* y, const Q4HcCombineNormDesc& hc,
     int T, bool use_pdl, cudaStream_t stream);
 
 // Fused [2048, 4096] GEMV + HC_combine_norm (gdn.out / qsa.o — ZERO y[2048] round-trip at M=1!)
-cudaError_t q4_dense_out_hc_nvfp4(
-    Q4DenseTurboWorkspace& ws, const Q4Nvfp4WeightView& w,
-    const __half* x_h, const Q4HcCombineNormDesc& hc,
-    int T, bool use_pdl, cudaStream_t stream);
-
-cudaError_t q4_dense_out_hc_q8(
-    Q4DenseTurboWorkspace& ws, const Q4Q8WeightView& w,
-    const int32_t* qx, const float* xsc, const Q4HcCombineNormDesc& hc,
-    int T, bool use_pdl, cudaStream_t stream);
-
 cudaError_t q4_dense_out_hc_lnord(
     Q4DenseTurboWorkspace& ws, const Q4LnordDenseWeightView& w,
     const float* x_f32, const Q4HcCombineNormDesc& hc,
@@ -250,21 +229,10 @@ cudaError_t q4_lm_head_argmax_lnord_k8(
     int32_t* out_token, float* out_logit_opt, float* logits_opt,
     bool use_pdl, cudaStream_t stream);
 
-// 1020-CTA Fused M=2..8 LNORD K=8 / NVFP4 / Q8_32 LM Head + Per-Token Argmax (BIT-EXACT w/ M=1!)
+// 1020-CTA Fused M=2..8 LNORD K=8 LM Head + Per-Token Argmax (BIT-EXACT w/ M=1!)
 cudaError_t q4_lm_head_argmax_lnord_k8_m8(
     Q4DenseTurboWorkspace& ws,
     const Q4LnordDenseWeightView& w, const float* x_f32,
-    float* logits_8_opt, float* cta_val_8x1024, int32_t* cta_idx_8x1024,
-    int32_t* out_tokens_8, int T, cudaStream_t stream);
-
-cudaError_t q4_lm_head_argmax_nvfp4_m8(
-    const Q4Nvfp4WeightView& w, const __half* x_h,
-    float* logits_8_opt, float* cta_val_8x1024, int32_t* cta_idx_8x1024,
-    int32_t* out_tokens_8, int T, cudaStream_t stream);
-
-cudaError_t q4_lm_head_argmax_q8_m8(
-    Q4DenseTurboWorkspace& ws,
-    const Q4Q8WeightView& w, const float* x_f32,
     float* logits_8_opt, float* cta_val_8x1024, int32_t* cta_idx_8x1024,
     int32_t* out_tokens_8, int T, cudaStream_t stream);
 

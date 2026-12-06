@@ -3084,19 +3084,6 @@ __global__ void k_argmax_stage2_pdl(const float* bv_in, const int32_t* bi_in,
   if constexpr (UsePDL) lb_pdl_trigger();
 }
 
-__global__ void k_copy_commit_logits(
-    const float* logits_8, float* __restrict__ logits_1, int V, const int32_t* d_n_commit) {
-  const int n_commit = lb_ldca_i32(d_n_commit);
-  if (n_commit <= 0) return;
-  const int v4 = V >> 2;
-  const float4* src = reinterpret_cast<const float4*>(logits_8 + size_t(n_commit - 1) * V);
-  float4* dst = reinterpret_cast<float4*>(logits_1);
-  const int stride = gridDim.x * blockDim.x;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < v4; i += stride) {
-    dst[i] = lb_ldca_f4(src + i);
-  }
-}
-
 // ============================================================================
 // Ultra-Fast M=2..8 Zero-SMEM Tensor Core GEMM & 1020-CTA Fused LM Head+Argmax
 //   - NVFP4 : Native FP16 TC `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
@@ -6678,11 +6665,6 @@ void launch_q4_embed_inject_vision(float* d_H, const uint16_t* d_vis_bf16,
   if (n_vis_toks <= 0) return;
   k_embed_inject_vision<<<dim3((H_dim + 255) / 256, n_vis_toks), 256, 0, s>>>(
       d_H, d_vis_bf16, d_vis_pos_indices, n_vis_toks, H_dim);
-}
-
-void launch_q4_copy_commit_logits(const float* logits_8, float* logits_1, int V,
-                                  const int32_t* d_n_commit, cudaStream_t s) {
-  k_copy_commit_logits<<<256, 256, 0, s>>>(logits_8, logits_1, V, d_n_commit);
 }
 
 void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h_opt,

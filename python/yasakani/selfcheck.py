@@ -36,18 +36,45 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-FORMAT = 1                     # new files add "ids" and "forced" to every case; readers of format 1 ignore them
-ROWS = 16                      # positions per teacher-forced pass
+FORMAT_V1 = 1
+FORMAT_V2 = 2
+QWEN4_FORMAT_V1 = "yasakani-qwen4-selfcheck-v1"
+FORMAT = FORMAT_V2             # unified v2 format (readers remain 100% backward compatible with v1 and Qwen4 v1)
+SUPPORTED_FORMATS = (FORMAT_V1, FORMAT_V2, QWEN4_FORMAT_V1)
+
+# Unified exit codes across all 4 model families (qwen35, gemma4, qwen4, inkling2)
+RC_EXACT_PASS = 0
+RC_FAIL = 1
+RC_INVALID = 2
+RC_CLOSE_PASS = 3
+
+ROWS = 16                      # positions per teacher-forced pass (Qwen3.8 / Gemma 4)
 WIDE_ROWS = 64                 # the widest pass of the engine (the self-consistency check)
+M8_ROWS = 8                    # verify_m8 / step_many batch width (Qwen4 / Inkling-2)
 TOLERANCE = dict(
-    top1=0.98,                 # share of all positions where the most likely id is the RTX 5090's, at least
-    sure_margin=2.0,           # nats: where the RTX 5090 preferred its id by this much, it must not change
+    top1=0.98,                 # share of all positions where the most likely id is the reference's, at least
+    sure_margin=2.0,           # nats: where the reference preferred its id by this much, it must not change
     output_mean_nll=0.015,     # mean |NLL difference| at the positions of the reference output, at most
     output_max_nll=0.25,       # largest |NLL difference| there, at most
+)
+M1_M8_MAX_ABS_LOGIT_DIFF = 0.05
+# Qwen4 batched M=8 uses BF16/INT8 Tensor Cores (tc_m8=1) while M=1 uses FP32/dp4a GEMV across
+# 40 layers and 248,320 vocab; measured healthy RTX 5090 spread is ~1.6-2.1 with 100% top-1 match.
+QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF = 3.0
+M1_M8_TOP1_MATCH_MIN = 1.0
+DEFAULT_THRESHOLDS: Dict[str, float] = dict(
+    top1_min=TOLERANCE["top1"],
+    sure_margin=TOLERANCE["sure_margin"],
+    output_mean_nll_max=TOLERANCE["output_mean_nll"],
+    output_max_nll_max=TOLERANCE["output_max_nll"],
+    m1_m8_max_abs_logit_diff=M1_M8_MAX_ABS_LOGIT_DIFF,
+    m1_m8_top1_match_min=M1_M8_TOP1_MATCH_MIN,
 )
 NLL_DIGITS, MARGIN_DIGITS = 5, 3
 
@@ -102,17 +129,33 @@ def dumps(obj) -> str:
     return re.sub(r"\[\s*([-+0-9.eE,\s]*?)\s*\]", lambda m: "[" + ",".join(x.strip() for x in m.group(1).split(",") if x.strip()) + "]", text)
 
 
-def reference_record(eng, got: List[dict], model_id: str, version: str, gpu: Optional[str] = None) -> dict:
-    """The reference file of this installation.  ``gpu`` (the name nvidia-smi gives, when known) is kept as information only."""
+def reference_record(
+    eng,
+    got: List[dict],
+    model_id: str,
+    version: str,
+    gpu: Optional[str] = None,
+    *,
+    architecture: str = "qwen35",
+) -> dict:
+    """The unified v2 reference file of this installation.  ``gpu`` (the name nvidia-smi gives, when known) is kept as information only."""
     cs = []
     for g in got:
         c = {k: v for k, v in g.items() if not k.startswith("_")}
         c["ids"] = list(g["_ids"])
         c["forced"] = forced_record(eng, g["_prompt"], g["_ids"])
         cs.append(c)
-    rec = dict(format=FORMAT, model_id=model_id, yasakani=version)
+    rec: Dict[str, Any] = dict(
+        format=FORMAT,
+        architecture=str(architecture),
+        model_id=model_id,
+        yasakani=version,
+        engine_version=version,
+    )
     if gpu:
         rec["gpu"] = gpu
+        rec["reference_gpu"] = gpu
+    rec["thresholds"] = dict(DEFAULT_THRESHOLDS)
     rec["cases"] = cs
     return rec
 
@@ -213,9 +256,18 @@ class CloseResult:
         return bad
 
 
-def compare_case(name: str, n_prompt: int, ref_forced: dict, argmax, nll, sure_margin: float = TOLERANCE["sure_margin"],
-                 first_diff: Optional[int] = None) -> CaseCompare:
-    """This GPU's teacher-forced predictions (``argmax``, ``nll`` over prompt + reference output) against the RTX 5090's."""
+def compare_case(
+    name: str,
+    n_prompt: int,
+    ref_forced: dict,
+    argmax,
+    nll,
+    sure_margin: float = TOLERANCE["sure_margin"],
+    first_diff: Optional[int] = None,
+    *,
+    extra_nonfinite: int = 0,
+) -> CaseCompare:
+    """This GPU's teacher-forced predictions (``argmax``, ``nll`` over prompt + reference output) against the reference's."""
     import numpy as np
     a0 = np.asarray(ref_forced["argmax"], np.int64)
     n0 = np.asarray(ref_forced["nll"], np.float64)
@@ -227,11 +279,14 @@ def compare_case(name: str, n_prompt: int, ref_forced: dict, argmax, nll, sure_m
     bad = ~np.isfinite(n1)
     d = np.abs(n1 - n0)
     d[bad] = np.inf                                          # a NaN from the GPU is the largest difference there is
-    out = d[max(0, n_prompt - 1):]
+    ev_start = max(0, int(ref_forced.get("eval_start", 0)))
+    out_offset = max(0, n_prompt - 1 - ev_start)
+    out = d[out_offset:]
     diff = a1 != a0
+    nf = max(int(bad.sum()), max(0, int(extra_nonfinite)))
     return CaseCompare(name=name, positions=len(a0), same_top1=int((~diff).sum()), output_positions=len(out),
                        output_mean_nll=float(out.mean()) if len(out) else 0.0, output_max_nll=float(out.max()) if len(out) else 0.0,
-                       sure_changed=int((diff & (m0 >= sure_margin)).sum()), nonfinite=int(bad.sum()), first_diff=first_diff)
+                       sure_changed=int((diff & (m0 >= sure_margin)).sum()), nonfinite=nf, first_diff=first_diff)
 
 
 def close_check(eng, got: List[dict], ref: dict) -> CloseResult:
@@ -382,3 +437,798 @@ def consistency_lines(res: Consistency) -> List[str]:
     for n in res.notes:
         out.append("  note: " + n)
     return out
+
+
+# ---- unified selfcheck v2 schema, backward-compatible reader & Qwen4 / Inkling-2 verification ------------------------------------
+@dataclass
+class SelfcheckCaseRef:
+    """Normalized reference entry for one self-check prompt (v1, Qwen4 v1, Inkling-2 v1, or unified v2)."""
+
+    name: str
+    prompt_tokens: int
+    prompt_sha256: str
+    token_count: int
+    sha256: str
+    head: List[int] = field(default_factory=list)
+    ids: Optional[List[int]] = None
+    prompt_ids: Optional[List[int]] = None
+    messages: Optional[List[dict]] = None
+    template_kwargs: Dict[str, Any] = field(default_factory=dict)
+    forced: Optional[dict] = None
+    checksums: List[dict] = field(default_factory=list)
+    raw: dict = field(default_factory=dict)
+
+
+@dataclass
+class SelfcheckReference:
+    """Unified in-memory representation of a self-check reference JSON (format 1, Qwen4 v1, or format 2)."""
+
+    format: Any
+    architecture: str
+    model_id: str
+    version: str
+    gpu: Optional[str] = None
+    thresholds: Dict[str, float] = field(default_factory=lambda: dict(DEFAULT_THRESHOLDS))
+    cases: List[SelfcheckCaseRef] = field(default_factory=list)
+    consistency: Optional[dict] = None
+    raw: dict = field(default_factory=dict)
+
+    def case_map(self) -> Dict[str, SelfcheckCaseRef]:
+        return {c.name: c for c in self.cases}
+
+
+def thresholds_to_tolerance(thresholds: Optional[Mapping[str, Any]]) -> Dict[str, float]:
+    """Map v2 ``thresholds`` keys into :meth:`CloseResult.failures` tolerance keys."""
+    out = dict(TOLERANCE)
+    if not isinstance(thresholds, Mapping):
+        return out
+    for src, dst in (
+        ("top1_min", "top1"),
+        ("top1", "top1"),
+        ("sure_margin", "sure_margin"),
+        ("output_mean_nll_max", "output_mean_nll"),
+        ("output_mean_nll", "output_mean_nll"),
+        ("output_max_nll_max", "output_max_nll"),
+        ("output_max_nll", "output_max_nll"),
+    ):
+        val = thresholds.get(src)
+        if val is not None:
+            out[dst] = float(val)
+    return out
+
+
+def _normalize_forced_dict(obj: Any) -> Optional[dict]:
+    if not isinstance(obj, Mapping):
+        return None
+    argmax = obj.get("argmax")
+    nll = obj.get("nll")
+    margin = obj.get("margin") if "margin" in obj else obj.get("ref_top1_margins")
+    if not (isinstance(argmax, list) and isinstance(nll, list) and isinstance(margin, list)):
+        return None
+    if not (len(argmax) == len(nll) == len(margin)) or len(argmax) == 0:
+        return None
+    try:
+        rec: Dict[str, Any] = dict(
+            rows=int(obj.get("rows", M8_ROWS)),
+            eval_start=max(0, int(obj.get("eval_start", 0))),
+            argmax=[int(x) for x in argmax],
+            nll=[float(x) for x in nll],
+            margin=[float(x) for x in margin],
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return rec
+
+
+def forced_data_of(case_ref: SelfcheckCaseRef, *, expected_rows: Optional[int] = None) -> Optional[dict]:
+    """Return ``{"ids", "forced"}`` for ``case_ref`` when its full reference ids and teacher-forced predictions are valid."""
+    ids = case_ref.ids
+    forced = case_ref.forced
+    if not isinstance(ids, list) or not isinstance(forced, dict) or not ids:
+        return None
+    if len(ids) != case_ref.token_count:
+        return None
+    if case_ref.sha256 and ids_sha(ids) != case_ref.sha256:
+        return None
+    if expected_rows is not None and forced.get("rows") != expected_rows:
+        return None
+    ev_start = max(0, int(forced.get("eval_start", 0)))
+    expected_n = int(case_ref.prompt_tokens) + len(ids) - 1 - ev_start
+    if expected_n <= 0:
+        return None
+    if not all(isinstance(forced.get(k), list) and len(forced[k]) == expected_n for k in ("argmax", "nll", "margin")):
+        return None
+    return dict(ids=[int(x) for x in ids], forced=forced)
+
+
+def normalize_reference(raw: Mapping[str, Any]) -> SelfcheckReference:
+    """Normalize any supported self-check reference dict (format 1, Qwen4 v1, Inkling-2 v1, or format 2)."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("reference data must be a JSON object")
+    fmt = raw.get("format")
+    if fmt not in SUPPORTED_FORMATS:
+        raise ValueError("the reference file has an unknown format (%r)" % (fmt,))
+    arch = str(raw.get("architecture") or "").strip()
+    if not arch:
+        arch = "qwen4_moe" if fmt == QWEN4_FORMAT_V1 else "qwen35"
+    model_id = str(raw.get("model_id") or raw.get("model") or raw.get("model_key") or "")
+    version = str(raw.get("engine_version") or raw.get("yasakani") or "")
+    gpu = raw.get("reference_gpu") or raw.get("gpu") or None
+    thresholds = dict(DEFAULT_THRESHOLDS)
+    if isinstance(raw.get("thresholds"), Mapping):
+        for k, v in raw["thresholds"].items():
+            try:
+                thresholds[str(k)] = float(v)
+            except (TypeError, ValueError):
+                pass
+    builtin_data: Dict[str, dict] = {}
+    if fmt in (FORMAT_V1, FORMAT_V2) and arch in ("qwen35", "gemma4"):
+        builtin_data = full_data(dict(raw))
+
+    norm_cases: List[SelfcheckCaseRef] = []
+    for item in raw.get("cases") or []:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "")
+        if isinstance(item.get("ids"), list):
+            ids: Optional[List[int]] = [int(x) for x in item["ids"]]
+        elif isinstance(item.get("tokens"), list):
+            ids = [int(x) for x in item["tokens"]]
+        else:
+            ids = None
+
+        if ids is None and name in builtin_data:
+            ids = list(builtin_data[name]["ids"])
+
+        if ids is not None:
+            token_count = len(ids)
+        else:
+            raw_toks = item.get("tokens", 0)
+            token_count = int(raw_toks) if isinstance(raw_toks, int) else 0
+
+        sha = str(item.get("sha256") or item.get("token_sha256") or (ids_sha(ids) if ids is not None else ""))
+        if isinstance(item.get("head"), list):
+            head = [int(x) for x in item["head"]]
+        elif ids is not None:
+            head = [int(x) for x in ids[:16]]
+        else:
+            head = []
+
+        prompt_ids_raw = item.get("prompt_ids")
+        p_ids: Optional[List[int]] = [int(x) for x in prompt_ids_raw] if isinstance(prompt_ids_raw, list) else None
+        if item.get("prompt_tokens") is not None:
+            prompt_tokens = int(item["prompt_tokens"])
+        elif p_ids is not None:
+            prompt_tokens = len(p_ids)
+        else:
+            prompt_tokens = 0
+        prompt_sha = str(item.get("prompt_sha256") or (ids_sha(p_ids) if p_ids is not None else ""))
+
+        forced = _normalize_forced_dict(item.get("forced")) or _normalize_forced_dict(item.get("teacher_forcing"))
+        if forced is None and name in builtin_data:
+            forced = _normalize_forced_dict(builtin_data[name].get("forced"))
+
+        msgs = item.get("messages")
+        tkw = item.get("template_kwargs")
+        chks = item.get("checksums")
+        norm_cases.append(
+            SelfcheckCaseRef(
+                name=name,
+                prompt_tokens=prompt_tokens,
+                prompt_sha256=prompt_sha,
+                token_count=token_count,
+                sha256=sha,
+                head=head,
+                ids=ids,
+                prompt_ids=p_ids,
+                messages=[dict(m) for m in msgs] if isinstance(msgs, list) else None,
+                template_kwargs=dict(tkw) if isinstance(tkw, Mapping) else {},
+                forced=forced,
+                checksums=list(chks) if isinstance(chks, list) else [],
+                raw=dict(item),
+            )
+        )
+
+    cons = dict(raw["consistency"]) if isinstance(raw.get("consistency"), Mapping) else None
+    return SelfcheckReference(
+        format=fmt,
+        architecture=arch,
+        model_id=model_id,
+        version=version,
+        gpu=str(gpu) if gpu else None,
+        thresholds=thresholds,
+        cases=norm_cases,
+        consistency=cons,
+        raw=dict(raw),
+    )
+
+
+def load_reference(path: str | Path) -> SelfcheckReference:
+    """Read and normalize a self-check reference JSON file (v1, Qwen4 v1, Inkling-2 v1, or v2)."""
+    p = Path(path)
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    return normalize_reference(raw)
+
+
+def logits_nll_stats(logits_rows, target_ids):
+    """Compute ``(argmax[N], nll[N], margin[N], nonfinite_count)`` from FP32 logits ``[N, V]`` and target IDs ``[N]``."""
+    import numpy as np
+    rows = np.asarray(logits_rows, dtype=np.float32)
+    if rows.ndim == 1:
+        rows = rows.reshape(1, -1)
+    targets = np.asarray(target_ids, dtype=np.int64).ravel()
+    n = int(rows.shape[0])
+    if targets.size != n:
+        raise ValueError("logits rows (%d) and target_ids (%d) length mismatch" % (n, int(targets.size)))
+    argmax_arr = np.empty(n, dtype=np.int32)
+    nll_arr = np.empty(n, dtype=np.float32)
+    margin_arr = np.empty(n, dtype=np.float32)
+    total_nf = 0
+    vocab = int(rows.shape[1]) if rows.ndim == 2 else 0
+    for i in range(n):
+        row = rows[i]
+        fin = np.isfinite(row)
+        row_nf = int(row.size - int(np.count_nonzero(fin)))
+        if row_nf > 0:
+            total_nf = min(0x7FFFFFFF, total_nf + row_nf)
+            nll_arr[i] = np.nan
+            margin_arr[i] = np.nan
+            if np.any(fin):
+                masked = np.where(fin, row, -np.inf)
+                argmax_arr[i] = int(np.argmax(masked))
+            else:
+                argmax_arr[i] = 0
+            continue
+        z = row.astype(np.float64, copy=False)
+        top1_id = int(np.argmax(z))
+        top1_val = float(z[top1_id])
+        lse = top1_val + float(np.log(np.sum(np.exp(z - top1_val))))
+        tgt = int(targets[i])
+        if tgt < 0 or tgt >= vocab:
+            raise ValueError("target token ID %d out of range [0, %d)" % (tgt, vocab))
+        nll_val = lse - float(z[tgt])
+        if -1e-6 < nll_val < 0.0:
+            nll_val = 0.0
+        argmax_arr[i] = top1_id
+        nll_arr[i] = np.float32(nll_val)
+        if vocab >= 2:
+            top2 = np.partition(z, -2)[-2:]
+            margin_arr[i] = np.float32(float(top2.max() - top2.min()))
+        else:
+            margin_arr[i] = np.float32(0.0)
+    return argmax_arr, nll_arr, margin_arr, total_nf
+
+
+def _teacher_forcing_summary(forced: Mapping[str, Any], n_prompt: int) -> dict:
+    """Build v2 ``teacher_forcing`` summary alongside full per-position arrays."""
+    ev_start = max(0, int(forced.get("eval_start", 0)))
+    nlls = list(forced.get("nll") or [])
+    out_nlls = [float(x) for x in nlls[max(0, n_prompt - 1 - ev_start):] if math.isfinite(float(x))]
+    mean_nll = round(sum(out_nlls) / len(out_nlls), NLL_DIGITS) if out_nlls else 0.0
+    max_nll = round(max(out_nlls), NLL_DIGITS) if out_nlls else 0.0
+    return dict(
+        rows=int(forced.get("rows", M8_ROWS)),
+        eval_start=ev_start,
+        ref_mean_nll=mean_nll,
+        ref_max_nll=max_nll,
+        argmax=list(forced.get("argmax") or []),
+        nll=list(forced.get("nll") or []),
+        margin=list(forced.get("margin") or []),
+    )
+
+
+@dataclass
+class BatchConsistency:
+    """M=1 vs M=8 speculative verification consistency result (Qwen4 and Inkling-2)."""
+
+    kind: str = "m1_vs_m8"
+    prompt_tokens: int = 0
+    probe_tokens: int = 0
+    top1_matches: int = 0
+    max_abs_logit_diff: float = 0.0
+    default_max_abs_logit_diff: float = M1_M8_MAX_ABS_LOGIT_DIFF
+    nonfinite: int = 0
+    skipped: bool = False
+    skip_reason: str = ""
+    problems: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    @property
+    def top1_match_rate(self) -> float:
+        return self.top1_matches / max(1, self.probe_tokens)
+
+    def failures(self, tol: Optional[Mapping[str, float]] = None) -> List[str]:
+        if self.skipped:
+            return list(self.problems)
+        bad = list(self.problems)
+        if self.probe_tokens <= 0:
+            return bad or ["no probe tokens were compared"]
+        max_diff_lim = float((tol or {}).get("m1_m8_max_abs_logit_diff", self.default_max_abs_logit_diff))
+        top1_min = float((tol or {}).get("m1_m8_top1_match_min", M1_M8_TOP1_MATCH_MIN))
+        if self.nonfinite:
+            bad.append("M=1 vs M=8 consistency produced %d non-finite logit value(s)" % self.nonfinite)
+        if self.top1_match_rate < top1_min:
+            bad.append(
+                "M=1 vs M=8 top-1 argmax matched at only %d of %d positions (%.1f %% < %.1f %%)"
+                % (self.top1_matches, self.probe_tokens, 100.0 * self.top1_match_rate, 100.0 * top1_min)
+            )
+        if not math.isfinite(self.max_abs_logit_diff) or self.max_abs_logit_diff > max_diff_lim:
+            bad.append("M=1 vs M=8 max |logit diff| = %.4f exceeds %.4f" % (self.max_abs_logit_diff, max_diff_lim))
+        return bad
+
+
+def batch_consistency_lines(res: BatchConsistency) -> List[str]:
+    if res.skipped:
+        return ["  self-consistency (%s): %s" % (res.kind, res.skip_reason or "SKIP")]
+    out = [
+        "  self-consistency (%s): prompt %d ids, %d probe token(s); top-1 match %d/%d (%.1f %%), max |logit diff| %.5f"
+        % (
+            res.kind,
+            res.prompt_tokens,
+            res.probe_tokens,
+            res.top1_matches,
+            res.probe_tokens,
+            100.0 * res.top1_match_rate,
+            res.max_abs_logit_diff,
+        )
+    ]
+    for n in res.notes:
+        out.append("  note: " + n)
+    return out
+
+
+def _compare_m1_m8_logits(
+    prompt_tokens: int,
+    logits_m1,
+    argmax_m1: Sequence[int],
+    logits_m8,
+    argmax_m8: Sequence[int],
+) -> BatchConsistency:
+    import numpy as np
+    a = np.asarray(logits_m1, dtype=np.float32)
+    b = np.asarray(logits_m8, dtype=np.float32)
+    if a.shape != b.shape:
+        return BatchConsistency(
+            prompt_tokens=prompt_tokens,
+            probe_tokens=len(argmax_m1),
+            problems=["M=1 logits shape %r differs from M=8 logits shape %r" % (a.shape, b.shape)],
+        )
+    fin_a = np.isfinite(a)
+    fin_b = np.isfinite(b)
+    nf = int((a.size - int(np.count_nonzero(fin_a))) + (b.size - int(np.count_nonzero(fin_b))))
+    n_probe = int(a.shape[0])
+    top1_matches = sum(int(x) == int(y) for x, y in zip(argmax_m1, argmax_m8))
+    if nf > 0:
+        max_diff = float("inf")
+    elif a.size > 0:
+        max_diff = float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64))))
+    else:
+        max_diff = 0.0
+    return BatchConsistency(
+        prompt_tokens=int(prompt_tokens),
+        probe_tokens=n_probe,
+        top1_matches=int(top1_matches),
+        max_abs_logit_diff=max_diff,
+        nonfinite=nf,
+    )
+
+
+# ---- Qwen4 selfcheck v2 helpers (native verify_nll / verify_batch_logits + legacy 31-export fallback) ----------------------------
+def qwen4_forced_record(eng, prompt: Sequence[int], ids: Sequence[int], *, eval_start: int = 0) -> dict:
+    """Compute teacher-forced predictions for Qwen4 via ``eng.verify_nll`` (native or legacy DLL fallback)."""
+    seq = [int(x) for x in prompt] + [int(x) for x in ids]
+    res = eng.verify_nll(seq, eval_start=int(eval_start), return_margins=True, reset=True)
+    try:
+        eng.reset()
+    except Exception:
+        pass
+    return dict(
+        rows=M8_ROWS,
+        eval_start=int(eval_start),
+        argmax=[int(x) for x in res["argmax"]],
+        nll=[round(float(x), NLL_DIGITS) for x in res["nll"]],
+        margin=[round(float(x), MARGIN_DIGITS) for x in res["margin"]],
+        used_fallback=bool(res.get("used_fallback", False)),
+    )
+
+
+def qwen4_reference_record(
+    eng,
+    got: List[dict],
+    *,
+    model_id: str,
+    version: str,
+    kv_mode: str = "rotg4",
+    gpu: Optional[str] = None,
+) -> dict:
+    """Build a unified ``format: 2`` reference JSON record for Qwen4-35B-A3B."""
+    cs = []
+    first_prompt: Optional[List[int]] = None
+    first_ids: Optional[List[int]] = None
+    has_verify = callable(getattr(eng, "verify_nll", None))
+    for g in got:
+        p_ids = list(g.get("_prompt") or [])
+        o_ids = list(g.get("_ids") or [])
+        if first_prompt is None and p_ids and o_ids:
+            first_prompt, first_ids = p_ids, o_ids
+        c = {k: v for k, v in g.items() if not k.startswith("_")}
+        if p_ids:
+            c["prompt_ids"] = p_ids
+        if o_ids:
+            c["ids"] = o_ids
+            c["token_sha256"] = c.get("sha256") or ids_sha(o_ids)
+        if has_verify and len(p_ids) + len(o_ids) >= 2:
+            f = qwen4_forced_record(eng, p_ids, o_ids, eval_start=0)
+            forced_clean = {k: v for k, v in f.items() if k != "used_fallback"}
+            c["forced"] = forced_clean
+            c["teacher_forcing"] = _teacher_forcing_summary(forced_clean, len(p_ids))
+        cs.append(c)
+    rec: Dict[str, Any] = dict(
+        format=FORMAT_V2,
+        architecture="qwen4_moe",
+        model_id=model_id,
+        model=model_id,
+        yasakani=version,
+        engine_version=version,
+        kv_mode=kv_mode,
+    )
+    if gpu:
+        rec["gpu"] = gpu
+        rec["reference_gpu"] = gpu
+    rec["thresholds"] = dict(DEFAULT_THRESHOLDS)
+    rec["cases"] = cs
+    if first_prompt and first_ids:
+        rec["consistency"] = dict(
+            kind="m1_vs_m8",
+            prompt_ids=first_prompt,
+            probe_tokens=first_ids[:M8_ROWS],
+        )
+    return rec
+
+
+def qwen4_close_check(eng, got: List[dict], ref: SelfcheckReference | Mapping[str, Any]) -> CloseResult:
+    """Teacher-forced NLL close-check for Qwen4 using ``eng.verify_nll`` (native or legacy fallback)."""
+    ref_obj = ref if isinstance(ref, SelfcheckReference) else normalize_reference(ref)
+    res = CloseResult()
+    if not callable(getattr(eng, "verify_nll", None)):
+        res.problems.append("the Qwen4 engine object cannot run teacher-forced verification (no verify_nll method)")
+        return res
+    want_map = ref_obj.case_map()
+    sure_margin = float(ref_obj.thresholds.get("sure_margin", TOLERANCE["sure_margin"]))
+    for g in got:
+        cref = want_map.get(g["name"])
+        dat = forced_data_of(cref) if cref is not None else None
+        if dat is None:
+            res.problems.append(
+                "%s: the reference file has no teacher-forced predictions to compare with (re-create it with yasakani selfcheck --write)"
+                % g["name"]
+            )
+            continue
+        ids = dat["ids"]
+        forced = dat["forced"]
+        ev_start = max(0, int(forced.get("eval_start", 0)))
+        mine = list(g.get("_ids") or [])
+        fd = None if mine == ids else next((i for i, (x, y) in enumerate(zip(mine, ids)) if x != y), min(len(mine), len(ids)))
+        p_ids = list(g.get("_prompt") or [])
+        tf = eng.verify_nll(p_ids + ids, eval_start=ev_start, return_margins=True, reset=True)
+        try:
+            eng.reset()
+        except Exception:
+            pass
+        res.cases.append(
+            compare_case(
+                g["name"],
+                len(p_ids),
+                forced,
+                tf["argmax"],
+                tf["nll"],
+                sure_margin=sure_margin,
+                first_diff=fd,
+                extra_nonfinite=int(tf.get("nonfinite", 0) or 0),
+            )
+        )
+    return res
+
+
+def qwen4_m1_vs_m8_consistency(eng, prompt_ids: Sequence[int], probe_tokens: Sequence[int]) -> BatchConsistency:
+    """Compare Qwen4 sequential M=1 ``step_logits`` against batched M=8 ``verify_batch_logits``.
+
+    On legacy 31-export DLLs without ``yskn_q4_verify_batch_logits``, cleanly returns a skipped
+    :class:`BatchConsistency` (``SKIP (legacy DLL)``) without failing.
+    """
+    import numpy as np
+    p_ids = [int(x) for x in prompt_ids]
+    probe = [int(x) for x in list(probe_tokens)[:M8_ROWS]]
+    if not p_ids or not probe:
+        return BatchConsistency(skipped=True, skip_reason="SKIP (no probe tokens available)")
+    if not getattr(eng, "supports_verify_batch_logits", False) or not callable(getattr(eng, "verify_batch_logits", None)):
+        return BatchConsistency(
+            prompt_tokens=len(p_ids),
+            probe_tokens=len(probe),
+            skipped=True,
+            skip_reason="SKIP (legacy DLL: no yskn_q4_verify_batch_logits export)",
+            notes=["SKIP (legacy DLL)"],
+        )
+    try:
+        # Run A: M=1 sequential step_logits
+        eng.reset()
+        eng.prefill(p_ids)
+        logits_m1 = []
+        argmax_m1 = []
+        for tok in probe:
+            row = np.asarray(eng.step_logits(int(tok), use_graph=False), dtype=np.float32).copy()
+            logits_m1.append(row)
+            fin = np.isfinite(row)
+            argmax_m1.append(int(np.argmax(np.where(fin, row, -np.inf))) if np.any(fin) else 0)
+
+        # Run B: M=8 verify_batch_logits
+        eng.reset()
+        eng.prefill(p_ids)
+        batch = eng.verify_batch_logits(probe, return_logits=True, return_top1_val=True, allow_fallback=False)
+        logits_m8 = np.asarray(batch["logits"], dtype=np.float32)
+        argmax_m8 = [int(x) for x in batch["argmax"]]
+    finally:
+        try:
+            eng.reset()
+        except Exception:
+            pass
+    res = _compare_m1_m8_logits(len(p_ids), np.stack(logits_m1, axis=0), argmax_m1, logits_m8, argmax_m8)
+    res.default_max_abs_logit_diff = QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF
+    return res
+
+
+# ---- Inkling-2 selfcheck v2 helpers (zero C ABI change: existing feed_many / step_many / step) -----------------------------------
+def _ink2_backend_ops(eng):
+    """Resolve Inkling-2 low-level ``(feed_prefix_fn, step_fn, step_many_fn, max_step_rows)`` for real or mock engines."""
+    nat = getattr(eng, "native", None)
+    nat_abi = int(getattr(nat, "abi", 2) or 0) if nat is not None else 2
+
+    if nat is not None and callable(getattr(nat, "step_many", None)) and nat_abi >= 2:
+        step_many_fn = lambda ids: nat.step_many(ids, logits=True)
+        max_rows = int(getattr(nat, "max_step_rows", M8_ROWS) or M8_ROWS)
+    elif callable(getattr(eng, "step_many", None)):
+        step_many_fn = lambda ids: eng.step_many(ids, logits=True)
+        max_rows = int(getattr(eng, "max_step_rows", M8_ROWS) or M8_ROWS)
+    else:
+        step_many_fn = None
+        max_rows = 1
+
+    if nat is not None and callable(getattr(nat, "step", None)):
+        step_fn = lambda tok: nat.step(int(tok))
+    else:
+        step_fn = lambda tok: eng.step(int(tok))
+
+    def feed_prefix_fn(prefix_ids: Sequence[int]) -> None:
+        if not prefix_ids:
+            return
+        if nat is not None and callable(getattr(nat, "feed_many", None)) and nat_abi >= 2:
+            nat.feed_many(prefix_ids)
+        elif callable(getattr(eng, "feed_many", None)):
+            eng.feed_many(prefix_ids)
+        elif callable(getattr(eng, "read_prompt", None)):
+            eng.read_prompt(list(prefix_ids))
+        else:
+            for tok in prefix_ids:
+                step_fn(int(tok))
+
+    return feed_prefix_fn, step_fn, step_many_fn, max(1, max_rows)
+
+
+def ink2_teacher_forced(
+    eng,
+    prompt: Sequence[int],
+    ids: Sequence[int],
+    *,
+    eval_start: Optional[int] = None,
+    chunk_size: int = M8_ROWS,
+) -> dict:
+    """Teacher-forced NLL evaluation for Inkling-2 using ``feed_many`` + ``step_many`` (no C ABI change)."""
+    import numpy as np
+    p_ids = [int(x) for x in prompt]
+    o_ids = [int(x) for x in ids]
+    seq = p_ids + o_ids
+    if len(seq) < 2:
+        raise ValueError("ink2_teacher_forced requires at least 2 tokens")
+    ev_start = max(0, len(p_ids) - 1) if eval_start is None else max(0, int(eval_start))
+    if ev_start >= len(seq) - 1:
+        raise ValueError("eval_start=%d out of range for sequence length %d" % (ev_start, len(seq)))
+
+    feed_prefix, step_fn, step_many_fn, max_step_rows = _ink2_backend_ops(eng)
+    eff_chunk = min(max(1, int(chunk_size)), max_step_rows) if step_many_fn is not None else 1
+
+    all_argmax: List[int] = []
+    all_nll: List[float] = []
+    all_margin: List[float] = []
+    total_nf = 0
+    try:
+        eng.reset()
+        if ev_start > 0:
+            feed_prefix(seq[:ev_start])
+        inputs = seq[ev_start:-1]
+        targets = seq[ev_start + 1:]
+        pos = 0
+        while pos < len(inputs):
+            take = min(eff_chunk, len(inputs) - pos)
+            sub_in = inputs[pos : pos + take]
+            sub_tgt = targets[pos : pos + take]
+            if step_many_fn is not None and take >= 1:
+                logits_chunk, _, _ = step_many_fn(sub_in)
+            else:
+                logits_chunk = np.stack([np.asarray(step_fn(int(t)), dtype=np.float32) for t in sub_in], axis=0)
+            am, nl, mg, nf = logits_nll_stats(logits_chunk, sub_tgt)
+            all_argmax.extend(int(x) for x in am.tolist())
+            all_nll.extend(float(x) for x in nl.tolist())
+            all_margin.extend(float(x) for x in mg.tolist())
+            total_nf = min(0x7FFFFFFF, total_nf + int(nf))
+            pos += take
+    finally:
+        try:
+            eng.reset()
+        except Exception:
+            pass
+
+    return dict(
+        rows=eff_chunk,
+        eval_start=ev_start,
+        argmax=all_argmax,
+        nll=all_nll,
+        margin=all_margin,
+        nonfinite=total_nf,
+    )
+
+
+def ink2_forced_record(
+    eng,
+    prompt: Sequence[int],
+    ids: Sequence[int],
+    *,
+    eval_start: Optional[int] = None,
+    chunk_size: int = M8_ROWS,
+) -> dict:
+    """Rounded teacher-forced predictions dict suitable for writing into Inkling-2 v2 ``selfcheck.json``."""
+    tf = ink2_teacher_forced(eng, prompt, ids, eval_start=eval_start, chunk_size=chunk_size)
+    return dict(
+        rows=int(tf["rows"]),
+        eval_start=int(tf["eval_start"]),
+        argmax=[int(x) for x in tf["argmax"]],
+        nll=[round(float(x), NLL_DIGITS) for x in tf["nll"]],
+        margin=[round(float(x), MARGIN_DIGITS) for x in tf["margin"]],
+    )
+
+
+def ink2_reference_record(
+    eng,
+    got: List[dict],
+    *,
+    model_id: str,
+    version: str,
+    gpu: Optional[str] = None,
+    chunk_size: int = M8_ROWS,
+) -> dict:
+    """Build a unified ``format: 2`` reference JSON record for Inkling-2 (unlocked ``--write``)."""
+    cs = []
+    first_prompt: Optional[List[int]] = None
+    first_ids: Optional[List[int]] = None
+    for g in got:
+        p_ids = [int(x) for x in (g.get("_prompt") or [])]
+        o_ids = [int(x) for x in (g.get("_ids") or [])]
+        if first_prompt is None and p_ids and o_ids:
+            first_prompt, first_ids = p_ids, o_ids
+        sha = ids_sha(o_ids)
+        forced = ink2_forced_record(eng, p_ids, o_ids, eval_start=max(0, len(p_ids) - 1), chunk_size=chunk_size)
+        c: Dict[str, Any] = dict(
+            name=g["name"],
+            messages=g.get("messages") or [],
+            template_kwargs=g.get("template_kwargs") or {},
+            prompt_ids=p_ids,
+            prompt_tokens=len(p_ids),
+            prompt_sha256=ids_sha(p_ids),
+            tokens=o_ids,
+            ids=o_ids,
+            sha256=sha,
+            token_sha256=sha,
+            head=o_ids[:16],
+            forced=forced,
+            teacher_forcing=_teacher_forcing_summary(forced, len(p_ids)),
+        )
+        cs.append(c)
+    rec: Dict[str, Any] = dict(
+        format=FORMAT_V2,
+        architecture="inkling2",
+        model_id=model_id,
+        yasakani=version,
+        engine_version=version,
+    )
+    if gpu:
+        rec["gpu"] = gpu
+        rec["reference_gpu"] = gpu
+    rec["thresholds"] = dict(DEFAULT_THRESHOLDS)
+    rec["cases"] = cs
+    if first_prompt and first_ids:
+        rec["consistency"] = dict(
+            kind="m1_vs_m8",
+            prompt_ids=first_prompt,
+            probe_tokens=first_ids[:M8_ROWS],
+        )
+    return rec
+
+
+def ink2_close_check(eng, got: List[dict], ref: SelfcheckReference | Mapping[str, Any]) -> CloseResult:
+    """Teacher-forced NLL close-check for Inkling-2 via ``feed_many`` + ``step_many``."""
+    ref_obj = ref if isinstance(ref, SelfcheckReference) else normalize_reference(ref)
+    res = CloseResult()
+    want_map = ref_obj.case_map()
+    sure_margin = float(ref_obj.thresholds.get("sure_margin", TOLERANCE["sure_margin"]))
+    for g in got:
+        cref = want_map.get(g["name"])
+        dat = forced_data_of(cref) if cref is not None else None
+        if dat is None:
+            res.problems.append(
+                "%s: the reference file has no teacher-forced predictions to compare with (re-create it with yasakani selfcheck --write)"
+                % g["name"]
+            )
+            continue
+        ids = dat["ids"]
+        forced = dat["forced"]
+        ev_start = max(0, int(forced.get("eval_start", 0)))
+        mine = list(g.get("_ids") or [])
+        fd = None if mine == ids else next((i for i, (x, y) in enumerate(zip(mine, ids)) if x != y), min(len(mine), len(ids)))
+        p_ids = list(g.get("_prompt") or [])
+        tf = ink2_teacher_forced(eng, p_ids, ids, eval_start=ev_start, chunk_size=int(forced.get("rows", M8_ROWS)))
+        res.cases.append(
+            compare_case(
+                g["name"],
+                len(p_ids),
+                forced,
+                tf["argmax"],
+                tf["nll"],
+                sure_margin=sure_margin,
+                first_diff=fd,
+                extra_nonfinite=int(tf.get("nonfinite", 0) or 0),
+            )
+        )
+    return res
+
+
+def ink2_m1_vs_m8_consistency(eng, prompt_ids: Sequence[int], probe_tokens: Sequence[int]) -> BatchConsistency:
+    """Compare Inkling-2 sequential M=1 ``step`` against batched M=8 ``step_many`` (zero C ABI change)."""
+    import numpy as np
+    p_ids = [int(x) for x in prompt_ids]
+    feed_prefix, step_fn, step_many_fn, max_step_rows = _ink2_backend_ops(eng)
+    probe = [int(x) for x in list(probe_tokens)[: min(M8_ROWS, max_step_rows)]]
+    if not p_ids or not probe:
+        return BatchConsistency(skipped=True, skip_reason="SKIP (no probe tokens available)")
+    if step_many_fn is None or max_step_rows < 2:
+        return BatchConsistency(
+            prompt_tokens=len(p_ids),
+            probe_tokens=len(probe),
+            skipped=True,
+            skip_reason="SKIP (engine does not support step_many)",
+            notes=["SKIP (no step_many)"],
+        )
+    try:
+        # Run A: M=1 sequential step
+        eng.reset()
+        feed_prefix(p_ids)
+        logits_m1 = []
+        argmax_m1 = []
+        for tok in probe:
+            row = np.asarray(step_fn(int(tok)), dtype=np.float32).copy()
+            logits_m1.append(row)
+            fin = np.isfinite(row)
+            argmax_m1.append(int(np.argmax(np.where(fin, row, -np.inf))) if np.any(fin) else 0)
+
+        # Run B: M=8 batched step_many
+        eng.reset()
+        feed_prefix(p_ids)
+        logits_m8, argmax_m8_arr, _ = step_many_fn(probe)
+        logits_m8 = np.asarray(logits_m8, dtype=np.float32)
+        argmax_m8 = [int(x) for x in argmax_m8_arr]
+    finally:
+        try:
+            eng.reset()
+        except Exception:
+            pass
+    res = _compare_m1_m8_logits(len(p_ids), np.stack(logits_m1, axis=0), argmax_m1, logits_m8, argmax_m8)
+    res.default_max_abs_logit_diff = QWEN4_M1_M8_MAX_ABS_LOGIT_DIFF
+    return res

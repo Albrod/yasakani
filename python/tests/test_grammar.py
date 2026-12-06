@@ -858,6 +858,118 @@ class ConstrainedRunnerAndStopPruningTests(unittest.TestCase):
         self.assertGreater(u.completion_tokens, think_prefix_len)
         self.assertLessEqual(u.completion_tokens, 128)
 
+    def test_run_constrained_calls_end_logits_in_finally_on_all_exit_paths(self):
+        """ChatRunner._run_constrained must call eng.end_logits() on normal return, zero-logits fallback, and exception."""
+        tok = MockTokenizer()
+        fmt = MockFormatter(tok, is_gemma4=False)
+
+        # 1) Normal response_format completion
+        eng = MockEngine(tok, preferred_target='{"ok": true}', adversarial_logits=True)
+        end_calls = [0]
+        eng.end_logits = lambda: end_calls.__setitem__(0, end_calls[0] + 1)
+        ev = []
+        u = ChatRunner(eng, fmt, seed0=1).run(
+            ChatParams(messages=[{"role": "user", "content": "hi"}], temperature=0.0,
+                       template_kwargs={"enable_thinking": False}, response_format={"type": "json_object"}),
+            lambda k, v: ev.append((k, v)),
+        )
+        self.assertEqual(json.loads("".join(v for k, v in ev if k == "content")), {"ok": True})
+        self.assertEqual(u.finish, "stop")
+        self.assertEqual(end_calls[0], 1)
+
+        # 2) Zero-logits fallback early return (allow_zero_fallback=True -> returns None)
+        eng_zero = MockEngine(tok, spec_script=tok.encode_chars("plain") + [tok.str_to_id["<|im_end|>"]],
+                              adversarial_logits=False)
+        eng_zero.prefill_logits = lambda ids, *, reset=True: np.zeros(tok.get_vocab_size(), dtype=np.float32)
+        zero_ends = [0]
+        eng_zero.end_logits = lambda: zero_ends.__setitem__(0, zero_ends[0] + 1)
+        ev_z = []
+        ChatRunner(eng_zero, fmt, seed0=1).run(
+            ChatParams(messages=[{"role": "user", "content": "hi"}], temperature=0.0,
+                       template_kwargs={"enable_thinking": False}, tools=TOOLS, tool_choice="required"),
+            lambda k, v: ev_z.append((k, v)),
+        )
+        self.assertEqual("".join(v for k, v in ev_z if k == "content"), "plain")
+        self.assertEqual(zero_ends[0], 1)
+
+        # 3) Exception mid-step_logits still calls end_logits()
+        eng_err = MockEngine(tok, preferred_target='{"ok": true}', adversarial_logits=False)
+        err_ends = [0]
+        eng_err.end_logits = lambda: err_ends.__setitem__(0, err_ends[0] + 1)
+
+        def boom(token_id):
+            raise RuntimeError("boom")
+
+        eng_err.step_logits = boom
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            ChatRunner(eng_err, fmt, seed0=1).run(
+                ChatParams(messages=[{"role": "user", "content": "hi"}], temperature=0.0,
+                           template_kwargs={"enable_thinking": False}, response_format={"type": "json_object"}),
+                lambda k, v: None,
+            )
+        self.assertEqual(err_ends[0], 1)
+
+    def test_constrained_over_scheduled_engine_thinking_and_single_tool(self):
+        """ChatRunner works over ScheduledEngine for enable_thinking + json_schema and single-tool required call."""
+        from yasakani.sched import ScheduledEngine, Scheduler
+
+        tok = MockTokenizer()
+        fmt = MockFormatter(tok, is_gemma4=False)
+        think_script = tok.encode_chars("Step 1") + [tok.str_to_id["</think>"]] + tok.encode_chars("ignored")
+        target_call = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Osaka", "days": 3}}\n</tool_call>'
+
+        class _SchedMockEngine(MockEngine):
+            ms_drafter = False
+            supports_save = False
+
+            def plan(self, n_prompt, max_new):
+                return max(0, min(int(max_new) - 1, self.max_ctx - int(n_prompt) - 64))
+
+            def ms_open(self, n_slots, *, drafter=True):
+                return SimpleNamespace(max_rows=16, drafter=False, max_ctx=self.max_ctx, unsupported=0)
+
+            def ms_load(self, slot):
+                pass
+
+            def ms_unload(self, slot, ids):
+                pass
+
+            def ms_pass(self, slots, toks, dev=None, *, tops=False):
+                from yasakani.engine import MsPass
+                return MsPass(argmax=[self.eos_ids[0]] * len(slots), toks=list(toks))
+
+            def ms_commit(self, slots, n_accept):
+                pass
+
+            def ms_flush(self):
+                pass
+
+            def live_drop(self):
+                pass
+
+            def reset(self):
+                pass
+
+        eng = _SchedMockEngine(tok, spec_script=think_script, preferred_target=target_call, adversarial_logits=True)
+        sched = Scheduler(eng, 2, drafter=False)
+        self.addCleanup(sched.close)
+        runner = ChatRunner(eng, fmt, seed0=1)
+        ev = []
+        with ScheduledEngine(sched) as se:
+            u = runner.run(
+                ChatParams(messages=[{"role": "user", "content": "weather?"}], temperature=0.0,
+                           template_kwargs={"enable_thinking": True}, tools=TOOLS, tool_choice="required",
+                           parallel_tool_calls=False),
+                lambda k, v: ev.append((k, v)),
+                eng=se,
+            )
+        self.assertEqual("".join(v for k, v in ev if k == "reasoning"), "Step 1")
+        self.assertEqual([v for k, v in ev if k == "tool_call"],
+                         [{"name": "get_weather", "arguments": {"city": "Osaka", "days": 3}}])
+        self.assertEqual((u.finish, u.tool_calls), ("tool_calls", 1))
+        self.assertIsNone(sched._excl)
+        self.assertFalse(sched._excl_logits)
+
 
 if __name__ == "__main__":
     unittest.main()

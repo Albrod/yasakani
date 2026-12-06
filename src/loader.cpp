@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
-#include <cstdlib>
 #include <cmath>
 #include <algorithm>
 #include <cuda_fp16.h>
@@ -21,9 +20,6 @@ template <class T2> static T2* dev_copy(const void* src, size_t bytes) {
   return d;
 }
 template <class T2> static T2* dev_zero(size_t bytes) { T2* d = nullptr; load_check(cudaMalloc(&d, bytes), "cudaMalloc"); load_check(cudaMemset(d, 0, bytes), "cudaMemset"); return d; }
-
-uint16_t* Model::upload_vector(const std::string& name, int n) { const VectorDesc& v = c.vector(name); if (v.n != n) throw std::runtime_error("vector size mismatch: " + name); return dev_copy<uint16_t>(c.at<uint16_t>(v.off), (size_t)n * 2); }
-
 
 static void build_lut8_tau(const uint16_t* lut16, const uint16_t* s16, int rows, std::vector<uint16_t>& lut8, std::vector<float>& tau, int S) {
   float mx = 0.f; for (int i = 0; i < S * 2; ++i) mx = std::max(mx, std::fabs(h2f_host(lut16[i])));
@@ -66,40 +62,5 @@ DevTensor Model::upload_linear(const TensorDesc& d, int Mmax, int want_workers, 
   t.part = dev_zero<float>((size_t)nw * Mmax * rows * 4);
   t.dev = TensorDev{t.frag, t.tile_off, t.tile_k, d.bits, t.lut8, t.tau, rows, cols, nullptr, nw};
   return t;
-}
-void Model::upload_embedding(const TensorDesc& d) {
-  if (d.layout != "row") throw std::runtime_error("embedding must use row layout");
-  emb.bits = d.bits; const int S = 1 << d.L; const size_t nwords = (size_t)d.physical_rows * (d.cols / 256) * (4 * d.bits);
-  emb.row_stream = dev_copy<uint32_t>(c.at<uint32_t>(d.stream_off), nwords * 4);
-  emb.lut16 = dev_copy<uint16_t>(c.at<uint16_t>(d.lut_off), (size_t)S * 4); emb.scale16 = dev_copy<uint16_t>(c.at<uint16_t>(d.scale_off), (size_t)d.physical_rows * 2);
-  auto sg = sign_stream_rule(d.rot_in.rule, d.rot_in.sign_seed, d.rot_in.sign_offset, d.cols); emb.signs_in = dev_copy<int8_t>(sg.data(), d.cols); emb.m_in = d.rot_in.m;
-  if (d.rot_in.kind == "AYA") emb.qm_in = dev_copy<uint16_t>(c.at<uint16_t>(d.rot_in.qm_off), (size_t)d.rot_in.m * d.rot_in.m * 2);
-}
-void Model::load(const std::string& path, int max_ctx_, int Mmax) {
-  c.open(path); cfg = c.model; max_ctx = ((max_ctx_ + 63) / 64) * 64;
-  for (const TensorDesc& d : c.tensors) if (d.bits > 8) throw std::runtime_error("K = 10 (" + d.name + "): only the qwen3_5 engine reads 5-bit matrices");
-  { int dev = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev); }   // the current GPU, not device 0
-  int want = sm_count * 8;                                            
-  { const char* e = std::getenv("YSKN_GEMV_WANT"); if (e && std::atoi(e) > 0) want = std::atoi(e); }   
-  layers.resize(cfg.layers);
-  int kmax = 4;
-  for (int l = 0; l < cfg.layers; ++l) {
-    DevLayer& L = layers[l]; const std::string p = "layers." + std::to_string(l) + ".";
-    L.q = upload_linear(c.tensor(p + "q_proj"), Mmax, want); L.k = upload_linear(c.tensor(p + "k_proj"), Mmax, want); L.v = upload_linear(c.tensor(p + "v_proj"), Mmax, want);
-    L.o = upload_linear(c.tensor(p + "o_proj"), Mmax, want); L.gate = upload_linear(c.tensor(p + "gate_proj"), Mmax, want); L.up = upload_linear(c.tensor(p + "up_proj"), Mmax, want);
-    L.down = upload_linear(c.tensor(p + "down_proj"), Mmax, want);
-    for (DevTensor* t : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) kmax = std::max(kmax, t->kmax);
-    L.ln1 = upload_vector(p + "input_layernorm", cfg.hidden); L.ln2 = upload_vector(p + "post_attention_layernorm", cfg.hidden);
-    L.bq = upload_vector(p + "q_proj.bias", cfg.heads * cfg.head_dim); L.bk = upload_vector(p + "k_proj.bias", cfg.kv_heads * cfg.head_dim); L.bv = upload_vector(p + "v_proj.bias", cfg.kv_heads * cfg.head_dim);
-    const int groups = max_ctx / 32;
-    L.kv.kq = dev_zero<uint8_t>((size_t)4 * groups * 32 * 64); L.kv.kscale = dev_zero<uint16_t>((size_t)4 * groups * 128 * 2); L.kv.kzero = dev_zero<uint16_t>((size_t)4 * groups * 128 * 2);
-    L.kv.kshadow = dev_zero<uint16_t>((size_t)4 * max_ctx * 128 * 2); L.kv.vq = dev_zero<uint8_t>((size_t)4 * max_ctx * 64); L.kv.vscale = dev_zero<uint16_t>((size_t)4 * max_ctx * 2); L.kv.vzero = dev_zero<uint16_t>((size_t)4 * max_ctx * 2);
-  }
-  int head_w = c.tensor("lm_head").cols / 512;                 
-  { const char* e = std::getenv("YSKN_HEAD_WORKERS"); if (e && std::atoi(e) > 0) head_w = std::atoi(e); }
-  head = upload_linear(c.tensor("lm_head"), Mmax, want, head_w);   
-  upload_embedding(c.tensor("embed_tokens")); final_norm = upload_vector("norm", cfg.hidden);
-  stage_bytes_body = (size_t)GEMV_NT_PASS * 8 * 16 * kmax;                       
-  stage_bytes_head = (size_t)GEMV_NT_PASS * 8 * 16 * head.kmax;                  
 }
 }

@@ -28,10 +28,8 @@ with Layer 0).  Therefore an accurate startup plan must consider **both**:
 """
 from __future__ import annotations
 
-import ctypes
 import os
 from pathlib import Path
-import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -93,11 +91,51 @@ except ImportError:
         _BaseError = RuntimeError  # type: ignore[assignment,misc]
 
 
+try:
+    from .models_catalog import build_gpu_projection as _build_gpu_projection
+    from .resource_plan import (
+        AUTO_DRAFT_16GB_CUSHION_MIB,
+        AUTO_DRAFT_TIGHT_MAX_TOTAL_MIB,
+        DEFAULT_RAM_AVAIL_RATIO,
+        HostRamInfo,
+        detect_host_ram_os as _rp_detect_host_ram_os,
+        qwen4_addon_vram_mib as _rp_addon_vram_mib,
+        qwen4_kv_bytes_per_token as _rp_kv_bytes_per_token,
+        qwen4_loop_fixed_vram_mib as _rp_loop_fixed_vram_mib,
+        qwen4_memory_profile as _rp_qwen4_memory_profile,
+        qwen4_normalize_loop_passes as _rp_normalize_loop_passes,
+        qwen4_runtime_and_margin_mib as _rp_runtime_and_margin_mib,
+        single_device_topology as _rp_single_topology,
+        solve_ple_tier as _rp_solve_ple_tier,
+        vram_budget_fit as _rp_vram_budget_fit,
+    )
+except ImportError:
+    from models_catalog import build_gpu_projection as _build_gpu_projection  # type: ignore[no-redef]
+    from resource_plan import (  # type: ignore[no-redef]
+        AUTO_DRAFT_16GB_CUSHION_MIB,
+        AUTO_DRAFT_TIGHT_MAX_TOTAL_MIB,
+        DEFAULT_RAM_AVAIL_RATIO,
+        HostRamInfo,
+        detect_host_ram_os as _rp_detect_host_ram_os,
+        qwen4_addon_vram_mib as _rp_addon_vram_mib,
+        qwen4_kv_bytes_per_token as _rp_kv_bytes_per_token,
+        qwen4_loop_fixed_vram_mib as _rp_loop_fixed_vram_mib,
+        qwen4_memory_profile as _rp_qwen4_memory_profile,
+        qwen4_normalize_loop_passes as _rp_normalize_loop_passes,
+        qwen4_runtime_and_margin_mib as _rp_runtime_and_margin_mib,
+        single_device_topology as _rp_single_topology,
+        solve_ple_tier as _rp_solve_ple_tier,
+        vram_budget_fit as _rp_vram_budget_fit,
+    )
+
+_Q4_PROJ: Dict[str, Any] = _build_gpu_projection()["QWEN4"]
+
+
 class Qwen4PlanError(_BaseError):
     """Raised when Qwen4-35B-A3B cannot fit within available GPU VRAM / Host RAM."""
 
 
-# ---- Exact Qwen4-35B-A3B memory constants (ARCHITECTURE_AND_PLAN_JA.md Sec 4.2-4.4) --------------------------------
+# ---- Exact Qwen4-35B-A3B memory constants (from models_catalog.json) -----------------------------------------------
 MIB = 1 << 20
 GIB = 1 << 30
 
@@ -106,75 +144,53 @@ GDN_S_FP32_BYTES = 30 * 32 * 128 * 128 * 4         # 62,914,560 B = 60.000 MiB
 GDN_CONV_BF16_BYTES = 30 * 8192 * 3 * 2            #  1,474,560 B =  1.406 MiB
 PLE_CONV_BF16_BYTES = 1 * 8192 * 9 * 2             #    147,456 B =  0.141 MiB
 FIXED_GDN_PLE_MIB = FIXED_STATE_BYTES / MIB        # 61.546875 MiB (~61.55 MiB)
-ROTG4_SIDECAR_MIB = 11.8                           # Sink16 + Local512 exact BF16 ring across 10 QSA layers
+ROTG4_SIDECAR_MIB = _Q4_PROJ["ROTG4_SIDECAR_MIB"]  # Sink16 + Local512 exact BF16 ring across 10 QSA layers
 
 # Looped-Qwen4-35B-A3B (Open-Channel Pure-Recurrence Adapter v1.0, Core L12..27 = 12 GDN + 4 QSA)
 LOOP_PASSES_MIN = 1
 LOOP_PASSES_MAX = 8
-LOOP_ROTG4_EXTRA_BYTES_PER_TOK = 2308              # 4 extra QSA layers/pass (RotG4 KV + FP8 Idx + scale)
-LOOP_BF16_EXTRA_BYTES_PER_TOK = 8324               # 4 extra QSA layers/pass (BF16 KV + Idx + scale)
-LOOP_ADAPTER_MIB = 22.8                            # BF16 A/B adapter weights (Zero-LoRA)
-LOOP_SCRATCH_MIB = 32.3                            # anchor / m_prev / low-rank scratch
-LOOP_FIXED_STATE_PER_EXTRA_MIB = 29.3              # 12 extra GDN layers (S + conv) + 4 QSA RotG4 sidecars per extra pass
-LOOP_VERIFY_PER_EXTRA_MIB = 6.1                    # DFlash2 M=8 verify buffers per extra pass
+LOOP_ROTG4_EXTRA_BYTES_PER_TOK = _Q4_PROJ["LOOP_ROTG4_EXTRA_BYTES_PER_TOK"]
+LOOP_BF16_EXTRA_BYTES_PER_TOK = _Q4_PROJ["LOOP_BF16_EXTRA_BYTES_PER_TOK"]
+LOOP_ADAPTER_MIB = _Q4_PROJ["LOOP_ADAPTER_MIB"]
+LOOP_SCRATCH_MIB = _Q4_PROJ["LOOP_SCRATCH_MIB"]
+LOOP_FIXED_STATE_PER_EXTRA_MIB = _Q4_PROJ["LOOP_FIXED_STATE_PER_EXTRA_MIB"]
+LOOP_VERIFY_PER_EXTRA_MIB = _Q4_PROJ["LOOP_VERIFY_PER_EXTRA_MIB"]
 
-# Runtime scratch / CUDA graph / allocator overhead (calibrated against RTX 5090 v0.6.5 measurements:
-# EngineQwen4 scratch ~331 MiB + LNORD tau expansion 60 MiB + idx_scores 12-32 MiB = ~407 MiB;
-# fixed GDN/PLE state 61.55 MiB + RotG4 sidecar 11.8 MiB are accounted for separately in cache_vram_mib).
-RUNTIME_OVERHEAD_MIB = 460                         # ~0.45 GiB workspace budget on 24/32 GB cards
-TIGHT_16GB_OVERHEAD_MIB = 410                      # ~0.40 GiB measured workspace on tight 16 GB cards
-TIGHT_12GB_OVERHEAD_MIB = 408                      # ~0.40 GiB measured workspace on tight 12 GB cards
-VRAM_MARGIN_MIB = 512                              # 0.50 GiB desktop / driver safety margin on 24/32 GB cards
-TIGHT_16GB_MARGIN_MIB = 64                         # tight CUDA margin on 16 GB cards (free_mib already excludes desktop)
-TIGHT_12GB_MARGIN_MIB = 44                         # tight CUDA margin on 12 GB cards (free_mib already excludes desktop)
-LINUX_16GB_EXTRA_MARGIN_MIB = 24                   # small extra CUDA-driver cushion on Linux 16 GB (free_mib already excludes compositor)
-AUTO_DRAFT_TIGHT_MAX_TOTAL_MIB = 20000             # 12/16 GB GPU classes where CUDA/HIP context + fatbin is tight
-AUTO_DRAFT_16GB_CUSHION_MIB = 512                  # extra safety cushion for auto DFlash2 against shared-memory spill
+# Runtime scratch / CUDA graph / allocator overhead
+RUNTIME_OVERHEAD_MIB = _Q4_PROJ["RUNTIME_OVERHEAD_MIB"]
+TIGHT_16GB_OVERHEAD_MIB = _Q4_PROJ["TIGHT_16GB_OVERHEAD_MIB"]
+TIGHT_12GB_OVERHEAD_MIB = _Q4_PROJ["TIGHT_12GB_OVERHEAD_MIB"]
+VRAM_MARGIN_MIB = _Q4_PROJ["VRAM_MARGIN_MIB"]
+TIGHT_16GB_MARGIN_MIB = _Q4_PROJ["TIGHT_16GB_MARGIN_MIB"]
+TIGHT_12GB_MARGIN_MIB = _Q4_PROJ["TIGHT_12GB_MARGIN_MIB"]
+LINUX_16GB_EXTRA_MARGIN_MIB = _Q4_PROJ["LINUX_16GB_EXTRA_MARGIN_MIB"]
 
 # Optional resident add-on footprints (GiB, measured on RTX 5090 v12c)
-DFLASH2_VRAM_GIB: Dict[str, float] = {
-    "bf16": 0.74,
-    "q8": 0.43,
-    "mxfp8": 0.39,
-    "k8": 0.20,
-    "off": 0.0,
-}
-NATIVE_MTP_VRAM_GIB = 0.54
-VISION_Q8_DISK_GIB = 0.45
-VISION_Q8_VRAM_GIB = 0.59
-VISION_MXFP8_VRAM_GIB = 0.44
-VISION_BF16_VRAM_GIB = 0.83
-VISION_VRAM_GIB: Dict[str, float] = {
-    "q8": VISION_Q8_VRAM_GIB,
-    "mxfp8": VISION_MXFP8_VRAM_GIB,
-    "bf16": VISION_BF16_VRAM_GIB,
-    "off": 0.0,
-}
+DFLASH2_VRAM_GIB: Dict[str, float] = dict(_Q4_PROJ["DFLASH2_VRAM_GIB"])
+NATIVE_MTP_VRAM_GIB = _Q4_PROJ["NATIVE_MTP_VRAM_GIB"]
+VISION_Q8_DISK_GIB = _Q4_PROJ["VISION_Q8_DISK_GIB"]
+VISION_Q8_VRAM_GIB = _Q4_PROJ["VISION_Q8_VRAM_GIB"]
+VISION_MXFP8_VRAM_GIB = _Q4_PROJ["VISION_MXFP8_VRAM_GIB"]
+VISION_BF16_VRAM_GIB = _Q4_PROJ["VISION_BF16_VRAM_GIB"]
+VISION_VRAM_GIB: Dict[str, float] = dict(_Q4_PROJ["VISION_VRAM_GIB"])
 
 # Layer-1 PLE N-gram table sizes (160,003,584 rows x 128 dim)
-PLE_TOTAL_ROWS = 160_003_584
-PLE_DIM = 128
+PLE_TOTAL_ROWS = _Q4_PROJ["PLE_TOTAL_ROWS"]
+PLE_DIM = _Q4_PROJ["PLE_DIM"]
 PLE_FP8_BYTES = PLE_TOTAL_ROWS * PLE_DIM           # 20,480,458,752 B = 19.0739 GiB
 PLE_Q4_BYTES = PLE_TOTAL_ROWS * (PLE_DIM // 2 + 2) # 10,560,236,544 B =  9.8350 GiB (~9.84 GiB)
-PLE_FP8_GIB = 19.07
-PLE_Q4_GIB = 9.84
-PLE_MMAP_RESIDENT_GIB = 1.50                       # OS page cache working set estimate
+PLE_FP8_GIB = _Q4_PROJ["PLE_FP8_GIB"]
+PLE_Q4_GIB = _Q4_PROJ["PLE_Q4_GIB"]
+PLE_MMAP_RESIDENT_GIB = _Q4_PROJ["PLE_MMAP_RESIDENT_GIB"]
 
 # Host RAM headroom thresholds for safe pinning without starving the OS
-PLE_FP8_MIN_AVAIL_GIB = 22.0                       # 19.07 GiB pinned + >= ~3 GiB OS headroom
-PLE_Q4_MIN_AVAIL_GIB = 12.0                        #  9.83 GiB pinned + >= ~2 GiB OS headroom
+PLE_FP8_MIN_AVAIL_GIB = _Q4_PROJ["PLE_FP8_MIN_AVAIL_GIB"]
+PLE_Q4_MIN_AVAIL_GIB = _Q4_PROJ["PLE_Q4_MIN_AVAIL_GIB"]
 
 # Context sizing ladder (preferred named tiers + minimum floor)
-CONTEXT_TIERS: Tuple[int, ...] = (
-    1_048_576,  # 1M
-    524_288,    # 512K
-    262_144,    # 256K
-    131_072,    # 128K
-    65_536,     # 64K
-    32_768,     # 32K
-)
-MIN_CONTEXT = 8_192
-CONTEXT_STEP = 8_192
+CONTEXT_TIERS: Tuple[int, ...] = _Q4_PROJ["CONTEXT_TIERS"]
+MIN_CONTEXT = _Q4_PROJ["MIN_CONTEXT"]
+CONTEXT_STEP = _Q4_PROJ["CONTEXT_STEP"]
 
 
 # ---- Weight Profiles (P1..P4) ---------------------------------------------------------------------------------------
@@ -206,89 +222,27 @@ class Qwen4WeightProfile:
         return int(round(self.weights_gib * GIB))
 
 
+PROFILE_ORDER: Tuple[str, ...] = tuple(_Q4_PROJ["PROFILE_ORDER"])
 PROFILES: Dict[str, Qwen4WeightProfile] = {
-    "P1": Qwen4WeightProfile(
-        code="P1",
-        slug="p1_max32",
-        label="Max-Quality 32 GB (1M ctx, K=8 MoE + Q8_32 Core + BF16 Idx/PLE)",
-        moe_scheme="LNORD K=8 W13/W2 (4.00 bpw)",
-        dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
-        embed_head_scheme="Q8_32 / Q8_32",
-        weights_gib=17.92,
-        active_read_gib=1.85,
-        target_vram_gb=32,
-        est_5090_tok_s=610,
-        base_vram_gib=18.40,
-        vram_1m_df_gib=24.45,
-        default_weights_file="qwen4-35b-a3b-max-quality-32gb-v2.yskn",
-        legacy_weights_file="qwen4-35b-a3b-max-quality-32gb.yskn",
-    ),
-    "P2": Qwen4WeightProfile(
-        code="P2",
-        slug="p2_lnord4",
-        label="High-Quality 24 GB (1M ctx, Asym MoE 3.73 bpw + Q8_32 Core + BF16 Idx/PLE)",
-        moe_scheme="Asym LNORD W13 L0-15:K6/L16-39:K8, W2 K8 (3.73 bpw)",
-        dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
-        embed_head_scheme="LNORD K=6 / Q8_32",
-        weights_gib=16.59,
-        active_read_gib=1.80,
-        target_vram_gb=24,
-        est_5090_tok_s=630,
-        base_vram_gib=17.07,
-        vram_1m_df_gib=23.13,
-        default_weights_file="qwen4-35b-a3b-high-quality-24gb-v2.yskn",
-        legacy_weights_file="qwen4-35b-a3b-high-quality-24gb.yskn",
-    ),
-    "P3": Qwen4WeightProfile(
-        code="P3",
-        slug="p3_lnord3",
-        label="Quality 16 GB Recommended (64K ctx, Asym MoE 3.20 bpw + Q8_32 Core + BF16 Idx/PLE)",
-        moe_scheme="Asym LNORD W13 K6, W2 L0-15:K6/L16-39:K8 (3.20 bpw)",
-        dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
-        embed_head_scheme="LNORD K=6 / Q8_32",
-        weights_gib=14.59,
-        active_read_gib=2.73,
-        target_vram_gb=16,
-        est_5090_tok_s=650,
-        base_vram_gib=15.07,
-        default_weights_file="qwen4-35b-a3b-quality-16gb-v2.yskn",
-        legacy_weights_file="qwen4-35b-a3b-quality-16gb.yskn",
-    ),
-    "P4": Qwen4WeightProfile(
-        code="P4",
-        slug="p4_lnord2",
-        label="Speed-Light 12 GB (32K ctx, Asym MoE 2.20 bpw + Q8_32 Core + BF16 Idx/PLE)",
-        moe_scheme="Asym LNORD W13 K4, W2 L0-15:K4/L16-39:K6 (2.20 bpw)",
-        dense_scheme="Q8_32 Dense/HC + BF16 Idx/PLE",
-        embed_head_scheme="LNORD K=6 / Q8_32",
-        weights_gib=10.84,
-        active_read_gib=1.55,
-        target_vram_gb=12,
-        est_5090_tok_s=670,
-        base_vram_gib=11.32,
-        default_weights_file="qwen4-35b-a3b-speed-light-12gb-v2.yskn",
-        legacy_weights_file="qwen4-35b-a3b-speed-light-12gb.yskn",
-    ),
+    code: Qwen4WeightProfile(
+        code=str(p["code"]),
+        slug=str(p["slug"]),
+        label=str(p["label"]),
+        moe_scheme=str(p["moe_scheme"]),
+        dense_scheme=str(p["dense_scheme"]),
+        embed_head_scheme=str(p["embed_head_scheme"]),
+        weights_gib=float(p["weights_gib"]),
+        active_read_gib=float(p["active_read_gib"]),
+        target_vram_gb=int(p["target_vram_gb"]),
+        est_5090_tok_s=int(p["est_5090_tok_s"]),
+        base_vram_gib=float(p["base_vram_gib"]),
+        vram_1m_df_gib=float(p["vram_1m_df_gib"]) if p.get("vram_1m_df_gib") is not None else None,
+        default_weights_file=str(p["default_weights_file"]),
+        legacy_weights_file=str(p["legacy_weights_file"]),
+    )
+    for code, p in _Q4_PROJ["PROFILES"].items()
 }
-PROFILE_ORDER: Tuple[str, ...] = ("P1", "P2", "P3", "P4")
-PROFILE_BY_SLUG: Dict[str, str] = {
-    "p1": "P1", "p1_max32": "P1", "v2_max32": "P1", "max32": "P1", "max-quality": "P1",
-    "max-quality-32gb": "P1", "max-quality-32gb-v2": "P1", "qwen4-35b-a3b-max-quality-32gb": "P1",
-    "qwen4-35b-a3b-max-quality-32gb.yskn": "P1", "qwen4-35b-a3b-max-quality-32gb-v2.yskn": "P1",
-    "32gb": "P1", "yskn_quality_nvfp4": "P1",
-    "p2": "P2", "p2_lnord4": "P2", "v2_hq24": "P2", "lnord4": "P2", "high-quality": "P2",
-    "high-quality-24gb": "P2", "high-quality-24gb-v2": "P2", "qwen4-35b-a3b-quality-24gb": "P2",
-    "qwen4-35b-a3b-high-quality-24gb.yskn": "P2", "qwen4-35b-a3b-high-quality-24gb-v2.yskn": "P2",
-    "24gb": "P2", "yskn_lnord4_k8": "P2",
-    "p3": "P3", "p3_lnord3": "P3", "v2_q16": "P3", "v2_16gb_asym": "P3", "lnord3": "P3", "quality": "P3",
-    "quality-16gb": "P3", "quality-16gb-v2": "P3", "qwen4-35b-a3b-balanced-16gb": "P3",
-    "qwen4-35b-a3b-quality-16gb.yskn": "P3", "qwen4-35b-a3b-quality-16gb-v2.yskn": "P3",
-    "16gb": "P3", "yskn_lnord3_k6": "P3",
-    "p4": "P4", "p4_lnord2": "P4", "v2_light12": "P4", "v2_12gb_asym_a": "P4", "v2_12gb_asym_b": "P4",
-    "lnord2": "P4", "speed-light": "P4", "speed-light-12gb": "P4", "speed-light-12gb-v2": "P4",
-    "qwen4-35b-a3b-compact-12gb": "P4", "qwen4-35b-a3b-speed-light-12gb.yskn": "P4",
-    "qwen4-35b-a3b-speed-light-12gb-v2.yskn": "P4", "12gb": "P4", "yskn_lnord2_k4": "P4",
-}
+PROFILE_BY_SLUG: Dict[str, str] = dict(_Q4_PROJ["PROFILE_BY_SLUG"])
 
 
 def resolve_profile_code(name: str) -> str:
@@ -302,90 +256,16 @@ def resolve_profile_code(name: str) -> str:
     raise ValueError(f"unknown Qwen4 profile {name!r}; expected one of {PROFILE_ORDER} or {tuple(p.slug for p in PROFILES.values())}")
 
 
-# ---- System Host RAM Detection (dependency-free) --------------------------------------------------------------------
-@dataclass(frozen=True)
-class HostRamInfo:
-    """Host system physical memory summary (MiB)."""
-
-    total_mib: int
-    available_mib: int
-
-    @property
-    def total_gib(self) -> float:
-        return self.total_mib / 1024.0
-
-    @property
-    def available_gib(self) -> float:
-        return self.available_mib / 1024.0
-
-
+# ---- System Host RAM Detection (dependency-free; delegated to resource_plan) ----------------------------------------
 def detect_host_ram() -> Optional[HostRamInfo]:
     """Detect total and available Host RAM without external packages (Windows + Linux/POSIX)."""
-    if sys.platform == "win32":
-        try:
-            class _MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            st = _MEMORYSTATUSEX()
-            st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-                return HostRamInfo(
-                    total_mib=int(st.ullTotalPhys // MIB),
-                    available_mib=int(st.ullAvailPhys // MIB),
-                )
-        except Exception:
-            pass
-
-    # Linux / WSL / POSIX /proc/meminfo
-    if os.path.isfile("/proc/meminfo"):
-        try:
-            vals: Dict[str, int] = {}
-            with open("/proc/meminfo", encoding="utf-8") as f:
-                for line in f:
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[0].endswith(":"):
-                        key = parts[0][:-1]
-                        if key in ("MemTotal", "MemAvailable", "MemFree"):
-                            vals[key] = int(parts[1])  # KiB
-            if "MemTotal" in vals:
-                tot = vals["MemTotal"] // 1024
-                avail = vals.get("MemAvailable", vals.get("MemFree", vals["MemTotal"] // 2)) // 1024
-                return HostRamInfo(total_mib=tot, available_mib=avail)
-        except Exception:
-            pass
-
-    # Fallback via POSIX sysconf
-    try:
-        if hasattr(os, "sysconf"):
-            pages = os.sysconf("SC_PHYS_PAGES")
-            page_sz = os.sysconf("SC_PAGE_SIZE")
-            if pages > 0 and page_sz > 0:
-                tot_mib = int((pages * page_sz) // MIB)
-                return HostRamInfo(total_mib=tot_mib, available_mib=int(tot_mib * 0.7))
-    except Exception:
-        pass
-    return None
+    return _rp_detect_host_ram_os()
 
 
 # ---- KV / State / PLE Calculation Helpers ---------------------------------------------------------------------------
 def normalize_loop_passes(loop_passes: int = 1) -> int:
     """Normalize and clamp ``loop_passes`` into ``1..8`` (1 = standard non-looped 40L)."""
-    if isinstance(loop_passes, bool):
-        raise ValueError(f"loop_passes must be an integer, got {loop_passes!r}")
-    n = int(loop_passes)
-    if n <= LOOP_PASSES_MIN:
-        return LOOP_PASSES_MIN
-    return min(n, LOOP_PASSES_MAX)
+    return _rp_normalize_loop_passes(loop_passes)
 
 
 def loop_fixed_vram_mib(loop_passes: int = 1) -> float:
@@ -393,16 +273,7 @@ def loop_fixed_vram_mib(loop_passes: int = 1) -> float:
 
     Returns ``0.0`` when ``loop_passes <= 1``.
     """
-    n = normalize_loop_passes(loop_passes)
-    if n <= 1:
-        return 0.0
-    extra = n - 1
-    return (
-        LOOP_ADAPTER_MIB
-        + LOOP_SCRATCH_MIB
-        + extra * LOOP_FIXED_STATE_PER_EXTRA_MIB
-        + extra * LOOP_VERIFY_PER_EXTRA_MIB
-    )
+    return _rp_loop_fixed_vram_mib(loop_passes)
 
 
 def loop_extra_vram_mib(
@@ -431,13 +302,7 @@ def kv_bytes_per_token(kv_mode: int | str = KV_ROTG4, *, loop_passes: int = 1) -
     When ``loop_passes > 1``, adds ``(loop_passes - 1) * 2,308 B/tok`` for RotG4
     (``5,760 -> 8,068 -> 10,376 B/tok``) or ``(loop_passes - 1) * 8,324 B/tok`` for BF16.
     """
-    n = normalize_loop_passes(loop_passes)
-    extra = n - 1
-    if kv_mode in (KV_ROTG4, "rotg4"):
-        return ROTG4_TOTAL_BYTES_PER_TOK + extra * LOOP_ROTG4_EXTRA_BYTES_PER_TOK
-    if kv_mode in (KV_BF16, "bf16"):
-        return BF16_TOTAL_BYTES_PER_TOK + extra * LOOP_BF16_EXTRA_BYTES_PER_TOK
-    raise ValueError(f"unsupported kv_mode={kv_mode!r}")
+    return _rp_kv_bytes_per_token(kv_mode, loop_passes=loop_passes)
 
 
 def cache_vram_mib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: int = 1) -> float:
@@ -461,36 +326,7 @@ def cache_vram_gib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: 
 
 def addon_vram_mib(*, drafter: str = "off", vision: bool | str = False) -> float:
     """Optional resident GPU VRAM for DFlash2 / Native MTP drafter and Vision Tower (Q8 = 0.59 GiB VRAM / 0.45 GiB disk)."""
-    d_key = (drafter or "off").strip().lower()
-    if d_key == "mtp":
-        d_gib = NATIVE_MTP_VRAM_GIB
-    elif d_key in ("dflash2", "dflash2_bf16", "bf16"):
-        d_gib = DFLASH2_VRAM_GIB["bf16"]
-    elif d_key in ("dflash2_q8", "q8"):
-        d_gib = DFLASH2_VRAM_GIB["q8"]
-    elif d_key in ("dflash2_mxfp8", "mxfp8"):
-        d_gib = DFLASH2_VRAM_GIB["mxfp8"]
-    elif d_key in ("dflash2_k8", "k8"):
-        d_gib = DFLASH2_VRAM_GIB["k8"]
-    elif d_key in ("off", "none", ""):
-        d_gib = 0.0
-    else:
-        raise ValueError(f"unsupported drafter option {drafter!r}")
-    if isinstance(vision, bool):
-        v_gib = VISION_Q8_VRAM_GIB if vision else 0.0
-    else:
-        v_key = str(vision or "off").strip().lower()
-        if v_key in ("q8", "q8_32", "on", "true", "1"):
-            v_gib = VISION_Q8_VRAM_GIB
-        elif v_key == "mxfp8":
-            v_gib = VISION_MXFP8_VRAM_GIB
-        elif v_key == "bf16":
-            v_gib = VISION_BF16_VRAM_GIB
-        elif v_key in ("off", "none", "false", "0", ""):
-            v_gib = 0.0
-        else:
-            raise ValueError(f"unsupported vision option {vision!r}")
-    return (d_gib + v_gib) * 1024.0
+    return _rp_addon_vram_mib(drafter=drafter, vision=vision)
 
 
 def _runtime_and_margin_mib(
@@ -499,19 +335,7 @@ def _runtime_and_margin_mib(
     os_name: Optional[str] = None,
 ) -> Tuple[int, int, bool]:
     """Return ``(runtime_overhead_mib, safety_margin_mib, is_tight_12gb)``."""
-    plat = os.name if os_name is None else os_name
-    tight_12 = total_vram_mib is not None and total_vram_mib < 14500
-    tight_16 = total_vram_mib is not None and 14500 <= total_vram_mib < 22000
-    if tight_12:
-        overhead = TIGHT_12GB_OVERHEAD_MIB
-        margin = TIGHT_12GB_MARGIN_MIB
-    elif tight_16:
-        overhead = TIGHT_16GB_OVERHEAD_MIB
-        margin = TIGHT_16GB_MARGIN_MIB + (LINUX_16GB_EXTRA_MARGIN_MIB if plat != "nt" else 0)
-    else:
-        overhead = RUNTIME_OVERHEAD_MIB
-        margin = VRAM_MARGIN_MIB
-    return overhead, margin, tight_12
+    return _rp_runtime_and_margin_mib(total_vram_mib, os_name=os_name)
 
 
 def estimate_total_vram_mib(
@@ -552,34 +376,25 @@ def max_context_for_vram(
 ) -> int:
     """Compute the largest context length (up to ``max_ctx_cap``) that fits ``free_vram_mib``.
 
-    Returns 0 when not even ``MIN_CONTEXT`` (8,192) tokens fit.
+    Returns 0 when not even ``MIN_CONTEXT`` (8,192) tokens fit.  Delegates to
+    :func:`yasakani.resource_plan.vram_budget_fit`.
     """
     if isinstance(max_ctx_cap, bool) or int(max_ctx_cap) <= 0:
         raise ValueError(f"max_ctx_cap must be a positive integer, got {max_ctx_cap!r}")
-    overhead, margin, _ = _runtime_and_margin_mib(total_vram_mib, os_name=os_name)
-    sidecar = ROTG4_SIDECAR_MIB if kv_mode in (KV_ROTG4, "rotg4") else 0.0
-    fixed = (
-        float(weights_mib)
-        + FIXED_GDN_PLE_MIB
-        + sidecar
-        + addon_vram_mib(drafter=drafter, vision=vision)
-        + overhead
-        + margin
-        + loop_fixed_vram_mib(loop_passes)
+    topo = _rp_single_topology(free_vram_mib, total_vram_mib, os_name=os_name)
+    prof = _rp_qwen4_memory_profile(
+        weights_mib,
+        kv_mode=kv_mode,
+        drafter=drafter,
+        vision=vision,
+        total_vram_mib=total_vram_mib,
+        os_name=os_name,
+        max_ctx_cap=int(max_ctx_cap),
+        snap_to_tiers=snap_to_tiers,
+        loop_passes=loop_passes,
     )
-    room_mib = float(free_vram_mib) - fixed
-    if room_mib <= 0:
-        return 0
-    per_tok = kv_bytes_per_token(kv_mode, loop_passes=loop_passes)
-    raw_tok = int((room_mib * MIB) // per_tok)
-    capped = min(raw_tok, int(max_ctx_cap))
-    if capped < MIN_CONTEXT:
-        return 0
-    if snap_to_tiers:
-        for tier in CONTEXT_TIERS:
-            if tier <= capped:
-                return tier
-    return (capped // CONTEXT_STEP) * CONTEXT_STEP
+    ctx, _ = _rp_vram_budget_fit(topo, prof, loop_count=normalize_loop_passes(loop_passes), cap_ctx=int(max_ctx_cap))
+    return ctx
 
 
 # ---- PLE N-gram Host RAM Mode Planner -------------------------------------------------------------------------------
@@ -602,92 +417,24 @@ def plan_ple_mode(
     requested_mode: str | int = "auto",
     available_ple_files: Optional[Sequence[str]] = None,
 ) -> PleHostPlan:
-    """Select optimal PLE N-gram Host RAM mode (FP8 Pinned 19.07 GiB vs Q4 Pinned 9.83 GiB vs NVMe mmap)."""
-    req = PLE_MODE_NAMES.get(requested_mode, str(requested_mode)).strip().lower() if isinstance(requested_mode, int) else str(requested_mode or "auto").strip().lower()
-    if req in ("nvme", "nvme_mmap"):
-        req = "mmap"
-    if req not in ("auto", "fp8_pinned", "q4_pinned", "mmap"):
-        raise ValueError(f"unsupported ple_mode={requested_mode!r}; expected auto, fp8_pinned, q4_pinned, or mmap")
+    """Select optimal PLE N-gram Host RAM mode (FP8 Pinned 19.07 GiB vs Q4 Pinned 9.83 GiB vs NVMe mmap).
 
-    notes: List[str] = []
-    avail_gib = (avail_ram_mib / 1024.0) if avail_ram_mib is not None else None
-    total_gib = (total_ram_mib / 1024.0) if total_ram_mib is not None else None
-
-    has_ple8 = available_ple_files is None or any(f.endswith(".ple8") for f in available_ple_files)
-    has_ple4 = available_ple_files is None or any(f.endswith(".ple4") for f in available_ple_files)
-
-    def _make(name: str) -> PleHostPlan:
-        if name == "fp8_pinned":
-            if avail_gib is not None and avail_gib < PLE_FP8_MIN_AVAIL_GIB:
-                notes.append(
-                    f"warning: fp8_pinned requires {PLE_FP8_GIB:.2f} GiB pinned Host RAM "
-                    f"(only {avail_gib:.1f} GiB currently available); close background apps or use q4_pinned/mmap."
-                )
-            return PleHostPlan(
-                mode_code=PLE_FP8_PINNED,
-                mode_name="fp8_pinned",
-                ple_host_gib=round(PLE_FP8_GIB, 2),
-                pinned=True,
-                file_suffix=".ple8",
-                notes=tuple(notes),
-            )
-        if name == "q4_pinned":
-            if avail_gib is not None and avail_gib < PLE_Q4_MIN_AVAIL_GIB:
-                notes.append(
-                    f"warning: q4_pinned requires {PLE_Q4_GIB:.2f} GiB pinned Host RAM "
-                    f"(only {avail_gib:.1f} GiB currently available); consider ple_mode=mmap."
-                )
-            return PleHostPlan(
-                mode_code=PLE_Q4_PINNED,
-                mode_name="q4_pinned",
-                ple_host_gib=round(PLE_Q4_GIB, 2),
-                pinned=True,
-                file_suffix=".ple4",
-                notes=tuple(notes),
-            )
-        notes.append(
-            "note: PLE N-gram table running in NVMe mmap mode (~1.5 GiB resident RAM); "
-            "an NVMe SSD is strongly recommended for low random-lookup latency."
-        )
-        return PleHostPlan(
-            mode_code=PLE_MMAP,
-            mode_name="mmap",
-            ple_host_gib=PLE_MMAP_RESIDENT_GIB,
-            pinned=False,
-            file_suffix=".ple4" if has_ple4 else ".ple8",
-            notes=tuple(notes),
-        )
-
-    if req != "auto":
-        return _make(req)
-
-    # Auto selection based on Host RAM availability
-    if avail_gib is None:
-        if total_gib is not None:
-            avail_gib = total_gib * 0.72
-        else:
-            notes.append("note: Host RAM could not be detected; defaulting PLE mode to q4_pinned (9.83 GiB).")
-            return _make("q4_pinned" if has_ple4 else "mmap")
-
-    if has_ple8 and avail_gib >= PLE_FP8_MIN_AVAIL_GIB and (total_gib is None or total_gib >= 30.0):
-        notes.append(
-            f"PLE Host RAM: fp8_pinned ({PLE_FP8_GIB:.2f} GiB pinned of {avail_gib:.1f} GiB free; 0 GiB GPU VRAM, 0.00 ms overlap)."
-        )
-        return _make("fp8_pinned")
-
-    if has_ple4 and avail_gib >= PLE_Q4_MIN_AVAIL_GIB:
-        reason = (
-            f"available RAM {avail_gib:.1f} GiB < {PLE_FP8_MIN_AVAIL_GIB:.0f} GiB needed for fp8_pinned"
-            if has_ple8
-            else "only .ple4 table present"
-        )
-        notes.append(f"PLE Host RAM: q4_pinned ({PLE_Q4_GIB:.2f} GiB pinned; {reason}).")
-        return _make("q4_pinned")
-
-    notes.append(
-        f"PLE Host RAM: mmap fallback (available RAM {avail_gib:.1f} GiB < {PLE_Q4_MIN_AVAIL_GIB:.0f} GiB needed for pinned PLE)."
+    Delegates to :func:`yasakani.resource_plan.solve_ple_tier` (unified ``DEFAULT_RAM_AVAIL_RATIO = 0.78``)."""
+    tier = _rp_solve_ple_tier(
+        None,
+        requested_mode=requested_mode,
+        available_ple_files=available_ple_files,
+        total_ram_mib=total_ram_mib,
+        avail_ram_mib=avail_ram_mib,
     )
-    return _make("mmap")
+    return PleHostPlan(
+        mode_code=tier.mode_code,
+        mode_name=tier.mode_name,
+        ple_host_gib=tier.host_ram_gib,
+        pinned=tier.pinned,
+        file_suffix=tier.file_suffix,
+        notes=tier.notes,
+    )
 
 
 # ---- Unified VRAM + Host RAM Planner --------------------------------------------------------------------------------
@@ -1075,7 +822,7 @@ def plan_qwen4(
             ram_total_mib = ram.total_mib
             ram_avail_mib = ram.available_mib
     elif ram_avail_mib is None and ram_total_mib is not None:
-        ram_avail_mib = int(round(ram_total_mib * 0.78))
+        ram_avail_mib = int(round(ram_total_mib * DEFAULT_RAM_AVAIL_RATIO))
 
     ple_plan = plan_ple_mode(
         ram_total_mib,
@@ -1337,7 +1084,7 @@ def plan_matrix_table(
         v_free = int(round(v_tot * 0.96)) if v_gb >= 24 else int(round(v_tot * 0.95))
         for r_gb in ram_tiers_gb:
             r_tot = int(r_gb * 1024)
-            r_avail = int(round(r_tot * 0.78))
+            r_avail = int(round(r_tot * DEFAULT_RAM_AVAIL_RATIO))
             p = plan_qwen4(
                 vram_total_mib=v_tot,
                 vram_free_mib=v_free,

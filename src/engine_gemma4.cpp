@@ -371,6 +371,8 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
 EngineGemma4::~EngineGemma4() {
   cudaStreamSynchronize(st_);
   drop_graphs();
+  steer_.clear();
+  if (steer_buf_) { cudaFree(steer_buf_); steer_buf_ = nullptr; }
   for (auto& row : bdr_.sgraph) for (cudaGraphExec_t& ge : row) if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
   if (h_wk_) cudaFreeHost(h_wk_);
   if (h_pin_) cudaFreeHost(h_pin_);
@@ -385,6 +387,7 @@ void EngineGemma4::drop_graphs() {
 }
 
 void EngineGemma4::reset() {
+  cancel_.clear();
   cudaStreamSynchronize(st_);
   pos_ = 0; last_M_ = 0; wk_set_ = false; ++sh_epoch_;
   launch_set_int(d_pos_, 0, st_);
@@ -547,6 +550,13 @@ void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool 
     launch_g4_post_attn_pre_mlp_a8(reinterpret_cast<long long*>(Y.o.part), us_, Y.o.tau, Y.o.signs_out,
                                    h_, Y.post_attn_ln, Y.pre_ffn_ln, eps_, Y.gate.signs_in, qx_, alpha_,
                                    norm_ss_, norm_cnt_, norm_ep_, max_co_m_, lo, M, st_);
+    if (YSKN_UNLIKELY(steer_.has_attn(l))) {
+      apply_steer_site(l, /*is_ffn=*/false, M);
+      // Y.o.part was already zeroed by xsum_combine above; re-running computes pre_ffn_ln(steered h_) -> qx_, alpha_.
+      launch_g4_post_attn_pre_mlp_a8(reinterpret_cast<long long*>(Y.o.part), us_, Y.o.tau, Y.o.signs_out,
+                                     h_, Y.post_attn_ln, Y.pre_ffn_ln, eps_, Y.gate.signs_in, qx_, alpha_,
+                                     norm_ss_, norm_cnt_, norm_ep_, max_co_m_, lo, M, st_);
+    }
 
     gemv_xsm({&Y.gate, &Y.up}, M);
     launch_g4_gelu_mul_a8(reinterpret_cast<long long*>(Y.gate.part), reinterpret_cast<long long*>(Y.up.part),
@@ -561,9 +571,23 @@ void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool 
     }
     const uint16_t* next_ln = (l + 1 < upto) ? L_[l + 1].ln1 : ((l + 1 == nlayers_ && head_mode != G4_HEAD_NONE) ? fnorm_ : nullptr);
     const int8_t* sg_next = (l + 1 < upto) ? L_[l + 1].q.signs_in : head_.signs_in;
+    const bool st_ffn = YSKN_UNLIKELY(steer_.has_ffn(l));
     launch_g4_post_mlp_next_ln_a8(reinterpret_cast<long long*>(Y.down.part), us_, Y.down.tau, Y.down.signs_out,
-                                  h_, Y.post_ffn_ln, Y.scalar, next_ln, eps_, sg_next, qx_, alpha_, cap_dst,
+                                  h_, Y.post_ffn_ln, Y.scalar, st_ffn ? nullptr : next_ln, eps_, sg_next, qx_, alpha_,
+                                  st_ffn ? nullptr : cap_dst,
                                   norm_ss_, norm_cnt_, norm_ep_, max_co_m_, lo, M, st_);
+    if (st_ffn) {
+      apply_steer_site(l, /*is_ffn=*/true, M);
+      if (cap_dst) {
+        cudaMemcpyAsync(cap_dst, h_, (size_t)M * H_ * sizeof(float), cudaMemcpyDeviceToDevice, st_);
+      }
+      if (next_ln) {
+        // Y.down.part was already zeroed by xsum_combine above; computes next_ln(steered h_) -> qx_, alpha_ without re-applying layer_scalar.
+        launch_g4_post_attn_pre_mlp_a8(reinterpret_cast<long long*>(Y.down.part), us_, Y.down.tau, Y.down.signs_out,
+                                       h_, Y.post_ffn_ln, next_ln, eps_, sg_next, qx_, alpha_,
+                                       norm_ss_, norm_cnt_, norm_ep_, max_co_m_, lo, M, st_);
+      }
+    }
   }
 
   g_pdl_rows = std::min(M, HM_);
@@ -649,6 +673,7 @@ int EngineGemma4::prefill(const int32_t* ids, int n) {
   ++sh_epoch_;
   int last_m = 0;
   for (int done = 0; done < n;) {
+    check_prefill_cancel("prefill");
     const int m = std::min(Mmax_, n - done);
     const bool last = (done + m == n);
     std::memcpy(h_pin_ + G4_PIN_IDS, ids + done, (size_t)m * 4);
@@ -659,11 +684,16 @@ int EngineGemma4::prefill(const int32_t* ids, int n) {
     pos_ += m;
     done += m;
     last_m = m;
+    if (!last) {
+      cudaStreamSynchronize(st_);
+      check_prefill_cancel("prefill");
+    }
   }
   cudaMemcpyAsync(h_pin_ + G4_PIN_AM, d_next8_ + (last_m - 1), 4, cudaMemcpyDeviceToHost, st_);
   cudaMemcpyAsync(d_toks_, d_next8_ + (last_m - 1), 4, cudaMemcpyDeviceToDevice, st_);
   launch_set_int(d_pos_, pos_, st_);
   cudaStreamSynchronize(st_);
+  check_prefill_cancel("prefill");
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) throw std::runtime_error(std::string("EngineGemma4::prefill: ") + cudaGetErrorString(e));
   last_M_ = 0;
@@ -677,6 +707,7 @@ int EngineGemma4::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, i
   ++sh_epoch_;
   int32_t first = 0;
   for (int done = 0; done < n;) {
+    check_prefill_cancel("prefill_rows");
     const int m = std::min(Mmax_, n - done);
     std::memcpy(h_pin_ + G4_PIN_IDS, ids + done, (size_t)m * 4);
     cudaMemcpyAsync(d_toks_, h_pin_ + G4_PIN_IDS, (size_t)m * 4, cudaMemcpyHostToDevice, st_);
@@ -687,12 +718,13 @@ int EngineGemma4::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, i
     if (top_ids) cudaMemcpyAsync(h_pin_ + G4_PIN_TI, top_idx_, (size_t)m * 32, cudaMemcpyDeviceToHost, st_);
     if (top_vals) cudaMemcpyAsync(h_pinf_ + G4_PINF_TV, top_val_, (size_t)m * 32, cudaMemcpyDeviceToHost, st_);
     cudaStreamSynchronize(st_);
-    if (out_argmax) std::memcpy(out_argmax + done, h_pin_ + G4_PIN_AM, (size_t)m * 4);
-    if (top_ids) std::memcpy(top_ids + (size_t)done * 8, h_pin_ + G4_PIN_TI, (size_t)m * 32);
-    if (top_vals) std::memcpy(top_vals + (size_t)done * 8, h_pinf_ + G4_PINF_TV, (size_t)m * 32);
-    first = h_pin_[G4_PIN_AM + m - 1];
     pos_ += m;
     done += m;
+    check_prefill_cancel("prefill_rows");
+    if (out_argmax) std::memcpy(out_argmax + (done - m), h_pin_ + G4_PIN_AM, (size_t)m * 4);
+    if (top_ids) std::memcpy(top_ids + (size_t)(done - m) * 8, h_pin_ + G4_PIN_TI, (size_t)m * 32);
+    if (top_vals) std::memcpy(top_vals + (size_t)(done - m) * 8, h_pinf_ + G4_PINF_TV, (size_t)m * 32);
+    first = h_pin_[G4_PIN_AM + m - 1];
   }
   cudaMemcpyAsync(d_toks_, &first, 4, cudaMemcpyHostToDevice, st_);
   launch_set_int(d_pos_, pos_, st_);
@@ -884,6 +916,60 @@ void EngineGemma4::set_suppress(const int32_t* ids, int n) {
   for (int i = 0; i < n; ++i) if (ids[i] >= 0 && ids[i] < V_) mask[(size_t)ids[i]] = 1;
   cudaMemcpy(suppressed_, mask.data(), (size_t)V_, cudaMemcpyHostToDevice);
   suppress_on_ = true;
+}
+
+void EngineGemma4::steer_add(const std::string& raw_spec) {
+  cudaStreamSynchronize(st_);
+  drop_graphs();
+  steer_.add_spec(raw_spec, LH_, nlayers_, st_, std::max(Pmax_, 512));
+  if (steer_.has_any() && !steer_buf_) {
+    const size_t bytes = (size_t)Pmax_ * (size_t)LH_ * sizeof(float);
+    const cudaError_t e = cudaMalloc(&steer_buf_, bytes);
+    if (e != cudaSuccess) {
+      steer_.clear();
+      throw std::runtime_error(std::string("EngineGemma4::steer_add: ") + cudaGetErrorString(e));
+    }
+  }
+}
+
+void EngineGemma4::steer_clear() noexcept {
+  if (st_) (void)cudaStreamSynchronize(st_);
+  drop_graphs();
+  steer_.clear();
+  if (steer_buf_) {
+    (void)cudaFree(steer_buf_);
+    steer_buf_ = nullptr;
+  }
+}
+
+size_t EngineGemma4::steer_vram_bytes() const noexcept {
+  return steer_.vram_bytes() + (steer_buf_ ? (size_t)Pmax_ * (size_t)LH_ * sizeof(float) : 0u);
+}
+
+void EngineGemma4::apply_steer_site(int layer, bool is_ffn, int M) {
+  if (M <= 0) return;
+  if (M == 1) {
+    if (is_ffn) steer_.apply_ffn<float>(layer, h_, 1, st_);
+    else steer_.apply_attn<float>(layer, h_, 1, st_);
+    return;
+  }
+  const size_t row_bytes = (size_t)LH_ * sizeof(float);
+  const size_t h_pitch = (size_t)H_ * sizeof(float);
+  cudaMemcpy2DAsync(steer_buf_, row_bytes, h_, h_pitch, row_bytes, (size_t)M, cudaMemcpyDeviceToDevice, st_);
+  if (is_ffn) steer_.apply_ffn<float>(layer, steer_buf_, M, st_);
+  else steer_.apply_attn<float>(layer, steer_buf_, M, st_);
+  cudaMemcpy2DAsync(h_, h_pitch, steer_buf_, row_bytes, row_bytes, (size_t)M, cudaMemcpyDeviceToDevice, st_);
+}
+
+void EngineGemma4::abort_prefill_cancelled(const char* where) {
+  (void)cudaStreamSynchronize(st_);
+  live_drop();
+  last_M_ = 0;
+  wk_set_ = false;
+  ++sh_epoch_;
+  launch_set_int(d_pos_, pos_, st_);
+  (void)cudaStreamSynchronize(st_);
+  throw std::runtime_error(std::string("EngineGemma4::") + where + " cancelled");
 }
 
 void EngineGemma4::set_opt(int key, int value) {

@@ -12,6 +12,16 @@
 #include "model.hpp"
 #include "q35.hpp"
 #include "args.hpp"
+#include "core/cancel_token.hpp"
+#include "core/steer_hook.cuh"
+
+#ifndef YSKN_UNLIKELY
+#  if defined(__GNUC__) || defined(__clang__)
+#    define YSKN_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  else
+#    define YSKN_UNLIKELY(x) (!!(x))
+#  endif
+#endif
 
 namespace yskn {
 
@@ -124,6 +134,14 @@ public:
   void set_specx_scope(bool on) { specx_scope_ = on; }
   void set_opt(int key, int value);
   void set_suppress(const int32_t* ids, int n);
+  void request_cancel() noexcept { cancel_.request(); }
+  void clear_cancel() noexcept { cancel_.clear(); }
+  bool is_cancelled() const noexcept { return cancel_.is_cancelled(); }
+  void steer_add(const std::string& raw_spec);
+  void steer_clear() noexcept;
+  int  steer_count() const noexcept { return steer_.count(); }
+  bool steer_active() const noexcept { return steer_.has_any(); }
+  size_t steer_vram_bytes() const noexcept;
   float time_verify(int M, int mask, int iters);
 
   // Block drafter
@@ -283,6 +301,15 @@ private:
 
   cudaStream_t st_ = nullptr;
   std::map<int, cudaGraphExec_t> pgraph_;
+
+  yskn::core::CancelToken cancel_;
+  yskn::core::SteerHook steer_;
+  float* steer_buf_ = nullptr;
+  void apply_steer_site(int layer, bool is_ffn, int M);
+  void check_prefill_cancel(const char* where) {
+    if (YSKN_UNLIKELY(cancel_.is_cancelled())) abort_prefill_cancelled(where);
+  }
+  [[noreturn]] void abort_prefill_cancelled(const char* where);
 };
 
 }  // namespace yskn

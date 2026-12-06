@@ -115,41 +115,25 @@ struct Q35AttnPostArgs { const float *part_q, *part_k, *part_v; const float *tau
                          uint16_t* kps_bf16 = nullptr; uint16_t* vps_bf16 = nullptr;
                          yskn_kvx::KvxLayerDesc kvx{}; int tp = 1; };   
 void launch_q35_attn_post(const Q35AttnPostArgs&, cudaStream_t);
-void launch_q35_kvx_extract_raw(const Q35AttnPostArgs&, uint16_t* d_q, uint16_t* d_k, uint16_t* d_v, uint16_t* d_g, cudaStream_t);
-void launch_tb_requant(const Q35AttnPostArgs&, cudaStream_t);   
-// multi-stream pass (at most 16 rows): the KV containers of each stream (by slot); the rows of a staged (packed) layer go through
-// the shared staging rows as in a single-request pass
-struct Q35AttnPostMs { Q35MsRows ms; int8_t* const* k8 = nullptr; float* const* ks = nullptr; int8_t* const* v8 = nullptr; float* const* vs = nullptr;
-                       uint8_t* const* kp = nullptr; float* const* kps = nullptr; uint8_t* const* vp = nullptr; float* const* vps = nullptr;
+// multi-stream pass (at most 16 rows): the KV containers of each stream (by slot)
+struct Q35AttnPostMs { Q35MsRows ms; uint8_t* const* kp = nullptr; uint8_t* const* vp = nullptr;
                        uint16_t* const* kps_bf16 = nullptr; uint16_t* const* vps_bf16 = nullptr;
                        uint16_t* const* ksink = nullptr; uint16_t* const* vsink = nullptr;
                        uint16_t* const* kring = nullptr; uint16_t* const* vring = nullptr; };
 void launch_q35_attn_post_ms(const Q35AttnPostArgs&, const Q35AttnPostMs&, cudaStream_t);
-void launch_tb_requant_ms(const Q35AttnPostArgs&, const Q35AttnPostMs&, cudaStream_t);
 void launch_q35_rope_table(float2* out, int max_ctx, cudaStream_t, int pm = 0, bool yarn2 = false);
 void launch_q35_visual_rope(float2* out, int max_ctx, const int* positions, int n, int delta, cudaStream_t, int pm, bool yarn2 = false);
 void launch_q35_visual_embed(uint16_t* rows, const uint16_t* table, const int* ids,
                             const uint16_t* features, const int* map, const int* pos,
                             int M, int max_ctx, cudaStream_t);
 
-
 void q35_set_pm(int on, cudaStream_t st);
-void q35_flow_set_pm(int on, cudaStream_t st);
-void pfa_set_pm(int on, cudaStream_t st);
-
-
 
 struct Q35AttnArgs { const uint16_t* q16; const uint16_t* kc; const uint16_t* vc; int max_ctx; int M; const int* d_pos; int splits;
                      float* pm; float* pl; float* pacc; int early;
-                     const int8_t* k8 = nullptr; const int8_t* v8 = nullptr; const float* ks = nullptr; const float* vs = nullptr;   
-                     int splits_short = 0, long_len = 0;    
-                     int vsp = 0; int kv_fp16 = 0; int tp = 1; };                       
-void launch_q35_attention(const Q35AttnArgs&, cudaStream_t);
-
-void launch_q35_fa(const Q35AttnArgs&, cudaStream_t);
-
-
-void launch_q35_atx(const Q35AttnArgs&, const uint8_t* wk, cudaStream_t);
+                     const int8_t* k8 = nullptr; const int8_t* v8 = nullptr; const float* ks = nullptr; const float* vs = nullptr;
+                     int splits_short = 0, long_len = 0;
+                     int vsp = 0; int kv_fp16 = 0; int tp = 1; };
 
 struct Q35AtxKvxArgs {
   Q35AttnArgs    a;
@@ -253,11 +237,8 @@ struct Q35CombineArgs { const float* pm; const float* pl; const float* pacc; int
                         uint16_t* x_out = nullptr;
                         yskn_kvx::KvxLayerDesc kvx{}; int tp = 1; };   
 void launch_q35_combine(const Q35CombineArgs&, cudaStream_t);
+void launch_q35_head_first_combine(const Q35CombineArgs&, cudaStream_t);
 void launch_q35_combine_ms(const Q35CombineArgs&, const int* pos, cudaStream_t);   // multi-stream pass: pos[r] = the position of row r
-
-
-void launch_q35_kz(const Q35AttnArgs&, const uint8_t* wk, cudaStream_t);
-void launch_q35_kz_combine(const Q35CombineArgs&, float* dbg, cudaStream_t);
 
 struct Q35MlpArgs { const float *part_g, *part_u; const float *tau_g, *tau_u; int nw_g, nw_u; const int8_t *sg_g, *sg_u; int M; int F;
                     const int8_t* sg_in; int8_t* qx; float* alpha; Q35Xsm xsm; Q35Pf pf; int lo = 0;
@@ -279,7 +260,6 @@ void launch_q35_mtp_log(const int* top_i, const float* top_v, const int* ids, in
 void launch_wk_conv(const Q35ConvArgs&, const uint8_t* wk, cudaStream_t);
 void launch_wk_state(const Q35StateArgs&, const uint8_t* wk, cudaStream_t);
 void launch_wk_attn_post(const Q35AttnPostArgs&, const uint8_t* wk, cudaStream_t);
-void launch_wk_attention(const Q35AttnArgs&, const uint8_t* wk, cudaStream_t);
 struct WkCopy { unsigned long long ptr; int row_bytes; int kind; };   
                                                                    
 void launch_wk_promote(const WkCopy* tab, int n, int src, int dst, int base, int max_ctx, cudaStream_t, int kvh_n = Q35_KVH);
@@ -297,13 +277,6 @@ struct Q35EmbArgs { const uint32_t* codes; int K; const uint16_t* lut16; const u
 void launch_q35_embed(const Q35EmbArgs&, int M, cudaStream_t);
 
 void launch_q35_pos_slices(const int* base, int* out, int n, int step, cudaStream_t);
-
-struct Q35ChkStats { unsigned long long checks, eq_fail, range_fail; unsigned first_set; int first_tensor, first_row, pad;
-                        unsigned long long first_lhs, first_rhs, first_viol; };
-struct Q35ChkArgs { const unsigned long long* acc; const int8_t* qx; const float* alpha; const long long* c; int N, Kc; unsigned long long key;
-                       int w_max; int tensor; Q35ChkStats* st; };
-void launch_q35_chk(const Q35ChkArgs&, int M, cudaStream_t);
-void launch_q35_chk_fault(unsigned long long* acc, int kind, int row, int bit, cudaStream_t);
 
 // drafter rows of several streams in one block (multi-stream pass)
 struct BdrMs {

@@ -296,6 +296,33 @@ YSKN_Q4_API int32_t         yskn_q4_set_suppress(yskn_q4_engine* e,
                                                  const int32_t* ids,
                                                  int32_t n);
 
+/* =========================================================================
+ * Self-Check v2 Teacher-Forcing NLL & M=1 vs M=8 Verification Extensions
+ * (Additive — 100% backward compatible with ABI v1; optional on legacy DLLs.)
+ * ========================================================================= */
+/* Teacher-forcing NLL evaluation over `tokens[0..n_tokens-1]` starting from current KV pos.
+   Feeds `tokens[0..n_tokens-2]` (prefilling `tokens[0..eval_start-1]` and running verify_m8
+   chunks over `tokens[eval_start..n_tokens-2]`) and writes per-position target NLL, argmax,
+   optional top1-top2 margin, and total count of NaN/Inf logits detected across evaluated rows. */
+YSKN_Q4_API int32_t         yskn_q4_verify_nll(yskn_q4_engine* eng,
+                                               const int32_t* tokens,
+                                               int32_t n_tokens,
+                                               int32_t eval_start,
+                                               float* nll_out,
+                                               int32_t* argmax_out,
+                                               float* margin_out,
+                                               int32_t* nonfinite_out);
+
+/* Evaluate `n` tokens (`1 <= n <= 8`) in a single verify_m8 batch from current KV pos,
+   committing those `n` tokens into engine state and copying all `n` logit rows
+   `[n, vocab_size]` (if non-NULL), greedy `argmax_out[n]`, and `top1_val_out[n]` to host. */
+YSKN_Q4_API int32_t         yskn_q4_verify_batch_logits(yskn_q4_engine* eng,
+                                                        const int32_t* tokens,
+                                                        int32_t n,
+                                                        float* logits_out,
+                                                        int32_t* argmax_out,
+                                                        float* top1_val_out);
+
 #ifdef __cplusplus
 }
 #endif

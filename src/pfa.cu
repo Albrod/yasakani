@@ -4,10 +4,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include "kernels.hpp"
-#include "pm_math.cuh"
 namespace yskn {
-__constant__ int pfa_pm_on;                                                                        
-void pfa_set_pm(int on, cudaStream_t st) { cudaMemcpyToSymbolAsync(pfa_pm_on, &on, sizeof(int), 0, cudaMemcpyHostToDevice, st); }
 
 
 
@@ -176,7 +173,7 @@ __global__ void __launch_bounds__(pfa_maxt<LB>(), pfa_minb<LB>()) pfa_kernel(Gem
       float rr = 0.f;                                                              
       if (P.xsm_S && tk < M) { const float* S = P.xsm_S + (size_t)tk * P.xsm_sst; float sum = 0.f;
         for (int b = 0; b < P.xsm_nb; ++b) sum = __fadd_rn(sum, S[b]);
-        const float a = __fadd_rn(__fdiv_rn(sum, P.xsm_n), P.xsm_eps); rr = pfa_pm_on ? pm_rsqrt(a) : rsqrtf(a); }
+        const float a = __fadd_rn(__fdiv_rn(sum, P.xsm_n), P.xsm_eps); rr = rsqrtf(a); }
       s_rr[i] = rr;
     }
     __syncthreads();

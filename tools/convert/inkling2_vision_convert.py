@@ -39,6 +39,13 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
+if __package__:
+    from . import vision_common as _vc
+else:
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import vision_common as _vc
+
 WEIGHT_NAMES = ("model-00001-of-00001.safetensors", "model.safetensors")
 CHUNK = 1 << 24
 # The bullet added to NOTICE, wrapped like the other bullets of that file (about 120 characters, two-space continuation).
@@ -67,11 +74,7 @@ def say(*a) -> None:
 
 
 def sha256_of(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(CHUNK), b""):
-            h.update(block)
-    return h.hexdigest()
+    return _vc.sha256_file(path, chunk_bytes=CHUNK)
 
 
 def read_json(path: Path, what: str) -> dict:
@@ -86,9 +89,7 @@ def read_json(path: Path, what: str) -> dict:
 
 def write_text_replace(path: Path, text: str) -> None:
     """Write a small text file through a temporary file in the same folder and a rename."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    _vc.atomic_write_text(path, text)
 
 
 def source_revision(src: Path, weights: str, given: str = None) -> str:
@@ -167,17 +168,10 @@ def plan(src: Path, dst: Path, revision: str = None):
 
 
 def range_sha256(path: Path, begin: int, end: int) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        f.seek(begin)
-        left = end - begin
-        while left:
-            b = f.read(min(CHUNK, left))
-            if not b:
-                raise SystemExit("%s ends inside the image tower (truncated)" % path.name)
-            h.update(b)
-            left -= len(b)
-    return h.hexdigest()
+    try:
+        return _vc.sha256_range(path, begin, end - begin, chunk_bytes=CHUNK)
+    except EOFError:
+        raise SystemExit("%s ends inside the image tower (truncated)" % path.name)
 
 
 def write(src: Path, dst: Path, p: dict) -> dict:

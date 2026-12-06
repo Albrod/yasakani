@@ -70,8 +70,6 @@ void launch_q4_lm_head_tc_m8_argmax(const Q4Weight& w, const float* x, const __h
                                     const int32_t* qx_opt, const float* xsc_opt,
                                     float* logits_8, float* cta_val_8x1024, int32_t* cta_idx_8x1024,
                                     int32_t* out_toks_8, int T, cudaStream_t s);
-void launch_q4_copy_commit_logits(const float* logits_8, float* logits_1, int V,
-                                  const int32_t* d_n_commit, cudaStream_t s);
 void launch_q4_gdn_qkvz_ab(const Q4Weight& qkvz, const Q4Weight& ab_bf16,
                            const float* x, const __half* x_h,
                            float* qkvz_out, float* ab_out, int T, cudaStream_t s);
@@ -127,7 +125,6 @@ void launch_q4_hc_combine_norm(float* H, const float* y, const float* inj4,
 void launch_q4_hc_post_down_inj(float* lo, __half* lo_h, float* inj_opt, int T, cudaStream_t s);
 void launch_q4_hc_post_up_mix(const float* gate_8192, const float* Hn,
                               float* x_out, __half* x_h_out, int T, cudaStream_t s);
-void launch_q4_stream_mean(const float* H, float* out_2048, int T, cudaStream_t s);
 
 struct PleGpuMeta {
   const uint8_t* d_ple_fp8 = nullptr;  // PLE8 raw bytes OR PLE4 66B/row records
@@ -147,8 +144,6 @@ void launch_q4_ple_gate_conv(
     const float* conv_w, float* conv_state,
     float* gv_buf, float* gvn_buf,
     int T, float eps, cudaStream_t s, bool write_state = true);
-void launch_q4_ple_conv_rollback(const float* orig_conv_st, const float* gv_8, float* conv_state,
-                                 int n_commit, cudaStream_t s);
 void launch_q4_ple_commit_all(float* conv_state, const float* gvn_8, const int32_t* d_ids,
                               int32_t* d_ple_ctx2, const int32_t* d_n_commit, cudaStream_t s);
 
@@ -184,9 +179,6 @@ void launch_q4_gdn_norm_gate_lnord_rot(
 void launch_q4_gdn_norm_gate_q8(
     const float* core, const float* qkvz_12288, const float* raw_norm_w,
     int32_t* qx_out, float* xsc_out, int T, float eps, cudaStream_t s);
-void launch_q4_gdn_verify_save_qkvz8(const float* qkvz_12288, float* dst_8x8192, int T, cudaStream_t s);
-void launch_q4_gdn_conv_rollback_layer(const float* orig_conv_st, const float* qkvz_8x8192,
-                                       float* conv_state, int n_commit, cudaStream_t s);
 
 // ---- Qwen Sparse Attention + Indexer + RotG4-256 (`q4_qsa_rotg4.cu`) ----
 struct Q4QsaVerifyMeta {
@@ -218,15 +210,6 @@ void launch_q4_qsa_rotg4_snap_all(const Q4QsaVerifyMeta* d_metas, const int32_t*
                                   int n_qsa, cudaStream_t s);
 void launch_q4_qsa_restore_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_pos0,
                                const int32_t* d_n_commit, int n_qsa, cudaStream_t s);
-
-void launch_q4_qsa_rotg4_snap8(Q4RotG4Layer rotg4, int pos0, int32_t* snap_rtag8,
-                               uint16_t* snap_rk8, uint16_t* snap_rv8, cudaStream_t s);
-void launch_q4_qsa_rotg4_restore8(Q4RotG4Layer rotg4, int pos0, int n_commit,
-                                  const int32_t* snap_rtag8, const uint16_t* snap_rk8,
-                                  const uint16_t* snap_rv8, cudaStream_t s);
-void launch_q4_qsa_idx_restore_slot(
-    const float* idx_tail_k_snap8, const int32_t* idx_tail_meta_snap8, int slot_idx,
-    float* idx_tail_k, int32_t* idx_tail_pos0, int32_t* idx_tail_len, cudaStream_t s);
 
 void launch_q4_qsa_index_select(
     const float* iq, const uint8_t* idx_kp_fp8, const float* idx_kp_sc,

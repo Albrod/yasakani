@@ -23,27 +23,39 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ._native import YasakaniError
+from .models_catalog import build_gpu_projection
+from .resource_plan import (
+    DeviceInfo as _RpDeviceInfo,
+    DeviceTopology as _RpDeviceTopology,
+    MemoryProfile as _RpMemoryProfile,
+    choose_with_optional_head as _rp_choose_with_optional_head,
+    fit_raw_tokens as _rp_fit_raw_tokens,
+    single_device_topology as _rp_single_topology,
+    vram_budget_fit as _rp_vram_budget_fit,
+)
+
+_GPU_PROJ = build_gpu_projection()
 
 MIB = 1 << 20
-KV_BYTES_PER_TOKEN = 18000            # 4-bit RotG4 KV cache (default since 0.5.0): 17,408 B + 256 B position table & rounding per token
-KV5_BYTES_PER_TOKEN = 18000           # alias of KV_BYTES_PER_TOKEN kept for compatibility (RotG4 replaced KV8 and KV5 in 0.5.0)
-CONTEXT_STEP = 16384                  # a chosen context is a multiple of this
-MIN_CONTEXT = 16384                   # below this the model is not opened
-HEAD_OFF_BELOW = 65536                # under this, the draft model's output head is left out to make room
-MARGIN_MIB = 512                      # the desktop's drift, CUDA graphs, Qwen3.8 image input (at most about 84 MiB), rounding
-OVERHEAD_MIB = {"fastest": 2180, "quality": 2380}    # GPU memory above the three model files (0.5.0 RotG4 sink/local ring included)
-QUALITY_WEIGHTS_MIB = 11000           # weights larger than this are counted with the overhead of the quality model (also the
-                                      # max-quality model: after load it used 3,182 MiB more than the quality model on the
-                                      # RTX 5090, and its weights file is 3,203 MiB larger)
-FULL_CONTEXT_MIN_TOTAL_MIB = 30000    # cards with this much memory keep the model's own context (as before 0.1.3)
-YARN2_MAX_CTX = 524288                # experimental --yarn2 context limit (2x the model's native 262,144 tokens)
-BIG_CARD_LOAD_EXTRA_MIB = 700         # extra load memory of runtime.py's 2048/8192 defaults over SMALL_CARD_ENV (about 0.6-0.7 GB)
+KV_BYTES_PER_TOKEN = _GPU_PROJ["KV_BYTES_PER_TOKEN"]                  # 4-bit RotG4 KV cache (default since 0.5.0): 17,408 B + 256 B position table & rounding per token
+KV5_BYTES_PER_TOKEN = _GPU_PROJ["KV5_BYTES_PER_TOKEN"]                # alias of KV_BYTES_PER_TOKEN kept for compatibility (RotG4 replaced KV8 and KV5 in 0.5.0)
+CONTEXT_STEP = _GPU_PROJ["CONTEXT_STEP"]                              # a chosen context is a multiple of this
+MIN_CONTEXT = _GPU_PROJ["MIN_CONTEXT"]                                # below this the model is not opened
+HEAD_OFF_BELOW = _GPU_PROJ["HEAD_OFF_BELOW"]                          # under this, the draft model's output head is left out to make room
+MARGIN_MIB = _GPU_PROJ["MARGIN_MIB"]                                  # the desktop's drift, CUDA graphs, Qwen3.8 image input (at most about 84 MiB), rounding
+OVERHEAD_MIB = dict(_GPU_PROJ["OVERHEAD_MIB"])                        # GPU memory above the three model files (0.5.0 RotG4 sink/local ring included)
+QUALITY_WEIGHTS_MIB = _GPU_PROJ["QUALITY_WEIGHTS_MIB"]                # weights larger than this are counted with the overhead of the quality model (also the
+                                                                      # max-quality model: after load it used 3,182 MiB more than the quality model on the
+                                                                      # RTX 5090, and its weights file is 3,203 MiB larger)
+FULL_CONTEXT_MIN_TOTAL_MIB = _GPU_PROJ["FULL_CONTEXT_MIN_TOTAL_MIB"]  # cards with this much memory keep the model's own context (as before 0.1.3)
+YARN2_MAX_CTX = _GPU_PROJ["YARN2_MAX_CTX"]                            # experimental --yarn2 context limit (2x the model's native 262,144 tokens)
+BIG_CARD_LOAD_EXTRA_MIB = _GPU_PROJ["BIG_CARD_LOAD_EXTRA_MIB"]        # extra load memory of runtime.py's 2048/8192 defaults over SMALL_CARD_ENV (about 0.6-0.7 GB)
 # Cards with less than FULL_CONTEXT_MIN_TOTAL_MIB keep the prompt-reading sizes of 0.1.7: OVERHEAD_MIB was measured with them.  The
 # larger defaults of runtime.py (2,048 rows per pass, 8,192 rows of layer work area) take about 0.6 to 0.7 GB more at load.
 SMALL_CARD_ENV = {"YSKN_Q35_PMAX": "1024", "YSKN_Q35_LAYER_ROWS": "4096"}
-COMPACT_WEIGHTS_MIB = 8400            # 12 GB-class compact weights (<= 8,400 MiB, e.g. qwen38_27b_12gb.yskn = 7,791 MiB)
-COMPACT_MIN_TOTAL_MIB = 11500         # "12 GB": RTX 3060 / 4070 / 4070 SUPER / 4070 Ti / 5070 / A2000 12 GB (compact model only)
-TIGHT_OVERHEAD_MIB = 1730             # GPU memory above weights + draft with TIGHT_CARD_ENV and head off (0.5.0 RotG4 sidecars included)
+COMPACT_WEIGHTS_MIB = _GPU_PROJ["COMPACT_WEIGHTS_MIB"]                # 12 GB-class compact weights (<= 8,400 MiB, e.g. qwen38_27b_12gb.yskn = 7,791 MiB)
+COMPACT_MIN_TOTAL_MIB = _GPU_PROJ["COMPACT_MIN_TOTAL_MIB"]            # "12 GB": RTX 3060 / 4070 / 4070 SUPER / 4070 Ti / 5070 / A2000 12 GB (compact model only)
+TIGHT_OVERHEAD_MIB = _GPU_PROJ["TIGHT_OVERHEAD_MIB"]                  # GPU memory above weights + draft with TIGHT_CARD_ENV and head off (0.5.0 RotG4 sidecars included)
 # On a 12 GB-class card (< MIN_TOTAL_MIB) running a compact model (<= COMPACT_WEIGHTS_MIB), the engine drops its larger prefill/head
 # scratch areas so 16K-32K RotG4 KV fits alongside the drafter without spilling into Windows shared memory.
 TIGHT_CARD_ENV = {
@@ -65,33 +77,35 @@ TIGHT_CARD_ENV = {
 PREFILL_MODES = ("auto", "new", "old")
 PREFILL_MODE_ENV = "YASAKANI_PREFILL"
 OLD_PREFILL_ENV = dict(SMALL_CARD_ENV, YSKN_Q35_PF_V2="0")
-NEW_PREFILL_AREA_MIB = 579            # the work area the new prompt reading makes at the sizes of SMALL_CARD_ENV, at the first long
-                                      # prompt, and keeps until the model is closed (the engine reports 607,322,112 B; measured on an
-                                      # RTX 5090 shown as a 24 GB and a 16 GB card: +569 and +607 MiB at the peak)
-NEW_PREFILL_SPARE_MIB = 1024          # the engine makes that area only with this much to spare, else it reads prompts without it (slower, same output)
-NEW_PREFILL_CUDA_GAP_MIB = 566        # CUDA reported this much less free memory than nvidia-smi on the PC of the measurements (the
-                                      # RTX 5090, Windows 11); the engine asks CUDA, the planners ask nvidia-smi
-NEW_PREFILL_RESERVE_MIB = 1800        # what the planners leave free for it: area + spare + gap - MARGIN_MIB, and about 100 MiB of room
-AUTO_NEW_MIN_TOTAL_MIB = 22000        # 0.3.4: "24 GB" cards, where auto takes the new reading beside a given context that leaves
-                                      # NEW_PREFILL_RESERVE_MIB free (a user's RTX 3090 Ti, 24,563 MiB, --max-ctx 40,960 to 131,072:
-                                      # 1.39-1.40x as fast, the same self-check numbers; at 262,144 the engine found no room, #24)
+NEW_PREFILL_AREA_MIB = _GPU_PROJ["NEW_PREFILL_AREA_MIB"]              # the work area the new prompt reading makes at the sizes of SMALL_CARD_ENV, at the first long
+                                                                      # prompt, and keeps until the model is closed (the engine reports 607,322,112 B; measured on an
+                                                                      # RTX 5090 shown as a 24 GB and a 16 GB card: +569 and +607 MiB at the peak)
+NEW_PREFILL_SPARE_MIB = _GPU_PROJ["NEW_PREFILL_SPARE_MIB"]            # the engine makes that area only with this much to spare, else it reads prompts without it (slower, same output)
+NEW_PREFILL_CUDA_GAP_MIB = _GPU_PROJ["NEW_PREFILL_CUDA_GAP_MIB"]      # CUDA reported this much less free memory than nvidia-smi on the PC of the measurements (the
+                                                                      # RTX 5090, Windows 11); the engine asks CUDA, the planners ask nvidia-smi
+NEW_PREFILL_RESERVE_MIB = _GPU_PROJ["NEW_PREFILL_RESERVE_MIB"]        # what the planners leave free for it: area + spare + gap - MARGIN_MIB, and about 100 MiB of room
+AUTO_NEW_MIN_TOTAL_MIB = _GPU_PROJ["AUTO_NEW_MIN_TOTAL_MIB"]          # 0.3.4: "24 GB" cards, where auto takes the new reading beside a given context that leaves
+                                                                      # NEW_PREFILL_RESERVE_MIB free (a user's RTX 3090 Ti, 24,563 MiB, --max-ctx 40,960 to 131,072:
+                                                                      # 1.39-1.40x as fast, the same self-check numbers; at 262,144 the engine found no room, #24)
 # --edit-copy (or YASAKANI_EDIT_COPY): on | off, passed to the engine as YSKN_EDIT_COPY=1 / 0.  EDIT_COPY_DEFAULT is the default when
 # neither is given; changing it is all it takes to change the default.
 EDIT_COPY_MODES = ("on", "off")
 EDIT_COPY_ENV = "YASAKANI_EDIT_COPY"
 EDIT_COPY_DEFAULT = "on"
-MIN_TOTAL_MIB = 15000                 # "16 GB": the smallest cards the released models fit on (fastest model only)
-QUALITY_MIN_TOTAL_MIB = 23000         # "24 GB": the quality and the max-quality model need this much
-LINUX_EXTRA_MARGIN_MIB = 512          # extra driver/compositor safety margin on Linux GPUs under QUALITY_MIN_TOTAL_MIB (issue #37)
-GEMMA4_KV_BYTES_PER_TOKEN = 22016     # Gemma 4 31B global RotG4 4-bit KV (0.5.0): 10 layers x 2 (K,V) x 4 heads x 272 B + 256 B pos table
-GEMMA4_OVERHEAD_MIB = 4300            # 50 sliding-window layers (1,600 MiB fixed) + RotG4 sink/local ring (88 MiB) + scratch/graphs/drafter (~2,600 MiB)
-HEAD_SLOWER = "about 3%"              # each pass without the output head, measured on the RTX 5090
+MIN_TOTAL_MIB = _GPU_PROJ["MIN_TOTAL_MIB"]                            # "16 GB": the smallest cards the released models fit on (fastest model only)
+QUALITY_MIN_TOTAL_MIB = _GPU_PROJ["QUALITY_MIN_TOTAL_MIB"]            # "24 GB": the quality and the max-quality model need this much
+LINUX_EXTRA_MARGIN_MIB = _GPU_PROJ["LINUX_EXTRA_MARGIN_MIB"]          # extra driver/compositor safety margin on Linux GPUs under QUALITY_MIN_TOTAL_MIB (issue #37)
+GEMMA4_KV_BYTES_PER_TOKEN = _GPU_PROJ["GEMMA4_KV_BYTES_PER_TOKEN"]    # Gemma 4 31B global RotG4 4-bit KV (0.5.0): 10 layers x 2 (K,V) x 4 heads x 272 B + 256 B pos table
+GEMMA4_OVERHEAD_MIB = _GPU_PROJ["GEMMA4_OVERHEAD_MIB"]                # 50 sliding-window layers (1,600 MiB fixed) + RotG4 sink/local ring (88 MiB) + scratch/graphs/drafter (~2,600 MiB)
+HEAD_SLOWER = "about 3%"                                              # each pass without the output head, measured on the RTX 5090
 # serve --parallel N (experimental): the carrier and every one of the N stream slots hold the KV of a whole context
-POSITION_TABLE_BYTES = 256            # the carrier's position table per token of context (the rest of KV_BYTES_PER_TOKEN is its KV)
-SLOT_ALLOC_MIB = 64                   # one slot takes this much more than the engine counts (yskn_ms_info): the driver rounds the
-                                      # slot's many buffers up (measured 32 to 48 MiB per slot on the RTX 5090)
-SLOT_MIB = 336                        # one slot besides its KV (recurrent states, histories, RotG4 sink/ring, drafter memory): 256.8 MiB + SLOT_ALLOC_MIB, rounded up
-PARALLEL_MAX = 64                     # stream slots at most (the engine's limit)
+POSITION_TABLE_BYTES = _GPU_PROJ["POSITION_TABLE_BYTES"]              # the carrier's position table per token of context (the rest of KV_BYTES_PER_TOKEN is its KV)
+SLOT_ALLOC_MIB = _GPU_PROJ["SLOT_ALLOC_MIB"]                          # one slot takes this much more than the engine counts (yskn_ms_info): the driver rounds the
+                                                                      # slot's many buffers up (measured 32 to 48 MiB per slot on the RTX 5090)
+SLOT_MIB = _GPU_PROJ["SLOT_MIB"]                                      # one slot besides its KV (recurrent states, histories, RotG4 sink/ring, drafter memory): 256.8 MiB + SLOT_ALLOC_MIB, rounded up
+PARALLEL_MAX = _GPU_PROJ["PARALLEL_MAX"]                              # stream slots at most (the engine's limit)
+FAST_AUTO_CAPS = _GPU_PROJ["FAST_AUTO_CAPS"]                          # NVIDIA compute capabilities with fast-path auto enabled (including Spark sm_121)
+FAST_AUTO_ROCM_PREFIXES = _GPU_PROJ["FAST_AUTO_ROCM_PREFIXES"]        # AMD ROCm Wave32 targets with fast-path auto enabled
 
 QUERY_FIELDS = ("index", "uuid", "name", "compute_cap", "memory.total", "memory.used", "driver_version")
 _TESTED = re.compile(r"(^|\s)RTX 5090$")
@@ -129,6 +143,11 @@ class GpuInfo:
     def is_v100(self) -> bool:
         """True for NVIDIA Tesla V100 (Volta, compute capability 7.0)."""
         return self.compute_cap == (7, 0) or ("v100" in self.name.lower())
+
+    @property
+    def is_spark(self) -> bool:
+        """True for NVIDIA DGX Spark / GB10 (compute capability 12.1)."""
+        return (not self.is_rocm) and self.compute_cap == (12, 1)
 
     @property
     def backend(self) -> str:
@@ -702,10 +721,11 @@ def numbering(environ: Optional[Mapping[str, str]] = None, gpus: Optional[Sequen
         ", ".join(str(i) for i in missing))
 
 
-def tp_devices(environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[int, int]]:
-    """0.6.0: the 2-GPU tensor-parallel device pair requested by ``YSKN_DEVICES`` or ``YSKN_TP=2``, or None for single-GPU.
+def tp_devices(environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[int, ...]]:
+    """Tensor-parallel device tuple requested by ``YSKN_DEVICES`` or ``YSKN_TP=N`` (``N >= 2``), or None for single-GPU.
 
-    Matches ``parse_tp_env_devices`` in ``src/engine35.cpp`` and ``src/inkling2/ink2_engine.cpp``."""
+    Matches ``parse_tp_env_devices`` in ``src/engine35.cpp`` and ``src/inkling2/ink2_engine.cpp`` for ``TP=2`` and
+    generalizes cleanly to arbitrary ``TP=N``."""
     env = os.environ if environ is None else environ
     ds = (env.get("YSKN_DEVICES") or "").strip()
     if ds:
@@ -716,20 +736,26 @@ def tp_devices(environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[in
                 parsed.append(int(x))
             except ValueError:
                 return None
-        return (parsed[0], parsed[1]) if len(parsed) >= 2 else None
-    if (env.get("YSKN_TP") or "").strip() == "2":
-        return (0, 1)
+        return tuple(parsed) if len(parsed) >= 2 else None
+    raw_tp = (env.get("YSKN_TP") or "").strip()
+    if raw_tp:
+        try:
+            n_tp = int(raw_tp)
+        except ValueError:
+            return None
+        if n_tp >= 2:
+            return tuple(range(n_tp))
     return None
 
 
-def tp_multi_gpu(environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[int, int]]:
-    """Like :func:`tp_devices`, but only when two distinct GPUs are selected (excludes same-GPU ``0,0`` test mode)."""
-    pair = tp_devices(environ)
-    return pair if pair is not None and pair[0] != pair[1] else None
+def tp_multi_gpu(environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[int, ...]]:
+    """Like :func:`tp_devices`, but only when all selected GPUs are distinct (excludes same-GPU ``0,0`` test mode)."""
+    devs = tp_devices(environ)
+    return devs if devs is not None and len(set(devs)) == len(devs) else None
 
 
-def tp_worst(det: Detected, pair: Tuple[int, int], environ: Optional[Mapping[str, str]] = None) -> Optional[GpuInfo]:
-    """Conservative GPU memory summary across the two distinct GPUs of ``pair`` (falls back to ``det.worst()``)."""
+def tp_worst(det: Detected, pair: Sequence[int], environ: Optional[Mapping[str, str]] = None) -> Optional[GpuInfo]:
+    """Conservative GPU memory summary across the distinct GPUs of ``pair`` (falls back to ``det.worst()``)."""
     env = os.environ if environ is None else environ
     seen = set()
     cands: List[GpuInfo] = []
@@ -743,17 +769,19 @@ def tp_worst(det: Detected, pair: Tuple[int, int], environ: Optional[Mapping[str
     return Detected(gpus=det.gpus, candidates=cands, device=det.device, numbered=det.numbered).worst()
 
 
-def tp_ranks(det: Detected, pair: Tuple[int, int], environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[GpuInfo, GpuInfo]]:
-    """0.6.4 (issue #44): resolve ``(rank0, rank1)`` GPU info for distinct TP=2 devices when both are unambiguous."""
+def tp_ranks(det: Detected, pair: Sequence[int], environ: Optional[Mapping[str, str]] = None) -> Optional[Tuple[GpuInfo, ...]]:
+    """Resolve ``(rank0, ..., rank_{N-1})`` GPU info for distinct ``TP=N`` devices when all are unambiguous."""
     env = os.environ if environ is None else environ
-    c0 = select(det.gpus, pair[0], env)
-    c1 = select(det.gpus, pair[1], env)
-    if len(c0) != 1 or len(c1) != 1:
-        return None
-    g0, g1 = c0[0], c1[0]
-    if g0.total_mib is None or g0.free_mib is None or g1.total_mib is None or g1.free_mib is None:
-        return None
-    return g0, g1
+    resolved: List[GpuInfo] = []
+    for dev in pair:
+        cands = select(det.gpus, dev, env)
+        if len(cands) != 1:
+            return None
+        g = cands[0]
+        if g.total_mib is None or g.free_mib is None:
+            return None
+        resolved.append(g)
+    return tuple(resolved) if len(resolved) >= 2 else None
 
 
 def visible_only(det: Detected, environ: Optional[Mapping[str, str]] = None) -> Optional[GpuInfo]:
@@ -1026,7 +1054,7 @@ def kv_bytes_per_token(tight: bool = False, loop_passes: int = 1) -> int:
     return base
 
 
-LOOP_ADAPTER_MIB = 260
+LOOP_ADAPTER_MIB = _GPU_PROJ["LOOP_ADAPTER_MIB"]
 
 
 def _overflow_sentence(os_name: Optional[str] = None) -> str:
@@ -1053,31 +1081,79 @@ def platform_margin_mib(os_name: Optional[str] = None, total_mib: Optional[int] 
 def fit_tokens(free_mib: float, files_bytes: int, overhead: int, tight: bool = False, *,
                extra_margin_mib: int = 0, kv_bytes: Optional[int] = None) -> int:
     """How many tokens of context fit: (free - files - overhead - margin) / bytes per token (0 when nothing fits)."""
-    room = free_mib - files_bytes / MIB - overhead - MARGIN_MIB - int(extra_margin_mib)
     kv_b = kv_bytes_per_token(tight) if kv_bytes is None else int(kv_bytes)
-    return max(0, int(room * MIB // kv_b))
+    topo = _rp_single_topology(free_mib)
+    prof = _RpMemoryProfile(
+        family="qwen35",
+        sharded_weights_bytes=int(files_bytes),
+        kv_bytes_per_token=float(kv_b),
+        overhead_mib=float(overhead),
+        margin_mib=float(MARGIN_MIB),
+        platform_extra_margin_mib=float(extra_margin_mib),
+        min_ctx=MIN_CONTEXT,
+        ctx_step=CONTEXT_STEP,
+    )
+    raw, _ = _rp_fit_raw_tokens(topo, prof)
+    return raw
+
+
+def choose_tp(free_mibs: Sequence[float], weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int,
+              tight: bool = False, *, extra_margins_mib: Optional[Sequence[float]] = None,
+              loop_passes: int = 1) -> Tuple[int, bool]:
+    """Per-rank ``TP=N`` context & ``shead`` budget for symmetric or asymmetric multi-GPU topologies.
+
+    Rank 0 holds ``weights // N + drafter + optional shead + KV // N``; ranks ``1..N-1`` hold
+    ``weights // N + KV // N``.  Delegates to :func:`yasakani.resource_plan.choose_with_optional_head`."""
+    tp = max(1, len(free_mibs))
+    over = overhead_mib(weights_bytes, tight=tight)
+    devs = tuple(
+        _RpDeviceInfo(index=i, name=f"rank{i}", total_mib=max(0, int(round(f))), free_mib=f)  # type: ignore[arg-type]
+        for i, f in enumerate(free_mibs)
+    )
+    topo = _RpDeviceTopology(devices=devs, selected_ranks=tuple(range(tp)))
+    base_kv = float(KV5_BYTES_PER_TOKEN if tight else KV_BYTES_PER_TOKEN)
+    prof = _RpMemoryProfile(
+        family="qwen35",
+        sharded_weights_bytes=int(weights_bytes),
+        rank0_addon_bytes=int(draft_bytes),
+        rank0_optional_head_bytes=int(head_bytes),
+        kv_bytes_per_token=base_kv,
+        extra_kv_per_token_per_loop=0.25 * base_kv,
+        overhead_mib=float(over),
+        margin_mib=float(MARGIN_MIB),
+        model_max_ctx=int(model_max),
+        min_ctx=MIN_CONTEXT,
+        ctx_step=CONTEXT_STEP,
+        head_off_below_ctx=HEAD_OFF_BELOW,
+        integer_kv_shard=True,
+    )
+    margins = [0.0] * tp if extra_margins_mib is None else [float(m) for m in extra_margins_mib]
+    ctx, head_off, _ = _rp_choose_with_optional_head(
+        topo,
+        prof,
+        loop_count=max(1, int(loop_passes)),
+        cap_ctx=int(model_max),
+        per_rank_platform_margin_mib=margins,
+    )
+    return ctx, head_off
 
 
 def choose(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int, tight: bool = False, *,
            extra_margin_mib: int = 0, tp: int = 1, loop_passes: int = 1) -> Tuple[int, bool]:
     """The rule: (context, head_off).  context is ``model_max`` when it fits, else a multiple of CONTEXT_STEP, 0 when even
     MIN_CONTEXT does not fit.  Under HEAD_OFF_BELOW the draft model's output head is left out when that gives more room.
-    With ``tp=2`` (two distinct GPUs), weights and KV cache are split 50% / 50% while the drafter stays on rank 0."""
-    over = overhead_mib(weights_bytes, tight=tight)
-    w_rank = weights_bytes // tp
-    kv_b = kv_bytes_per_token(tight, loop_passes=loop_passes) // tp
-
-    def ctx(files):
-        n = fit_tokens(free_mib, files, over, tight=tight, extra_margin_mib=extra_margin_mib, kv_bytes=kv_b)
-        return model_max if n >= model_max else (n // CONTEXT_STEP) * CONTEXT_STEP
-
-    with_head = ctx(w_rank + draft_bytes + head_bytes)
-    if with_head >= min(HEAD_OFF_BELOW, model_max):
-        return with_head, False
-    without = ctx(w_rank + draft_bytes)
-    if without > with_head:
-        return without, True
-    return with_head, False
+    With ``tp=N`` (distinct GPUs), weights and KV cache are split evenly while the drafter stays on rank 0."""
+    n_ranks = max(1, int(tp))
+    return choose_tp(
+        [free_mib] * n_ranks,
+        weights_bytes,
+        draft_bytes,
+        head_bytes,
+        model_max,
+        tight=tight,
+        extra_margins_mib=[extra_margin_mib] * n_ranks,
+        loop_passes=loop_passes,
+    )
 
 
 def choose_tp2(free0_mib: float, free1_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int,
@@ -1088,25 +1164,16 @@ def choose_tp2(free0_mib: float, free1_mib: float, weights_bytes: int, draft_byt
     Rank 0 holds half weights + drafter + optional draft head (``shead``) + half KV; rank 1 holds half weights +
     half KV without the drafter or ``shead``.  The context is capped by the tighter rank, while ``shead`` is only
     dropped when rank 0 itself gains context room by leaving it out."""
-    over = overhead_mib(weights_bytes, tight=tight)
-    w_rank = weights_bytes // 2
-    kv_b = kv_bytes_per_token(tight, loop_passes=loop_passes) // 2
-
-    def _cap(n: int) -> int:
-        return model_max if n >= model_max else (n // CONTEXT_STEP) * CONTEXT_STEP
-
-    r1_ctx = _cap(fit_tokens(free1_mib, w_rank, over, tight=tight, extra_margin_mib=extra_margin1_mib, kv_bytes=kv_b))
-    r0_with = _cap(fit_tokens(free0_mib, w_rank + draft_bytes + head_bytes, over, tight=tight,
-                              extra_margin_mib=extra_margin0_mib, kv_bytes=kv_b))
-    r0_without = _cap(fit_tokens(free0_mib, w_rank + draft_bytes, over, tight=tight,
-                                 extra_margin_mib=extra_margin0_mib, kv_bytes=kv_b))
-    with_head = min(r0_with, r1_ctx)
-    if with_head >= min(HEAD_OFF_BELOW, model_max):
-        return with_head, False
-    without = min(r0_without, r1_ctx)
-    if without > with_head:
-        return without, True
-    return with_head, False
+    return choose_tp(
+        (free0_mib, free1_mib),
+        weights_bytes,
+        draft_bytes,
+        head_bytes,
+        model_max,
+        tight=tight,
+        extra_margins_mib=(extra_margin0_mib, extra_margin1_mib),
+        loop_passes=loop_passes,
+    )
 
 
 def _which_gpu(det: Detected, sizes: Sequence[int], model_max: int, *, os_name: Optional[str] = None) -> str:
@@ -1133,9 +1200,20 @@ def _which_gpu(det: Detected, sizes: Sequence[int], model_max: int, *, os_name: 
 
 def gemma4_context(free_mib: float, files_bytes: int, model_max: int = 65536, *, extra_margin_mib: int = 0) -> int:
     """Context tokens that fit for Gemma 4 31B Dense (weights + draft; target lm_head is reused, so no extra draft_head)."""
-    room = free_mib - files_bytes / MIB - GEMMA4_OVERHEAD_MIB - MARGIN_MIB - int(extra_margin_mib)
-    n = max(0, int(room * MIB // GEMMA4_KV_BYTES_PER_TOKEN))
-    return model_max if n >= model_max else (n // CONTEXT_STEP) * CONTEXT_STEP
+    topo = _rp_single_topology(free_mib)
+    prof = _RpMemoryProfile(
+        family="gemma4",
+        sharded_weights_bytes=int(files_bytes),
+        kv_bytes_per_token=float(GEMMA4_KV_BYTES_PER_TOKEN),
+        overhead_mib=float(GEMMA4_OVERHEAD_MIB),
+        margin_mib=float(MARGIN_MIB),
+        platform_extra_margin_mib=float(extra_margin_mib),
+        model_max_ctx=int(model_max),
+        min_ctx=MIN_CONTEXT,
+        ctx_step=CONTEXT_STEP,
+    )
+    ctx, _ = _rp_vram_budget_fit(topo, prof, cap_ctx=int(model_max))
+    return ctx
 
 
 def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optional[int] = None,
@@ -1172,7 +1250,7 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
         return plan
     env = os.environ if environ is None else environ
     tp_pair = tp_multi_gpu(env)
-    tp = 2 if tp_pair is not None else 1
+    tp = len(tp_pair) if tp_pair is not None else 1
     plan = ContextPlan()
     limit = pack.max_ctx if max_ctx_limit is None else int(max_ctx_limit)
     extended = limit > pack.max_ctx
@@ -1197,18 +1275,22 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
     loop_extra = LOOP_ADAPTER_MIB if lp > 1 else 0
     extra = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
     if ranks is not None:
-        g0, g1 = ranks
-        pm0 = platform_margin_mib(os_name, g0.total_mib)
-        pm1 = platform_margin_mib(os_name, g1.total_mib)
-        ex0 = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g0.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
-        ex1 = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g1.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
-        n, head_off = choose_tp2(g0.free_mib - reserve_mib - ex0, g1.free_mib - reserve_mib - ex1,
-                                 sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
-                                 extra_margin0_mib=pm0, extra_margin1_mib=pm1, loop_passes=lp)
+        pms = [platform_margin_mib(os_name, r.total_mib) for r in ranks]
+        exs = [
+            (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and r.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
+            for r in ranks
+        ]
+        n, head_off = choose_tp(
+            [r.free_mib - reserve_mib - ex for r, ex in zip(ranks, exs)],
+            sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
+            extra_margins_mib=pms, loop_passes=lp,
+        )
         if reserve_mib:
-            plain = choose_tp2(g0.free_mib - ex0, g1.free_mib - ex1,
-                               sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
-                               extra_margin0_mib=pm0, extra_margin1_mib=pm1, loop_passes=lp)
+            plain = choose_tp(
+                [r.free_mib - ex for r, ex in zip(ranks, exs)],
+                sizes[0], sizes[1], sizes[2], limit, tight=plan.tight,
+                extra_margins_mib=pms, loop_passes=lp,
+            )
             if n < MIN_CONTEXT or 2 * n < plain[0]:
                 n, head_off = plain
                 if n >= MIN_CONTEXT:
@@ -1231,14 +1313,13 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
     if n < MIN_CONTEXT:
         kv_b = kv_bytes_per_token(plan.tight, loop_passes=lp) // tp
         if ranks is not None:
-            g0, g1 = ranks
             over = overhead_mib(sizes[0], tight=plan.tight)
-            need0 = int((sizes[0] // 2 + sizes[1]) / MIB + over + MARGIN_MIB + platform_margin_mib(os_name, g0.total_mib) + ex0 + MIN_CONTEXT * kv_b / MIB)
-            need1 = int((sizes[0] // 2) / MIB + over + MARGIN_MIB + platform_margin_mib(os_name, g1.total_mib) + ex1 + MIN_CONTEXT * kv_b / MIB)
-            if g0.free_mib - need0 <= g1.free_mib - need1:
-                lim_g, lim_need = g0, need0
-            else:
-                lim_g, lim_need = g1, need1
+            needs = [
+                int((sizes[0] // tp + (sizes[1] if i == 0 else 0)) / MIB + over + MARGIN_MIB + pm + ex + MIN_CONTEXT * kv_b / MIB)
+                for i, (r, pm, ex) in enumerate(zip(ranks, pms, exs))
+            ]
+            lim_idx = min(range(len(ranks)), key=lambda i: ranks[i].free_mib - needs[i])
+            lim_g, lim_need = ranks[lim_idx], needs[lim_idx]
             raise YasakaniError(
                 "the model does not fit in the free GPU memory (%d of %d MiB free; it needs about %d MiB with a context of %d tokens).  "
                 "%sClose other programs that use the GPU%s, or give --max-ctx to try anyway."
@@ -1253,7 +1334,7 @@ def plan_context(pack, det: Detected, reserve_mib: int = 0, max_ctx_limit: Optio
                "" if sizes[0] / MIB <= QUALITY_WEIGHTS_MIB else ", or use the fastest model"))
     if head_off:
         plan.env["YSKN_BDR_SHEAD"] = "0"
-        if tp == 2 and "YSKN_TP_HEAD_SHARD" not in env:
+        if tp >= 2 and "YSKN_TP_HEAD_SHARD" not in env:
             plan.env["YSKN_TP_HEAD_SHARD"] = "0"
         plan.notes.append("note: to leave room for the context, the output head of the draft model (%s, %.1f GiB) is not loaded; "
                           "each pass takes %s longer (measured on the RTX 5090)" % (pack.draft_head.name, sizes[2] / (1 << 30), HEAD_SLOWER))
@@ -1287,9 +1368,27 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
     on larger cards for native contexts and when nvidia-smi gave no answer."""
     env = os.environ if environ is None else environ
     tp_pair = tp_multi_gpu(env)
-    tp = 2 if tp_pair is not None else 1
+    tp = len(tp_pair) if tp_pair is not None else 1
     plan = ContextPlan(max_ctx=int(max_ctx), given=True)
-    if getattr(pack, "is_hf_inkling2", False) or getattr(pack, "is_gemma4", False):
+    if getattr(pack, "is_hf_inkling2", False):
+        return plan
+    if getattr(pack, "is_gemma4", False):
+        g = det.worst()
+        w_file = getattr(pack, "weights", None)
+        if g is None or g.total_mib is None or g.free_mib is None or w_file is None:
+            return plan
+        if plan.max_ctx <= getattr(pack, "max_ctx", 65536) and g.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB:
+            return plan
+        plan.free_mib = g.free_mib
+        plat_margin = platform_margin_mib(os_name, g.total_mib)
+        plan.extra_margin_mib = plat_margin
+        d_file = getattr(pack, "draft", None)
+        files_b = w_file.stat().st_size + (d_file.stat().st_size if d_file else 0)
+        fit_n = gemma4_context(g.free_mib, files_b, max(int(getattr(pack, "max_ctx", 65536)), plan.max_ctx), extra_margin_mib=plat_margin)
+        if fit_n < plan.max_ctx:
+            plan.notes.append("warning: %d tokens of context may not fit in the free GPU memory (%d of %d MiB free); trying anyway.  "
+                              "%s  Lower --max-ctx if needed."
+                              % (plan.max_ctx, g.free_mib, g.total_mib, _overflow_sentence(os_name)))
         return plan
     extended = plan.max_ctx > pack.max_ctx
     ranks = tp_ranks(det, tp_pair, env) if tp_pair is not None else None
@@ -1309,24 +1408,24 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
     kv_b = kv_bytes_per_token(plan.tight, loop_passes=lp) // tp
     w_rank = sizes[0] // tp
     if ranks is not None:
-        g0, g1 = ranks
-        pm0 = platform_margin_mib(os_name, g0.total_mib)
-        pm1 = platform_margin_mib(os_name, g1.total_mib)
-        ex0 = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g0.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
-        ex1 = (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and g1.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
-        head = fit_tokens(g0.free_mib - reserve_mib - ex0, w_rank + sizes[1] + sizes[2], over, tight=plan.tight,
-                          extra_margin_mib=pm0, kv_bytes=kv_b) >= plan.max_ctx
-        files0 = (w_rank + sizes[1] + sizes[2]) if head else (w_rank + sizes[1])
-        room0 = int((g0.free_mib - ex0 - files0 / MIB - over - MARGIN_MIB - pm0) - plan.max_ctx * kv_b / MIB)
-        room1 = int((g1.free_mib - ex1 - w_rank / MIB - over - MARGIN_MIB - pm1) - plan.max_ctx * kv_b / MIB)
-        plan.room_mib = min(room0, room1)
-        head_g = g0
-        fits_no_head = (
-            fit_tokens(g0.free_mib - reserve_mib - ex0, w_rank + sizes[1], over, tight=plan.tight,
-                       extra_margin_mib=pm0, kv_bytes=kv_b) >= plan.max_ctx
-            and fit_tokens(g1.free_mib - reserve_mib - ex1, w_rank, over, tight=plan.tight,
-                           extra_margin_mib=pm1, kv_bytes=kv_b) >= plan.max_ctx
-        )
+        pms = [platform_margin_mib(os_name, r.total_mib) for r in ranks]
+        exs = [
+            (BIG_CARD_LOAD_EXTRA_MIB if ((extended or lp > 1) and r.total_mib >= FULL_CONTEXT_MIN_TOTAL_MIB) else 0) + loop_extra
+            for r in ranks
+        ]
+        head = fit_tokens(ranks[0].free_mib - reserve_mib - exs[0], w_rank + sizes[1] + sizes[2], over, tight=plan.tight,
+                          extra_margin_mib=pms[0], kv_bytes=kv_b) >= plan.max_ctx
+        rooms = []
+        fits_no_head = True
+        for i, (r, pm, ex) in enumerate(zip(ranks, pms, exs)):
+            files_i = (w_rank + sizes[1] + (sizes[2] if head else 0)) if i == 0 else w_rank
+            rooms.append(int((r.free_mib - ex - files_i / MIB - over - MARGIN_MIB - pm) - plan.max_ctx * kv_b / MIB))
+            files_no_head_i = (w_rank + sizes[1]) if i == 0 else w_rank
+            if fit_tokens(r.free_mib - reserve_mib - ex, files_no_head_i, over, tight=plan.tight,
+                          extra_margin_mib=pm, kv_bytes=kv_b) < plan.max_ctx:
+                fits_no_head = False
+        plan.room_mib = min(rooms)
+        head_g = ranks[0]
     else:
         head = fit_tokens(g.free_mib - reserve_mib - extra, w_rank + sizes[1] + sizes[2], over, tight=plan.tight,
                           extra_margin_mib=plat_margin, kv_bytes=kv_b) >= plan.max_ctx
@@ -1337,7 +1436,7 @@ def plan_given_context(pack, det: Detected, max_ctx: int, reserve_mib: int = 0,
                                   extra_margin_mib=plat_margin, kv_bytes=kv_b) >= plan.max_ctx
     if not head:
         plan.env["YSKN_BDR_SHEAD"] = "0"
-        if tp == 2 and "YSKN_TP_HEAD_SHARD" not in env:
+        if tp >= 2 and "YSKN_TP_HEAD_SHARD" not in env:
             plan.env["YSKN_TP_HEAD_SHARD"] = "0"
         plan.notes.append("note: the output head of the draft model (%s, %.1f GiB) is not loaded: it does not fit beside %d tokens of "
                           "context in the free GPU memory (%d of %d MiB free); each pass takes %s longer (measured on the RTX 5090)"
@@ -1354,8 +1453,21 @@ def parallel_fit(free_mib: float, files_bytes: int, overhead: int, n: int, kv_by
                  slot_bytes: int = SLOT_MIB * MIB, *, extra_margin_mib: int = 0) -> int:
     """How many tokens of context fit for the carrier and ``n`` stream slots, all with the same context:
     (n + 1) x context x kv_bytes + n x slot_bytes + files + overhead + margin <= free (0 when nothing fits)."""
-    room = free_mib - files_bytes / MIB - overhead - MARGIN_MIB - int(extra_margin_mib) - n * slot_bytes / MIB
-    return max(0, int(room * MIB // ((n + 1) * kv_bytes)))
+    topo = _rp_single_topology(free_mib)
+    prof = _RpMemoryProfile(
+        family="qwen35",
+        sharded_weights_bytes=int(files_bytes),
+        kv_bytes_per_token=float(kv_bytes),
+        overhead_mib=float(overhead),
+        margin_mib=float(MARGIN_MIB),
+        platform_extra_margin_mib=float(extra_margin_mib),
+        parallel_slot_fixed_bytes=int(slot_bytes),
+        parallel_carrier_kv_factor=1,
+        min_ctx=MIN_CONTEXT,
+        ctx_step=CONTEXT_STEP,
+    )
+    raw, _ = _rp_fit_raw_tokens(topo, prof, parallel=max(1, int(n)))
+    return raw
 
 
 def choose_parallel(free_mib: float, weights_bytes: int, draft_bytes: int, head_bytes: int, model_max: int, n: int,
@@ -1364,18 +1476,25 @@ def choose_parallel(free_mib: float, weights_bytes: int, draft_bytes: int, head_
     """:func:`choose` for ``n`` stream slots: (context, head_off).  The same steps and the same rule for the draft model's output head
     (left out under HEAD_OFF_BELOW when that gives more room)."""
     over = overhead_mib(weights_bytes, tight=tight)
-
-    def ctx(files):
-        k = parallel_fit(free_mib, files, over, n, kv_bytes, slot_bytes, extra_margin_mib=extra_margin_mib)
-        return model_max if k >= model_max else (k // CONTEXT_STEP) * CONTEXT_STEP
-
-    with_head = ctx(weights_bytes + draft_bytes + head_bytes)
-    if with_head >= min(HEAD_OFF_BELOW, model_max):
-        return with_head, False
-    without = ctx(weights_bytes + draft_bytes)
-    if without > with_head:
-        return without, True
-    return with_head, False
+    topo = _rp_single_topology(free_mib)
+    prof = _RpMemoryProfile(
+        family="qwen35",
+        sharded_weights_bytes=int(weights_bytes),
+        rank0_addon_bytes=int(draft_bytes),
+        rank0_optional_head_bytes=int(head_bytes),
+        kv_bytes_per_token=float(kv_bytes),
+        overhead_mib=float(over),
+        margin_mib=float(MARGIN_MIB),
+        platform_extra_margin_mib=float(extra_margin_mib),
+        parallel_slot_fixed_bytes=int(slot_bytes),
+        parallel_carrier_kv_factor=1,
+        model_max_ctx=int(model_max),
+        min_ctx=MIN_CONTEXT,
+        ctx_step=CONTEXT_STEP,
+        head_off_below_ctx=HEAD_OFF_BELOW,
+    )
+    ctx, head_off, _ = _rp_choose_with_optional_head(topo, prof, parallel=max(1, int(n)), cap_ctx=int(model_max))
+    return ctx, head_off
 
 
 def plan_parallel(pack, det: Detected, n: int, reserve_mib: int = 0, max_ctx_limit: Optional[int] = None,
@@ -1522,24 +1641,24 @@ def check_parallel(pack, plan: Optional[ContextPlan], info, n: int) -> Tuple[int
 # of Hugging Face, 15,052,423,172 B of weights and a 209,688,040 B drafter; nvidia-smi's memory in use before the load, after the load
 # and the warm-up, and after one answer to a prompt of 3,923 tokens; contexts 8,192, 16,384 and 32,768, drafter on and off, rollback 512
 # and the engine's own 64).
-INK2_EXTRA_BYTES_PER_POSITION = 12288     # the engine took 77,824 B per position of context; config.json's cache gives 65,536 of them
-INK2_DRAFT_BYTES_PER_POSITION = 10240     # with the drafter loaded: 87,296 B per position (9,472 more), rounded up
-INK2_ENGINE_ROLLBACK = 64                 # the engine's own rollback positions, part of the overhead below
-INK2_ROLLBACK_MIB_PER_POSITION = 1.8      # 512 rollback positions took 801 MiB more than the engine's own 64 (1.79 MiB each)
-INK2_OVERHEAD_MIB = 1800                  # the rest above the files, the cache and the rollback rings: 1,511 to 1,732 MiB measured
-INK2_FAST_OVERHEAD_MIB = 500              # the fast path (0.3.3) on top: passes of 256 rows, BF16 copies, partials (384 to 470 MiB)
-INK2_CONTEXT_STEP = 4096                  # a context chosen from the free memory is a multiple of this
-INK2_MIN_CONTEXT = 8192                   # below this the model is not loaded (give --max-ctx to try a smaller one)
+INK2_EXTRA_BYTES_PER_POSITION = _GPU_PROJ["INK2_EXTRA_BYTES_PER_POSITION"]      # the engine took 77,824 B per position of context; config.json's cache gives 65,536 of them
+INK2_DRAFT_BYTES_PER_POSITION = _GPU_PROJ["INK2_DRAFT_BYTES_PER_POSITION"]      # with the drafter loaded: 87,296 B per position (9,472 more), rounded up
+INK2_ENGINE_ROLLBACK = _GPU_PROJ["INK2_ENGINE_ROLLBACK"]                        # the engine's own rollback positions, part of the overhead below
+INK2_ROLLBACK_MIB_PER_POSITION = _GPU_PROJ["INK2_ROLLBACK_MIB_PER_POSITION"]    # 512 rollback positions took 801 MiB more than the engine's own 64 (1.79 MiB each)
+INK2_OVERHEAD_MIB = _GPU_PROJ["INK2_OVERHEAD_MIB"]                              # the rest above the files, the cache and the rollback rings: 1,511 to 1,732 MiB measured
+INK2_FAST_OVERHEAD_MIB = _GPU_PROJ["INK2_FAST_OVERHEAD_MIB"]                    # the fast path (0.3.3) on top: passes of 256 rows, BF16 copies, partials (384 to 470 MiB)
+INK2_CONTEXT_STEP = _GPU_PROJ["INK2_CONTEXT_STEP"]                              # a context chosen from the free memory is a multiple of this
+INK2_MIN_CONTEXT = _GPU_PROJ["INK2_MIN_CONTEXT"]                                # below this the model is not loaded (give --max-ctx to try a smaller one)
 
 
 # The image tower of Inkling-2 Mini, loaded after the model when image input is on.  Measured on the RTX 5090: the
 # weights are the 422 bfloat16 tensors (636,512,256 B); the encoder's scratch is reserved at load for the per-image cap
 # (88,821,760 B at 1,024 image tokens, 355,225,600 B at 4,096: 20,480 B + 86,720 B per image token); the feature buffer holds
 # the image vectors of one request (bfloat16, 2,304 values per image token).
-INK2_VISION_WEIGHTS_BYTES = 636_512_256
-INK2_VISION_SCRATCH_BYTES = 20_480
-INK2_VISION_SCRATCH_BYTES_PER_TOKEN = 86_720
-INK2_VISION_FEATURE_BYTES_PER_ROW = 2304 * 2
+INK2_VISION_WEIGHTS_BYTES = _GPU_PROJ["INK2_VISION_WEIGHTS_BYTES"]
+INK2_VISION_SCRATCH_BYTES = _GPU_PROJ["INK2_VISION_SCRATCH_BYTES"]
+INK2_VISION_SCRATCH_BYTES_PER_TOKEN = _GPU_PROJ["INK2_VISION_SCRATCH_BYTES_PER_TOKEN"]
+INK2_VISION_FEATURE_BYTES_PER_ROW = _GPU_PROJ["INK2_VISION_FEATURE_BYTES_PER_ROW"]
 
 
 def ink2_vision_mib(max_image_tokens: int, max_feature_rows: int, weights: bool = True) -> float:
@@ -1563,12 +1682,20 @@ def ink2_context(free_mib: float, files_bytes: int, bytes_per_position: int, def
     when it is loaded, the drafter; ``bytes_per_position`` = the engine's per position of context (ink2_bytes_per_position);
     ``fast``: the fast path of 0.3.3 (INK2_FAST_OVERHEAD_MIB more); ``vision_mib``: the image tower when it will be loaded
     (ink2_vision_mib; 0 when image input is off or the folder has none)."""
-    room = free_mib - files_bytes / MIB - ink2_overhead_mib(fast) - ink2_rollback_mib(rollback) - MARGIN_MIB - float(vision_mib)
-    n = max(0, int(room * MIB // bytes_per_position))
-    if n >= default_ctx:
-        return int(default_ctx)
-    n = (n // INK2_CONTEXT_STEP) * INK2_CONTEXT_STEP
-    return n if n >= INK2_MIN_CONTEXT else 0
+    topo = _rp_single_topology(free_mib)
+    prof = _RpMemoryProfile(
+        family="inkling2",
+        sharded_weights_bytes=int(files_bytes),
+        fixed_state_extra_mib=ink2_rollback_mib(rollback) + float(vision_mib),
+        kv_bytes_per_token=float(bytes_per_position),
+        overhead_mib=float(ink2_overhead_mib(fast)),
+        margin_mib=float(MARGIN_MIB),
+        model_max_ctx=int(default_ctx),
+        min_ctx=INK2_MIN_CONTEXT,
+        ctx_step=INK2_CONTEXT_STEP,
+    )
+    ctx, _ = _rp_vram_budget_fit(topo, prof, cap_ctx=int(default_ctx))
+    return ctx
 
 
 def ink2_overhead_mib(fast: bool = False) -> int:

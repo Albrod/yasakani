@@ -53,17 +53,26 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
 
-SIGN_SEED = 7            # signs of the rotations (the "sign_seed" of the file)
-TAPS = 8                 # steps of error feedback inside the search
-DAMP_IN = 0.03           # added to the diagonal of the input-side statistic, times its mean
-DAMP_OUT = 1.0           # the same for the output-side statistic
-SEGMENT = 8              # layers between two checkpoints of the calibration windows
-LABEL_SEED = 2026        # the labels of the gradients are drawn from the model with this seed
+if __package__:
+    from . import lnord_common as _lc
+    from . import vision_common as _vc
+else:
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import lnord_common as _lc
+    import vision_common as _vc
+
+SIGN_SEED = _lc.SIGN_SEED            # signs of the rotations (the "sign_seed" of the file)
+TAPS = _lc.TAPS                      # steps of error feedback inside the search
+DAMP_IN = _lc.DAMP_IN                # added to the diagonal of the input-side statistic, times its mean
+DAMP_OUT = _lc.DAMP_OUT              # the same for the output-side statistic
+SEGMENT = 8                          # layers between two checkpoints of the calibration windows
+LABEL_SEED = 2026                    # the labels of the gradients are drawn from the model with this seed
 WINDOW = 2048
-T, STEPS, STATE_BITS = 256, 128, 12
+T, STEPS, STATE_BITS = _lc.T, _lc.STEPS, _lc.STATE_BITS
 HEADER_RESERVE = 8 << 20
 ALIGN = 256
-SCALE512 = np.float32(0.04419417382415922)          # 1 / sqrt(512)
+SCALE512 = _lc.SCALE512              # 1 / sqrt(512)
 
 LINEAR_GROUPS = [["linear_attn.in_proj_qkv", "linear_attn.in_proj_z"], ["linear_attn.out_proj"],
                  ["mlp.gate_proj", "mlp.up_proj"], ["mlp.down_proj"]]
@@ -99,71 +108,21 @@ def need_torch():
 
 
 def sha256_file(path, offset=0, size=None, chunk=1 << 24):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        f.seek(offset)
-        left = os.path.getsize(path) - offset if size is None else size
-        while left > 0:
-            b = f.read(min(chunk, left))
-            if not b:
-                break
-            h.update(b)
-            left -= len(b)
-    return h.hexdigest()
+    if offset == 0 and size is None:
+        return _vc.sha256_file(path, chunk_bytes=chunk)
+    file_size = os.path.getsize(path)
+    avail = max(0, file_size - offset)
+    length = avail if size is None else min(size, avail)
+    return _vc.sha256_range(path, offset, length, chunk_bytes=chunk)
 
 
 # ------------------------------------------------------------------------------------------------------- signs and rotation
-def sign_vectors(n_in, m_out, seed=SIGN_SEED):
-    """The signs of the two rotations of one matrix (float32, +1 / -1): one stream, the first n_in values for the input side,
-    the next m_out for the output side (docs/FORMAT.md, rule "mulberry32_7919_13")."""
-    s0 = ((int(seed) & 0xFFFFFFFF) * 7919 + 13) & 0xFFFFFFFF
-    if s0 == 0:
-        s0 = 0x9E3779B9
-    k = np.arange(1, n_in + m_out + 1, dtype=np.uint64)
-    with np.errstate(over="ignore"):
-        t = (np.uint32(s0) + k.astype(np.uint32) * np.uint32(0x6D2B79F5)).astype(np.uint32)
-        t = ((t ^ (t >> np.uint32(15))) * (t | np.uint32(1))).astype(np.uint32)
-        t = (t ^ (t + (t ^ (t >> np.uint32(7))) * (t | np.uint32(61)))).astype(np.uint32)
-        t = t ^ (t >> np.uint32(14))
-    out = np.where(t < np.uint32(0x80000000), -1.0, 1.0).astype(np.float32)
-    return out[:n_in].copy(), out[n_in:].copy()
-
-
-def fwht512_rows(x, s, inverse=False):
-    """x: float32 [..., n] with n a multiple of 512; s: float32 [n] signs.  Forward: (x * s) through the Hadamard butterflies of
-    every block of 512, times 1 / sqrt(512).  Inverse: butterflies, factor, then * s."""
-    assert x.dtype == torch.float32 and x.shape[-1] % 512 == 0
-    shp = x.shape
-    s = s.to(x.device, torch.float32)
-    v = x if inverse else x * s
-    v = v.reshape(-1, shp[-1] // 512, 512).clone()
-    h = 1
-    while h < 512:
-        v = v.view(-1, shp[-1] // 512, 512 // (2 * h), 2, h)
-        a, b = v[..., 0, :], v[..., 1, :]
-        v = torch.stack((a + b, a - b), dim=-2)
-        h *= 2
-    v = v.reshape(shp) * torch.tensor(SCALE512, device=x.device)
-    return v * s if inverse else v
-
-
-def rotate_weight(w, si, so):
-    """The stored matrix M of W = D_out Hn M Hn D_in: the rows of W through the input rotation, then its columns through the
-    output rotation."""
-    a = fwht512_rows(w.float().contiguous(), si)
-    return fwht512_rows(a.t().contiguous(), so).t().contiguous()
-
-
-def inverse_rotate(q, si, so):
-    a = fwht512_rows(q.t().contiguous(), so, inverse=True).t().contiguous()
-    return fwht512_rows(a, si, inverse=True)
-
-
-def rotate_stat(h, s):
-    """A statistic (symmetric) into the stored coordinates of its side."""
-    h = fwht512_rows(h.float().contiguous(), s)
-    h = fwht512_rows(h.t().contiguous(), s).t().contiguous()
-    return (h + h.t()) * 0.5
+sign_stream = _lc.sign_stream
+sign_vectors = _lc.sign_vectors
+fwht512_rows = _lc.fwht512_rows
+rotate_weight = _lc.rotate_weight
+inverse_rotate = _lc.inverse_rotate
+rotate_stat = _lc.rotate_stat
 
 
 # ------------------------------------------------------------------------------------------------------------ the checkpoint
@@ -352,133 +311,31 @@ def layer_stats(st, i, layer, Hin, G):
 
 
 # ------------------------------------------------------------------------------------------------------------------ rounding
-def feedback_tables(Cb, taps):
-    """The 2 x 2 feedback matrices of one block of 256 columns, from the factor C of that block:
-    F[j][i-1][rr][cc] = C[2a+rr, 2j+cc] / C[2a+rr, 2a+rr] with a = j - i >= 0 (zero otherwise)."""
-    Cb = np.asarray(Cb, np.float32)
-    lam = np.zeros((STEPS, taps, 2, 2), np.float32)
-    d = np.diag(Cb)
-    for i in range(1, taps + 1):
-        j = np.arange(i, STEPS)
-        a = j - i
-        for rr in range(2):
-            row = 2 * a + rr
-            for cc in range(2):
-                lam[j, i - 1, rr, cc] = Cb[row, 2 * j + cc] / d[row]
-    return lam.reshape(-1)
+feedback_tables = _lc.feedback_tables
+row_scale16 = _lc.row_scale16
+row_scale16_direct = _lc.row_scale16_direct
+decode_block = _lc.decode_block
+encode_rows = _lc.encode_rows
+quad_error = _lc.quad_error
+quad = _lc.quad_error
 
 
-def upper_factor_of_inverse(H64, damp):
+def upper_factor_of_inverse(H64, damp=DAMP_IN):
     """C upper triangular with (H + damp * mean(diag H) * I)^-1 = C^T C, computed in fp64, returned in fp32."""
-    H = H64.clone()
-    H.diagonal().add_(damp * float(H.diagonal().mean()))
-    Lc = torch.linalg.cholesky(H)
-    Hinv = torch.cholesky_inverse(Lc)
-    Hinv = 0.5 * (Hinv + Hinv.T)
-    return torch.linalg.cholesky(Hinv, upper=True).float()
+    return _lc.upper_factor_of_inverse(H64, damp=damp, auto_escalate=False)
 
 
-def row_scale16(W):
-    """The fp16 scale of every row: the root mean square of the row (fp64), converted to fp16 by PyTorch."""
-    return torch.sqrt((W.double() ** 2).mean(1)).to(torch.float16)
-
-
-def row_scale16_direct(W):
-    """The same, with the fp64 value rounded to fp16 in one step (numpy).  PyTorch on the GPU rounds through fp32 first, which
-    gives a neighbouring fp16 value for about 1 row in 10,000.  The embedding table and the output matrix of the released models
-    were made by an earlier encoder that rounded in one step; the body of the released models has the PyTorch values."""
-    v = torch.sqrt((W.double() ** 2).mean(1)).cpu().numpy()
-    return torch.from_numpy(v.astype(np.float16)).to(W.device)
-
-
-def decode_block(sym, table, s, K):
-    """sym int64 [R, 128], the symbols of one block of 256 columns -> fp32 [R, 256] = table[state] * s"""
-    if K == 4:
-        prev1 = torch.zeros_like(sym)
-        prev1[:, 1:] = sym[:, :-1]
-        prev2 = torch.zeros_like(sym)
-        prev2[:, 2:] = sym[:, :-2]
-        state = prev2 | (prev1 << 4) | (sym << 8)
-        return table[state].reshape(sym.shape[0], T) * s[:, None]
-    assert 2 * K >= STATE_BITS
-    prev = torch.zeros_like(sym)
-    prev[:, 1:] = sym[:, :-1]
-    state = (prev >> (2 * K - STATE_BITS)) | (sym << (STATE_BITS - K))
-    return table[state].reshape(sym.shape[0], T) * s[:, None]
-
-
-def encode_rows(W, Cm, fbs, search, table, K, taps, s16):
-    """Rows rounded independently of each other, column block by column block from the left.  After a block, its error
-    (times the inverse of the block of C) is subtracted from the columns that follow: the update of GPTQ / LDLQ."""
-    R, n = W.shape
-    W = W.clone()
-    s = s16.float()
-    inv = torch.where(s > 0, 1.0 / s, torch.zeros_like(s))
-    sym = torch.empty((R, n // 2), dtype=torch.int16, device=W.device)
-    Q = torch.empty_like(W)
-    for bi, b0 in enumerate(range(0, n, T)):
-        z = (W[:, b0:b0 + T] * inv[:, None]).contiguous()
-        sb = search(z, fbs[bi], table, K, taps)
-        sym[:, b0 // 2:b0 // 2 + STEPS] = sb
-        Qb = decode_block(sb.long(), table, s, K)
-        Q[:, b0:b0 + T] = Qb
-        if b0 + T < n:
-            E = torch.linalg.solve_triangular(Cm[b0:b0 + T, b0:b0 + T], W[:, b0:b0 + T] - Qb, upper=True, left=False)
-            W[:, b0 + T:] -= E @ Cm[b0:b0 + T, b0 + T:]
-    return sym, Q
-
-
-def input_side(HI64, taps, damp):
+def input_side(HI64, taps=TAPS, damp=DAMP_IN):
     """The factor C of the input-side statistic and the feedback tables of every block of 256 columns."""
-    Cm = upper_factor_of_inverse(HI64, damp)
-    Ch = Cm.cpu().numpy()
-    n = Cm.shape[0]
-    fbs = [torch.from_numpy(feedback_tables(Ch[b0:b0 + T, b0:b0 + T], taps)).to(Cm.device) if taps else None
-           for b0 in range(0, n, T)]
-    return Cm, fbs
+    return _lc.input_side(HI64, taps=taps, damp=damp, auto_escalate=False)
 
 
 def encode_matrix(Wrot, HI64, search, table, K, taps=TAPS, damp=DAMP_IN, HO64=None, damp_out=DAMP_OUT, R=256, stats=None):
-    """Wrot: the rotated matrix (cuda fp32 [m, n]); HI64 / HO64: the rotated statistics of its input / output side (fp64).
-    Returns the symbols (numpy uint16 [m, n/2]), the fp16 row scales and the decoded matrix Q (rotated, fp32).
-    With HO64 the rounding is two-sided: H_out + damping = U^T U (U upper triangular); the row blocks are taken from the last
-    one upwards, and the target of a block is  W + F  with  F[above] += (U[above, block] / diag(U)[above]) (W[block] - Q[block]),
-    so that the rows above make up for the error of the rows below.  The scale of a row is that of the original row."""
-    Cm, fbs = input_side(HI64, taps, damp)
-    m, n = Wrot.shape
-    s16 = row_scale16(Wrot)
-    if HO64 is None:
-        sym, Q = encode_rows(Wrot, Cm, fbs, search, table, K, taps, s16)
-        return sym.cpu().numpy().view(np.uint16), s16, Q
-    H = HO64.clone()
-    H.diagonal().add_(damp_out * float(H.diagonal().mean()))
-    U = torch.linalg.cholesky(H, upper=True).float()
-    del H
-    dU = U.diagonal().clone()
-    F = torch.zeros_like(Wrot)
-    sym = torch.empty((m, n // 2), dtype=torch.int16, device=Wrot.device)
-    Q = torch.empty_like(Wrot)
-    fmax = 0.0
-    for r1 in range(m, 0, -R):
-        r0 = max(0, r1 - R)
-        fmax = max(fmax, float(F[r0:r1].abs().max()))
-        a, c = encode_rows(Wrot[r0:r1] + F[r0:r1], Cm, fbs, search, table, K, taps, s16[r0:r1])
-        sym[r0:r1] = a
-        Q[r0:r1] = c
-        if r0 > 0:
-            F[:r0] += (U[:r0, r0:r1] / dU[:r0, None]) @ (Wrot[r0:r1] - c)
-    if stats is not None:
-        stats["fmax_rel"] = fmax / max(1e-30, float(torch.sqrt((Wrot.double() ** 2).mean())))
-    return sym.cpu().numpy().view(np.uint16), s16, Q
-
-
-def quad(D, HI, HO=None):
-    """tr(HO D HI D^T) (HO = identity when it is not given), products in fp32, the final sum in fp64"""
-    D = D.float()
-    X = D @ HI.float()
-    if HO is None:
-        return float((X * D).sum(dtype=torch.float64))
-    return float(((HO.float() @ D) * X).sum(dtype=torch.float64))
+    """One-sided or two-sided LDLQ trellis rounding (delegating to ``lnord_common.encode_matrix(..., auto_escalate=False)``)."""
+    return _lc.encode_matrix(
+        Wrot, HI64, search, table, K, taps=taps, damp=damp, HO64=HO64, damp_out=damp_out, R=R, stats=stats,
+        auto_escalate=False,
+    )
 
 
 def encode_body_matrix(Wr, hi0, hi1, ho1, search, table, K, m):
@@ -517,25 +374,13 @@ def encode_body_matrix(Wr, hi0, hi1, ho1, search, table, K, m):
 
 
 # ------------------------------------------------------------------------------------------------------------ data of the tool
-BODY_BITS = (4, 6, 8, 10)   # 4: 2 bpw (12GB mixed); 6/8: fastest & quality; 10: 5 bpw (max-quality)
+BODY_BITS = _lc.BODY_BITS   # 4: 2 bpw (12GB mixed); 6/8: fastest & quality; 10: 5 bpw (max-quality)
 HEAD_BITS = (6, 8, 10)   # the output matrix: 8 in the quality and fastest models (the default), 10 in the max-quality model
 EMBEDDING_BITS = (6, 8)  # the embedding table: 6 in the quality and fastest models (the default), 8 in the max-quality model
 
-
-def sym_dtype(K):
-    """How the symbols of K bits are kept in memory and in the work folder: uint8 up to K = 8, uint16 above."""
-    return np.uint8 if K <= 8 else np.uint16
-
-
-def load_tables():
-    out = {}
-    for K in BODY_BITS:
-        p = DATA / ("value_table_k%d.bin" % K)
-        raw = np.fromfile(p, dtype="<u2")
-        if raw.size != 2 << STATE_BITS:
-            raise SystemExit("%s: expected %d bytes" % (p, 4 << STATE_BITS))
-        out[K] = raw
-    return out
+sym_dtype = _lc.sym_dtype
+load_value_tables = _lc.load_value_tables
+load_tables = _lc.load_value_tables
 
 
 def load_bits(spec, names):
@@ -575,9 +420,7 @@ class Log:
         return json.loads(self.json.read_text(encoding="utf-8")) if self.json.exists() else {}
 
     def save(self, d):
-        tmp = self.json.with_suffix(".tmp")
-        tmp.write_text(json.dumps(d, indent=1, default=float) + "\n", encoding="utf-8", newline="\n")
-        tmp.replace(self.json)
+        _vc.atomic_write_text(self.json, json.dumps(d, indent=1, default=float) + "\n")
 
 
 def save_atomic(obj, path):
@@ -866,9 +709,19 @@ def convert_head(a, ckpt, log, search, tables, K=8, chunk=8192):
     log.say("[head] K %d, error %.5f, relative squared error %.5f (%.0fs)" % (K, num / den, mse_n / mse_d, time.perf_counter() - t0))
 
 
+def _trellis_search():
+    if __package__:
+        from . import trellis_search as TS
+        return TS
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import trellis_search as TS
+    return TS
+
+
 def cmd_convert(a):
     need_torch()
-    import trellis_search as TS
+    TS = _trellis_search()
     if not torch.cuda.is_available():
         raise SystemExit("convert needs a CUDA GPU")
     work = Path(a.work)
@@ -890,34 +743,19 @@ def cmd_convert(a):
 
 
 # ------------------------------------------------------------------------------------------------------------------ the file
+pack_row_words = _lc.pack_row_words
+
+
 def pack_warp(sym, rows, cols, K, chunk=16384):
     """Symbols [rows, cols / 2] -> the uint32 words of a tensor in the "warp" layout (docs/FORMAT.md)."""
-    seqs, wps = cols // T, 4 * K
-    out = np.empty(rows * seqs * wps, np.uint32)
-    for r0 in range(0, rows, chunk):
-        r1 = min(rows, r0 + chunk)
-        n = r1 - r0
-        msym = sym[r0:r1].astype(np.uint32).reshape(n, seqs, STEPS)
-        bits = ((msym[..., None] >> np.arange(K, dtype=np.uint32)) & 1).astype(np.uint8).reshape(n, seqs, STEPS * K)
-        words = np.packbits(bits, axis=-1, bitorder="little").view("<u4").reshape(n, seqs, wps)
-        q = np.arange(seqs)[:, None] * rows + np.arange(r0, r1)[None, :]
-        tile, lane = q // 32, q % 32
-        w = np.arange(wps)
-        out[(((tile[..., None] * (wps // 4) + w // 4) * 32 + lane[..., None]) * 4 + w % 4)] = words.transpose(1, 0, 2)
-    return out
+    assert cols == sym.shape[1] * 2, (sym.shape, cols)
+    return _lc.pack_warp(sym[:rows], K, chunk=chunk)
 
 
 def pack_row(sym, rows, cols, K, chunk=16384):
     """Symbols [rows, cols / 2] -> the uint32 words of a tensor in the "row" layout."""
-    seqs, wps = cols // T, 4 * K
-    out = np.empty((rows, seqs, wps), np.uint32)
-    for r0 in range(0, rows, chunk):
-        r1 = min(rows, r0 + chunk)
-        n = r1 - r0
-        msym = sym[r0:r1].astype(np.uint32).reshape(n, seqs, STEPS)
-        bits = ((msym[..., None] >> np.arange(K, dtype=np.uint32)) & 1).astype(np.uint8).reshape(n, seqs, STEPS * K)
-        out[r0:r1] = np.packbits(bits, axis=-1, bitorder="little").view("<u4").reshape(n, seqs, wps)
-    return out.reshape(-1)
+    assert cols == sym.shape[1] * 2, (sym.shape, cols)
+    return _lc.pack_row_words(sym[:rows], K, chunk=chunk).reshape(-1)
 
 
 def rotation(m, offset):
@@ -990,12 +828,7 @@ class Container:
         else:
             a = words.reshape(rows * seqs // 32, K, 32, 4)
             u = a.transpose(0, 2, 1, 3).reshape(seqs, rows, wps).transpose(1, 0, 2)[r0:r1]
-        u = np.ascontiguousarray(u)
-        bits = np.unpackbits(u.view(np.uint8).reshape(r1 - r0, seqs, wps * 4), axis=-1, bitorder="little")
-        by = np.packbits(bits.reshape(-1, K), axis=-1, bitorder="little")
-        if K <= 8:
-            return by[:, 0].reshape(r1 - r0, seqs * STEPS)
-        return (by[:, 0].astype(np.uint16) | (by[:, 1].astype(np.uint16) << 8)).reshape(r1 - r0, seqs * STEPS)
+        return _lc.unpack_row_words(u, K)
 
 
 def model_entry(ckpt):
@@ -1185,7 +1018,7 @@ def cmd_compare(a):
 # ------------------------------------------------------------------------------------------------------------------ selftest
 def cmd_selftest(a):
     need_torch()
-    import trellis_search as TS
+    TS = _trellis_search()
     ok = True
 
     def check(name, cond, extra=""):

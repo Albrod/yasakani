@@ -554,18 +554,6 @@ __global__ void __launch_bounds__(128, 8) k_lnord_rot_out_gdn_ab_reuse_m8(
   }
 }
 
-// Standalone 64-CTA 1x-read 8-token-reuse FP32-exact gdn.ab [64, 2048] for T=2..8 (p1_max32 & non-LNORD!)
-template <bool UsePDL>
-__global__ void __launch_bounds__(128, 8) k_gdn_ab_bf16_reuse_m8(
-    const uint16_t* __restrict__ w_ab_bf16, const float* x_2048, float* __restrict__ ab_out, int T) {
-  __shared__ float s_red[4][8];
-  lnod_gdn_ab_row_reuse_m8<UsePDL>(w_ab_bf16, x_2048, ab_out, static_cast<int>(blockIdx.x), T, s_red);
-  if constexpr (UsePDL) {
-    lnod_pdl_wait();
-    lnod_pdl_trigger();
-  }
-}
-
 // Fused 512-Thread float4 (Zero GPU Spin Barrier!) H512 rot_out(y_rot[T, 2048]) + HC_combine + Next HC_norm (+ Zero-SMEM Q8)!
 //   Grid: dim3(4 streams, T), Block: 512 thr (16 warps = 4 H512 blocks x 4 warps/block)
 //   - 4x fewer LSU ops (LDG.128/STG.128/STG.64), 4x fewer shuffles, REG cut 96 -> ~44, EARLY q4_pdl_trigger() after rsqrtf()!
@@ -1315,16 +1303,6 @@ void launch_q4_lnord_rot_out_gdn_ab(
   } else {
     k_lnord_rot_out_gdn_ab<false><<<dim3(88, T), 128, 0, s>>>(
         qkvz_12288, sg_out_12288, w_ab_bf16, x_2048, ab_out_64);
-  }
-}
-
-void launch_q4_gdn_ab_bf16_tc_m8(
-    const uint16_t* w_ab_bf16, const float* x_2048, float* ab_out_64,
-    int T, cudaStream_t s) {
-  if (T <= 8 && lnod_pdl_enabled(8)) {
-    lnod_launch_pdl<8>(dim3(64), dim3(128), 0, s, k_gdn_ab_bf16_reuse_m8<true>, w_ab_bf16, x_2048, ab_out_64, T);
-  } else {
-    k_gdn_ab_bf16_reuse_m8<false><<<64, 128, 0, s>>>(w_ab_bf16, x_2048, ab_out_64, T);
   }
 }
 

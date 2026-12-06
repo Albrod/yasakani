@@ -1474,31 +1474,4 @@ void launch_q4_moe_nvfp4_turbo(
   }
 }
 
-void launch_q4_moe_m1_stage_bench(
-    int stage, Q4MoeForcePath path,
-    const float* x, const uint32_t* d_eid, const float* d_ew,
-    const uint8_t* w13, const uint8_t* w13_sc, const float* w13_outer2,
-    const uint8_t* w2, const uint8_t* w2_sc, const float* w2_outer,
-    float* out, Q4MoeTurboWorkspace& ws, cudaStream_t s) {
-  constexpr int H = 2048, I = 512;
-  if (stage == 0) {
-    if (path == Q4MoeForcePath::M1_TURBO_P2_PDL)
-      k_q4_moe_nvfp4_w13_m1_v3<true, 2, 2, true, true, 1, false><<<dim3(I / 4, 8), 64, 0, s>>>(
-          x, d_eid, w13, w13_sc, w13_outer2, ws.d_act_h, nullptr, out);
-    else if (path == Q4MoeForcePath::M1_TURBO_128_PDL)
-      k_q4_moe_nvfp4_w13_m1_v3<true, 4, 2, true, true, 1, false><<<dim3(I / 8, 8), 128, 0, s>>>(
-          x, d_eid, w13, w13_sc, w13_outer2, ws.d_act_h, nullptr, out);
-    else
-      k_q4_moe_nvfp4_w13_m1_v3<true, 2, 4, true, true, 1, false><<<dim3(I / 8, 8), 64, 0, s>>>(
-          x, d_eid, w13, w13_sc, w13_outer2, ws.d_act_h, nullptr, out);
-  } else {
-    if (path == Q4MoeForcePath::M1_TURBO_P4_1K)
-      k_q4_moe_nvfp4_w2_m1_atomic_pdl<4, 4, false, 1><<<dim3(H / 16, 8), 64, 0, s>>>(
-          ws.d_act_h, d_eid, d_ew, w2, w2_sc, w2_outer, out);
-    else
-      k_q4_moe_nvfp4_w2_m1_atomic_pdl<8, 4, false, 1><<<dim3(H / 32, 8), 128, 0, s>>>(
-          ws.d_act_h, d_eid, d_ew, w2, w2_sc, w2_outer, out);
-  }
-}
-
 }  // namespace yskn_q4

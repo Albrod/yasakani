@@ -40,7 +40,7 @@ inline int32_t map_exception(const std::exception& ex) {
   if (s.find("exceeds max_ctx") != std::string::npos) return YSKN_Q4_ERR_CTX_FULL;
   if (s.find("cancelled") != std::string::npos) return YSKN_Q4_ERR_CANCELLED;
   if (s.find("Cannot open file") != std::string::npos || s.find("cannot open") != std::string::npos ||
-      s.find("not found") != std::string::npos) return YSKN_Q4_ERR_IO;
+      s.find("MappedFile::open") != std::string::npos || s.find("not found") != std::string::npos) return YSKN_Q4_ERR_IO;
   if (s.find("Invalid") != std::string::npos || s.find("Missing") != std::string::npos ||
       s.find("Truncated") != std::string::npos || s.find("Unsupported") != std::string::npos ||
       s.find("q4_loop: invalid") != std::string::npos || s.find("q4_loop: missing") != std::string::npos ||
@@ -329,11 +329,11 @@ YSKN_Q4_API const char* yskn_q4_last_error(void) {
 
 YSKN_Q4_API const char* yskn_q4_build_info(void) {
 #if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
-  return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1";
+  return "abi=1;arch=qwen4;backend=hip_amd;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
 #elif defined(YSKN_FORCE_AMD_SIM_PATH)
-  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1";
+  return "abi=1;arch=qwen4;backend=cuda;sim=amd_rdna_wave32_64k;lds_cap=65536;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
 #elif defined(YSKN_FORCE_SM70_PATH)
-  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1";
+  return "abi=1;arch=qwen4;backend=cuda;sim=v100_sm70;smem_cap=98304;pdl=0;rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
 #else
   static const std::string info = []() -> std::string {
 #ifdef CUDART_VERSION
@@ -376,7 +376,7 @@ YSKN_Q4_API const char* yskn_q4_build_info(void) {
     return "abi=1;arch=qwen4;cuda=" + cuda_ver +
            ";sm=" + sm_str +
            ";pdl=" + (has_pdl ? "1" : "0") +
-           ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1";
+           ";rotg4=1;dflash2=1;lnord=1;ple4=1;vision=1;mrope3d=1;tc_m8=1;commit1g=1;hybrid_lookup=1;dfl_tc_q8=1;spec_sample=1;loop_q4=1;steer=1;suppress=1;verify_nll=1";
   }();
   return info.c_str();
 #endif
@@ -569,6 +569,58 @@ YSKN_Q4_API int32_t yskn_q4_set_suppress(yskn_q4_engine* e, const int32_t* ids, 
   try {
     cudaSetDevice(e->device);
     e->eng->set_suppress(ids, static_cast<int>(n));
+    return YSKN_Q4_OK;
+  } catch (const std::invalid_argument& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_verify_nll(yskn_q4_engine* eng,
+                                       const int32_t* tokens,
+                                       int32_t n_tokens,
+                                       int32_t eval_start,
+                                       float* nll_out,
+                                       int32_t* argmax_out,
+                                       float* margin_out,
+                                       int32_t* nonfinite_out) {
+  clear_err();
+  if (!eng || !eng->eng || !tokens || n_tokens < 2 || eval_start < 0 || eval_start >= n_tokens - 1) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_verify_nll arguments");
+  }
+  if (!nll_out && !argmax_out && !margin_out && !nonfinite_out) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "yskn_q4_verify_nll requires at least one non-null output buffer");
+  }
+  try {
+    cudaSetDevice(eng->device);
+    eng->eng->clear_cancel();
+    eng->eng->verify_nll(tokens, n_tokens, eval_start, nll_out, argmax_out, margin_out, nonfinite_out);
+    return YSKN_Q4_OK;
+  } catch (const std::invalid_argument& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_verify_batch_logits(yskn_q4_engine* eng,
+                                                const int32_t* tokens,
+                                                int32_t n,
+                                                float* logits_out,
+                                                int32_t* argmax_out,
+                                                float* top1_val_out) {
+  clear_err();
+  if (!eng || !eng->eng || !tokens || n < 1 || n > 8) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_verify_batch_logits arguments");
+  }
+  if (!logits_out && !argmax_out && !top1_val_out) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "yskn_q4_verify_batch_logits requires at least one non-null output buffer");
+  }
+  try {
+    cudaSetDevice(eng->device);
+    eng->eng->clear_cancel();
+    eng->eng->verify_batch_logits(tokens, n, logits_out, argmax_out, top1_val_out);
     return YSKN_Q4_OK;
   } catch (const std::invalid_argument& ex) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());

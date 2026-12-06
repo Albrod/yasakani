@@ -37,6 +37,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 from . import _ink2_ckpt as ink2_ckpt  # numpy only
+from . import _ink2_drafter_native as ink2_drafter_native
 
 TAKES_PACKED_DENSE = True  # load() hands packed dense matrices to a DLL that accepts them (ABI 3, CAP_PACKED_DENSE)
 CAP_PACKED_DENSE = 1       # bit of ink2_capabilities()
@@ -320,11 +321,14 @@ def microbench(dll=None):
     return rc, buf.value.decode("utf-8", "replace")
 
 
-class Ink2Native:
+class Ink2Native(ink2_drafter_native._Ink2DrafterMixin):
+    _copy_controller = None
+
     def __init__(self):
         self.lib = None
         self.h = None
         self.cfg = None
+        self._copy_controller = None
 
     # -- loading -----------------------------------------------------------
     def load(self, model_dir, backend="host", max_positions=4096, dll=None, weights=None, log=None, max_rows=None,
@@ -584,6 +588,9 @@ class Ink2Native:
         self._check(self.lib.ink2_reset(self.h), "reset")
         self.num_seen = 0
         self.seen_ids = []  # the token ids of the positions seen (for truncate beyond the rollback)
+        cp = self._copy_controller
+        if cp is not None:
+            cp.on_reset()
 
     def step(self, token):
         logits = np.empty(self.vocab, dtype=np.float32)
@@ -640,6 +647,9 @@ class Ink2Native:
             raise ValueError("truncate to %d of %d positions" % (n, self.num_seen))
         if self.num_seen - n <= self.rollback:
             self._check(self.lib.ink2_truncate(self.h, n), "truncate")
+            cp = self._copy_controller
+            if cp is not None and n <= len(self.seen_ids):
+                cp.on_truncate(self.seen_ids, n)
             self.num_seen = n
             del self.seen_ids[n:]
         else:
@@ -649,6 +659,21 @@ class Ink2Native:
                                    "again, and they hold image positions" % (self.num_seen - n, self.rollback))
             self.reset()
             self.feed_many(keep)
+
+    def spec_step(self, anchor, pick=None, want_logits=False):
+        """Feeds `anchor` and, while copy decoding or drafting is active, proposed tokens in one verification pass.
+        -> (accepted tokens, next token (not fed yet), its logits if want_logits else None)."""
+        cp = self._copy_controller
+        if cp is not None and not want_logits:
+            return cp.step(self, anchor, pick, self._drafter_spec_step)
+        return self._drafter_spec_step(anchor, pick, want_logits)
+
+    def enable_copy(self, mode="auto", min_match=None):
+        """Enable ("auto") or disable ("off") copy decoding on this instance only (no class patching)."""
+        from . import _ink2_copyedit as ce
+        if min_match is None:
+            return ce.enable(self, mode)
+        return ce.enable(self, mode, min_match)
 
     # -- image input (DLL version 4, CAP_VISION) -----------------------------------------------------------
     def has_vision(self):
@@ -891,7 +916,3 @@ class Ink2Native:
         """One user message through chat_template.jinja -> (text, ids)."""
         text = render_chat(self.model_dir, [{"role": "user", "content": user_text}], **template_kwargs)
         return text, load_tokenizer(self.model_dir).encode(text, add_special_tokens=False).ids
-
-from . import _ink2_drafter_native as ink2_drafter_native  # noqa: E402  (the drafter calls)
-
-ink2_drafter_native.install(Ink2Native)

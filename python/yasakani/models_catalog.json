@@ -1,0 +1,1055 @@
+{
+  "schema_version": 1,
+  "limits": {
+    "http_max_body_bytes": 67108864,
+    "start_file_max_bytes": 4194304,
+    "start_zip_max_bytes": 16777216,
+    "control_max_body_bytes": 4096,
+    "max_sums_bytes": 65536,
+    "max_api_bytes": 1048576
+  },
+  "gpu_rules": {
+    "fast_auto_caps": [
+      [7, 0],
+      [8, 6],
+      [8, 9],
+      [12, 0],
+      [12, 1]
+    ],
+    "fast_auto_rocm_prefixes": [
+      "gfx11",
+      "gfx12"
+    ],
+    "default_ram_avail_ratio": 0.78,
+    "auto_draft_tight_max_total_mib": 20000,
+    "auto_draft_16gb_cushion_mib": 512,
+    "compact_min_total_mib": 11500,
+    "min_total_mib": 15000,
+    "quality_min_total_mib": 23000,
+    "full_context_min_total_mib": 30000,
+    "auto_new_min_total_mib": 22000,
+    "margin_mib": 512,
+    "linux_extra_margin_mib": 512,
+    "yarn2_max_ctx": 524288,
+    "big_card_load_extra_mib": 700,
+    "head_off_below": 65536,
+    "new_prefill_area_mib": 579,
+    "new_prefill_spare_mib": 1024,
+    "new_prefill_cuda_gap_mib": 566,
+    "new_prefill_reserve_mib": 1800,
+    "position_table_bytes": 256,
+    "slot_alloc_mib": 64,
+    "slot_mib": 336,
+    "parallel_max": 64,
+    "min_driver": 580,
+    "min_cuda_driver_api": 13000
+  },
+  "families": {
+    "qwen35": {
+      "arch_id": "qwen35",
+      "arch_aliases": [
+        "qwen35",
+        "qwen3_5",
+        "qwen38",
+        "qwen3.8"
+      ],
+      "container_magic": "YSKN",
+      "dll_kind": "yskn",
+      "default_context": 262144,
+      "max_context": 262144,
+      "yarn2_max_context": 524288,
+      "context_min": 16384,
+      "context_step": 16384,
+      "kv_bytes_per_tok": 18000,
+      "kv5_bytes_per_tok": 18000,
+      "overhead_mib": 2180,
+      "overhead_by_tier": {
+        "fastest": 2180,
+        "quality": 2380
+      },
+      "quality_weights_mib": 11000,
+      "compact_weights_mib": 8400,
+      "tight_overhead_mib": 1730,
+      "loop_adapter_mib": 260,
+      "extra_kv_ratio_per_loop": 0.25,
+      "supports_vision": false,
+      "vision_sidecar_filename": null,
+      "vision_vram_mib": 0,
+      "supports_wide": true,
+      "supports_editbench": true,
+      "supports_loop": true,
+      "loop_adapter_key": "qwen35",
+      "sampling_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20
+      }
+    },
+    "gemma4": {
+      "arch_id": "gemma4",
+      "arch_aliases": [
+        "gemma4",
+        "gemma-4"
+      ],
+      "container_magic": "YSKN",
+      "dll_kind": "yskn",
+      "default_context": 65536,
+      "max_context": 65536,
+      "context_min": 16384,
+      "context_step": 16384,
+      "kv_bytes_per_tok": 22016,
+      "overhead_mib": 4300,
+      "supports_vision": false,
+      "vision_sidecar_filename": null,
+      "vision_vram_mib": 0,
+      "supports_wide": false,
+      "supports_editbench": true,
+      "supports_loop": false,
+      "loop_adapter_key": null,
+      "sampling_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64
+      }
+    },
+    "inkling2": {
+      "arch_id": "inkling2",
+      "arch_aliases": [
+        "inkling2",
+        "inkling_2",
+        "inkling-2",
+        "inkling2_hf"
+      ],
+      "container_magic": "YSKN",
+      "dll_kind": "ink2",
+      "default_context": 32768,
+      "max_context": 1048576,
+      "context_min": 8192,
+      "context_step": 4096,
+      "kv_bytes_per_tok": 88064,
+      "base_cache_bytes_per_position": 65536,
+      "extra_bytes_per_position": 12288,
+      "draft_bytes_per_position": 10240,
+      "fast_bytes_per_position": 19456,
+      "engine_rollback": 64,
+      "default_rollback": 512,
+      "rollback_mib_per_position": 1.8,
+      "overhead_mib": 1800,
+      "fast_overhead_mib": 500,
+      "supports_vision": true,
+      "vision_sidecar_filename": "inkling_2_mini_vision.yskn",
+      "vision_vram_mib": 728,
+      "vision_weights_bytes": 636512256,
+      "vision_scratch_bytes": 20480,
+      "vision_scratch_bytes_per_token": 86720,
+      "vision_feature_bytes_per_row": 4608,
+      "vision_image_tokens": 1024,
+      "vision_request_factor": 8,
+      "supports_wide": false,
+      "supports_editbench": true,
+      "supports_loop": false,
+      "loop_adapter_key": null,
+      "sampling_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20
+      }
+    },
+    "qwen4": {
+      "arch_id": "qwen4_moe",
+      "arch_aliases": [
+        "qwen4",
+        "qwen4_moe",
+        "qwen4_moe_text"
+      ],
+      "container_magic": "YQK4",
+      "legacy_container_magics": [
+        "YQ4\u0000"
+      ],
+      "dflash2_magic": "YQD2",
+      "vision_magic": "YQV4",
+      "dll_kind": "qwen4",
+      "default_context": 32768,
+      "max_context": 1048576,
+      "context_min": 8192,
+      "context_step": 8192,
+      "context_tiers": [
+        1048576,
+        524288,
+        262144,
+        131072,
+        65536,
+        32768
+      ],
+      "kv_bytes_per_tok": 5760,
+      "rotg4_kv_bytes_per_tok": 5440,
+      "fp8_idx_bytes_per_tok": 320,
+      "bf16_kv_bytes_per_tok": 21120,
+      "fixed_state_bytes": 64536576,
+      "fixed_state_mib_display": 61.55,
+      "rotg4_sidecar_mib": 11.8,
+      "loop_rotg4_extra_bytes_per_tok": 2308,
+      "loop_bf16_extra_bytes_per_tok": 8324,
+      "loop_adapter_mib": 22.8,
+      "loop_scratch_mib": 32.3,
+      "loop_fixed_state_per_extra_mib": 29.3,
+      "loop_verify_per_extra_mib": 6.1,
+      "overhead_mib": 460,
+      "tight_16gb_overhead_mib": 410,
+      "tight_12gb_overhead_mib": 408,
+      "vram_margin_mib": 512,
+      "tight_16gb_margin_mib": 64,
+      "tight_12gb_margin_mib": 44,
+      "linux_16gb_extra_margin_mib": 24,
+      "dflash2_vram_gib": {
+        "bf16": 0.74,
+        "q8": 0.43,
+        "mxfp8": 0.39,
+        "k8": 0.2,
+        "off": 0.0
+      },
+      "native_mtp_vram_gib": 0.54,
+      "vision_q8_disk_gib": 0.45,
+      "vision_vram_gib": {
+        "q8": 0.59,
+        "mxfp8": 0.44,
+        "bf16": 0.83,
+        "off": 0.0
+      },
+      "ple_total_rows": 160003584,
+      "ple_dim": 128,
+      "ple_fp8_gib": 19.07,
+      "ple_q4_gib": 9.84,
+      "ple_mmap_resident_gib": 1.5,
+      "ple_fp8_min_avail_gib": 22.0,
+      "ple_q4_min_avail_gib": 12.0,
+      "supports_vision": true,
+      "vision_sidecar_filename": "qwen4_vision_q8.yskn",
+      "vision_vram_mib": 604,
+      "supports_wide": false,
+      "supports_editbench": true,
+      "supports_loop": true,
+      "loop_adapter_key": "qwen4",
+      "sampling_defaults": {
+        "temperature": 0.0,
+        "top_p": 0.95,
+        "top_k": 20
+      }
+    }
+  },
+  "loop_adapters": {
+    "qwen35": {
+      "arch": "qwen35",
+      "repo_id": "sliderforthewin/Looped-Qwen3.8-27B",
+      "version": "v3.1",
+      "filename": "ckpt_200.safetensors",
+      "meta_filename": "ckpt_200.json",
+      "size_bytes": 263000000,
+      "sha256": "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6",
+      "url": "https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.safetensors",
+      "meta_url": "https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.json",
+      "license": "MIT",
+      "default_passes": 3,
+      "default_omega_ge3": 0.15,
+      "default_omega_lt3": 0.0,
+      "passes_min": 1,
+      "passes_max": 8,
+      "omega_min": -1.0,
+      "omega_max": 1.0
+    },
+    "qwen4": {
+      "arch": "qwen4",
+      "repo_id": "sliderforthewin/Looped-Qwen4-35B-A3B",
+      "version": "qwen4_v1.0",
+      "filename": "ckpt_best.safetensors",
+      "meta_filename": "ckpt_best.json",
+      "size_bytes": 104613120,
+      "sha256": "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f",
+      "url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/ckpt_best.safetensors",
+      "meta_url": "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/ckpt_best.json",
+      "license": "MIT",
+      "default_passes": 3,
+      "default_omega": 0.0,
+      "default_omega_ge3": 0.0,
+      "default_omega_lt3": 0.0,
+      "base_layers": 40,
+      "core_layers": [
+        12,
+        28
+      ],
+      "dir_candidates": [
+        "ckpt_best.safetensors",
+        "ckpt_best_alesha_v3.safetensors",
+        "loop_adapter_mlx.safetensors"
+      ]
+    }
+  },
+  "inkling2_assets": {
+    "base_revision": "8de37e9980397da63b050fe008493a35f1c483e9",
+    "image_file": "inkling_2_mini_vision.yskn",
+    "folder_sizes": {
+      "inkling_2_mini_quality.yskn": 15052423172,
+      "mtp_d4.yskn": 209688040,
+      "tokenizer.json": 26178678,
+      "SOURCE_MODEL_CARD.md": 54831,
+      "tokenizer_config.json": 13235,
+      "LICENSE": 11358,
+      "chat_template.jinja": 6868,
+      "README.md": 6865,
+      "selfcheck.json": 5040,
+      "yasakani.json": 2751,
+      "config.json": 2722,
+      "NOTICE": 1959,
+      "special_tokens_map.json": 529,
+      "generation_config.json": 98
+    },
+    "image": {
+      "revision": "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8",
+      "files": {
+        "inkling_2_mini_vision.yskn": [
+          637136896,
+          "858a5a5cacf28c1fdae0dcee23350565ac3eba77d86bc02057ce6c3bb249eabb"
+        ],
+        "yasakani.json": [
+          3162,
+          "e201cb7f0c1247565b07dd583ca335ded8352ef09b335344fb1481570fbe28fb"
+        ],
+        "NOTICE": [
+          2166,
+          "26efb9e1322dcbd3000266093f05b8718778a0c37a7da33366e0700594e282d9"
+        ],
+        "README.md": [
+          7581,
+          "7c3b12a4a71eb8d35e1c0bae002289be3c4d1bab44d53fa134732e2ba100326c"
+        ]
+      }
+    }
+  },
+  "gemma4_assets": {
+    "files_bytes": [
+      12640305152,
+      1653302784
+    ]
+  },
+  "qwen4_assets": {
+    "hf_repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI",
+    "addon_files": {
+      "ple4": "qwen4.ple4",
+      "ple8": "qwen4.ple8",
+      "dflash2": "q4_dflash2_q8.yskn",
+      "vision": "qwen4_vision_q8.yskn"
+    },
+    "shared_base_files": [
+      "tiktoken.model",
+      "tokenizer_config.json",
+      "config.json",
+      "generation_config.json",
+      "preprocessor_config.json",
+      "processor_config.json",
+      "encoding_qwen4.py",
+      "processing_qwen4.py",
+      "qwen4_detector.py",
+      "tokenization_qwen4.py",
+      "LICENSE"
+    ],
+    "hf_files": {
+      "qwen4-35b-a3b-max-quality-32gb-v2.yskn": [
+        19238475456,
+        "5c9e1f4572e638e6c48c4d017bcd6e9df4915824d178de6333ce3c365ea0261e"
+      ],
+      "qwen4-35b-a3b-high-quality-24gb-v2.yskn": [
+        17815595776,
+        "d79b0f96d12288e92627f7bf186ad573a451997e14d8762d3d19d48b97b42e11"
+      ],
+      "qwen4-35b-a3b-quality-16gb-v2.yskn": [
+        15668112128,
+        "f699e478452198ce0f8fc5ac99672767996a05567ce91df563843c3162a6a552"
+      ],
+      "qwen4-35b-a3b-speed-light-12gb-v2.yskn": [
+        11641580288,
+        "8d33638bed9f7afe27557faa03d733d72260704ad09f397a8a831ddd3266ad26"
+      ],
+      "qwen4.ple4": [
+        10560237056,
+        "76763c3b4f09ed2e1a29b4dfd83221a006fb7a747baf6da3dc489096ff9802a8"
+      ],
+      "qwen4.ple8": [
+        20480459264,
+        "9a4b10e2c63b3e5ef2405c53e9c2b6f306d509e9352f58c31a0afe4009c8f3ba"
+      ],
+      "q4_dflash2_q8.yskn": [
+        420457088,
+        "6acd12a6eb3d4b8c1d3c7dbec9fc54d99647d47348d2be569670193b85e94c89"
+      ],
+      "qwen4_vision_q8.yskn": [
+        479587648,
+        "05bc7f4a6deec99933ea115c9521aa2f0b5af28da6a958b8b050d54680a0a0eb"
+      ],
+      "tiktoken.model": [
+        4827458,
+        "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      ],
+      "tokenizer_config.json": [
+        7334,
+        "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      ],
+      "config.json": [
+        3831,
+        "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+      ],
+      "generation_config.json": [
+        201,
+        "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      ],
+      "preprocessor_config.json": [
+        476,
+        "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      ],
+      "processor_config.json": [
+        132,
+        "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      ],
+      "encoding_qwen4.py": [
+        31642,
+        "87779bb0f88dae1a3be428138ca02ea7d4b827fcd41005f1c24a12eac927fd32"
+      ],
+      "processing_qwen4.py": [
+        31336,
+        "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8"
+      ],
+      "qwen4_detector.py": [
+        7781,
+        "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05"
+      ],
+      "tokenization_qwen4.py": [
+        14370,
+        "e0c51e62841fe03a8b064d8057f0af17e8645c4329398ac40698d9778de65e70"
+      ],
+      "LICENSE": [
+        11358,
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ]
+    },
+    "legacy_v1_hf_files": {
+      "qwen4-35b-a3b-max-quality-32gb.yskn": [
+        19206526656,
+        "084a903ea4a3607d26a20ed2fb0e04db0b7f7a87e99bbc3867133d4737e5fb39"
+      ],
+      "qwen4-35b-a3b-high-quality-24gb.yskn": [
+        17657362816,
+        "b9b11cecd44f733b3c14b06ef0f600408880016dfbbfdc6a0af5793f9be6105e"
+      ],
+      "qwen4-35b-a3b-quality-16gb.yskn": [
+        13567261056,
+        "ecf13fd7747135a328b6410b4c9337298f97171027bea65f0c633357420989bc"
+      ],
+      "qwen4-35b-a3b-speed-light-12gb.yskn": [
+        9360832896,
+        "803f4ef5ef1c29cafc99161d4bdc08009eb2983dfff32f073a015867ba6e91bd"
+      ]
+    },
+    "profile_order": [
+      "P1",
+      "P2",
+      "P3",
+      "P4"
+    ],
+    "profiles": {
+      "P1": {
+        "code": "P1",
+        "slug": "p1_max32",
+        "model_key": "qwen4-35b-a3b-max-quality-32gb",
+        "label": "Max-Quality 32 GB (1M ctx, K=8 MoE + Q8_32 Core + BF16 Idx/PLE)",
+        "moe_scheme": "LNORD K=8 W13/W2 (4.00 bpw)",
+        "dense_scheme": "Q8_32 Dense/HC + BF16 Idx/PLE",
+        "embed_head_scheme": "Q8_32 / Q8_32",
+        "moe_short": "LNORD K=8",
+        "core_short": "Q8_32 + BF16 Idx/PLE",
+        "weights_gib": 17.92,
+        "active_read_gib": 1.85,
+        "target_vram_gb": 32,
+        "min_vram_mib": 30000,
+        "target_ctx": 1048576,
+        "est_5090_tok_s": 610,
+        "base_vram_gib": 18.4,
+        "vram_1m_df_gib": 24.45,
+        "default_weights_file": "qwen4-35b-a3b-max-quality-32gb-v2.yskn",
+        "legacy_weights_file": "qwen4-35b-a3b-max-quality-32gb.yskn"
+      },
+      "P2": {
+        "code": "P2",
+        "slug": "p2_lnord4",
+        "model_key": "qwen4-35b-a3b-quality-24gb",
+        "label": "High-Quality 24 GB (1M ctx, Asym MoE 3.73 bpw + Q8_32 Core + BF16 Idx/PLE)",
+        "moe_scheme": "Asym LNORD W13 L0-15:K6/L16-39:K8, W2 K8 (3.73 bpw)",
+        "dense_scheme": "Q8_32 Dense/HC + BF16 Idx/PLE",
+        "embed_head_scheme": "LNORD K=6 / Q8_32",
+        "moe_short": "Asym LNORD 3.73b",
+        "core_short": "Q8_32 + BF16 Idx/PLE",
+        "weights_gib": 16.59,
+        "active_read_gib": 1.8,
+        "target_vram_gb": 24,
+        "min_vram_mib": 19000,
+        "target_ctx": 1048576,
+        "est_5090_tok_s": 630,
+        "base_vram_gib": 17.07,
+        "vram_1m_df_gib": 23.13,
+        "default_weights_file": "qwen4-35b-a3b-high-quality-24gb-v2.yskn",
+        "legacy_weights_file": "qwen4-35b-a3b-high-quality-24gb.yskn"
+      },
+      "P3": {
+        "code": "P3",
+        "slug": "p3_lnord3",
+        "model_key": "qwen4-35b-a3b-balanced-16gb",
+        "label": "Quality 16 GB Recommended (64K ctx, Asym MoE 3.20 bpw + Q8_32 Core + BF16 Idx/PLE)",
+        "moe_scheme": "Asym LNORD W13 K6, W2 L0-15:K6/L16-39:K8 (3.20 bpw)",
+        "dense_scheme": "Q8_32 Dense/HC + BF16 Idx/PLE",
+        "embed_head_scheme": "LNORD K=6 / Q8_32",
+        "moe_short": "Asym LNORD 3.20b",
+        "core_short": "Q8_32 + BF16 Idx/PLE",
+        "weights_gib": 14.59,
+        "active_read_gib": 2.73,
+        "target_vram_gb": 16,
+        "min_vram_mib": 15000,
+        "target_ctx": 65536,
+        "est_5090_tok_s": 650,
+        "base_vram_gib": 15.07,
+        "vram_1m_df_gib": null,
+        "default_weights_file": "qwen4-35b-a3b-quality-16gb-v2.yskn",
+        "legacy_weights_file": "qwen4-35b-a3b-quality-16gb.yskn"
+      },
+      "P4": {
+        "code": "P4",
+        "slug": "p4_lnord2",
+        "model_key": "qwen4-35b-a3b-compact-12gb",
+        "label": "Speed-Light 12 GB (32K ctx, Asym MoE 2.20 bpw + Q8_32 Core + BF16 Idx/PLE)",
+        "moe_scheme": "Asym LNORD W13 K4, W2 L0-15:K4/L16-39:K6 (2.20 bpw)",
+        "dense_scheme": "Q8_32 Dense/HC + BF16 Idx/PLE",
+        "embed_head_scheme": "LNORD K=6 / Q8_32",
+        "moe_short": "Asym LNORD 2.20b",
+        "core_short": "Q8_32 + BF16 Idx/PLE",
+        "weights_gib": 10.84,
+        "active_read_gib": 1.55,
+        "target_vram_gb": 12,
+        "min_vram_mib": 11500,
+        "target_ctx": 32768,
+        "est_5090_tok_s": 670,
+        "base_vram_gib": 11.32,
+        "vram_1m_df_gib": null,
+        "default_weights_file": "qwen4-35b-a3b-speed-light-12gb-v2.yskn",
+        "legacy_weights_file": "qwen4-35b-a3b-speed-light-12gb.yskn"
+      }
+    },
+    "profile_by_slug": {
+      "p1": "P1",
+      "p1_max32": "P1",
+      "v2_max32": "P1",
+      "max32": "P1",
+      "max-quality": "P1",
+      "max-quality-32gb": "P1",
+      "max-quality-32gb-v2": "P1",
+      "qwen4-35b-a3b-max-quality-32gb": "P1",
+      "qwen4-35b-a3b-max-quality-32gb.yskn": "P1",
+      "qwen4-35b-a3b-max-quality-32gb-v2.yskn": "P1",
+      "32gb": "P1",
+      "yskn_quality_nvfp4": "P1",
+      "p2": "P2",
+      "p2_lnord4": "P2",
+      "v2_hq24": "P2",
+      "lnord4": "P2",
+      "high-quality": "P2",
+      "high-quality-24gb": "P2",
+      "high-quality-24gb-v2": "P2",
+      "qwen4-35b-a3b-quality-24gb": "P2",
+      "qwen4-35b-a3b-high-quality-24gb.yskn": "P2",
+      "qwen4-35b-a3b-high-quality-24gb-v2.yskn": "P2",
+      "24gb": "P2",
+      "yskn_lnord4_k8": "P2",
+      "p3": "P3",
+      "p3_lnord3": "P3",
+      "v2_q16": "P3",
+      "v2_16gb_asym": "P3",
+      "lnord3": "P3",
+      "quality": "P3",
+      "quality-16gb": "P3",
+      "quality-16gb-v2": "P3",
+      "qwen4-35b-a3b-balanced-16gb": "P3",
+      "qwen4-35b-a3b-quality-16gb.yskn": "P3",
+      "qwen4-35b-a3b-quality-16gb-v2.yskn": "P3",
+      "16gb": "P3",
+      "yskn_lnord3_k6": "P3",
+      "p4": "P4",
+      "p4_lnord2": "P4",
+      "v2_light12": "P4",
+      "v2_12gb_asym_a": "P4",
+      "v2_12gb_asym_b": "P4",
+      "lnord2": "P4",
+      "speed-light": "P4",
+      "speed-light-12gb": "P4",
+      "speed-light-12gb-v2": "P4",
+      "qwen4-35b-a3b-compact-12gb": "P4",
+      "qwen4-35b-a3b-speed-light-12gb.yskn": "P4",
+      "qwen4-35b-a3b-speed-light-12gb-v2.yskn": "P4",
+      "12gb": "P4",
+      "yskn_lnord2_k4": "P4"
+    }
+  },
+  "model_order": [
+    "quality",
+    "speed",
+    "max",
+    "light",
+    "inkling2",
+    "gemma4",
+    "qwen4-35b-a3b-max-quality-32gb",
+    "qwen4-35b-a3b-quality-24gb",
+    "qwen4-35b-a3b-balanced-16gb",
+    "qwen4-35b-a3b-compact-12gb"
+  ],
+  "models": {
+    "quality": {
+      "key": "quality",
+      "family": "qwen35",
+      "public_id": "qwen3.8-27b-quality",
+      "hf_repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-quality",
+      "hf_revision": null,
+      "file_gb": 12.4,
+      "get_gb": "12.4",
+      "size_bytes": 12365242368,
+      "file_bytes": [
+        12365242368,
+        1164969472,
+        1411010584
+      ],
+      "overhead_mib": 2380,
+      "need_gb": 16,
+      "min_vram_mib": 23000,
+      "rec_vram_mib": 24000,
+      "profile_slug": null,
+      "ple_mode_default": null,
+      "hf_files": {},
+      "ui_order": 0,
+      "harness_visible": true,
+      "i18n": {
+        "ja": {
+          "name": "品質モデル",
+          "desc": "品質と速度の標準バランス。多くの用途に最適（24 GB+）。"
+        },
+        "en": {
+          "name": "quality model",
+          "desc": "Best all-round balance of quality and speed (24 GB+ GPU)."
+        }
+      }
+    },
+    "speed": {
+      "key": "speed",
+      "family": "qwen35",
+      "public_id": "qwen3.8-27b-speed",
+      "hf_repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-speed",
+      "hf_revision": null,
+      "file_gb": 10.3,
+      "get_gb": "10.3",
+      "size_bytes": 10311344128,
+      "file_bytes": [
+        10311344128,
+        1164969472,
+        1411010584
+      ],
+      "overhead_mib": 2180,
+      "need_gb": 14,
+      "min_vram_mib": 15000,
+      "rec_vram_mib": 16000,
+      "profile_slug": null,
+      "ple_mode_default": null,
+      "hf_files": {},
+      "ui_order": 1,
+      "harness_visible": true,
+      "i18n": {
+        "ja": {
+          "name": "最速モデル",
+          "desc": "軽快で高速な標準モデル。16 GB GPU から快適動作。"
+        },
+        "en": {
+          "name": "fastest model",
+          "desc": "Fast, crisp Qwen3.8 build tuned for 16 GB+ cards."
+        }
+      }
+    },
+    "max": {
+      "key": "max",
+      "family": "qwen35",
+      "public_id": "qwen3.8-27b-max",
+      "hf_repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality",
+      "hf_revision": null,
+      "file_gb": 15.7,
+      "get_gb": "15.7",
+      "size_bytes": 15723962368,
+      "file_bytes": [
+        15723962368,
+        1164969472,
+        1411010584
+      ],
+      "overhead_mib": 2380,
+      "need_gb": 20,
+      "min_vram_mib": 23000,
+      "rec_vram_mib": 32000,
+      "profile_slug": null,
+      "ple_mode_default": null,
+      "hf_files": {},
+      "ui_order": 2,
+      "harness_visible": true,
+      "i18n": {
+        "ja": {
+          "name": "最高品質モデル",
+          "desc": "元モデルに最も近い最高品質。24 GB 以上向け。"
+        },
+        "en": {
+          "name": "max-quality model",
+          "desc": "Closest fidelity to the full-precision model (24 GB+ GPU)."
+        }
+      }
+    },
+    "light": {
+      "key": "light",
+      "family": "qwen35",
+      "public_id": "qwen3.8-27b-light",
+      "hf_repo": "yasakani-dev/Qwen3.8-27B-YASAKANI-light",
+      "hf_revision": null,
+      "file_gb": 8.4,
+      "get_gb": "8.4",
+      "size_bytes": 8422596608,
+      "file_bytes": [
+        8422596608,
+        1164969472,
+        1411010584
+      ],
+      "overhead_mib": 2180,
+      "need_gb": 12,
+      "min_vram_mib": 11500,
+      "rec_vram_mib": 12000,
+      "profile_slug": null,
+      "ple_mode_default": null,
+      "hf_files": {},
+      "ui_order": 3,
+      "harness_visible": true,
+      "i18n": {
+        "ja": {
+          "name": "軽量モデル",
+          "desc": "最小サイズ・省メモリ。12 GB GPU でも動作。"
+        },
+        "en": {
+          "name": "lightweight model",
+          "desc": "Smallest footprint; fits 12 GB NVIDIA RTX GPUs."
+        }
+      }
+    },
+    "inkling2": {
+      "key": "inkling2",
+      "family": "inkling2",
+      "public_id": "inkling-2-mini-quality",
+      "hf_repo": "yasakani-dev/Inkling-2-Mini-YASAKANI-quality",
+      "hf_revision": "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8",
+      "file_gb": 15.9,
+      "get_gb": "15.9",
+      "size_bytes": 15052423172,
+      "file_bytes": [
+        15052423172,
+        209688040
+      ],
+      "overhead_mib": 1800,
+      "need_gb": 17,
+      "min_vram_mib": 23000,
+      "rec_vram_mib": 24000,
+      "profile_slug": null,
+      "ple_mode_default": null,
+      "hf_files": {
+        "weights": "inkling_2_mini_quality.yskn",
+        "drafter": "mtp_d4.yskn",
+        "vision": "inkling_2_mini_vision.yskn"
+      },
+      "ui_order": 4,
+      "harness_visible": true,
+      "i18n": {
+        "ja": {
+          "name": "Inkling-2 Mini（試験的）",
+          "desc": "文章と画像に対応する試験的モデル（24 GB+）。"
+        },
+        "en": {
+          "name": "Inkling-2 Mini model (experimental)",
+          "harness_name": "Inkling-2 Mini (experimental)",
+          "desc": "Experimental text + vision multimodal model (24 GB+ GPU)."
+        }
+      }
+    },
+    "gemma4": {
+      "key": "gemma4",
+      "family": "gemma4",
+      "public_id": "gemma-4-31b-it-3bit",
+      "hf_repo": "yasakani-dev/Gemma-4-31B-YASAKANI-3bit",
+      "hf_revision": null,
+      "file_gb": 12.6,
+      "get_gb": "12.6",
+      "size_bytes": 12640305152,
+      "file_bytes": [
+        12640305152,
+        1653302784
+      ],
+      "overhead_mib": 4300,
+      "need_gb": 16,
+      "min_vram_mib": 23000,
+      "rec_vram_mib": 24000,
+      "profile_slug": null,
+      "ple_mode_default": null,
+      "hf_files": {},
+      "ui_order": 5,
+      "harness_visible": true,
+      "chat_desc_key": "m_desc_g4",
+      "i18n": {
+        "ja": {
+          "name": "Gemma 4 31B（3-bit・試験的）",
+          "desc": "31B Dense 3-bit モデル。1 リクエストずつ実行（24 GB+）。"
+        },
+        "en": {
+          "name": "Gemma 4 31B (3-bit, experimental)",
+          "desc": "31B Dense 3-bit experimental model (24 GB+ GPU)."
+        }
+      }
+    },
+    "qwen4-35b-a3b-max-quality-32gb": {
+      "key": "qwen4-35b-a3b-max-quality-32gb",
+      "family": "qwen4",
+      "public_id": "qwen4-35b-a3b-max-quality-32gb",
+      "hf_repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI",
+      "hf_revision": null,
+      "file_gb": 19.2,
+      "get_gb": "19.2",
+      "size_bytes": 19238475456,
+      "need_gb": 33,
+      "min_vram_mib": 30000,
+      "rec_vram_mib": 32000,
+      "target_vram_gb": 32,
+      "profile_code": "P1",
+      "profile_slug": "p1_max32",
+      "ple_mode_default": "fp8_pinned",
+      "hf_files": {
+        "weights": "qwen4-35b-a3b-max-quality-32gb-v2.yskn",
+        "legacy_weights": "qwen4-35b-a3b-max-quality-32gb.yskn",
+        "weights_sha256": "5c9e1f4572e638e6c48c4d017bcd6e9df4915824d178de6333ce3c365ea0261e",
+        "shared": [
+          "tiktoken.model",
+          "tokenizer_config.json",
+          "config.json",
+          "generation_config.json",
+          "preprocessor_config.json",
+          "processor_config.json",
+          "encoding_qwen4.py",
+          "processing_qwen4.py",
+          "qwen4_detector.py",
+          "tokenization_qwen4.py",
+          "LICENSE"
+        ],
+        "optional_sidecars": [
+          "qwen4.ple4",
+          "qwen4.ple8",
+          "q4_dflash2_q8.yskn",
+          "qwen4_vision_q8.yskn"
+        ]
+      },
+      "ui_order": 6,
+      "harness_visible": true,
+      "chat_i18n_keys": [
+        "m_qwen4_max32",
+        "m_desc_q4_max32"
+      ],
+      "i18n": {
+        "ja": {
+          "name": "Qwen4-35B-A3B 最高品質 (32 GB · 1M)",
+          "chat_name": "Qwen4-35B-A3B 最高品質 (32 GB · 1M)",
+          "desc": "v2：MoE LNORD K=8 + Dense/HC/Emb/Head Q8_32 + Indexer/PLE BF16。32 GB GPU で 1M 文脈＋DFlash2＋Vision 同時搭載。"
+        },
+        "en": {
+          "name": "Qwen4-35B-A3B Max-Quality (32 GB, 1M)",
+          "chat_name": "Qwen4-35B-A3B Max-Quality (32 GB · 1M)",
+          "desc": "v2: MoE LNORD K=8 + Q8_32 Dense/HC/Emb/Head + BF16 Idx/PLE. Fits 1M context + DFlash2 + Vision on 32 GB GPUs."
+        }
+      }
+    },
+    "qwen4-35b-a3b-quality-24gb": {
+      "key": "qwen4-35b-a3b-quality-24gb",
+      "family": "qwen4",
+      "public_id": "qwen4-35b-a3b-quality-24gb",
+      "hf_repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI",
+      "hf_revision": null,
+      "file_gb": 17.8,
+      "get_gb": "17.8",
+      "size_bytes": 17815595776,
+      "need_gb": 31,
+      "min_vram_mib": 19000,
+      "rec_vram_mib": 24000,
+      "target_vram_gb": 24,
+      "profile_code": "P2",
+      "profile_slug": "p2_lnord4",
+      "ple_mode_default": "fp8_pinned",
+      "hf_files": {
+        "weights": "qwen4-35b-a3b-high-quality-24gb-v2.yskn",
+        "legacy_weights": "qwen4-35b-a3b-high-quality-24gb.yskn",
+        "weights_sha256": "d79b0f96d12288e92627f7bf186ad573a451997e14d8762d3d19d48b97b42e11",
+        "shared": [
+          "tiktoken.model",
+          "tokenizer_config.json",
+          "config.json",
+          "generation_config.json",
+          "preprocessor_config.json",
+          "processor_config.json",
+          "encoding_qwen4.py",
+          "processing_qwen4.py",
+          "qwen4_detector.py",
+          "tokenization_qwen4.py",
+          "LICENSE"
+        ],
+        "optional_sidecars": [
+          "qwen4.ple4",
+          "qwen4.ple8",
+          "q4_dflash2_q8.yskn",
+          "qwen4_vision_q8.yskn"
+        ]
+      },
+      "ui_order": 7,
+      "harness_visible": true,
+      "chat_i18n_keys": [
+        "m_qwen4_qual24",
+        "m_desc_q4_qual24"
+      ],
+      "i18n": {
+        "ja": {
+          "name": "Qwen4-35B-A3B 高品質 (24 GB · 1M)",
+          "chat_name": "Qwen4-35B-A3B 高品質 (24 GB · 1M)",
+          "desc": "v2：非対称 MoE（W2 全層 K=8）+ 全トランク Q8_32 + Indexer/PLE BF16。24 GB GPU 1 枚で最大 1M 文脈＋DFlash2＋Vision に対応。"
+        },
+        "en": {
+          "name": "Qwen4-35B-A3B Quality (24 GB, 1M)",
+          "chat_name": "Qwen4-35B-A3B Quality (24 GB · 1M)",
+          "desc": "v2: Asym MoE (W2 all K=8) + Q8_32 Core + BF16 Idx/PLE. High-quality up to 1M context + DFlash2 + Vision tier for 24 GB GPUs."
+        }
+      }
+    },
+    "qwen4-35b-a3b-balanced-16gb": {
+      "key": "qwen4-35b-a3b-balanced-16gb",
+      "family": "qwen4",
+      "public_id": "qwen4-35b-a3b-balanced-16gb",
+      "hf_repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI",
+      "hf_revision": null,
+      "file_gb": 15.7,
+      "get_gb": "15.7",
+      "size_bytes": 15668112128,
+      "need_gb": 29,
+      "min_vram_mib": 15000,
+      "rec_vram_mib": 16000,
+      "target_vram_gb": 16,
+      "profile_code": "P3",
+      "profile_slug": "p3_lnord3",
+      "ple_mode_default": "q4_pinned",
+      "hf_files": {
+        "weights": "qwen4-35b-a3b-quality-16gb-v2.yskn",
+        "legacy_weights": "qwen4-35b-a3b-quality-16gb.yskn",
+        "weights_sha256": "f699e478452198ce0f8fc5ac99672767996a05567ce91df563843c3162a6a552",
+        "shared": [
+          "tiktoken.model",
+          "tokenizer_config.json",
+          "config.json",
+          "generation_config.json",
+          "preprocessor_config.json",
+          "processor_config.json",
+          "encoding_qwen4.py",
+          "processing_qwen4.py",
+          "qwen4_detector.py",
+          "tokenization_qwen4.py",
+          "LICENSE"
+        ],
+        "optional_sidecars": [
+          "qwen4.ple4",
+          "qwen4.ple8",
+          "q4_dflash2_q8.yskn",
+          "qwen4_vision_q8.yskn"
+        ]
+      },
+      "ui_order": 8,
+      "harness_visible": true,
+      "chat_i18n_keys": [
+        "m_qwen4_bal16",
+        "m_desc_q4_bal16"
+      ],
+      "i18n": {
+        "ja": {
+          "name": "Qwen4-35B-A3B バランス (16 GB · 64K)",
+          "chat_name": "Qwen4-35B-A3B バランス〈推奨〉(16 GB · 64K)",
+          "desc": "v2：非対称 MoE（W2 後半 K=8）+ 全トランク Q8_32 + Indexer/PLE BF16。16 GB GPU 推奨・32K〜64K 文脈＋Vision 対応。"
+        },
+        "en": {
+          "name": "Qwen4-35B-A3B Balanced (16 GB, 64K)",
+          "chat_name": "Qwen4-35B-A3B Balanced (16 GB · 64K)",
+          "desc": "v2: Asym MoE (W2 L16-39 K=8) + Q8_32 Core + BF16 Idx/PLE. Recommended 16 GB tier with 32K-64K context + Vision."
+        }
+      }
+    },
+    "qwen4-35b-a3b-compact-12gb": {
+      "key": "qwen4-35b-a3b-compact-12gb",
+      "family": "qwen4",
+      "public_id": "qwen4-35b-a3b-compact-12gb",
+      "hf_repo": "yasakani-dev/Qwen4-35B-A3B-YASAKANI",
+      "hf_revision": null,
+      "file_gb": 11.6,
+      "get_gb": "11.6",
+      "size_bytes": 11641580288,
+      "need_gb": 25,
+      "min_vram_mib": 11500,
+      "rec_vram_mib": 12000,
+      "target_vram_gb": 12,
+      "profile_code": "P4",
+      "profile_slug": "p4_lnord2",
+      "ple_mode_default": "mmap",
+      "hf_files": {
+        "weights": "qwen4-35b-a3b-speed-light-12gb-v2.yskn",
+        "legacy_weights": "qwen4-35b-a3b-speed-light-12gb.yskn",
+        "weights_sha256": "8d33638bed9f7afe27557faa03d733d72260704ad09f397a8a831ddd3266ad26",
+        "shared": [
+          "tiktoken.model",
+          "tokenizer_config.json",
+          "config.json",
+          "generation_config.json",
+          "preprocessor_config.json",
+          "processor_config.json",
+          "encoding_qwen4.py",
+          "processing_qwen4.py",
+          "qwen4_detector.py",
+          "tokenization_qwen4.py",
+          "LICENSE"
+        ],
+        "optional_sidecars": [
+          "qwen4.ple4",
+          "qwen4.ple8",
+          "q4_dflash2_q8.yskn",
+          "qwen4_vision_q8.yskn"
+        ]
+      },
+      "ui_order": 9,
+      "harness_visible": true,
+      "chat_i18n_keys": [
+        "m_qwen4_comp12",
+        "m_desc_q4_comp12"
+      ],
+      "i18n": {
+        "ja": {
+          "name": "Qwen4-35B-A3B コンパクト (12 GB · 32K)",
+          "chat_name": "Qwen4-35B-A3B コンパクト (12 GB · 32K)",
+          "desc": "v2：非対称 MoE（W2 後半 K=6）+ 全トランク Q8_32 + Indexer/PLE BF16。12 GB GPU 向け・16K〜32K 文脈対応。"
+        },
+        "en": {
+          "name": "Qwen4-35B-A3B Compact (12 GB, 32K)",
+          "chat_name": "Qwen4-35B-A3B Compact (12 GB · 32K)",
+          "desc": "v2: Asym MoE (W2 L16-39 K=6) + Q8_32 Core + BF16 Idx/PLE. Compact 12 GB tier with 16K-32K context."
+        }
+      }
+    }
+  }
+}

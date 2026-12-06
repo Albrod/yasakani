@@ -5,6 +5,15 @@ cmake_minimum_required(VERSION 3.24)
 # compute capability 12.1), so the default there is sm_121 alone.
 # For AMD Radeon RDNA 3 / RDNA 4 (ROCm HIP, Wave32), pass -DYSKN_HIP=ON (no NVIDIA CUDA Toolkit required).
 option(YSKN_HIP "Build full engine library with AMD ROCm HIP for Radeon RDNA 3/4 (gfx1100;gfx1201)" OFF)
+option(YSKN_INK2_HOST_ONLY "Build Windows CPU-only Inkling-2 host emulator library (yskn_inkling2_host) without CUDA or ROCm" OFF)
+option(YSKN_WITH_INK2 "Retired legacy option (Inkling-2 is now unified in the cuBLAS-free yskn_inkling2 target)" OFF)
+if(YSKN_WITH_INK2)
+  message(FATAL_ERROR
+    "YSKN_WITH_INK2 has been retired: Inkling-2 is now unified in the cuBLAS-free yskn_inkling2 target.\n"
+    "  - NVIDIA CUDA (Windows / Linux): configure with -DYSKN_BUILD_INK2=ON\n"
+    "  - AMD ROCm HIP (Linux):          configure with -DYSKN_HIP=ON -DYSKN_HIP_INK2=ON\n"
+    "  - Windows CPU host emulator:     configure with -DYSKN_INK2_HOST_ONLY=ON")
+endif()
 set(_yskn_rocm_default "/opt/rocm")
 if(YSKN_HIP AND NOT DEFINED ROCM_ROOT)
   if(DEFINED ENV{ROCM_PATH} AND NOT "$ENV{ROCM_PATH}" STREQUAL "" AND EXISTS "$ENV{ROCM_PATH}")
@@ -28,7 +37,15 @@ endif()
 set(ROCM_ROOT "${_yskn_rocm_default}" CACHE PATH "ROCm installation root when YSKN_HIP=ON")
 set(YSKN_HIP_ARCHITECTURES "gfx1100;gfx1101;gfx1102;gfx1200;gfx1201" CACHE STRING "AMD ROCm GPU architectures when YSKN_HIP=ON")
 
-if(YSKN_HIP)
+if(YSKN_INK2_HOST_ONLY)
+  if(NOT WIN32)
+    message(FATAL_ERROR "YSKN_INK2_HOST_ONLY uses the Windows Fiber CPU emulator (src/inkling2/ink2_emu.cpp) and is supported on Windows only.")
+  endif()
+  if(YSKN_HIP)
+    message(FATAL_ERROR "YSKN_INK2_HOST_ONLY cannot be combined with YSKN_HIP=ON.")
+  endif()
+  project(yasakani_engine LANGUAGES CXX)
+elseif(YSKN_HIP)
   message(STATUS "YSKN_HIP: ROCM_ROOT=${ROCM_ROOT}")
   if(NOT DEFINED CMAKE_CXX_COMPILER)
     # Prefer ROCm's clang++ directly (avoids hipcc's rocminfo probe hang on headless/CI/cross-compile hosts).
@@ -56,7 +73,7 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if(NOT YSKN_HIP)
+if(NOT YSKN_HIP AND NOT YSKN_INK2_HOST_ONLY)
   set(CMAKE_CUDA_STANDARD 17)
   foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
     if(arch MATCHES "^([0-9]+)" AND CMAKE_MATCH_1 LESS 70)
@@ -66,33 +83,22 @@ if(NOT YSKN_HIP)
   find_package(CUDAToolkit REQUIRED)
 endif()
 
+if(NOT YSKN_INK2_HOST_ONLY)
+
 set(YSKN_GPU_SRCS
-  src/attention_gqa.cu
-  src/attention_kv4q.cu
-  src/draft_kernels.cu
+  src/core/gpu_caps.cu
+  src/core/steer_hook.cu
   src/gemma4_bdraft.cu
   src/gemma4_kernels.cu
-  src/gemm_compressed.cu
-  src/gemv_sigma_int.cu
   src/gpu_caps.cu
-  src/kvx_probe.cu
   src/lnord.cu
   src/misc_kernels.cu
   src/pfa.cu
-  src/pm_test.cu
-  src/post_kernels.cu
-  src/q35_atx.cu
   src/q35_atx_kvx.cu
   src/q35_atx_rotg4_ms.cu
-  src/q35_atxpk.cu
-  src/q35_atxpk_ms.cu
   src/q35_bdraft.cu
-  src/q35_chk.cu
-  src/q35_fa.cu
-  src/q35_flow.cu
   src/q35_g6.cu
   src/q35_kernels.cu
-  src/q35_kz.cu
   src/q35_loop.cu
   src/q35_prefill.cu
   src/q35_sample.cu
@@ -103,17 +109,16 @@ set(YSKN_GPU_SRCS
 set(YSKN_HOST_SRCS
   src/c_api.cpp
   src/devmem.cpp
-  src/engine.cpp
   src/engine35.cpp
   src/engine_gemma4.cpp
   src/loader.cpp
   src/specx.cpp
-  src/test_hooks.cpp
+  src/v2/v2_capi.cpp
 )
 
 add_library(yskn SHARED ${YSKN_GPU_SRCS} ${YSKN_HOST_SRCS})
 target_include_directories(yskn PRIVATE src include third_party)
-target_compile_definitions(yskn PRIVATE YSKN_BUILD YSKN_KVX_MODE=3 KVX_ROTG4=1 NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(yskn PRIVATE YSKN_BUILD KVX_ROTG4=1 NOMINMAX _CRT_SECURE_NO_WARNINGS)
 
 if(YSKN_HIP)
   target_include_directories(yskn BEFORE PRIVATE src/hip/compat)
@@ -148,6 +153,12 @@ elseif(MSVC)
   target_compile_options(yskn PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/bigobj;/O2;/d1trimfile:${CMAKE_SOURCE_DIR}/>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/;-O3;--fmad=false>)
+  set_target_properties(yskn PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+  )
   target_link_libraries(yskn PRIVATE CUDA::cudart)
 else()
   # Same CUDA code generation as the MSVC build: --fmad=false keeps the output identical to the reference.
@@ -155,20 +166,6 @@ else()
   # build/bin/libyskn.so is one of the places the Python package looks, so --dll is not needed.
   set_target_properties(yskn PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
   target_link_libraries(yskn PRIVATE CUDA::cudart)
-endif()
-# The Inkling-2 engine contributed in #28 (src/engine_ink2.cpp, src/ink2_kernels.cu): Linux only, off by default. With it the library
-# needs cuBLAS (libcublas.so of the CUDA Toolkit) at run time, for every model. The released Windows yskn.dll is built without it.
-option(YSKN_WITH_INK2 "Build the Inkling-2 engine of #28 into the library (Linux; needs cuBLAS at run time)" OFF)
-if(YSKN_WITH_INK2)
-  if(WIN32 OR YSKN_HIP)
-    message(FATAL_ERROR "YSKN_WITH_INK2 builds on Linux CUDA only (src/safetensors.hpp uses POSIX file calls and cuBLAS). On Windows the Inkling-2 "
-                        "engine is yskn_inkling2.dll (BUILDING.md).")
-  endif()
-  target_sources(yskn PRIVATE src/engine_ink2.cpp src/ink2_kernels.cu src/ink2_vision.cu
-                              src/ink2_tree_draft.cu src/engine_ink2_tree_draft.cpp
-                              src/ink2_tree_commit.cu src/engine_ink2_tree_select.cpp)
-  target_compile_definitions(yskn PRIVATE YSKN_WITH_INK2=1)
-  target_link_libraries(yskn PRIVATE CUDA::cublas)
 endif()
 
 # Qwen4-35B-A3B MoE engine library (`yskn_qwen4.dll` / `libyskn_qwen4.so`) + native Vision Tower (`q4_vision.cu`).
@@ -373,59 +370,177 @@ if(YSKN_WITH_QWEN4)
     endif()
   endif()
 endif()
+endif() # NOT YSKN_INK2_HOST_ONLY
 
-# Standalone Inkling-2 engine library (`libyskn_inkling2.so`) for AMD ROCm HIP (-DYSKN_HIP=ON -DYSKN_HIP_INK2=ON).
-# Opt-in; leaves Linux CUDA -DYSKN_WITH_INK2 behavior and Windows yskn.dll builds unchanged.
+# Unified cuBLAS-free Inkling-2 engine library (`yskn_inkling2.dll` / `libyskn_inkling2.so` / `yskn_inkling2_host.dll`).
+# Supports NVIDIA CUDA (-DYSKN_BUILD_INK2=ON), AMD ROCm HIP (-DYSKN_HIP=ON -DYSKN_HIP_INK2=ON or -DYSKN_BUILD_INK2=ON),
+# and Windows CPU Fiber host emulator (-DYSKN_INK2_HOST_ONLY=ON, without CUDA/HIP). Zero BLAS library dependencies.
+option(YSKN_BUILD_INK2 "Build unified cuBLAS-free Inkling-2 library (yskn_inkling2.dll / libyskn_inkling2.so)" OFF)
 option(YSKN_HIP_INK2 "Build standalone Inkling-2 library (libyskn_inkling2.so) with AMD ROCm HIP when YSKN_HIP=ON" OFF)
-if(YSKN_HIP_INK2)
-  if(NOT YSKN_HIP)
-    message(FATAL_ERROR "YSKN_HIP_INK2 requires -DYSKN_HIP=ON (for NVIDIA CUDA Inkling-2 builds use src/inkling2/build_linux.sh or src/inkling2/build.cmd).")
+option(YSKN_INK2_NVFP4_TC "Build optional RTX 50 sm_120a NVFP4 tensor-core prompt kernels in yskn_inkling2" OFF)
+
+set(YSKN_INK2_COMMON_HOST_SRCS
+  src/inkling2/ink2_engine.cpp
+  src/inkling2/ink2_selftest.cpp
+  src/inkling2/ink2_tree.cpp
+  src/inkling2/ink2_dflash2.cpp
+  src/inkling2/ink2_accept.cpp
+  src/inkling2/ink2_loader.cpp
+)
+
+if(YSKN_INK2_HOST_ONLY)
+  if(YSKN_BUILD_INK2 OR YSKN_HIP_INK2)
+    message(FATAL_ERROR "YSKN_INK2_HOST_ONLY builds the CPU-only host emulator (yskn_inkling2_host) and cannot be combined with YSKN_BUILD_INK2 or YSKN_HIP_INK2.")
   endif()
-  set(YSKN_INK2_GPU_STRICT_SRCS
+  add_library(yskn_inkling2_host SHARED
+    ${YSKN_INK2_COMMON_HOST_SRCS}
+    src/inkling2/ink2_emu.cpp
+  )
+  target_include_directories(yskn_inkling2_host PRIVATE src/inkling2 src third_party)
+  target_compile_definitions(yskn_inkling2_host PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  if(MSVC)
+    target_compile_options(yskn_inkling2_host PRIVATE
+      /utf-8 /O2 /bigobj /EHsc /arch:AVX2 /openmp /fp:precise /wd4996 /d1trimfile:${CMAKE_SOURCE_DIR}/)
+  endif()
+  set_target_properties(yskn_inkling2_host PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+  )
+  message(STATUS "YSKN_INK2_HOST_ONLY: Windows CPU Fiber Inkling-2 host emulator build (yskn_inkling2_host)")
+elseif(YSKN_BUILD_INK2 OR YSKN_HIP_INK2)
+  if(YSKN_HIP_INK2 AND NOT YSKN_HIP)
+    message(FATAL_ERROR "YSKN_HIP_INK2 requires -DYSKN_HIP=ON (for NVIDIA CUDA Inkling-2 builds pass -DYSKN_BUILD_INK2=ON).")
+  endif()
+
+  if(WIN32)
+    set(YSKN_INK2_HOST_SRCS ${YSKN_INK2_COMMON_HOST_SRCS} src/inkling2/ink2_emu.cpp)
+  else()
+    set(YSKN_INK2_HOST_SRCS ${YSKN_INK2_COMMON_HOST_SRCS} src/inkling2/ink2_host_stub_linux.cpp)
+  endif()
+
+  set(YSKN_INK2_GPU_STRICT_LOCAL_SRCS
     src/inkling2/ink2_cuda.cu
     src/inkling2/ink2_micro.cu
     src/inkling2/ink2_vision.cu
+    src/inkling2/ink2_tree.cu
+  )
+  set(YSKN_INK2_GPU_STRICT_SRCS
+    ${YSKN_INK2_GPU_STRICT_LOCAL_SRCS}
+    src/core/steer_hook.cu
   )
   set(YSKN_INK2_GPU_FAST_SRCS
     src/inkling2/ink2_fast.cu
   )
-  set(YSKN_INK2_HOST_SRCS
-    src/inkling2/ink2_engine.cpp
-    src/inkling2/ink2_selftest.cpp
-    src/inkling2/ink2_host_stub_linux.cpp
-  )
-  add_library(yskn_inkling2 SHARED
-    ${YSKN_INK2_GPU_STRICT_SRCS}
-    ${YSKN_INK2_GPU_FAST_SRCS}
-    ${YSKN_INK2_HOST_SRCS}
-  )
-  target_include_directories(yskn_inkling2 BEFORE PRIVATE src/hip/compat)
-  target_include_directories(yskn_inkling2 PRIVATE src/inkling2 "${ROCM_ROOT}/include")
-  target_compile_definitions(yskn_inkling2 PRIVATE
-    __HIP_PLATFORM_AMD__=1
-    YSKN_HIP=1
+
+  set(_yskn_ink2_defs
     INK2_WITH_CUDA=1
     INK2_WITH_VISION=1
+    INK2_WITH_STEER=1
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
   )
-  if(_YSKN_HIP_ALL_GFX12)
-    target_compile_definitions(yskn_inkling2 PRIVATE YSKN_HIP_RDNA4=1)
+  set(_yskn_ink2_nvfp4_objs "")
+
+  if(NOT YSKN_HIP)
+    set(_yskn_ink2_nvfp4 OFF)
+    if(YSKN_INK2_NVFP4_TC)
+      if(CUDAToolkit_VERSION VERSION_LESS "12.8")
+        message(FATAL_ERROR "YSKN_INK2_NVFP4_TC requires CUDA Toolkit 12.8 or newer for sm_120a.")
+      endif()
+      set(_yskn_ink2_nvfp4 ON)
+    elseif(("120a" IN_LIST CMAKE_CUDA_ARCHITECTURES OR "120a-real" IN_LIST CMAKE_CUDA_ARCHITECTURES)
+           AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+      set(_yskn_ink2_nvfp4 ON)
+    endif()
+    if(_yskn_ink2_nvfp4)
+      list(APPEND _yskn_ink2_defs INK2_WITH_NVFP4_TC=1)
+      add_library(ink2_nvfp4_obj OBJECT src/inkling2/ink2_nvfp4.cu)
+      set_target_properties(ink2_nvfp4_obj PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CUDA_ARCHITECTURES OFF
+      )
+      target_include_directories(ink2_nvfp4_obj PRIVATE src/inkling2 src third_party ${CUDAToolkit_INCLUDE_DIRS})
+      target_compile_definitions(ink2_nvfp4_obj PRIVATE ${_yskn_ink2_defs})
+      if(MSVC)
+        target_compile_options(ink2_nvfp4_obj PRIVATE
+          $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120a,code=sm_120a;-O3;--fmad=false;-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/wd4996;-Xcompiler=/wd4819;-Xcompiler=/Zc:preprocessor;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/>)
+      else()
+        target_compile_options(ink2_nvfp4_obj PRIVATE
+          $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120a,code=sm_120a;-O3;--fmad=false;-Xcompiler=-fvisibility=hidden>)
+      endif()
+      set(_yskn_ink2_nvfp4_objs $<TARGET_OBJECTS:ink2_nvfp4_obj>)
+    endif()
   endif()
-  set_source_files_properties(${YSKN_INK2_GPU_STRICT_SRCS} PROPERTIES
-    LANGUAGE CXX
-    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+
+  add_library(ink2_gpu_strict OBJECT ${YSKN_INK2_GPU_STRICT_SRCS})
+  add_library(ink2_gpu_fast OBJECT ${YSKN_INK2_GPU_FAST_SRCS})
+  set_target_properties(ink2_gpu_strict ink2_gpu_fast PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_definitions(ink2_gpu_strict PRIVATE ${_yskn_ink2_defs})
+  target_compile_definitions(ink2_gpu_fast PRIVATE ${_yskn_ink2_defs})
+
+  add_library(yskn_inkling2 SHARED
+    ${YSKN_INK2_HOST_SRCS}
+    $<TARGET_OBJECTS:ink2_gpu_strict>
+    $<TARGET_OBJECTS:ink2_gpu_fast>
+    ${_yskn_ink2_nvfp4_objs}
   )
-  set_source_files_properties(${YSKN_INK2_GPU_FAST_SRCS} PROPERTIES
-    LANGUAGE CXX
-    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+  target_compile_definitions(yskn_inkling2 PRIVATE ${_yskn_ink2_defs})
+  set_target_properties(yskn_inkling2 PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
   )
-  set_source_files_properties(${YSKN_INK2_HOST_SRCS} PROPERTIES
-    COMPILE_OPTIONS "-O2;-fvisibility=hidden;-ffp-contract=off;-Wno-unused-result"
-  )
-  set_target_properties(yskn_inkling2 PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-  target_link_directories(yskn_inkling2 PRIVATE "${ROCM_ROOT}/lib")
-  target_link_libraries(yskn_inkling2 PRIVATE amdhip64 pthread dl rt)
-  target_link_options(yskn_inkling2 PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
-  message(STATUS "YSKN_HIP_INK2: AMD ROCm HIP Inkling-2 build (${YSKN_HIP_ARCHITECTURES})")
+
+  if(YSKN_HIP)
+    foreach(_t IN ITEMS ink2_gpu_strict ink2_gpu_fast yskn_inkling2)
+      target_include_directories(${_t} BEFORE PRIVATE src/hip/compat)
+      target_include_directories(${_t} PRIVATE src/inkling2 src third_party "${ROCM_ROOT}/include")
+      target_compile_definitions(${_t} PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+      if(_YSKN_HIP_ALL_GFX12)
+        target_compile_definitions(${_t} PRIVATE YSKN_HIP_RDNA4=1)
+      endif()
+    endforeach()
+    set_source_files_properties(${YSKN_INK2_GPU_STRICT_LOCAL_SRCS} PROPERTIES
+      LANGUAGE CXX
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+    )
+    target_compile_options(ink2_gpu_strict PRIVATE -fvisibility=hidden)
+    set_source_files_properties(${YSKN_INK2_GPU_FAST_SRCS} PROPERTIES
+      LANGUAGE CXX
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+    )
+    set_source_files_properties(${YSKN_INK2_HOST_SRCS} PROPERTIES
+      COMPILE_OPTIONS "-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O2;-fvisibility=hidden;-ffp-contract=off;-Wno-unused-result"
+    )
+    target_link_directories(yskn_inkling2 PRIVATE "${ROCM_ROOT}/lib")
+    target_link_libraries(yskn_inkling2 PRIVATE amdhip64 pthread dl rt)
+    target_link_options(yskn_inkling2 PRIVATE "--rocm-path=${ROCM_ROOT}" --hip-link ${_HIP_ARCH_FLAGS} "-Wl,-rpath,${ROCM_ROOT}/lib")
+    message(STATUS "yskn_inkling2: AMD ROCm HIP build (${YSKN_HIP_ARCHITECTURES})")
+  else()
+    foreach(_t IN ITEMS ink2_gpu_strict ink2_gpu_fast yskn_inkling2)
+      target_include_directories(${_t} PRIVATE src/inkling2 src third_party ${CUDAToolkit_INCLUDE_DIRS})
+    endforeach()
+    if(MSVC)
+      target_compile_options(ink2_gpu_strict PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3;--fmad=false;-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/wd4996;-Xcompiler=/wd4819;-Xcompiler=/Zc:preprocessor;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/>)
+      target_compile_options(ink2_gpu_fast PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/wd4996;-Xcompiler=/wd4819;-Xcompiler=/Zc:preprocessor;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/>)
+      target_compile_options(yskn_inkling2 PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/O2;/bigobj;/EHsc;/arch:AVX2;/openmp;/fp:precise;/wd4996;/d1trimfile:${CMAKE_SOURCE_DIR}/>)
+      target_link_libraries(yskn_inkling2 PRIVATE CUDA::cudart_static)
+      target_link_options(yskn_inkling2 PRIVATE /NODEFAULTLIB:LIBCMT)
+    else()
+      target_compile_options(ink2_gpu_strict PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3;--fmad=false;-Xcompiler=-fvisibility=hidden>)
+      target_compile_options(ink2_gpu_fast PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=-fvisibility=hidden>)
+      target_compile_options(yskn_inkling2 PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-O2;-fvisibility=hidden;-ffp-contract=off;-Wno-unused-result>)
+      target_link_libraries(yskn_inkling2 PRIVATE CUDA::cudart_static pthread dl rt)
+    endif()
+    message(STATUS "yskn_inkling2: NVIDIA CUDA ${CUDAToolkit_VERSION} build (archs=${CMAKE_CUDA_ARCHITECTURES}, nvfp4_tc=${_yskn_ink2_nvfp4})")
+  endif()
 endif()

@@ -21,7 +21,17 @@
 #include "q35_loop.hpp"
 #include "q35_tp.hpp"
 #include "kvx_host_runtime.hpp"
+#include "core/cancel_token.hpp"
+#include "core/steer_hook.cuh"
 #include <cstdio>
+
+#ifndef YSKN_UNLIKELY
+#  if defined(__GNUC__) || defined(__clang__)
+#    define YSKN_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  else
+#    define YSKN_UNLIKELY(x) (!!(x))
+#  endif
+#endif
 namespace yskn {
 struct Shared35Weights;
 struct TpConfig {
@@ -40,9 +50,7 @@ struct Q35Layer {
   uint16_t *qn = nullptr, *kn = nullptr;                                                                         
   float* S = nullptr; uint16_t* hist = nullptr; uint16_t* pmix = nullptr; float* pab = nullptr;   
   float *tq = nullptr, *tk = nullptr, *tv = nullptr, *tbeta = nullptr, *tg = nullptr;           
-  uint16_t *kc = nullptr, *vc = nullptr;                                                           
-  int8_t *k8 = nullptr, *v8 = nullptr; float *ks = nullptr, *vs = nullptr;                        
-  uint8_t *kp = nullptr, *vp = nullptr; float *kps = nullptr, *vps = nullptr;
+  uint8_t *kp = nullptr, *vp = nullptr;
   uint16_t *kps_bf16 = nullptr, *vps_bf16 = nullptr; int kvx_ord = -1;
   uint16_t *ksink = nullptr, *vsink = nullptr;
   uint16_t *kring = nullptr, *vring = nullptr;
@@ -83,6 +91,14 @@ public:
   void set_visual(const uint16_t* features, const int32_t* slots, int n_image,
                   const int32_t* positions, int n_prompt, int delta);
   void set_suppress(const int32_t* ids, int n);
+  void request_cancel() noexcept { cancel_.request(); }
+  void clear_cancel() noexcept { cancel_.clear(); }
+  bool is_cancelled() const noexcept { return cancel_.is_cancelled(); }
+  void steer_add(const std::string& raw_spec);
+  void steer_clear() noexcept;
+  int  steer_count() const noexcept { return steer_.count(); }
+  bool steer_active() const noexcept { return steer_.has_any(); }
+  size_t steer_vram_bytes() const noexcept { return steer_.vram_bytes(); }
   void decode(int32_t* out, int steps);                    
   void nll(const int32_t* ids, int n, float* out);         
   void logits(float* out);                                 
@@ -199,20 +215,8 @@ public:
   
   
   
-  int chk_set(const std::string& name, const long long* c, int Kc, unsigned long long key, int w_max);
-  void chk_stats(unsigned long long* out, int reset);
-  void chk_fault(int kind, const std::string& name, int a, int b);
-  void chk_enable(int on);
-  
-  
   void set_capture(const int* layers, int n);
   void capture_rows(int k, int n, float* out);
-  
-  void set_kz_debug(int layer);
-  void kz_debug_read(int n, float* o, uint16_t* q);
-  int kv_format() const { return kv8_ ? 8 : (kv_fp16_ ? 16 : 116); }
-  void kv16_read(int layer, int pos0, int n, uint16_t* k, uint16_t* v);
-  void kv8_read(int layer, int pos0, int n, int8_t* k8, float* ks, int8_t* v8, float* vs);
   
   
   
@@ -282,8 +286,8 @@ public:
   void ms_flush();
   void ms_gate() { if (ms_ns_ > 0 && (ms_open_ || ms_dtoks_ || ms_ctx_pending_ || ms_pending())) ms_flush(); }
 private:
-  struct MsTab { float** S = nullptr; uint16_t** hist = nullptr; int8_t** k8 = nullptr; float** ks = nullptr; int8_t** v8 = nullptr; float** vs = nullptr;
-                 uint8_t** kp = nullptr; float** kps = nullptr; uint8_t** vp = nullptr; float** vps = nullptr;
+  struct MsTab { float** S = nullptr; uint16_t** hist = nullptr;
+                 uint8_t** kp = nullptr; uint8_t** vp = nullptr;
                  uint16_t** kps_bf16 = nullptr; uint16_t** vps_bf16 = nullptr;
                  uint16_t** ksink = nullptr; uint16_t** vsink = nullptr;
                  uint16_t** kring = nullptr; uint16_t** vring = nullptr; };
@@ -292,11 +296,10 @@ private:
   // path keeps its own rows in Q35Layer::tq.. for its commit replay; the two never share a buffer.
   struct MsKeep { float *tq = nullptr, *tk = nullptr, *tv = nullptr, *tbeta = nullptr, *tg = nullptr; };
   struct MsPend { int row0 = 0, n = 0; };                                // accepted rows of the last pass that the state does not hold yet
-  struct MsLay { float* S = nullptr; uint16_t* hist = nullptr; uint8_t* kp = nullptr; float* kps = nullptr; uint8_t* vp = nullptr; float* vps = nullptr;
+  struct MsLay { float* S = nullptr; uint16_t* hist = nullptr; uint8_t* kp = nullptr; uint8_t* vp = nullptr;
                  uint16_t* kps_bf16 = nullptr; uint16_t* vps_bf16 = nullptr;
                  uint16_t* ksink = nullptr; uint16_t* vsink = nullptr;
-                 uint16_t* kring = nullptr; uint16_t* vring = nullptr;
-                 int8_t* k8 = nullptr; float* ks = nullptr; int8_t* v8 = nullptr; float* vs = nullptr; };   // the state containers of one layer of a stream
+                 uint16_t* kring = nullptr; uint16_t* vring = nullptr; };   // the state containers of one layer of a stream
   size_t ms_layer_bytes(const MsLay& Z, size_t pos) const;   // one attention layer of a saved slot (ms_save)
   // the sampling of a stream slot, as set_opt keeps it for this engine (smp_, smp_p_): on = temperature > 0 (else the argmax)
   struct MsSmp { int on = 0; Q35SmpParams p{0.6, 0.95, 20, 0, 0ull}; };
@@ -332,7 +335,7 @@ private:
   void smp_assign(int on, const Q35SmpParams& p);                        // this engine's sampling, as set_opt 10..13, 16 and 29 set it
   void ms_drop_graphs();                                                 // the graphs of the pass and of its drafter
   void ms_attn_post(Q35Layer& Y, const Q35AttnPostArgs& X);              // the kernels of a multi-stream pass (q35.hpp *_ms)
-  void ms_attention(Q35Layer& Y, const Q35AttnArgs& AT, int cap_ord, bool kz);
+  void ms_attention(Q35Layer& Y, const Q35AttnArgs& AT);
   // drafter of the multi-stream pass
   struct MsRing { uint16_t* rk[5] = {}; uint16_t* rv[5] = {}; };          // the drafter rings of a light slot
   std::vector<MsRing> ms_dring_;
@@ -374,22 +377,18 @@ private:
   void bdr_ctx_rows(const float* x_dev, int row0, int m);                
   void bdr_block(int rows);                                                       
   void bdr_block_impl(int* toks, bool hcap, int rows);   
-  void chk_after(std::initializer_list<DevTensor*> ts, int M, const int8_t* qx, const float* alpha);
   float* cap_ = nullptr; std::vector<int> cap_layers_; int cap_stage_ = 0;   // 0: h_ after the layer, 1: h_ after the SSM/attn block, 2: core_
   float* d_k20v_ = nullptr; int* d_k20i_ = nullptr; bool k20_on_ = false;   
-  struct ChkEntry { long long* c = nullptr; unsigned long long key = 0; int w_max = 127; int idx = 0; };
-  std::map<const DevTensor*, ChkEntry> chk_; Q35ChkStats* d_mstats_ = nullptr; int chk_on_ = 1;
-  int mm_kind_ = 0, mm_row_ = 0, mm_bit_ = 0; const DevTensor* mm_t_ = nullptr;
   DevTensor* tensor_by_name(const std::string& name);
   void drop_pass_graphs();
 public:
-  bool hcap_on() const { return bdr_.on && bdr_.hb_on && tbcap_ == 0; }
+  bool hcap_on() const { return bdr_.on && bdr_.hb_on; }
   bool greedy_on() const { return smp_ == 0; }
   void hcap_pass(int on) { bdr_.hb_pass = on; }
   void hcap_cfg(int* out16) const;
   void lfrow_device_table() { wk_set_ = true; }
 private:
-  void apply_kz();   
+  void apply_pm();   
   [[noreturn]] static void no_d3() { throw std::runtime_error("qwen3_5 engine: lazy D3 mode is not supported (use the eager MTP draft)"); }
   enum { HEAD_NONE = 0, HEAD_LAST = 1, HEAD_ALL = 2 };
   enum class SliceKind { None, RowSplit, ColSplit, Qkv3Seg };
@@ -505,9 +504,6 @@ private:
   
   
   
-  int kv8_ = 1;
-  int tbcap_ = 0;        
-  int tbcap_kb_ = 4;     
   bool kvx_on_ = true;
   int kvx_stride_ = 128;
   int rotg4_sink_ = 16, rotg4_sink_cap_ = 32, rotg4_kmode_ = 0, rotg4_adapt_ = 1;
@@ -515,8 +511,6 @@ private:
   uint16_t *rotg4_pf_kring_ = nullptr, *rotg4_pf_vring_ = nullptr;
   std::string kvx_mode_name_ = "rotg4";
   yskn_kvx::KvxRuntime kvx_rt_;
-  int stg_rows_ = 0; int8_t *stg_k8_ = nullptr, *stg_v8_ = nullptr; float *stg_ks_ = nullptr, *stg_vs_ = nullptr; unsigned char* tb_rec_ = nullptr; unsigned char* tb_scr_ = nullptr;   
-  int kv_fp16_ = 0; 
   int emb_host_ = 0;     
   
   
@@ -525,23 +519,11 @@ private:
   int8_t* emb_sg_ = nullptr; int* emb_iota_ = nullptr;
   uint32_t* emb2_codes_ = nullptr; uint16_t *emb2_lut_ = nullptr, *emb2_sc_ = nullptr; int emb2_K_ = 0;   
   uint32_t* emb3_codes_ = nullptr; uint16_t *emb3_lut_ = nullptr, *emb3_sc_ = nullptr; int emb3_K_ = 0;   
-  int fa_ = 1, fa_splits_ = 31;
   int atx_ = 1, atx_splits_ = 42;   
   
   
   int atx_short_ = 31, atx_long_ = 4096;
   int atx_vsp_ = 3;   
-                      
-  
-  
-  int kz_ = 0, kz_dbg_layer_ = -1, kz_dbg_rows_ = 0; float* kz_dbg_ = nullptr; uint16_t* kz_dbgq_ = nullptr;
-  
-  unsigned long long* flow_trace_ = nullptr;
-  int opt_flow_ = 0; int8_t* qxd_ = nullptr; float* ald_ = nullptr; float* usd_ = nullptr; unsigned* flow_cnt_ = nullptr;
-  bool flow_ok(int M) const { return opt_flow_ && !loop_.on && xsmc_ && !xsm_part_ && M <= 8 && !kskip_ && !opt_fin_ && !in2_; }
-  void flow_mlp(Q35Layer& Y, int M, int l, bool prepare_only = false);
-  void flow_trace_read(float* out, int n);
-  void flow_prepare() { if (opt_flow_ && xsm_ && !xsm_part_) for (int M = 1; M <= 8; ++M) flow_mlp(L_[0], M, 0, true); }
   int opt_fin_ = 0; bool in2_ = false; int8_t* qx2_ = nullptr; float* alpha2_ = nullptr; unsigned* fin_cnt_ = nullptr;
   
   
@@ -653,5 +635,11 @@ private:
   int vis_n_ = 0, vis_delta_ = 0; std::vector<int32_t> vis_pos_; std::vector<int> vis_map_; std::vector<unsigned long long> vis_hash_;
   bool visual_prefix_agrees(const std::vector<int>& map, const int32_t* positions, int n_prompt, int delta,
                             const std::vector<unsigned long long>& hash) const;
+  yskn::core::CancelToken cancel_;
+  yskn::core::SteerHook steer_;
+  void check_prefill_cancel(const char* where) {
+    if (YSKN_UNLIKELY(cancel_.is_cancelled())) abort_prefill_cancelled(where);
+  }
+  [[noreturn]] void abort_prefill_cancelled(const char* where);
 };
 } 

@@ -13,9 +13,6 @@
 #else
 #define YSKN_KVX_ROT 0
 #endif
-#if YSKN_KVX_MODE == 3
-#include "kvq_gpu.cuh"   
-#endif
 namespace yskn {
 
 __device__ __forceinline__ float kvx_scalar(int8_t q) {

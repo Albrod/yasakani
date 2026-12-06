@@ -884,6 +884,7 @@ inline Q4SpecAcceptResult q4_speculative_verify_slot(
 
 #ifndef YSKN_Q4_HYBRID_LOOKUP_ONLY
 
+#include "../core/cancel_token.hpp"
 #include "q4_format.hpp"
 #include "q4_kernels.cuh"
 #include "q4_dense_turbo.cuh"
@@ -1088,12 +1089,19 @@ class EngineQwen4 {
   void profile_decode(int iters = 16);
   void profile_verify_m8(int iters = 16);
   void get_logits(std::vector<float>& out);
+  void verify_nll(const int32_t* tokens, int32_t n_tokens, int32_t eval_start,
+                  float* nll_out, int32_t* argmax_out, float* margin_out,
+                  int32_t* nonfinite_out);
+  void verify_batch_logits(const int32_t* tokens, int32_t n,
+                           float* logits_out, int32_t* argmax_out,
+                           float* top1_val_out);
   const HybridLookupStats& hybrid_lookup_stats() const { return hybrid_.stats(); }
   void print_hybrid_lookup_stats() const { hybrid_.print_stats(stdout); }
 
-  void request_cancel() { cancel_flag_.store(true, std::memory_order_relaxed); }
-  void clear_cancel() { cancel_flag_.store(false, std::memory_order_relaxed); }
-  bool is_cancelled() const { return cancel_flag_.load(std::memory_order_relaxed); }
+  void request_cancel() noexcept { cancel_token_.request(); }
+  void clear_cancel() noexcept { cancel_token_.clear(); }
+  bool is_cancelled() const noexcept { return cancel_token_.is_cancelled(); }
+  const yskn::core::CancelToken& cancel_token() const noexcept { return cancel_token_; }
 
   void set_sampling(float temperature, float top_p, int32_t top_k, float min_p, uint64_t seed) {
     samp_cfg_.temperature = (std::isfinite(temperature) && temperature > 0.0f) ? temperature : 0.0f;
@@ -1183,7 +1191,8 @@ class EngineQwen4 {
   void apply_suppress_host(float* logits) const noexcept;
   int32_t argmax_unmasked_host(const float* logits) const noexcept;
   int32_t resolve_unmasked_greedy_last_tok(int32_t gpu_tok);
-  void compute_slot_logits_to_host(int slot, float* h_out);
+  void compute_slot_logits_to_host(int slot, float* h_out, bool apply_suppress = true);
+  void commit_verify_tokens(const int32_t* ids_batch, int n_commit, int pos0);
   void ensure_commit_graph();
   void destroy_graph();
   void stage_ple_mmap_async(const int32_t* ids, int T);
@@ -1217,7 +1226,7 @@ class EngineQwen4 {
   int dflash_tap_mode_ = 4;  // 4=next-layer attn_hc_mix (d_x_ at i-1, official SGLang 2.1-2.5x accept!), 0=entry(H), 1=exit(H), 2=post-attn-HC(x), 3=post-mlp-HC(x), 5=next-layer Hn
   size_t vram_alloc_ = 0;
   size_t host_ple_bytes_ = 0;
-  std::atomic<bool> cancel_flag_{false};
+  yskn::core::CancelToken cancel_token_{};
 
   cudaStream_t st_ = nullptr;
   cudaStream_t st_ple_ = nullptr;

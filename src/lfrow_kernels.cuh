@@ -25,7 +25,6 @@ namespace yskn {
 struct WkConvArgs     { Q35ConvArgs a;     const uint8_t* wk; };
 struct WkStateArgs    { Q35StateArgs a;    const uint8_t* wk; };
 struct WkAttnPostArgs { Q35AttnPostArgs a; const uint8_t* wk; };
-struct WkAttnArgs     { Q35AttnArgs a;     const uint8_t* wk; };
 
 
 __global__ void __launch_bounds__(128) wk_conv_kernel(WkConvArgs W) {
@@ -211,7 +210,6 @@ __global__ void __launch_bounds__(512) wk_attn_post_kernel(WkAttnPostArgs W) {
   const float* lptr = blk < nh ? A.lora_q : (blk < nh + kvb ? A.lora_k : A.lora_v);
   const float y = rbf(lptr ? __fadd_rn(buf[tid], lptr[(size_t)tok * N + n]) : buf[tid]);
   if (blk >= nh + kvb) {
-    const int kvh = (blk - nh - kvb) * 2 + (tid >> 8);
     if (A.kvx.enabled && A.vp && A.vps_bf16) {
       const int kvh0 = (blk - nh - kvb) * 2;
       const size_t row0 = q35_kvrow(A.vstg, A.max_ctx, kvh0 + 0, pos, tok);
@@ -219,15 +217,7 @@ __global__ void __launch_bounds__(512) wk_attn_post_kernel(WkAttnPostArgs W) {
       const int stride = (A.kvx.flags & 4u) ? 96 : 128;
       __syncthreads();
       yskn_kvx::kvx_post_encode_store_v(y, kvh0, row0, row1, stride, A.kvx, buf, A.vp, A.vps_bf16, pos, rpos, tok);
-      return;
     }
-    if (A.v8) {
-      float vy=y;
-#if YSKN_KVX_ROT
-      vy=kvx_rotate(vy,buf,false);
-#endif
-      q35_kv8_store(vy,A.v8,A.vs,q35_kvrow(A.vstg,A.max_ctx,kvh,pos,tok),d); return; }   
-    A.vc[((size_t)kvh * A.max_ctx + pos) * Q35_HD + d] = q35_f2kv16(y, A.kv_fp16);
     return;
   }
   if (blk < nh && tid >= Q35_HD) A.gate16[((size_t)tok * nh + blk) * Q35_HD + d] = f2bf(y);
@@ -260,157 +250,14 @@ __global__ void __launch_bounds__(512) wk_attn_post_kernel(WkAttnPostArgs W) {
       const int stride = (A.kvx.flags & 4u) ? 96 : 128;
       yskn_kvx::kvx_post_encode_store_k(out, kvh0, row0, row1, stride, A.kvx, buf, A.kp, A.kps_bf16, pos, rpos, tok);
     }
-    return;
   }
-#if YSKN_KVX_ROT
-  __syncthreads();
-  out=kvx_rotate(out,buf,false);
-#endif
-  if (blk < nh) { if (tid < Q35_HD) A.q16[((size_t)tok * nh + blk) * Q35_HD + d] = f2bf(out); }
-  else { const int kvh = (blk - nh) * 2 + (tid >> 8);
-         if (A.k8) q35_kv8_store(out, A.k8, A.ks, q35_kvrow(A.kstg, A.max_ctx, kvh, pos, tok), d); else A.kc[((size_t)kvh * A.max_ctx + pos) * Q35_HD + d] = q35_f2kv16(out, A.kv_fp16); }
 }
 void launch_wk_attn_post(const Q35AttnPostArgs& A, const uint8_t* wk, cudaStream_t st) {
   if (wk && A.M > 16) throw std::runtime_error("launch_wk_attn_post: a row table needs M <= 16");
   const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
   const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
   const int nb_tot = nh + kvh_n;
-  if (A.kvx.enabled && A.kvx.mode == yskn_kvx::KVX_MODE_B_SPECT && A.M >= 32 &&
-      A.kp && A.vp && A.kps_bf16 && A.vps_bf16 &&
-      (A.kvx.flags & yskn_kvx::KVX_FLAG_WV_PREFUSED) == 0u) {
-    launch_k(q35_attn_post_kvx_pf_kernel, dim3(nb_tot, (A.M + 15) / 16), dim3(512), 0, st, A, wk);
-    return;
-  }
   launch_k(wk_attn_post_kernel, dim3(nb_tot, A.M), dim3(512), 0, st, WkAttnPostArgs{A, wk}); }
-
-
-
-
-
-template <bool KV8>
-__global__ void __launch_bounds__(128) wk_attention_kernel(WkAttnArgs W) {
-  const Q35AttnArgs& A = W.a;
-  constexpr int G = Q35_NH / Q35_KVH, PF = 4;
-  __shared__ float sm[4][G], sl[4][G], sacc[4][G][Q35_HD];
-  const int kvh = blockIdx.x, split = blockIdx.y, tok = blockIdx.z, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const uint16_t* kb = A.kc + (size_t)kvh * A.max_ctx * Q35_HD + 8 * lane;
-  const uint16_t* vb = A.vc + (size_t)kvh * A.max_ctx * Q35_HD + 8 * lane;
-  const int8_t* const kb8 = KV8 ? A.k8 + (size_t)kvh * A.max_ctx * Q35_HD + 8 * lane : nullptr;   
-  const int8_t* const vb8 = KV8 ? A.v8 + (size_t)kvh * A.max_ctx * Q35_HD + 8 * lane : nullptr;
-  const float* const ksb = KV8 ? A.ks + (size_t)kvh * A.max_ctx : nullptr; const float* const vsb = KV8 ? A.vs + (size_t)kvh * A.max_ctx : nullptr;
-  auto ldkv = [&](uint4& kk, uint4& vv, float& ss, float& tt, size_t t) {
-    if constexpr (KV8) { const uint2 k = __ldcg(reinterpret_cast<const uint2*>(kb8 + t * Q35_HD)), v = __ldcg(reinterpret_cast<const uint2*>(vb8 + t * Q35_HD));
-                         kk = make_uint4(k.x, k.y, 0u, 0u); vv = make_uint4(v.x, v.y, 0u, 0u); ss = __ldcg(ksb + t); tt = __ldcg(vsb + t); }
-    else { kk = __ldcg(reinterpret_cast<const uint4*>(kb + t * Q35_HD)); vv = __ldcg(reinterpret_cast<const uint4*>(vb + t * Q35_HD)); (void)ss; (void)tt; }
-  };
-  const int dp = W.wk ? (int)W.wk[tok] : tok;                              
-  uint4 kq[PF], vq[PF]; float ksq[PF], vsq[PF];
-  #pragma unroll
-  for (int i = 0; i < PF; ++i) { kq[i] = vq[i] = make_uint4(0u, 0u, 0u, 0u); ksq[i] = vsq[i] = 0.f; }
-  int base = 0;
-  if (A.early) {
-    base = *A.d_pos; const int len = base + dp + 1, per = (len + A.splits - 1) / A.splits, t0 = split * per, t1 = min(len, t0 + per);   
-    #pragma unroll
-    for (int i = 0; i < PF; ++i) { const int t = t0 + warp + 4 * i;
-      if (t < t1 && t < base) { ldkv(kq[i], vq[i], ksq[i], vsq[i], (size_t)t); } }
-  }
-  pdl_wait(); pdl_trigger();
-  if (!A.early) base = *A.d_pos;
-  const int len = base + dp + 1, per = (len + A.splits - 1) / A.splits, t0 = split * per, t1 = min(len, t0 + per);                     
-  const int own = base + tok;
-  const bool wbdt_a = (W.wk && W.wk[48] == 2);
-  const int mend_a = wbdt_a ? (base + (int)W.wk[96 + tok]) : (len - 1);
-  const uint8_t ap_a = wbdt_a ? W.wk[112 + tok] : 0u;
-  auto sl_of = [&](int t) -> size_t {
-    if (t == len - 1) return (size_t)own;
-    if (wbdt_a && t >= mend_a) return (size_t)(base + (int)((t == mend_a) ? (ap_a & 0xfu) : (ap_a >> 4)));
-    return (size_t)t;
-  };
-  #pragma unroll
-  for (int i = 0; i < PF; ++i) { const int t = t0 + warp + 4 * i;
-    if (t < t1 && (t >= base || !A.early)) { ldkv(kq[i], vq[i], ksq[i], vsq[i], sl_of(t)); } }   
-  const int nh = (A.tp == 2) ? (Q35_NH / 2) : Q35_NH;
-  float q[G][8];
-  #pragma unroll
-  for (int i = 0; i < G; ++i) { const uint4 u = *reinterpret_cast<const uint4*>(A.q16 + ((size_t)tok * nh + kvh * G + i) * Q35_HD + 8 * lane);
-    const unsigned uu[4] = {u.x, u.y, u.z, u.w};
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) { q[i][2 * e] = __fmul_rn(__uint_as_float(uu[e] << 16), 0.0625f); q[i][2 * e + 1] = __fmul_rn(__uint_as_float(uu[e] & 0xffff0000u), 0.0625f); } }
-  float mh = -1e30f, lh = 0.f, acc[G][8];
-  #pragma unroll
-  for (int i = 0; i < G; ++i) {
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) acc[i][e] = 0.f; }
-  for (int tb = t0 + warp; tb < t1; tb += 4 * PF) {
-    uint4 kn[PF], vn[PF]; float ksn[PF], vsn[PF];
-    #pragma unroll
-    for (int i = 0; i < PF; ++i) { const int t = tb + 4 * PF + 4 * i; kn[i] = vn[i] = make_uint4(0u, 0u, 0u, 0u); ksn[i] = vsn[i] = 0.f;
-      if (t < t1) { ldkv(kn[i], vn[i], ksn[i], vsn[i], sl_of(t)); } }   
-    #pragma unroll
-    for (int i = 0; i < PF; ++i) {
-    if (tb + 4 * i >= t1) break;
-    const uint4 kc = kq[i], vc = vq[i];
-    const float ksc = KV8 ? ksq[i] : 0.f, vsc = KV8 ? vsq[i] : 0.f; (void)ksc; (void)vsc;
-    float kd[8], vd[8];
-    if constexpr (KV8) {                                                   
-      #pragma unroll
-      for (int e = 0; e < 8; ++e) { kd[e] = (float)(signed char)((e < 4 ? kc.x : kc.y) >> (8 * (e & 3))); vd[e] = (float)(signed char)((e < 4 ? vc.x : vc.y) >> (8 * (e & 3))); }
-    } else
-    { const unsigned ku[4] = {kc.x, kc.y, kc.z, kc.w}, vu[4] = {vc.x, vc.y, vc.z, vc.w};
-      #pragma unroll
-      for (int e = 0; e < 4; ++e) { kd[2 * e] = __uint_as_float(ku[e] << 16); kd[2 * e + 1] = __uint_as_float(ku[e] & 0xffff0000u);
-                                    vd[2 * e] = __uint_as_float(vu[e] << 16); vd[2 * e + 1] = __uint_as_float(vu[e] & 0xffff0000u); } }
-    float p[8];
-    #pragma unroll
-    for (int i = 0; i < G; ++i) { float s = __fmul_rn(q[i][0], kd[0]);
-      #pragma unroll
-      for (int e = 1; e < 8; ++e) s = __fadd_rn(s, __fmul_rn(q[i][e], kd[e]));
-      p[i] = s; }
-    #pragma unroll
-    for (int i = G; i < 8; ++i) p[i] = 0.f;
-    const bool b4 = (lane & 16) != 0, b3 = (lane & 8) != 0, b2 = (lane & 4) != 0;
-    float v4[4], v2[2], v1;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) { const float send = b4 ? p[k] : p[k + 4], keep = b4 ? p[k + 4] : p[k]; v4[k] = keep + __shfl_xor_sync(0xffffffffu, send, 16); }
-    #pragma unroll
-    for (int k = 0; k < 2; ++k) { const float send = b3 ? v4[k] : v4[k + 2], keep = b3 ? v4[k + 2] : v4[k]; v2[k] = keep + __shfl_xor_sync(0xffffffffu, send, 8); }
-    { const float send = b2 ? v2[0] : v2[1], keep = b2 ? v2[1] : v2[0]; v1 = keep + __shfl_xor_sync(0xffffffffu, send, 4); }
-    v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
-    v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
-    if constexpr (KV8) q35_softmax8<G>(__fmul_rn(v1, ksc), mh, lh, acc, vd, vsc); else q35_softmax<G>(v1, mh, lh, acc, vd);
-    }
-    #pragma unroll
-    for (int i = 0; i < PF; ++i) { kq[i] = kn[i]; vq[i] = vn[i]; ksq[i] = ksn[i]; vsq[i] = vsn[i]; }
-  }
-  if ((lane & 3) == 0 && lane < 4 * G) { sm[warp][lane >> 2] = mh; sl[warp][lane >> 2] = lh; }
-  #pragma unroll
-  for (int i = 0; i < G; ++i) {
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) sacc[warp][i][8 * lane + e] = acc[i][e]; }
-  __syncthreads();
-  for (int i = warp; i < G; i += 4) {
-    float M2 = sm[0][i]; for (int w = 1; w < 4; ++w) M2 = fmaxf(M2, sm[w][i]);
-    float L2 = 0.f, o8[8];
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) o8[e] = 0.f;
-    for (int w = 0; w < 4; ++w) { const float sc = (sm[w][i] > -1e29f) ? expf(sm[w][i] - M2) : 0.f; L2 += sc * sl[w][i];
-      #pragma unroll
-      for (int e = 0; e < 8; ++e) o8[e] += sc * sacc[w][i][8 * lane + e]; }
-    const size_t pidx = ((size_t)tok * A.splits + split) * nh + kvh * G + i;
-    if (lane == 0) { A.pm[pidx] = M2; A.pl[pidx] = L2; }
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) A.pacc[pidx * Q35_HD + 8 * lane + e] = o8[e];
-  }
-}
-void launch_wk_attention(const Q35AttnArgs& A, const uint8_t* wk, cudaStream_t st) {
-  if (wk && A.M > 16) throw std::runtime_error("launch_wk_attention: a row table needs M <= 16");
-  const int kvh_n = (A.tp == 2) ? (Q35_KVH / 2) : Q35_KVH;
-  if (A.k8) launch_k(wk_attention_kernel<true>, dim3(kvh_n, A.splits, A.M), dim3(128), 0, st, WkAttnArgs{A, wk});
-  else launch_k(wk_attention_kernel<false>, dim3(kvh_n, A.splits, A.M), dim3(128), 0, st, WkAttnArgs{A, wk}); }
-
-
-
-
 
 struct WkPromoteArgs2 { const WkCopy* tab; int src; int dst; int base; int max_ctx; int kvh_n; };
 __global__ void __launch_bounds__(256) wk_promote2_kernel(WkPromoteArgs2 A) {

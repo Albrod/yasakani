@@ -871,22 +871,6 @@ __global__ void __launch_bounds__(128, 8) k_hc_up_mix_mean_bf16_pdl(
   }
 }
 
-__global__ void k_stream_mean_2048(const float* __restrict__ H, float* __restrict__ out) {
-  const int t = blockIdx.y;
-  const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c4 >= 512) return;
-  const float4* h4 = reinterpret_cast<const float4*>(H + size_t(t) * 8192);
-  const float4 s0 = h4[0 * 512 + c4];
-  const float4 s1 = h4[1 * 512 + c4];
-  const float4 s2 = h4[2 * 512 + c4];
-  const float4 s3 = h4[3 * 512 + c4];
-  float4* d4 = reinterpret_cast<float4*>(out + size_t(t) * 2048);
-  d4[c4] = make_float4((s0.x + s1.x + s2.x + s3.x) * 0.25f,
-                       (s0.y + s1.y + s2.y + s3.y) * 0.25f,
-                       (s0.z + s1.z + s2.z + s3.z) * 0.25f,
-                       (s0.w + s1.w + s2.w + s3.w) * 0.25f);
-}
-
 // ---- Zero-Copy GPU PLE N-gram Hash & Direct Host FP8 Gather ----
 __global__ void k_ple_hash_gather(
     PleGpuMeta meta, const int32_t* __restrict__ d_ids, int32_t* __restrict__ d_ctx2,
@@ -1177,10 +1161,6 @@ void launch_q4_hc_combine_norm(float* H, const float* y, const float* inj4,
   }
 }
 
-void launch_q4_stream_mean(const float* H, float* out_2048, int T, cudaStream_t s) {
-  k_stream_mean_2048<<<dim3(2, T), 256, 0, s>>>(H, out_2048);
-}
-
 namespace {
 __global__ void k_hc_post_down_inj(float* __restrict__ lo, __half* __restrict__ lo_h,
                                    float* __restrict__ inj_opt, int T) {
@@ -1254,22 +1234,6 @@ void launch_q4_ple_gate_conv(
 }
 
 namespace {
-__global__ void k_ple_conv_rollback(const float* __restrict__ orig_st, const float* __restrict__ gvn_8,
-                                    float* __restrict__ conv_st, int n_commit) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= 8192) return;
-  const float* o = orig_st + size_t(c) * 9;
-  float* d = conv_st + size_t(c) * 9;
-  float tmp[9];
-  #pragma unroll
-  for (int i = 0; i < 9; ++i) {
-    const int idx = n_commit + i;  // sequence is [orig_st[0..8], gvn_8[0..n_commit-1]], take last 9!
-    tmp[i] = (idx < 9) ? o[idx] : gvn_8[size_t(idx - 9) * 8192 + c];
-  }
-  #pragma unroll
-  for (int i = 0; i < 9; ++i) d[i] = tmp[i];
-}
-
 // 1-Kernel In-Place PLE Conv + ctx2 Commit (zero snapshot copy, zero H2D ctx2!)
 __global__ void k_ple_commit_all(float* __restrict__ conv_st, const float* gvn_8,
                                  const int32_t* d_ids, int32_t* __restrict__ d_ctx2,
@@ -1298,11 +1262,6 @@ __global__ void k_ple_commit_all(float* __restrict__ conv_st, const float* gvn_8
   }
 }
 }  // namespace
-
-void launch_q4_ple_conv_rollback(const float* orig_conv_st, const float* gv_8, float* conv_state,
-                                 int n_commit, cudaStream_t s) {
-  k_ple_conv_rollback<<<8192 / 256, 256, 0, s>>>(orig_conv_st, gv_8, conv_state, n_commit);
-}
 
 void launch_q4_ple_commit_all(float* conv_state, const float* gvn_8, const int32_t* d_ids,
                               int32_t* d_ple_ctx2, const int32_t* d_n_commit, cudaStream_t s) {

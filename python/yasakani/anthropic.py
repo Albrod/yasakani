@@ -3,23 +3,20 @@
 """Anthropic Messages API dialect (``POST /v1/messages`` and ``POST /v1/messages/count_tokens``)."""
 from __future__ import annotations
 
-import hashlib
 import json
+import threading
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import grammar
+from .api_common import SingleToolGate, make_tool_call_id, parse_sampling_and_limits
 from .chat import (
-    DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_K,
-    DEFAULT_TOP_P,
     REASONING_EFFORT_ALIASES,
     ChatParams,
     RequestError,
     Usage,
     clean_messages,
     clean_tools,
-    parse_num,
 )
 
 ERROR_TYPES: Dict[int, str] = {
@@ -48,10 +45,7 @@ def error_payload(status: int, message: str) -> dict:
 
 def tool_use_id(seed: Optional[int], index: int) -> str:
     """Return a deterministic ``toolu_`` ID when ``seed`` is set, else a random UUID-derived ID."""
-    if seed is not None:
-        digest = hashlib.sha256(f"{seed}:{index}".encode("utf-8")).hexdigest()[:16]
-        return f"toolu_{digest}"
-    return "toolu_" + uuid.uuid4().hex[:24]
+    return make_tool_call_id("toolu_", seed, index)
 
 
 def usage_payload(prompt_tokens: int, output_tokens: int, cached_tokens: int) -> dict:
@@ -334,7 +328,7 @@ def _translate_output_format(output_config: dict, cfg: Any) -> Optional[dict]:
         response_format = grammar.validate_response_format(rf_raw)
     except ValueError as ex:
         raise RequestError(str(ex)) from ex
-    if response_format is not None and getattr(cfg, "hf_inkling2", False):
+    if response_format is not None and not getattr(cfg, "supports_response_format", not getattr(cfg, "hf_inkling2", False)):
         raise RequestError("output_config.format is not supported for Inkling-2")
     return response_format
 
@@ -405,18 +399,12 @@ def parse_messages_request(
     if not isinstance(model, str) or not model:
         raise RequestError("model must be a non-empty string")
 
-    mt = body.get("max_tokens")
-    if mt is None:
-        if require_max_tokens:
-            raise RequestError("max_tokens must be a positive integer")
-        max_tokens = int(getattr(cfg, "default_max_tokens", 32768))
-    else:
-        if not isinstance(mt, int) or isinstance(mt, bool) or mt < 1:
-            raise RequestError("max_tokens must be a positive integer")
-        max_tokens = mt
-    cap = getattr(cfg, "max_tokens_cap", None)
-    if cap:
-        max_tokens = min(max_tokens, int(cap))
+    limits = parse_sampling_and_limits(
+        body,
+        cfg,
+        max_token_keys=("max_tokens",),
+        max_tokens_required=require_max_tokens,
+    )
 
     stream = body.get("stream", False)
     if not isinstance(stream, bool):
@@ -442,19 +430,17 @@ def parse_messages_request(
     tools, tool_choice, disable_parallel_tool_use = _translate_tools(body.get("tools"), body.get("tool_choice"))
     thinking_budget, kw, response_format, omitted_thinking = _translate_thinking_and_output(body, cfg)
 
-    seed = body.get("seed")
-    d = getattr(cfg, "sampling_defaults", None) or {}
     params = ChatParams(
         messages=messages,
-        max_tokens=max_tokens,
-        temperature=parse_num(body, "temperature", d.get("temperature", DEFAULT_TEMPERATURE), 0.0, 2.0),
-        top_p=parse_num(body, "top_p", d.get("top_p", DEFAULT_TOP_P), 1e-6, 1.0),
-        top_k=parse_num(body, "top_k", d.get("top_k", DEFAULT_TOP_K), None, None, int),
-        min_p=parse_num(body, "min_p", 0.0, 0.0, 1.0),
-        seed=getattr(cfg, "default_seed", None) if seed is None else parse_num(body, "seed", 0, None, None, int),
+        max_tokens=limits.max_tokens,
+        temperature=limits.temperature,
+        top_p=limits.top_p,
+        top_k=limits.top_k,
+        min_p=limits.min_p,
+        seed=limits.seed,
         stop=stops,
-        ignore_eos=bool(body.get("ignore_eos", False)),
-        loop_guard=body.get("loop_guard", True) is not False,
+        ignore_eos=limits.ignore_eos,
+        loop_guard=limits.loop_guard,
         thinking_budget=thinking_budget,
         template_kwargs=kw,
         tools=tools,
@@ -512,53 +498,64 @@ def _tool_args_dict(item: dict) -> dict:
     return {}
 
 
-class _SingleToolGate:
-    """Stop after the first emitted ``tool_call`` when ``disable_parallel_tool_use`` is active."""
-
-    def __init__(self, enabled: bool = False, on_limit: Optional[Callable[[], None]] = None):
-        self.enabled = bool(enabled)
-        self._on_limit = on_limit
-        self.stopped = False
-
-    def allow(self) -> bool:
-        return not self.stopped
-
-    def mark_tool_call(self) -> None:
-        if self.enabled and not self.stopped:
-            self.stopped = True
-            if self._on_limit is not None:
-                self._on_limit()
-
-
-class AnthropicStream:
-    """Incremental block sequencer emitting Anthropic Messages SSE events."""
+class AnthropicResponder:
+    """Unified stream / non-stream Responder for Anthropic Messages API (``/v1/messages``)."""
 
     def __init__(
         self,
-        write_event: Callable[[str, dict], None],
+        handler: Any = None,
         *,
-        msg_id: str,
-        model: str,
-        prompt_tokens: int,
-        seed: Optional[int],
+        stream: bool = False,
+        msg_id: Optional[str] = None,
+        model: str = "",
+        prompt_tokens: int = 0,
+        seed: Optional[int] = None,
         omitted_thinking: bool = False,
+        single_tool_gate: Optional[SingleToolGate] = None,
         disable_parallel_tool_use: bool = False,
         on_tool_limit: Optional[Callable[[], None]] = None,
-    ):
-        self._write = write_event
-        self._msg_id = msg_id
+        write_lock: Optional[threading.RLock] = None,
+        on_write: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._handler = handler
+        self.stream = bool(stream)
+        self._msg_id = msg_id or ("msg_" + uuid.uuid4().hex[:24])
         self._model = model
         self._prompt_tokens = max(0, int(prompt_tokens))
         self._seed = seed
-        self._omitted_thinking = omitted_thinking
-        self._gate = _SingleToolGate(disable_parallel_tool_use, on_tool_limit)
+        self._omitted_thinking = bool(omitted_thinking)
+        self._gate = (
+            single_tool_gate
+            if single_tool_gate is not None
+            else SingleToolGate(enabled=disable_parallel_tool_use, on_limit=on_tool_limit)
+        )
+        self._write_lock = write_lock if write_lock is not None else threading.RLock()
+        self._on_write = on_write
+        self._started = False
         self._next_index = 0
         self._open_kind: Optional[str] = None
         self._open_index: Optional[int] = None
         self._tool_idx = 0
+        self._blocks: List[dict] = []
 
-    def start(self) -> None:
-        self._write(
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    def _write_sse_locked(self, event: str, payload: dict) -> None:
+        data = json.dumps({"type": event, **payload}, ensure_ascii=False)
+        raw = f"event: {event}\ndata: {data}\n\n".encode("utf-8")
+        self._handler.wfile.write(raw)
+        self._handler.wfile.flush()
+        if self._on_write is not None:
+            self._on_write()
+
+    def _start_locked(self) -> None:
+        if not self.stream or self._started:
+            return
+        self._started = True
+        self._handler._start_sse()
+        self._write_sse_locked(
             "message_start",
             {
                 "message": {
@@ -574,105 +571,63 @@ class AnthropicStream:
             },
         )
 
-    def _close_open(self) -> None:
+    def start(self) -> None:
+        with self._write_lock:
+            self._start_locked()
+
+    def _close_open_locked(self) -> None:
         if self._open_kind is not None and self._open_index is not None:
-            self._write("content_block_stop", {"index": self._open_index})
+            self._write_sse_locked("content_block_stop", {"index": self._open_index})
             self._open_kind = None
             self._open_index = None
 
-    def _ensure_block(self, kind: str) -> int:
+    def _ensure_block_locked(self, kind: str) -> int:
         if self._open_kind == kind and self._open_index is not None:
             return self._open_index
-        self._close_open()
+        self._close_open_locked()
         idx = self._next_index
         self._next_index += 1
-        if kind == "thinking":
-            block = {"type": "thinking", "thinking": "", "signature": ""}
-        else:
-            block = {"type": "text", "text": ""}
-        self._write("content_block_start", {"index": idx, "content_block": block})
+        block = {"type": "thinking", "thinking": "", "signature": ""} if kind == "thinking" else {"type": "text", "text": ""}
+        self._write_sse_locked("content_block_start", {"index": idx, "content_block": block})
         self._open_kind = kind
         self._open_index = idx
         return idx
 
-    def emit(self, kind: str, item: Any) -> None:
-        if not self._gate.allow():
-            return
+    def _emit_stream_locked(self, kind: str, item: Any) -> None:
         if kind == "reasoning":
             if not item:
                 return
             is_new = self._open_kind != "thinking"
-            idx = self._ensure_block("thinking")
+            idx = self._ensure_block_locked("thinking")
             if self._omitted_thinking:
                 if is_new:
-                    self._write("content_block_delta", {"index": idx, "delta": {"type": "thinking_delta", "thinking": ""}})
+                    self._write_sse_locked("content_block_delta", {"index": idx, "delta": {"type": "thinking_delta", "thinking": ""}})
             else:
-                self._write("content_block_delta", {"index": idx, "delta": {"type": "thinking_delta", "thinking": str(item)}})
+                self._write_sse_locked("content_block_delta", {"index": idx, "delta": {"type": "thinking_delta", "thinking": str(item)}})
         elif kind == "content":
             if not item:
                 return
-            idx = self._ensure_block("text")
-            self._write("content_block_delta", {"index": idx, "delta": {"type": "text_delta", "text": str(item)}})
+            idx = self._ensure_block_locked("text")
+            self._write_sse_locked("content_block_delta", {"index": idx, "delta": {"type": "text_delta", "text": str(item)}})
         elif kind == "tool_call":
-            self._close_open()
+            self._close_open_locked()
             idx = self._next_index
             self._next_index += 1
             tid = tool_use_id(self._seed, self._tool_idx)
             self._tool_idx += 1
             name = item["name"]
             args = _tool_args_dict(item)
-            self._write(
+            self._write_sse_locked(
                 "content_block_start",
                 {"index": idx, "content_block": {"type": "tool_use", "id": tid, "name": name, "input": {}}},
             )
-            self._write(
+            self._write_sse_locked(
                 "content_block_delta",
                 {"index": idx, "delta": {"type": "input_json_delta", "partial_json": json.dumps(args, ensure_ascii=False)}},
             )
-            self._write("content_block_stop", {"index": idx})
-            self._gate.mark_tool_call()
+            self._write_sse_locked("content_block_stop", {"index": idx})
 
-    def finish(self, usage: Usage) -> None:
-        self._close_open()
-        stop_reason, stop_seq = stop_reason_and_sequence(
-            usage,
-            has_tool_calls=self._tool_idx > 0,
-            single_tool_stopped=self._gate.stopped,
-        )
-        self._write(
-            "message_delta",
-            {
-                "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq},
-                "usage": usage_payload(usage.prompt_tokens, usage.completion_tokens, usage.cached_tokens),
-            },
-        )
-        self._write("message_stop", {})
-
-
-class AnthropicCollector:
-    """Coalesce runner emissions into an Anthropic non-streaming ``message`` object."""
-
-    def __init__(
-        self,
-        *,
-        msg_id: str,
-        model: str,
-        seed: Optional[int],
-        omitted_thinking: bool = False,
-        disable_parallel_tool_use: bool = False,
-        on_tool_limit: Optional[Callable[[], None]] = None,
-    ):
-        self._msg_id = msg_id
-        self._model = model
-        self._seed = seed
-        self._omitted_thinking = omitted_thinking
-        self._gate = _SingleToolGate(disable_parallel_tool_use, on_tool_limit)
-        self._blocks: List[dict] = []
-        self._tool_idx = 0
-
-    def emit(self, kind: str, item: Any) -> None:
-        if not self._gate.allow():
-            return
+    def _emit_collect(self, kind: str, item: Any) -> None:
         if kind == "reasoning":
             if not item:
                 return
@@ -700,21 +655,62 @@ class AnthropicCollector:
                     "input": _tool_args_dict(item),
                 }
             )
-            self._gate.mark_tool_call()
 
-    def message(self, usage: Usage) -> dict:
+    def on_event(self, kind: str, item: Any) -> None:
+        if not self._gate.allow(kind):
+            return
+        if self.stream:
+            with self._write_lock:
+                self._start_locked()
+                self._emit_stream_locked(kind, item)
+        else:
+            self._emit_collect(kind, item)
+        if kind == "tool_call":
+            self._gate.after_tool_call()
+
+    def build_message(self, usage: Usage) -> dict:
+        """Assemble the non-streaming Anthropic ``message`` JSON object."""
         stop_reason, stop_seq = stop_reason_and_sequence(
             usage,
             has_tool_calls=self._tool_idx > 0,
-            single_tool_stopped=self._gate.stopped,
+            single_tool_stopped=self._gate.fired,
         )
         return {
             "id": self._msg_id,
             "type": "message",
             "role": "assistant",
             "model": self._model,
-            "content": self._blocks,
+            "content": list(self._blocks),
             "stop_reason": stop_reason,
             "stop_sequence": stop_seq,
             "usage": usage_payload(usage.prompt_tokens, usage.completion_tokens, usage.cached_tokens),
         }
+
+    def finish(self, usage: Usage) -> None:
+        if self.stream:
+            with self._write_lock:
+                self._start_locked()
+                self._close_open_locked()
+                stop_reason, stop_seq = stop_reason_and_sequence(
+                    usage,
+                    has_tool_calls=self._tool_idx > 0,
+                    single_tool_stopped=self._gate.fired,
+                )
+                self._write_sse_locked(
+                    "message_delta",
+                    {
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq},
+                        "usage": usage_payload(usage.prompt_tokens, usage.completion_tokens, usage.cached_tokens),
+                    },
+                )
+                self._write_sse_locked("message_stop", {})
+                self._handler.wfile.flush()
+            self._handler.close_connection = True
+        else:
+            self._handler._json(200, self.build_message(usage))
+
+    def stream_error(self, code: int, msg: str) -> None:
+        with self._write_lock:
+            self._write_sse_locked("error", {"error": error_payload(code, msg)["error"]})
+            self._handler.wfile.flush()
+        self._handler.close_connection = True

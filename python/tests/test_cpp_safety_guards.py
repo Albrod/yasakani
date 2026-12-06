@@ -37,16 +37,12 @@ MS_GATE_EXEMPT = {
     "yskn_cancel",
     "yskn_kv_format",
     "yskn_edit_stats",
-    "yskn_xsum_nonfinite",
     "yskn_specx_load_static",
     "yskn_host_pinned",
     "yskn_host_pinned_free",
     "yskn_ink2_encode_rgb",
     "yskn_ink2_accept",
     "yskn_ink2_accept_sparse",
-    "yskn_debug_buffer",
-    "yskn_draft_debug",
-    "yskn_debug_kv_hash",
     "yskn_wide_state",
     "yskn_snap_info",
     "yskn_live_drop",
@@ -268,7 +264,7 @@ class TestCApiMsGateAndNullHandleGuards(unittest.TestCase):
 
     def test_all_single_stream_entries_call_ms_gate(self):
         checked, missing, unexpected = _find_missing_ms_gate(self.text)
-        self.assertGreaterEqual(checked, 45)
+        self.assertGreaterEqual(checked, 43)
         self.assertEqual(missing, [], f"single-stream C API entries missing ms_gate(e): {missing}")
         self.assertEqual(unexpected, [], f"ms_* C API entries must not call ms_gate(e): {unexpected}")
 
@@ -295,7 +291,6 @@ class TestCApiMsGateAndNullHandleGuards(unittest.TestCase):
 
         for fn in NO_CUDA_HANDLE_FNS:
             self.assertIn("!e", self.bodies[fn], fn)
-        self.assertIn("if (!e) return 0u;", self.bodies["yskn_xsum_nonfinite"])
 
     def test_checker_catches_missing_ms_gate(self):
         broken = self.text.replace(

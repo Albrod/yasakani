@@ -37,10 +37,29 @@ import threading
 import time
 from urllib.parse import unquote, urlsplit
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
+
+from .core.draft_policy import (
+    AUTO_DRAFT_MIN_BASELINE_MS,
+    AUTO_DRAFT_MIN_MEASURED_PASSES,
+    AUTO_DRAFT_SLOWDOWN_RATIO,
+    AUTO_DRAFT_UNWARMED_PROBE_MS,
+    DRAFT_POLICIES as QWEN4_DRAFT_POLICIES,
+    AdaptiveCostDraftPolicy,
+)
+from .core.orchestrator import TurnOrchestrator
+from .core.sampler import SamplingConfig, UnifiedSampler
+from .core.types import (
+    ChatParams,
+    ContextLengthError,
+    RequestError,
+    StopFilter,
+    Usage,
+    context_length_error,
+)
 
 try:
     from .qwen4_native import (
@@ -111,125 +130,6 @@ QWEN4_SAMPLING_DEFAULTS: Dict[str, float] = {
     "top_k": QWEN4_DEFAULT_TOP_K,
 }
 CONTEXT_MARGIN = 64
-
-# Online --draft auto cost-model thresholds (protects against WDDM shared-memory spill / slow drafter passes)
-QWEN4_DRAFT_POLICIES: Tuple[str, ...] = ("auto", "on", "off")
-AUTO_DRAFT_MIN_BASELINE_MS = 1.0          # ignore sub-millisecond CPU mock engines in cost-model checks
-AUTO_DRAFT_MIN_MEASURED_PASSES = 4        # pure post-graph-warmup speculative passes before evaluating
-AUTO_DRAFT_SLOWDOWN_RATIO = 1.15          # fallback when eff_ms_per_tok > baseline_step_ms * 1.15
-AUTO_DRAFT_UNWARMED_PROBE_MS = 25.0       # if --no-warmup sees >=25 ms/tok over 4 passes, probe 3 T=1 steps
-
-
-# ---- Canonical YASAKANI shared request & usage types ----------------------------------------------------------------
-try:
-    from .chat import (
-        ChatParams,
-        ContextLengthError,
-        RequestError,
-        StopFilter,
-        Usage,
-        context_length_error,
-    )
-except ImportError:
-    try:
-        from yasakani.chat import (  # type: ignore[no-redef]
-            ChatParams,
-            ContextLengthError,
-            RequestError,
-            StopFilter,
-            Usage,
-            context_length_error,
-        )
-    except ImportError:
-        # Minimal fallback only when qwen4_runner is executed standalone outside the yasakani package.
-        class RequestError(ValueError):  # type: ignore[no-redef]
-            """Invalid request error (HTTP 400)."""
-
-        class ContextLengthError(RequestError):  # type: ignore[no-redef]
-            """Context overflow error (HTTP 400, ``code="context_length_exceeded"``)."""
-
-            code = "context_length_exceeded"
-
-        def context_length_error(n_tokens: int, max_ctx: int) -> ContextLengthError:  # type: ignore[no-redef]
-            return ContextLengthError(
-                f"the input is too long: {n_tokens} tokens exceeds the model's maximum context length "
-                f"of {max_ctx} tokens (input, thinking and answer together)"
-            )
-
-        @dataclass
-        class ChatParams:  # type: ignore[no-redef]
-            messages: List[dict]
-            max_tokens: int = 32768
-            temperature: float = QWEN4_DEFAULT_TEMPERATURE
-            top_p: float = QWEN4_DEFAULT_TOP_P
-            top_k: int = QWEN4_DEFAULT_TOP_K
-            min_p: float = 0.0
-            seed: Optional[int] = None
-            stop: List[str] = field(default_factory=list)
-            ignore_eos: bool = False
-            loop_guard: bool = True
-            thinking_budget: int = 0
-            template_kwargs: Dict[str, Any] = field(default_factory=dict)
-            tools: Optional[List[dict]] = None
-            tool_choice: Optional[str] = None
-            response_format: Optional[dict] = None
-            parallel_tool_calls: bool = True
-
-        @dataclass
-        class Usage:  # type: ignore[no-redef]
-            prompt_tokens: int = 0
-            completion_tokens: int = 0
-            reasoning_tokens: int = 0
-            cached_tokens: int = 0
-            finish: str = "stop"
-            passes: int = 0
-            prefill_ms: float = 0.0
-            gen_ms: float = 0.0
-            prompt_ms: float = 0.0
-            draft_n: int = 0
-            draft_n_accepted: int = 0
-            snap_mode: int = 0
-            loop_guard: Optional[dict] = None
-            tool_calls: int = 0
-            queue_ms: Optional[float] = None
-            parallel_avg: Optional[float] = None
-            ms_passes: int = 0
-            spec: Optional[dict] = None
-            stop_sequence: Optional[str] = None
-            vision: Optional[dict] = None
-
-        class StopFilter:  # type: ignore[no-redef]
-            """Holds back text that might start a stop string; cuts cleanly at the first match."""
-
-            def __init__(self, stops: Sequence[str]):
-                self.stops = [s for s in stops if s]
-                self.buf = ""
-                self.hit = False
-                self.hit_sequence: Optional[str] = None
-
-            def push(self, text: str) -> str:
-                if not self.stops or self.hit:
-                    return "" if self.hit else text
-                self.buf += text
-                cuts = [(self.buf.find(s), idx, s) for idx, s in enumerate(self.stops) if s in self.buf]
-                if cuts:
-                    pos, _, hit_seq = min(cuts)
-                    out = self.buf[:pos]
-                    self.buf, self.hit, self.hit_sequence = "", True, hit_seq
-                    return out
-                keep = 0
-                for s in self.stops:
-                    for k in range(min(len(s) - 1, len(self.buf)), 0, -1):
-                        if self.buf.endswith(s[:k]):
-                            keep = max(keep, k)
-                            break
-                cut = len(self.buf) - keep
-                out, self.buf = self.buf[:cut], self.buf[cut:]
-                return out
-
-            def flush(self) -> str:
-                out, self.buf = ("" if self.hit else self.buf), ""
-                return out
 
 
 def configure_server_config(
@@ -1012,112 +912,17 @@ def sample_logits(
     suppressed_ids: Optional[Sequence[int] | np.ndarray] = None,
     rng: Optional[np.random.Generator] = None,
 ) -> int:
-    """Deterministic greedy or temperature / top-k / min-p / top-p sampling (with optional mask)."""
-    sup = np.empty(0, dtype=np.intp)
-    if suppressed_ids is not None:
-        if isinstance(suppressed_ids, np.ndarray):
-            sup = suppressed_ids.astype(np.intp, copy=False).ravel()
-        elif isinstance(suppressed_ids, (list, tuple)):
-            sup = np.asarray(suppressed_ids, dtype=np.intp).ravel()
-        else:
-            sup = np.asarray(list(suppressed_ids), dtype=np.intp).ravel()
-        sup = sup[(sup >= 0) & (sup < logits.shape[0])]
-    if allowed_ids is not None:
-        cand = np.asarray(allowed_ids, dtype=np.int32)
-        cand = cand[(cand >= 0) & (cand < logits.shape[0])]
-        if cand.size == 0:
-            raise ValueError("sample_logits received no valid allowed token IDs")
-        if sup.size > 0:
-            sup_mask = np.zeros(logits.shape[0], dtype=bool)
-            sup_mask[sup] = True
-            cand = cand[~sup_mask[cand]]
-            if cand.size == 0:
-                raise ValueError("constraint conflict: all allowed token IDs are suppressed by --suppress-tokens")
-        if cand.size == 1:
-            return int(cand[0])
-        lg = np.asarray(logits, dtype=np.float64)
-        scores = lg[cand]
-    else:
-        lg = np.array(logits, dtype=np.float64, copy=True) if sup.size > 0 else np.asarray(logits, dtype=np.float64)
-        if sup.size > 0:
-            lg[sup] = -np.inf
-        if temperature <= 0.0:
-            if sup.size > 0 and not np.any(np.isfinite(lg)):
-                unmasked = np.ones(lg.shape[0], dtype=bool)
-                unmasked[sup] = False
-                rem = np.flatnonzero(unmasked)
-                if rem.size > 0:
-                    return int(rem[0])
-            return int(np.argmax(lg))
-        if sup.size > 0:
-            cand = np.flatnonzero(np.isfinite(lg)).astype(np.int32)
-            if cand.size == 0:
-                unmasked = np.ones(lg.shape[0], dtype=bool)
-                unmasked[sup] = False
-                cand = np.flatnonzero(unmasked).astype(np.int32)
-                if cand.size == 0 or cand.size == lg.shape[0]:
-                    cand = None
-                    scores = lg
-                else:
-                    scores = lg[cand]
-            elif cand.size == lg.shape[0]:
-                cand = None
-                scores = lg
-            else:
-                scores = lg[cand]
-        else:
-            cand = None
-            scores = lg
-
-    finite = np.isfinite(scores)
-    if not np.any(finite):
-        scores = np.zeros_like(scores)
-    elif not np.all(finite):
-        floor = float(np.min(scores[finite])) - 1e6
-        scores = np.where(finite, scores, floor)
-
-    if temperature <= 0.0:
-        best = int(np.argmax(scores))
-        return int(cand[best]) if cand is not None else best
-
-    scaled = scores / float(temperature)
-    k = int(top_k or 0)
-    if 0 < k < scaled.size:
-        idx = np.argpartition(scaled, -k)[-k:]
-        scaled = scaled[idx]
-        cand = cand[idx] if cand is not None else idx.astype(np.int32)
-    elif cand is None:
-        cand = np.arange(scaled.size, dtype=np.int32)
-
-    scaled = scaled - float(np.max(scaled))
-    probs = np.exp(scaled)
-    psum = float(probs.sum())
-    if not np.isfinite(psum) or psum <= 0.0:
-        return int(cand[int(np.argmax(scaled))])
-    probs = probs / psum
-
-    mp = float(min_p or 0.0)
-    if mp > 0.0:
-        keep = probs >= (mp * float(np.max(probs)))
-        if np.any(keep):
-            cand = cand[keep]
-            probs = probs[keep]
-            probs = probs / float(probs.sum())
-
-    tp = float(top_p) if top_p is not None else 1.0
-    if 0.0 < tp < 1.0 and cand.size > 1:
-        order = np.argsort(-probs, kind="mergesort")
-        cand = cand[order]
-        probs = probs[order]
-        csum = np.cumsum(probs)
-        cutoff = max(1, min(int(np.searchsorted(csum, tp, side="left")) + 1, cand.size))
-        cand = cand[:cutoff]
-        probs = probs[:cutoff]
-        probs = probs / float(probs.sum())
-
-    if rng is None:
-        rng = np.random.default_rng()
-    return int(rng.choice(cand, p=probs))
+    """Deterministic greedy or temperature / top-k / min-p / top-p sampling (backed by :class:`UnifiedSampler`)."""
+    cfg = SamplingConfig(
+        temperature=float(temperature),
+        top_p=float(top_p) if top_p is not None else 1.0,
+        top_k=max(0, int(top_k or 0)),
+        min_p=float(min_p or 0.0),
+        top_k_cap=None,
+    )
+    sampler = UnifiedSampler(cfg, draw_mode="exact_f64")
+    sampler.rng = rng if rng is not None else np.random.default_rng()
+    return sampler.sample(logits, allowed_ids=allowed_ids, suppressed_ids=suppressed_ids)
 
 
 # ---- Qwen4 Native XML Tool-Call Constrained FSM ---------------------------------------------------------------------
@@ -1460,19 +1265,113 @@ class Qwen4XmlToolGrammar:
         return frozenset(chars), any_safe_str, any_cap
 
 
+class _SuppressedArray(np.ndarray):
+    """1-D int32 ndarray with unambiguous truthiness (``size > 0``) for orchestrator ``arr or fallback`` expressions."""
+
+    def __bool__(self) -> bool:
+        return bool(self.size > 0)
+
+
+def _make_qwen4_adapter_and_dialect(engine: Any, formatter: Any, vision: Any):
+    """Build Qwen4EngineAdapter + Qwen4Dialect lazily to avoid circular import with ``families.qwen4``."""
+    from .families.qwen4 import Qwen4Dialect, Qwen4EngineAdapter, _Qwen4OutputStreamAdapter
+
+    class _Qwen4RunnerStream(_Qwen4OutputStreamAdapter):
+        @property
+        def reasoning_count(self) -> int:
+            return int(self.reasoning_tokens)
+
+    class _Qwen4RunnerDialect(Qwen4Dialect):
+        def __init__(self, fmt_or_tok: Any) -> None:
+            if isinstance(fmt_or_tok, Qwen4ChatFormatter) or (
+                hasattr(fmt_or_tok, "tok") and hasattr(fmt_or_tok, "encoder")
+            ):
+                self.fmt: Any = fmt_or_tok
+            else:
+                self.fmt = Qwen4ChatFormatter(fmt_or_tok)
+            self.tok = self.fmt.tok
+            raw_eos = getattr(self.fmt, "eos_ids", EOS_IDS)
+            self.eos_ids = tuple(int(x) for x in raw_eos) if isinstance(raw_eos, (tuple, list)) else EOS_IDS
+            self.think_start_id = int(getattr(self.fmt, "think_start", THINK_OPEN_ID))
+            self.think_end_id = int(getattr(self.fmt, "think_end", THINK_CLOSE_ID))
+            self.tool_call_open_id = int(getattr(self.fmt, "tool_call_open", TOOL_CALL_OPEN_ID))
+            self.tool_call_close_id = int(getattr(self.fmt, "tool_call_close", TOOL_CALL_CLOSE_ID))
+            raw_digs = getattr(self.fmt, "digit_ids", None)
+            self.digit_ids = (
+                np.asarray(raw_digs, dtype=np.int32)
+                if raw_digs is not None
+                else np.zeros(0, dtype=np.int32)
+            )
+            self._mask_cache = None
+            self._mask_cache_lock = threading.Lock()
+
+        def create_output_stream(
+            self,
+            prepared: Any,
+            params: ChatParams,
+            *,
+            eos_ids: Tuple[int, ...],
+            force_answer_mode: bool = False,
+            strip_g4_header: Optional[bool] = None,
+        ) -> _Qwen4RunnerStream:
+            in_r = False if force_answer_mode else bool(prepared.in_reasoning)
+            return _Qwen4RunnerStream(self.tok, in_r, tools=params.tools, hidden_ids=eos_ids)
+
+    class _Qwen4RunnerAdapter(Qwen4EngineAdapter):
+        def __init__(self, eng: Any, *, vision: Any = None) -> None:
+            super().__init__(eng, vision=vision)
+            self._active_visual: Any = None
+            self._last_prefill_res: Any = None
+
+        def wrap_peer(self, peer_engine: Any) -> "_Qwen4RunnerAdapter":
+            peer = _Qwen4RunnerAdapter(peer_engine, vision=self._vision)
+            peer._active_visual = self._active_visual
+            return peer
+
+        @property
+        def suppressed_array(self) -> Optional[np.ndarray]:
+            arr = super().suppressed_array
+            return None if arr is None else arr.view(_SuppressedArray)
+
+        def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True) -> np.ndarray:
+            res = self.prefill(prompt_ids, visual=self._active_visual, want_logits=True)
+            self._last_prefill_res = res
+            assert res.first_logits is not None
+            return res.first_logits
+
+        def step_logits(self, token_id: int) -> np.ndarray:
+            self._engine.step(int(token_id))
+            return self._engine.get_logits(copy=True)
+
+    return _Qwen4RunnerAdapter(engine, vision=vision), _Qwen4RunnerDialect(formatter)
+
+
+def _coerce_chat_params(p: Any, *, max_tokens_override: Optional[int] = None) -> ChatParams:
+    if isinstance(p, ChatParams) and max_tokens_override is None:
+        return p
+    return ChatParams(
+        messages=list(p.messages),
+        max_tokens=int(max_tokens_override if max_tokens_override is not None else getattr(p, "max_tokens", 32768)),
+        temperature=float(getattr(p, "temperature", QWEN4_DEFAULT_TEMPERATURE)),
+        top_p=float(getattr(p, "top_p", QWEN4_DEFAULT_TOP_P)),
+        top_k=int(getattr(p, "top_k", QWEN4_DEFAULT_TOP_K) or 0),
+        min_p=float(getattr(p, "min_p", 0.0) or 0.0),
+        seed=getattr(p, "seed", None),
+        stop=list(getattr(p, "stop", None) or ()),
+        ignore_eos=bool(getattr(p, "ignore_eos", False)),
+        loop_guard=bool(getattr(p, "loop_guard", True)),
+        thinking_budget=int(getattr(p, "thinking_budget", 0) or 0),
+        template_kwargs=dict(getattr(p, "template_kwargs", None) or {}),
+        tools=getattr(p, "tools", None),
+        tool_choice=getattr(p, "tool_choice", None),
+        response_format=getattr(p, "response_format", None),
+        parallel_tool_calls=bool(getattr(p, "parallel_tool_calls", True)),
+    )
+
+
 # ---- Qwen4Runner (drop-in replacement for server.py / cli.py) -------------------------------------------------------
 class Qwen4Runner:
-    """OpenAI-compatible chat runner for Qwen4-35B-A3B.
-
-    Exposes the exact interface consumed by ``yasakani/server.py`` and CLI tools:
-      * ``runner.engine.max_ctx``
-      * ``runner.vision`` (``None`` in text-only Phase 2A/2B)
-      * ``runner.prepare(params)`` -> ``PreparedQwen4`` (strict 2-tuple)
-      * ``runner.prepare_checked(params)`` -> ``PreparedQwen4`` (checks context limit)
-      * ``runner.run(params, emit, prepared=None, eng=None, cancel_cb=None)`` -> ``Usage``
-      * ``runner.warmup(say=None)``
-      * ``runner.close()``
-    """
+    """OpenAI-compatible chat runner for Qwen4-35B-A3B (thin shim over :class:`TurnOrchestrator`)."""
 
     supports_cancel_cb = True
     sampling_defaults: Dict[str, float] = dict(QWEN4_SAMPLING_DEFAULTS)
@@ -1500,22 +1399,10 @@ class Qwen4Runner:
         dp = str(draft_policy or "auto").strip().lower()
         if dp not in QWEN4_DRAFT_POLICIES:
             raise ValueError(f"unsupported draft_policy={draft_policy!r}; expected one of {QWEN4_DRAFT_POLICIES}")
-        self.draft_policy: str = dp
-        self._say: Optional[Callable[[str], None]] = say
-        self._baseline_step_ms: Optional[float] = None
-        self._spec_graph_warmed: bool = False
-        self._spec_measured_passes: int = 0
-        self._spec_measured_tokens: int = 0
-        self._spec_measured_ms: float = 0.0
-        self._auto_spec_disabled: bool = False
-        self._auto_spec_fallback_noted: bool = False
-        self._auto_spec_eff_ms_per_tok: Optional[float] = None
 
         self.engine = engine
-        self.fmt = formatter if isinstance(formatter, Qwen4ChatFormatter) else Qwen4ChatFormatter(formatter)
-        self.tok = self.fmt.tok
         if vision is None and vision_path is not None:
-            self.vision: Any = Qwen4VisionConfig(
+            self._vision: Any = Qwen4VisionConfig(
                 vision_path,
                 allow_local_files=vision_allow_local_files,
                 max_image_tokens=(
@@ -1527,13 +1414,38 @@ class Qwen4Runner:
                 auto_unload=vision_auto_unload,
             )
         else:
-            self.vision = vision
+            self._vision = vision
+
+        self._adapter, self._dialect = _make_qwen4_adapter_and_dialect(engine, formatter, self._vision)
+        self.fmt = self._dialect.fmt
+        self.tok = self._dialect.tok
         self.model_id = model_id
-        self._seed = int(seed0)
-        self._seed_lock = threading.Lock()
-        self._mask_cache: Any = None
-        self._mask_cache_lock = threading.Lock()
         self.eos_ids = EOS_IDS
+
+        # Module-level time lookup so unittest mock.patch on qwen4_runner.time.perf_counter works dynamically.
+        clock_fn = lambda: time.perf_counter()
+        self._draft_policy = AdaptiveCostDraftPolicy(
+            mode=dp,  # type: ignore[arg-type]
+            draft_mode_name=DRAFT_MODE_NAMES.get(getattr(engine, "draft_mode", 0), "DFlash2"),
+            draft_block_size=int(getattr(engine, "draft_block_size", 0) or 0),
+            supports_spec_sampling=bool(getattr(engine, "supports_spec_sampling", False)),
+            say=say,
+            clock=clock_fn,
+        )
+        self._orch = TurnOrchestrator(
+            self._adapter,
+            self._dialect,
+            draft_policy=self._draft_policy,
+            vision=self._vision,
+            seed0=seed0,
+            clock=clock_fn,
+            context_margin=CONTEXT_MARGIN,
+            min_output_room=0,
+            min_tool_output_room=0,
+            full_vocab_sampling=True,
+            sampler_draw_mode="exact_f64",
+            supports_response_format=True,
+        )
 
         self.loop_think_only = bool(loop_think_only)
         self.loop_adapter: Optional[Path] = (
@@ -1568,11 +1480,61 @@ class Qwen4Runner:
                 self.loop_omega = float(getattr(engine, "loop_omega", 0.0) or 0.0)
             self.loop_env = dict(getattr(engine, "loop_env", None) or {})
 
+    @property
+    def vision(self) -> Any:
+        return self._vision
+
+    @vision.setter
+    def vision(self, value: Any) -> None:
+        self._vision = value
+        self._orch.vision = value
+        self._adapter._vision = value
+
+    @property
+    def draft_policy(self) -> str:
+        return self._draft_policy.mode
+
+    @draft_policy.setter
+    def draft_policy(self, value: str) -> None:
+        dp = str(value or "auto").strip().lower()
+        if dp not in QWEN4_DRAFT_POLICIES:
+            raise ValueError(f"unsupported draft_policy={value!r}; expected one of {QWEN4_DRAFT_POLICIES}")
+        self._draft_policy.mode = dp  # type: ignore[assignment]
+
+    @property
+    def _baseline_step_ms(self) -> Optional[float]:
+        return self._draft_policy.baseline_step_ms
+
+    @_baseline_step_ms.setter
+    def _baseline_step_ms(self, value: Optional[float]) -> None:
+        self._draft_policy.baseline_step_ms = value
+
+    @property
+    def _auto_spec_disabled(self) -> bool:
+        return self._draft_policy.auto_spec_disabled
+
+    @_auto_spec_disabled.setter
+    def _auto_spec_disabled(self, value: bool) -> None:
+        self._draft_policy.auto_spec_disabled = value
+
+    @property
+    def _say(self) -> Optional[Callable[[str], None]]:
+        return self._draft_policy.say
+
+    @_say.setter
+    def _say(self, value: Optional[Callable[[str], None]]) -> None:
+        self._draft_policy.say = value
+
+    @property
+    def _spec_graph_warmed(self) -> bool:
+        return self._draft_policy.spec_graph_warmed
+
+    @_spec_graph_warmed.setter
+    def _spec_graph_warmed(self, value: bool) -> None:
+        self._draft_policy._spec_graph_warmed = bool(value)
+
     def next_seed(self) -> int:
-        with self._seed_lock:
-            s = self._seed
-            self._seed += 1
-            return s
+        return self._orch.next_seed()
 
     @staticmethod
     def configure_server_config(
@@ -1591,51 +1553,12 @@ class Qwen4Runner:
         )
 
     def _get_mask_cache(self) -> Any:
-        with self._mask_cache_lock:
-            if self._mask_cache is None:
-                gmod = _get_yasakani_grammar()
-                special = self.tok.all_special_ids_set
-                if gmod is not None:
-                    self._mask_cache = gmod.get_token_mask_cache(
-                        self.tok, vocab_size=self.tok.vocab_size, special_ids=special
-                    )
-                else:
-                    self._mask_cache = _StandaloneTokenMaskCache(self.tok, special_ids=special)
-            return self._mask_cache
-
-    def _trigger_auto_draft_fallback(self, engine: Any, eff_ms_per_tok: float, baseline_ms: float) -> None:
-        """Disable auto speculative drafting for the remainder of this session and emit a one-time diagnostic note."""
-        self._auto_spec_disabled = True
-        self._auto_spec_eff_ms_per_tok = float(eff_ms_per_tok)
-        if not self._auto_spec_fallback_noted:
-            self._auto_spec_fallback_noted = True
-            d_name = DRAFT_MODE_NAMES.get(getattr(engine, "draft_mode", 0), "DFlash2")
-            msg = (
-                f"note: auto-disabled {d_name} drafter for this session "
-                f"({eff_ms_per_tok:.1f} ms/tok > {baseline_ms:.1f} ms/tok single-step; "
-                f"likely GPU VRAM spill — pass --draft on to force)."
-            )
-            if self._say is not None:
-                self._say(msg)
-            else:
-                print(msg, file=sys.stderr, flush=True)
+        return self._dialect.get_mask_cache(eos_ids=self.eos_ids, suppressed_ids=self._adapter.suppressed_set)
 
     def warmup(self, say: Optional[Callable[[str], None]] = None) -> None:
-        if say is not None and self._say is None:
-            self._say = say
-        ids, _ = self.fmt.prompt([{"role": "user", "content": "warm-up"}], enable_thinking=False)
-        nxt, _ = self.engine.read_prompt(ids)
-        step_ms_samples: List[float] = []
-        for i in range(4):
-            t0 = time.perf_counter()
-            nxt = self.engine.step(nxt)
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            if i >= 1:
-                step_ms_samples.append(dt_ms)
-        self.engine.reset()
-        if step_ms_samples:
-            med_ms = sorted(step_ms_samples)[len(step_ms_samples) // 2]
-            self._baseline_step_ms = med_ms if med_ms >= AUTO_DRAFT_MIN_BASELINE_MS else None
+        if say is not None and self._draft_policy.say is None:
+            self._draft_policy.say = say
+        self._orch.warmup(say=None)
         if say is not None:
             say(f"Qwen4-35B-A3B warm-up ok (KV={self.engine.kv_bytes_per_tok} B/tok, PLE={self.engine.ple_mode_name})")
 
@@ -1645,91 +1568,9 @@ class Qwen4Runner:
         Returns a strict 2-tuple ``PreparedQwen4(prompt_ids, in_reasoning)``.
         Text-only requests never import Pillow or touch the Vision Tower.
         """
-        kw = dict(getattr(p, "template_kwargs", None) or {})
-        enable_thinking = kw.pop("enable_thinking", None)
-        raw_thinking = kw.pop("thinking", None)
-        if raw_thinking is not None:
-            if isinstance(raw_thinking, dict) and raw_thinking.get("type") in ("enabled", "disabled"):
-                t_bool = raw_thinking["type"] == "enabled"
-                if enable_thinking is None:
-                    enable_thinking = t_bool
-                elif isinstance(enable_thinking, bool) and enable_thinking != t_bool:
-                    raise RequestError("conflicting enable_thinking and thinking settings")
-            else:
-                raise RequestError("thinking must be {'type': 'enabled' | 'disabled'}")
-        if enable_thinking is None:
-            p_et = getattr(p, "enable_thinking", None)
-            if isinstance(p_et, bool):
-                enable_thinking = p_et
-        raw_effort = kw.pop("reasoning_effort", None)
-        preserve_thinking = kw.pop("preserve_thinking", True)
-        if kw:
-            unknown = ", ".join(sorted(kw))
-            raise RequestError(f"unsupported Qwen4 chat_template_kwargs: {unknown}")
-
-        norm_messages, image_sources = extract_qwen4_images(p.messages)
-        prepared_images: List[Qwen4PreparedImage] = []
-        if image_sources:
-            if self.vision is None:
-                raise RequestError(
-                    "image input is not available: pass --vision-file <path-to-q4_vision.yskn> "
-                    "or place a YQV4 vision sidecar in the model folder"
-                )
-            prepared_images = self.vision.prepare_images(image_sources)
-
-        try:
-            eff_norm = self.fmt.normalize_effort(raw_effort)
-            eff = Qwen4ChatEncoder.normalize_thinking_controls(enable_thinking, eff_norm)
-            segs = self.fmt.encoder.encode(
-                norm_messages,
-                tools=p.tools,
-                add_generation_prompt=True,
-                enable_thinking=enable_thinking,
-                reasoning_effort=eff_norm,
-                preserve_thinking=preserve_thinking,
-            )
-            ordered_images: List[Qwen4PreparedImage] = []
-            if not prepared_images:
-                prompt_ids = np.asarray(self.fmt.encoder.to_tokens(segs), dtype=np.int32)
-            else:
-                ids_list: List[int] = []
-                seq_idx = 0
-                for s in segs:
-                    if not s.text:
-                        continue
-                    if s.allow_special and s.tag.endswith("/image"):
-                        pick = getattr(s, "image_idx", None)
-                        if pick is None:
-                            pick = seq_idx
-                        if pick < 0 or pick >= len(prepared_images):
-                            raise ValueError("more image segments than prepared images")
-                        img = prepared_images[pick]
-                        seq_idx += 1
-                        ordered_images.append(img)
-                        ids_list.append(VISION_START_ID)
-                        ids_list.extend([IMAGE_PAD_ID] * img.n_tokens)
-                        ids_list.append(VISION_END_ID)
-                    else:
-                        ids_list.extend(self.tok.tokenize_segment(s.text, allow_special=s.allow_special))
-                if len(ordered_images) != len(prepared_images):
-                    raise ValueError(
-                        f"prepared image count ({len(prepared_images)}) does not match encoded image segments ({len(ordered_images)})"
-                    )
-                prompt_ids = np.asarray(ids_list, dtype=np.int32)
-        except ValueError as ex:
-            raise RequestError(str(ex)) from ex
-
-        in_reasoning = eff != "off"
-        return PreparedQwen4(
-            prompt_ids,
-            in_reasoning,
-            reasoning_effort=eff,
-            tools=list(p.tools) if p.tools else None,
-            tool_choice=getattr(p, "tool_choice", None),
-            response_format=getattr(p, "response_format", None),
-            segments=segs,
-            images=ordered_images,
-        )
+        turn = self._dialect.prepare_turn(p, vision=self._vision, max_ctx=self.engine.max_ctx)
+        assert isinstance(turn.legacy_tuple, PreparedQwen4)
+        return turn.legacy_tuple
 
     def prepare_checked(self, p: Any) -> PreparedQwen4:
         """``prepare()`` plus context-limit check raising ``ContextLengthError`` on overflow."""
@@ -1743,72 +1584,11 @@ class Qwen4Runner:
         """Explicitly release on-demand Vision Tower GPU VRAM."""
         if self.engine is not None and self.engine.vision_loaded:
             self.engine.unload_vision()
-        if self.vision is not None and hasattr(self.vision, "clear_cache"):
-            self.vision.clear_cache()
+        if self._vision is not None and hasattr(self._vision, "clear_cache"):
+            self._vision.clear_cache()
 
     def close(self) -> None:
-        if self.vision is not None and hasattr(self.vision, "close"):
-            self.vision.close()
-
-    def _prefill_prompt(
-        self,
-        eng: Qwen4Engine,
-        prompt: np.ndarray,
-        mm_images: Sequence[Qwen4PreparedImage],
-        usage: Any,
-    ) -> Tuple[int, int]:
-        """Prefill text-only or multimodal prompt; loads Vision Tower lazily ONLY when ``mm_images`` is non-empty."""
-        if not mm_images:
-            return eng.read_prompt(prompt)
-        if self.vision is None:
-            raise RequestError("multimodal prompt requires Vision Tower configuration")
-        if not eng.supports_vision:
-            raise RequestError("loaded yskn_qwen4 library does not support Vision Tower APIs")
-
-        grids = [img.grid_thw for img in mm_images]
-        mm_sig = tuple((img.digest, img.grid_thw) for img in mm_images)
-        total_vis_toks = sum(img.n_tokens for img in mm_images)
-
-        # If the live engine already holds this exact multimodal prefix (e.g. stage 2 after </think> or follow-up turn),
-        # avoid re-encoding images entirely!
-        if eng._fed_mm_sig == mm_sig:
-            embeds_dummy = np.empty((0, VISION_OUT_DIM), dtype=np.uint16)
-            ids_list = [int(x) for x in prompt.tolist()]
-            fed = eng._fed_ids
-            lcp = 0
-            lim = min(len(fed), len(ids_list))
-            while lcp < lim and fed[lcp] == ids_list[lcp]:
-                lcp += 1
-            if (
-                not getattr(eng, "_had_cancel", False)
-                and lcp == len(fed) == len(ids_list)
-                and eng._last_pred is not None
-            ) or (
-                lcp == len(fed)
-                and len(ids_list) > len(fed)
-                and lcp > 0
-                and all(t not in (IMAGE_PAD_ID, VIDEO_PAD_ID) for t in ids_list[lcp:])
-            ):
-                usage.vision = {"images": len(mm_images), "image_tokens": int(total_vis_toks)}
-                return eng.read_prompt_multimodal(
-                    prompt, embeds_dummy, image_grids_thw=grids, mm_sig=mm_sig
-                )
-
-        try:
-            embeds_list = [self.vision.encode_with_cache(eng, img) for img in mm_images]
-            vis_embeds = (
-                embeds_list[0]
-                if len(embeds_list) == 1
-                else np.ascontiguousarray(np.concatenate(embeds_list, axis=0))
-            )
-        finally:
-            if getattr(self.vision, "auto_unload", False) and eng.vision_loaded:
-                try:
-                    eng.unload_vision()
-                except Exception:
-                    pass
-        usage.vision = {"images": len(mm_images), "image_tokens": int(vis_embeds.shape[0])}
-        return eng.read_prompt_multimodal(prompt, vis_embeds, image_grids_thw=grids, mm_sig=mm_sig)
+        self._orch.close()
 
     def _pick_next_token(
         self,
@@ -1822,354 +1602,23 @@ class Qwen4Runner:
         rng: np.random.Generator,
     ) -> int:
         sup_set = _engine_suppress_set(eng)
-        if temperature <= 0.0:
-            if not sup_set or int(greedy_tok) not in sup_set:
-                return int(greedy_tok)
-            logits = eng.get_logits(copy=False)
-            return sample_logits(logits, temperature=0.0, suppressed_ids=_engine_suppressed_ids(eng))
-        logits = eng.get_logits(copy=False)
-        return sample_logits(
-            logits,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            suppressed_ids=_engine_suppressed_ids(eng) if sup_set else (),
-            rng=rng,
+        cfg = SamplingConfig(
+            temperature=float(temperature),
+            top_p=float(top_p) if top_p is not None else 1.0,
+            top_k=max(0, int(top_k or 0)),
+            min_p=float(min_p or 0.0),
+            top_k_cap=None,
         )
-
-    def _run_constrained_json(
-        self,
-        p: Any,
-        emit: Callable[[str, Any], None],
-        prefix: np.ndarray,
-        in_reasoning: bool,
-        eng: Qwen4Engine,
-        seed: int,
-        usage: Any,
-        stopf: StopFilter,
-        rf: dict,
-        mm_images: Sequence[Qwen4PreparedImage] = (),
-        cancel_cb: Optional[Callable[[], bool]] = None,
-    ) -> Any:
-        """Two-stage constrained JSON / JSON-Schema decoding: fast thinking -> grammar-masked JSON."""
-        max_new = max(1, int(p.max_tokens))
-        rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
-        stops = frozenset() if p.ignore_eos else frozenset(self.eos_ids)
-        n_think_consumed = 0
-
-        if _is_cancelled(eng, cancel_cb):
-            usage.completion_tokens = 0
-            usage.finish = "stop"
-            return usage
-
-        if in_reasoning:
-            prefix, n_think_consumed, closed, think_finish = self._run_thinking_stage(
-                p, emit, prefix, eng, rng, stops, usage, max_new, mm_images=mm_images, cancel_cb=cancel_cb
-            )
-            if not closed:
-                usage.completion_tokens = n_think_consumed
-                usage.finish = think_finish
-                return usage
-
-        rem = min(max_new - n_think_consumed, eng.max_ctx - 1 - len(prefix))
-        if rem <= 0:
-            usage.completion_tokens = n_think_consumed
-            usage.finish = "length"
-            return usage
-
-        gmod = _get_yasakani_grammar()
-        if gmod is None:
-            raise RequestError("response_format constrained decoding requires yasakani.grammar")
-        gram = gmod.response_format_grammar(rf)
-        cache = self._get_mask_cache()
-        gstate = gram.initial_state()
-        sup_ids = _engine_suppressed_ids(eng)
-
-        t0 = time.perf_counter()
-        _, cached = self._prefill_prompt(eng, prefix, mm_images, usage)
-        logits = eng.get_logits(copy=True)
-        pre_ms = (time.perf_counter() - t0) * 1000.0
-        usage.prefill_ms += pre_ms
-        if usage.prompt_ms == 0.0:
-            usage.prompt_ms = pre_ms
-            usage.cached_tokens = cached
-            usage.snap_mode = 1 if cached > 0 else 0
-
-        stream = Qwen4OutputStream(self.tok, False, tools=None, hidden_ids=self.eos_ids)
-        gen_count = 0
-        finish = "length"
-        t_gen0 = time.perf_counter()
-
-        for step in range(rem):
-            if _is_cancelled(eng, cancel_cb):
-                finish = "stop"
-                break
-            allowed = cache.allowed_token_ids(gram, gstate, eos_ids=self.eos_ids, ignore_eos=p.ignore_eos)
-            if allowed.size == 0:
-                finish = "stop" if gram.is_accepting(gstate) else "length"
-                break
-            try:
-                tok = sample_logits(
-                    logits,
-                    temperature=p.temperature,
-                    top_p=p.top_p,
-                    top_k=p.top_k,
-                    min_p=p.min_p,
-                    allowed_ids=allowed,
-                    suppressed_ids=sup_ids,
-                    rng=rng,
-                )
-            except ValueError as exc:
-                raise RequestError(str(exc)) from exc
-            gen_count += 1
-            for kind, item in stream.feed_token(tok):
-                if kind == "content":
-                    out_txt = stopf.push(item)
-                    if out_txt:
-                        emit("content", out_txt)
-            if not p.ignore_eos and tok in stops:
-                finish = "stop"
-                break
-            if stopf.hit:
-                finish = "stop"
-                break
-            nxt = gram.advance(gstate, cache.token_text(tok))
-            if nxt is None:
-                finish = "stop"
-                break
-            gstate = nxt
-            if step + 1 < rem:
-                if _is_cancelled(eng, cancel_cb):
-                    finish = "stop"
-                    break
-                if len(eng.fed_ids) >= eng.max_ctx - 1:
-                    finish = "length"
-                    break
-                eng.step(tok)
-                logits = eng.get_logits(copy=True)
-                usage.passes += 1
-
-        if not stopf.hit:
-            for kind, item in stream.flush():
-                if kind == "content":
-                    out_txt = stopf.push(item)
-                    if out_txt:
-                        emit("content", out_txt)
-            tail = stopf.flush()
-            if tail:
-                emit("content", tail)
-        usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
-        usage.completion_tokens = n_think_consumed + gen_count
-        usage.finish = "stop" if (finish == "stop" or stopf.hit) else "length"
-        if stopf.hit:
-            usage.stop_sequence = stopf.hit_sequence
-        return usage
-
-    def _run_thinking_stage(
-        self,
-        p: Any,
-        emit: Callable[[str, Any], None],
-        prompt: np.ndarray,
-        eng: Qwen4Engine,
-        rng: np.random.Generator,
-        stops: FrozenSet[int],
-        usage: Any,
-        limit: int,
-        mm_images: Sequence[Qwen4PreparedImage] = (),
-        cancel_cb: Optional[Callable[[], bool]] = None,
-    ) -> Tuple[np.ndarray, int, bool, str]:
-        """Run thinking until ``</think>`` (248069), ``thinking_budget``, ``loop_guard``, ``limit``, or ``max_ctx - 1``."""
-        budget = max(0, int(getattr(p, "thinking_budget", 0) or 0))
-        ctx_room = max(0, eng.max_ctx - 1 - len(prompt))
-        eff_limit = min(max(0, int(limit)), ctx_room)
-        think_limit = min(eff_limit, budget) if (budget > 0 and not p.ignore_eos) else eff_limit
-        if think_limit <= 0 or _is_cancelled(eng, cancel_cb):
-            return prompt, 0, False, "stop" if _is_cancelled(eng, cancel_cb) else "length"
-
-        t0 = time.perf_counter()
-        greedy_first, cached = self._prefill_prompt(eng, prompt, mm_images, usage)
-        pre_ms = (time.perf_counter() - t0) * 1000.0
-        usage.prefill_ms += pre_ms
-        if usage.prompt_ms == 0.0:
-            usage.prompt_ms = pre_ms
-            usage.cached_tokens = cached
-            usage.snap_mode = 1 if cached > 0 else 0
-
-        stream = Qwen4OutputStream(self.tok, True, tools=None, hidden_ids=self.eos_ids)
-        gen_ids: List[int] = []
-        gen_arr = np.empty(think_limit + 2, dtype=np.int32)
-        gen_len = 0
-        lg = _get_loopguard() if (bool(getattr(p, "loop_guard", True)) and not p.ignore_eos) else None
-        watch = (
-            lg.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, True, base=0, budget=0, loops=True)
-            if lg is not None
-            else None
+        sampler = UnifiedSampler(cfg, draw_mode="exact_f64")
+        sampler.rng = rng if rng is not None else np.random.default_rng()
+        eng_arr = getattr(eng, "_suppress_arr", None)
+        sup_arr = eng_arr if (isinstance(eng_arr, np.ndarray) and eng_arr.size > 0) else None
+        return sampler.pick_from_greedy_or_logits(
+            int(greedy_tok),
+            lambda: eng.get_logits(copy=False),
+            suppressed_set=frozenset(sup_set) if sup_set else frozenset(),
+            suppressed_arr=sup_arr,
         )
-        tok = self._pick_next_token(
-            eng, greedy_first, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
-        )
-        t_gen0 = time.perf_counter()
-        closed = False
-        hit_stop = False
-        cancelled = False
-        loop_cut = False
-
-        for step in range(think_limit):
-            if _is_cancelled(eng, cancel_cb):
-                cancelled = True
-                break
-            gen_ids.append(tok)
-            gen_arr[gen_len] = tok
-            gen_len += 1
-            for kind, item in stream.feed_token(tok):
-                if kind == "reasoning":
-                    emit("reasoning", item)
-            if tok == self.fmt.think_end:
-                closed = True
-                break
-            if not p.ignore_eos and tok in stops:
-                hit_stop = True
-                break
-            if watch is not None:
-                hit = watch.check(gen_arr[:gen_len])
-                if hit is not None:
-                    usage.loop_guard = dict(where=hit.where, kind=hit.kind, at=hit.at, period=hit.period, run=hit.run)
-                    emit("reasoning", lg.NOTICE)
-                    loop_cut = True
-                    break
-            if _is_cancelled(eng, cancel_cb):
-                cancelled = True
-                break
-            if step + 1 < think_limit:
-                if len(eng.fed_ids) >= eng.max_ctx - 1:
-                    break
-                nxt_greedy = eng.step(tok)
-                usage.passes += 1
-                tok = self._pick_next_token(
-                    eng, nxt_greedy, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
-                )
-
-        for kind, item in stream.flush():
-            if kind == "reasoning":
-                emit("reasoning", item)
-        usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
-        usage.reasoning_tokens += stream.reasoning_tokens
-
-        if closed:
-            nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
-            return nxt_prefix, len(gen_ids), True, "stop"
-
-        # If thinking budget or loop_guard cut us off before </think> (and neither EOS nor cancel occurred),
-        # force-close with </think> (248069) provided limit and max_ctx allow it.
-        if (
-            (loop_cut or (budget > 0 and len(gen_ids) >= budget))
-            and not p.ignore_eos
-            and not hit_stop
-            and not cancelled
-            and not _is_cancelled(eng, cancel_cb)
-            and len(gen_ids) + 1 <= limit
-            and len(prompt) + len(gen_ids) + 1 <= eng.max_ctx - 1
-        ):
-            gen_ids.append(self.fmt.think_end)
-            nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
-            return nxt_prefix, len(gen_ids), True, "stop"
-
-        nxt_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
-        finish = "stop" if (hit_stop or cancelled or eng._cancelled) else "length"
-        return nxt_prefix, len(gen_ids), False, finish
-
-    def _enforce_required_tool_call(
-        self,
-        p: Any,
-        emit: Callable[[str, Any], None],
-        prefix_after_think: np.ndarray,
-        eng: Qwen4Engine,
-        rng: np.random.Generator,
-        usage: Any,
-        rem: int,
-        mm_images: Sequence[Qwen4PreparedImage] = (),
-        cancel_cb: Optional[Callable[[], bool]] = None,
-    ) -> Tuple[int, bool]:
-        """Force a valid native Qwen4 ``<tool_call>...</tool_call>`` via constrained XML FSM."""
-        if rem < 4 or not p.tools or _is_cancelled(eng, cancel_cb):
-            return 0, False
-        gmod = _get_yasakani_grammar()
-        gram = Qwen4XmlToolGrammar(p.tools, gmod=gmod)
-        cache = self._get_mask_cache()
-        gstate = gram.initial_state()
-
-        # Open native <tool_call> control token (248058)
-        open_id = self.fmt.tool_call_open
-        close_id = self.fmt.tool_call_close
-        forced_prefix = np.concatenate([prefix_after_think, np.asarray([open_id], dtype=np.int32)]).astype(np.int32)
-
-        t0 = time.perf_counter()
-        self._prefill_prompt(eng, forced_prefix, mm_images, usage)
-        logits = eng.get_logits(copy=True)
-        usage.prefill_ms += (time.perf_counter() - t0) * 1000.0
-
-        stream = Qwen4OutputStream(self.tok, False, tools=p.tools, hidden_ids=self.eos_ids)
-        stream.feed_token(open_id)
-        inner_ids: List[int] = []
-        gen_count = 1
-        t_gen0 = time.perf_counter()
-        made_call = False
-        sup_ids = _engine_suppressed_ids(eng)
-
-        for step in range(rem - 1):
-            if _is_cancelled(eng, cancel_cb):
-                break
-            allowed = cache.allowed_token_ids(gram, gstate, eos_ids=(close_id,), ignore_eos=False)
-            if allowed.size == 0:
-                break
-            try:
-                tok = sample_logits(
-                    logits,
-                    temperature=p.temperature,
-                    top_p=p.top_p,
-                    top_k=p.top_k,
-                    min_p=p.min_p,
-                    allowed_ids=allowed,
-                    suppressed_ids=sup_ids,
-                    rng=rng,
-                )
-            except ValueError as exc:
-                raise RequestError(str(exc)) from exc
-            gen_count += 1
-            if tok != close_id:
-                inner_ids.append(tok)
-            for kind, item in stream.feed_token(tok):
-                if kind == "tool_call":
-                    usage.tool_calls += 1
-                    made_call = True
-                    emit("tool_call", item)
-            if tok == close_id:
-                if not made_call and inner_ids:
-                    call = _parse_qwen4_tool_call_relaxed(self.tok.decode(inner_ids), p.tools)
-                    if call is not None:
-                        usage.tool_calls += 1
-                        made_call = True
-                        emit("tool_call", call)
-                break
-            nxt = gram.advance(gstate, cache.token_text(tok))
-            if nxt is None:
-                break
-            gstate = nxt
-            if step + 1 < rem - 1:
-                if _is_cancelled(eng, cancel_cb) or len(eng.fed_ids) >= eng.max_ctx - 1:
-                    break
-                eng.step(tok)
-                logits = eng.get_logits(copy=True)
-                usage.passes += 1
-
-        for kind, item in stream.flush():
-            if kind == "tool_call":
-                usage.tool_calls += 1
-                made_call = True
-                emit("tool_call", item)
-        usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
-        return gen_count, made_call
 
     def run(
         self,
@@ -2178,407 +1627,41 @@ class Qwen4Runner:
         prepared: Optional[PreparedQwen4] = None,
         eng: Optional[Qwen4Engine] = None,
         cancel_cb: Optional[Callable[[], bool]] = None,
-    ) -> Any:
+    ) -> Usage:
         """Run one chat completion request end-to-end and return ``Usage``."""
-        engine = self.engine if eng is None else eng
-        engine.clear_cancel()
         prep = prepared if prepared is not None else self.prepare_checked(p)
-        prompt, in_reasoning = prep[0], bool(prep[1])
-        mm_images: Tuple[Qwen4PreparedImage, ...] = tuple(getattr(prep, "images", ()) or ())
-
-        max_new = max(1, int(p.max_tokens))
-        seed = p.seed if p.seed is not None else self.next_seed()
-        rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
-        stops = frozenset() if p.ignore_eos else frozenset(self.eos_ids)
-        stopf = StopFilter(getattr(p, "stop", None) or ())
-        usage = Usage(prompt_tokens=len(prompt))
-
-        if _is_cancelled(engine, cancel_cb):
-            usage.completion_tokens = 0
-            usage.finish = "stop"
-            return usage
-
-        engine.set_sampling(
-            temperature=float(p.temperature),
-            top_p=float(p.top_p),
-            top_k=int(p.top_k or 0),
-            min_p=float(getattr(p, "min_p", 0.0) or 0.0),
-            seed=int(seed),
-        )
-
-        # ---- Branch 1: Constrained JSON / JSON Schema response_format ----
+        prompt = prep[0]
+        mm_images = tuple(getattr(prep, "images", ()) or ())
         rf = getattr(p, "response_format", None)
-        if isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema"):
-            return self._run_constrained_json(
-                p, emit, prompt, in_reasoning, engine, seed, usage, stopf, rf,
-                mm_images=mm_images, cancel_cb=cancel_cb,
+        want_rf = isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
+        target_eng = self.engine if eng is None else eng
+        max_tok_override: Optional[int] = None
+        if want_rf:
+            ctx_room = int(target_eng.max_ctx) - 1 - int(len(prompt))
+            if ctx_room <= 0:
+                return Usage(prompt_tokens=int(len(prompt)), completion_tokens=0, finish="length")
+            max_tok_override = min(max(1, int(getattr(p, "max_tokens", 32768))), ctx_room)
+        run_params = _coerce_chat_params(p, max_tokens_override=max_tok_override)
+
+        active_adapter = self._adapter if eng is None else self._adapter.wrap_peer(eng)
+        active_adapter._active_visual = mm_images if mm_images else None
+        active_adapter._last_prefill_res = None
+        try:
+            usage = self._orch.run(
+                run_params,
+                emit,
+                prepared=prep,
+                eng=active_adapter,
+                cancel_cb=cancel_cb,
             )
-
-        # ---- Branch 2: Standard / Speculative Generation (+ thinking_budget + loop_guard + tools + stop pruning) ----
-        want_tool_req = (getattr(p, "tool_choice", None) == "required") and bool(p.tools)
-        single_tool = not bool(getattr(p, "parallel_tool_calls", True))
-        buffered_answer: List[Tuple[str, Any]] = []
-        seen_tool_call = False
-        single_tool_stop = False
-
-        def emit_or_buf(kind: str, item: Any) -> None:
-            nonlocal seen_tool_call, single_tool_stop
-            if single_tool_stop:
-                return
-            if not want_tool_req:
-                emit(kind, item)
-            elif kind == "tool_call":
-                seen_tool_call = True
-                if buffered_answer:
-                    for bk, bi in buffered_answer:
-                        emit(bk, bi)
-                    buffered_answer.clear()
-                emit(kind, item)
-            elif kind == "content" and not seen_tool_call:
-                buffered_answer.append((kind, item))
-            else:
-                emit(kind, item)
-            if kind == "tool_call" and single_tool:
-                single_tool_stop = True
-
-        def deliver(events: Sequence[Tuple[str, Any]]) -> None:
-            for kind, item in events:
-                if single_tool_stop:
-                    break
-                if kind == "tool_call":
-                    usage.tool_calls += 1
-                    emit_or_buf("tool_call", item)
-                elif kind == "content":
-                    out_txt = stopf.push(item)
-                    if out_txt:
-                        emit_or_buf("content", out_txt)
-                elif item:
-                    emit_or_buf(kind, item)
-
-        budget = max(0, int(getattr(p, "thinking_budget", 0) or 0)) if (in_reasoning and not p.ignore_eos) else 0
-        budget_closed = False
-
-        t0 = time.perf_counter()
-        greedy_first, cached = self._prefill_prompt(engine, prompt, mm_images, usage)
-        t1 = time.perf_counter()
-        usage.prefill_ms = usage.prompt_ms = (t1 - t0) * 1000.0
-        usage.cached_tokens = cached
-        usage.snap_mode = 1 if cached > 0 else 0
-
-        stream = Qwen4OutputStream(self.tok, in_reasoning, tools=p.tools, hidden_ids=self.eos_ids)
-        gen_ids: List[int] = []
-        gen_arr = np.empty(max_new + 64, dtype=np.int32)
-        gen_len = 0
-        finish = "length"
-
-        lg = _get_loopguard() if (bool(getattr(p, "loop_guard", True)) and not p.ignore_eos) else None
-        watch = (
-            lg.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, in_reasoning, base=0, budget=0, loops=True)
-            if lg is not None
-            else None
-        )
-        loop_cut_reasoning = False
-        pending_loop_bridge = False
-
-        # Use DFlash2 / Hybrid Lookup speculative decoding for greedy (temperature <= 0.0) and also for
-        # stochastic sampling (temperature > 0.0) when the native library supports exact lossless
-        # speculative rejection sampling (`spec_sample=1` in `yskn_q4_build_info()`).
-        can_spec = bool(
-            engine.supports_draft and (p.temperature <= 0.0 or getattr(engine, "supports_spec_sampling", False))
-        )
-        if self.draft_policy == "off":
-            use_spec = False
-        elif self.draft_policy == "on":
-            use_spec = can_spec
-        else:
-            use_spec = can_spec and not self._auto_spec_disabled
-        draft_passes = 0
-        draft_proposed = 0
-        draft_accepted = 0
-        req_spec_passes = 0
-        req_spec_tokens = 0
-        req_spec_ms = 0.0
-        unwarmed_probe_rem = 0
-        unwarmed_probe_samples: List[float] = []
-
-        cur_tok = self._pick_next_token(
-            engine, greedy_first, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
-        )
-        t_gen0 = time.perf_counter()
-
-        def consume_one(tid: int) -> bool:
-            """Process one emitted token; returns True if generation (or current draft round) must stop now."""
-            nonlocal finish, budget_closed, gen_len, gen_arr, loop_cut_reasoning, pending_loop_bridge
-            gen_ids.append(tid)
-            if gen_len >= gen_arr.size:
-                nxt_arr = np.empty(gen_arr.size * 2, dtype=np.int32)
-                nxt_arr[:gen_len] = gen_arr
-                gen_arr = nxt_arr
-            gen_arr[gen_len] = tid
-            gen_len += 1
-            deliver(stream.feed_token(tid))
-            if stopf.hit or single_tool_stop:
-                finish = "stop"
-                return True
-            if not p.ignore_eos and tid in stops:
-                finish = "stop"
-                return True
-            if watch is not None:
-                hit = watch.check(gen_arr[:gen_len])
-                if hit is not None:
-                    usage.loop_guard = dict(where=hit.where, kind=hit.kind, at=hit.at, period=hit.period, run=hit.run)
-                    if hit.where == "reasoning" and not loop_cut_reasoning:
-                        loop_cut_reasoning = True
-                        pending_loop_bridge = True
-                        return True
-                    finish = "length"
-                    return True
-            if len(gen_ids) >= max_new:
-                finish = "length"
-                return True
-            if _is_cancelled(engine, cancel_cb):
-                finish = "stop"
-                return True
-            return False
-
-        # Emit first token predicted by prefill
-        done = consume_one(cur_tok)
-
-        while not done and len(gen_ids) < max_new:
-            if _is_cancelled(engine, cancel_cb):
-                finish = "stop"
-                break
-            ctx_rem = (engine.max_ctx - 1) - len(engine.fed_ids)
-            if ctx_rem <= 0:
-                finish = "length"
-                break
-
-            # Enforce thinking_budget: inject </think> (248069) into the live stream and continue answer!
-            if budget > 0 and stream.in_reasoning and stream.reasoning_tokens >= budget and not budget_closed:
-                budget_closed = True
-                engine.step(cur_tok)
-                usage.passes += 1
-                cur_tok = self.fmt.think_end
-                if consume_one(cur_tok):
-                    break
-                continue
-
-            rem_budget = max_new - len(gen_ids)
-            if (
-                use_spec
-                and rem_budget >= 2
-                and ctx_rem >= 2
-                and (
-                    budget == 0
-                    or not stream.in_reasoning
-                    or (stream.reasoning_tokens + engine.draft_block_size + 1) <= budget
-                )
-            ):
-                max_d = min(engine.draft_block_size, rem_budget - 1, ctx_rem - 1)
-                fed_before = len(engine.fed_ids)
-                was_graph_warm = bool(self._spec_graph_warmed or getattr(engine, "_spec_graph_warmed", False))
-                t_sd0 = time.perf_counter()
-                emitted, n_d, n_a, stopped_flag = engine.step_draft(
-                    cur_tok, max_draft=max_d, stop_ids=() if p.ignore_eos else tuple(stops)
-                )
-                dt_sd_ms = (time.perf_counter() - t_sd0) * 1000.0
-                if not was_graph_warm:
-                    self._spec_graph_warmed = True
-                    try:
-                        setattr(engine, "_spec_graph_warmed", True)
-                    except Exception:
-                        pass
-                draft_passes += 1
-                usage.passes += 1
-                draft_proposed += n_d
-                draft_accepted += n_a
-                if not emitted:
-                    finish = "stop" if (not p.ignore_eos and stopped_flag) else "length"
-                    break
-                break_idx: Optional[int] = None
-                for idx_out, t_out in enumerate(emitted):
-                    cur_tok = t_out
-                    if consume_one(t_out):
-                        done = True
-                        break_idx = idx_out
-                        break
-                # Stop-prefix synchronization: if generation stopped mid-batch (stop string, EOS,
-                # max_tokens, loop_guard, or client cancel), roll engine KV/GDN state back so
-                # unconsumed speculative tail tokens are never left committed in engine state.
-                if break_idx is not None and break_idx < len(emitted) - 1:
-                    engine.truncate(fed_before + 1 + break_idx)
-                if not p.ignore_eos and stopped_flag and not done:
-                    finish = "stop"
-                    done = True
-
-                # Online --draft auto cost model (first pass excluded for verify/commit CUDA graph capture)
-                if was_graph_warm and self.draft_policy == "auto" and not self._auto_spec_disabled:
-                    n_pass_toks = len(emitted)
-                    req_spec_passes += 1
-                    req_spec_tokens += n_pass_toks
-                    req_spec_ms += dt_sd_ms
-                    if self._spec_measured_passes >= 8:
-                        self._spec_measured_passes //= 2
-                        self._spec_measured_tokens = max(1, self._spec_measured_tokens // 2)
-                        self._spec_measured_ms *= 0.5
-                    self._spec_measured_passes += 1
-                    self._spec_measured_tokens += n_pass_toks
-                    self._spec_measured_ms += dt_sd_ms
-
-                    if self._baseline_step_ms is not None and self._baseline_step_ms >= AUTO_DRAFT_MIN_BASELINE_MS:
-                        eff_ms_per_tok: Optional[float] = None
-                        if req_spec_passes >= AUTO_DRAFT_MIN_MEASURED_PASSES:
-                            eff_ms_per_tok = req_spec_ms / max(1, req_spec_tokens)
-                        elif self._spec_measured_passes >= AUTO_DRAFT_MIN_MEASURED_PASSES:
-                            eff_ms_per_tok = self._spec_measured_ms / max(1, self._spec_measured_tokens)
-                        if (
-                            eff_ms_per_tok is not None
-                            and eff_ms_per_tok > self._baseline_step_ms * AUTO_DRAFT_SLOWDOWN_RATIO
-                        ):
-                            self._trigger_auto_draft_fallback(engine, eff_ms_per_tok, self._baseline_step_ms)
-                            use_spec = False
-                    elif req_spec_passes >= AUTO_DRAFT_MIN_MEASURED_PASSES and unwarmed_probe_rem == 0:
-                        eff_unwarmed = req_spec_ms / max(1, req_spec_tokens)
-                        if eff_unwarmed >= AUTO_DRAFT_UNWARMED_PROBE_MS:
-                            unwarmed_probe_rem = 3
-                            unwarmed_probe_samples.clear()
-                            use_spec = False
-            else:
-                if unwarmed_probe_rem > 0:
-                    t_st0 = time.perf_counter()
-                    nxt_greedy = engine.step(cur_tok)
-                    dt_st_ms = (time.perf_counter() - t_st0) * 1000.0
-                    if unwarmed_probe_rem <= 2:
-                        unwarmed_probe_samples.append(dt_st_ms)
-                    unwarmed_probe_rem -= 1
-                    if unwarmed_probe_rem == 0 and unwarmed_probe_samples:
-                        probe_ms = min(unwarmed_probe_samples)
-                        if probe_ms >= AUTO_DRAFT_MIN_BASELINE_MS:
-                            self._baseline_step_ms = probe_ms
-                            eff_ms_per_tok = req_spec_ms / max(1, req_spec_tokens)
-                            if eff_ms_per_tok > probe_ms * AUTO_DRAFT_SLOWDOWN_RATIO:
-                                self._trigger_auto_draft_fallback(engine, eff_ms_per_tok, probe_ms)
-                                use_spec = False
-                            else:
-                                use_spec = can_spec
-                        else:
-                            use_spec = can_spec
-                else:
-                    nxt_greedy = engine.step(cur_tok)
-                usage.passes += 1
-                cur_tok = self._pick_next_token(
-                    engine, nxt_greedy, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
-                )
-                if consume_one(cur_tok):
-                    done = True
-
-            # Loop-guard cut inside <think>: close thinking with notice + </think> and continue answer.
-            if pending_loop_bridge:
-                pending_loop_bridge = False
-                done = False
-                if lg is not None:
-                    deliver([("reasoning", lg.NOTICE)])
-                if len(gen_ids) >= max_new or (len(prompt) + len(gen_ids) >= engine.max_ctx - 1):
-                    finish = "length"
-                    break
-                if len(engine.fed_ids) == len(prompt) + len(gen_ids) - 1:
-                    engine.step(cur_tok)
-                    usage.passes += 1
-                    cur_tok = self.fmt.think_end
-                    watch = (
-                        lg.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, False, base=gen_len + 1, budget=0, loops=True)
-                        if lg is not None
-                        else None
-                    )
-                    if consume_one(cur_tok):
-                        break
-                else:
-                    # Truncate fell back to reset(): rebuild prefix cleanly up to </think> and continue.
-                    gen_ids.append(self.fmt.think_end)
-                    if gen_len >= gen_arr.size:
-                        nxt_arr = np.empty(gen_arr.size * 2, dtype=np.int32)
-                        nxt_arr[:gen_len] = gen_arr
-                        gen_arr = nxt_arr
-                    gen_arr[gen_len] = self.fmt.think_end
-                    gen_len += 1
-                    deliver(stream.feed_token(self.fmt.think_end))
-                    if len(gen_ids) >= max_new:
-                        finish = "length"
-                        break
-                    bridge_prefix = np.concatenate([prompt, np.asarray(gen_ids, dtype=np.int32)]).astype(np.int32)
-                    nxt_greedy, _ = self._prefill_prompt(engine, bridge_prefix, mm_images, usage)
-                    watch = (
-                        lg.LoopWatch(self.fmt.think_end, self.fmt.digit_ids, False, base=gen_len, budget=0, loops=True)
-                        if lg is not None
-                        else None
-                    )
-                    cur_tok = self._pick_next_token(
-                        engine, nxt_greedy, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k, min_p=p.min_p, rng=rng
-                    )
-                    if consume_one(cur_tok):
-                        break
-
-        if not stopf.hit and not single_tool_stop:
-            deliver(stream.flush())
-            if single_tool_stop:
-                finish = "stop"
-            else:
-                tail = stopf.flush()
-                if tail:
-                    emit_or_buf("content", tail)
-
-        usage.gen_ms += (time.perf_counter() - t_gen0) * 1000.0
-        usage.reasoning_tokens = stream.reasoning_tokens
-        usage.draft_n = draft_proposed
-        usage.draft_n_accepted = draft_accepted
-        if draft_passes > 0 or (self._auto_spec_disabled and can_spec and self.draft_policy == "auto"):
-            spec_info: Dict[str, Any] = {
-                "draft_mode": DRAFT_MODE_NAMES.get(engine.draft_mode, "draft"),
-                "draft_passes": draft_passes,
-                "tokens_per_pass": round(len(gen_ids) / max(1, usage.passes), 3),
-            }
-            if self._auto_spec_disabled and self.draft_policy == "auto":
-                spec_info["auto_fallback"] = True
-                if self._auto_spec_eff_ms_per_tok is not None:
-                    spec_info["eff_ms_per_tok"] = round(self._auto_spec_eff_ms_per_tok, 3)
-                if self._baseline_step_ms is not None:
-                    spec_info["baseline_ms_per_tok"] = round(self._baseline_step_ms, 3)
-            usage.spec = spec_info
-
-        # Fallback enforcement for tool_choice="required" when model did not emit a tool call
-        if want_tool_req and usage.tool_calls == 0 and not stopf.hit and not _is_cancelled(engine, cancel_cb):
-            if in_reasoning and stream.think_end_at is not None:
-                think_kept = gen_ids[: stream.think_end_at + 1]
-                fb_prefix = np.concatenate([prompt, np.asarray(think_kept, dtype=np.int32)]).astype(np.int32)
-                base_n = len(think_kept)
-            elif in_reasoning:
-                # Thinking never emitted </think>: close it cleanly so <tool_call> is never injected inside <think>.
-                think_body = [t for t in gen_ids if t not in self.eos_ids]
-                think_kept = think_body + [self.fmt.think_end]
-                fb_prefix = np.concatenate([prompt, np.asarray(think_kept, dtype=np.int32)]).astype(np.int32)
-                base_n = len(think_kept)
-            else:
-                fb_prefix = prompt
-                base_n = 0
-            rem = min(max_new - base_n, engine.max_ctx - 1 - len(fb_prefix))
-            extra_n, made_call = self._enforce_required_tool_call(
-                p, emit, fb_prefix, engine, rng, usage, rem, mm_images=mm_images, cancel_cb=cancel_cb
-            )
-            if made_call:
-                buffered_answer.clear()
-                usage.completion_tokens = max(base_n + extra_n, usage.reasoning_tokens)
-                usage.finish = "tool_calls"
-                return usage
-
-        if buffered_answer:
-            for bk, bi in buffered_answer:
-                emit(bk, bi)
-            buffered_answer.clear()
-
-        usage.completion_tokens = len(gen_ids)
-        usage.finish = "stop" if (finish == "stop" or stopf.hit or single_tool_stop) else "length"
-        if usage.tool_calls > 0 and usage.finish == "stop":
-            usage.finish = "tool_calls"
-        elif stopf.hit:
-            usage.stop_sequence = stopf.hit_sequence
-        return usage
+            last_pre = active_adapter._last_prefill_res
+            if last_pre is not None:
+                if usage.cached_tokens == 0 and last_pre.cached_tokens > 0:
+                    usage.cached_tokens = int(last_pre.cached_tokens)
+                    usage.snap_mode = int(last_pre.snap_mode)
+                if usage.vision is None and last_pre.vision_stats:
+                    usage.vision = dict(last_pre.vision_stats)
+            return usage
+        finally:
+            active_adapter._active_visual = None
+            active_adapter._last_prefill_res = None

@@ -231,41 +231,48 @@ class HybridGovernor:
         self._cur.update_spec(tokens, seconds, probe)
 
 
-# ---- hooks of the engine wrapper (Ink2Native) ------------------------------------------------------------------------------
+# ---- governor helpers and duck-typed compatibility functions ---------------------------------------------------------------
 GOV_KINDS = ("cut", "pos", "hyb")
 
 
-def draft_gov(self, kind=None):
+def make_governor(kind, pos_fn):
+    """Build a cut governor ("cut", "pos", or "hyb") for ``pos_fn``."""
+    if kind not in GOV_KINDS:
+        raise ValueError("draft_gov must be one of %s" % (GOV_KINDS,))
+    if kind == "pos":
+        return PosCutGovernor(pos_fn)
+    if kind == "hyb":
+        return HybridGovernor(pos_fn)
+    from . import _ink2_drafter_native as ydn
+    return ydn.CutGovernor()
+
+
+def governor_kind(gov):
+    """Return the string kind ("pos", "hyb", or "cut") for a governor instance."""
+    return "pos" if isinstance(gov, PosCutGovernor) else "hyb" if isinstance(gov, HybridGovernor) else "cut"
+
+
+def draft_gov(nat, kind=None):
     """The on / off rule of "auto" with the confidence cut: "cut" (CutGovernor, the default), "pos" (PosCutGovernor) or
     "hyb" (CutGovernor below 8,192 positions, PosCutGovernor from there).
     Returns the rule in force. A new rule starts with no measurements."""
     if kind is not None:
-        if kind not in GOV_KINDS:
-            raise ValueError("draft_gov must be one of %s" % (GOV_KINDS,))
-        from . import _ink2_drafter_native as ydn
-        self._cgov = (PosCutGovernor(self.position) if kind == "pos" else HybridGovernor(self.position) if kind == "hyb"
-                      else ydn.CutGovernor())
-    g = getattr(self, "_cgov", None)
-    return "pos" if isinstance(g, PosCutGovernor) else "hyb" if isinstance(g, HybridGovernor) else "cut"
+        nat._cgov = make_governor(kind, nat.position)
+    return governor_kind(getattr(nat, "_cgov", None))
 
 
-def draft_attn_sk(self, mode=None):
+def draft_attn_sk(nat, mode=None):
     """Split-K attention of the drafter (DLL option attn_sk): 0 = off (dattn), 1 = full-attention layers, 2 = every layer."""
     if mode is not None:
-        self.draft_set("attn_sk", int(mode))
-        self._d_attn_sk = int(mode)
-    return getattr(self, "_d_attn_sk", 0)
+        nat.draft_set("attn_sk", int(mode))
+        nat._d_attn_sk = int(mode)
+    return getattr(nat, "_d_attn_sk", 0)
 
 
-def after_load(self):
-    """End of draft_load: with ``self.draft_fast`` (set by the package for the fast path) the Split-K attention of the
-    drafter's full-attention layers and the hybrid on / off rule; else the drafter as in 0.3.2."""
-    self._d_attn_sk = 0
-    if getattr(self, "draft_fast", False):
-        draft_attn_sk(self, 1)
-        draft_gov(self, "hyb")
-
-
-def install(cls):
-    for f in (draft_gov, draft_attn_sk):
-        setattr(cls, f.__name__, f)
+def after_load(nat):
+    """Compatibility helper for duck-typed wrappers: with ``nat.draft_fast`` enables Split-K drafter attention and the
+    hybrid on / off rule; otherwise keeps the 0.3.2 drafter defaults."""
+    nat._d_attn_sk = 0
+    if getattr(nat, "draft_fast", False):
+        draft_attn_sk(nat, 1)
+        draft_gov(nat, "hyb")

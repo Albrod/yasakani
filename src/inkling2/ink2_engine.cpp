@@ -16,10 +16,29 @@
 #define INK2_BUILD
 #include "ink2_api.h"
 #include "ink2_vision_api.h"
+#include "ink2_ext_api.h"
+#include "../core/cancel_token.hpp"
+#if defined(INK2_WITH_CUDA) && defined(__HIP_PLATFORM_AMD__)
+#include <cuda_runtime.h>
+#endif
+#if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+#include "../core/steer_hook.cuh"
+#endif
 #ifdef INK2_WITH_VISION
 #include "ink2_vision.h"  // the image tower (ink2_vision.cu): ink2v_*
 #else
 struct Ink2Vis;  // no image tower in this build: the ink2_vision_* calls refuse with a message
+#endif
+#include "ink2_prefix_cache.hpp"
+#include "ink2_tree.hpp"
+#include "ink2_dflash2.hpp"
+
+#ifndef YSKN_UNLIKELY
+#if defined(__GNUC__) || defined(__clang__)
+#define YSKN_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define YSKN_UNLIKELY(x) (!!(x))
+#endif
 #endif
 
 #include <math.h>
@@ -307,6 +326,21 @@ struct Engine {
   bool vis_capture = false;             // option "vision_capture": keep stages 1 .. 3 of every encode (tests)
   u16* img_feat = nullptr;              // feature buffer, bfloat16 [vis_cfg.max_feature_rows, hidden]
   std::vector<unsigned char> img_valid;  // per feature row: written since the last ink2_reset
+  std::vector<uint64_t> img_row_hash_;   // per feature row deterministic hash for prefix cache safety
+  yskn::core::CancelToken cancel_;
+  u8* d_suppress_ = nullptr;
+  bool suppress_on_ = false;
+  std::vector<u8> h_suppress_;
+#if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+  yskn::core::SteerHook steer_;
+#endif
+  inkling2::Ink2PrefixCache prefix_cache_;
+  std::vector<int32_t> live_tokens_;
+  std::vector<uint64_t> live_vis_hash_;
+  inkling2::tree::TreeGraphState tree_state_;
+  float **d_tree_kh_ = nullptr, **d_tree_vh_ = nullptr, **d_tree_ah_ = nullptr, **d_tree_mh_ = nullptr;
+  int *d_tree_kvw_ = nullptr, *d_tree_path_ = nullptr;
+  inkling2::dflash2::DFlash2State dflash_;
   void vision_release();
 #include "ink2_fast_engine.inc"   // fast kernels
 #include "ink2_fast2_engine.inc"  // fast kernels, second set
@@ -328,6 +362,14 @@ struct Engine {
       tp_peer = nullptr;
     }
     if (be) {
+#if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+      if (std::string(be->name()) == "cuda") {
+        cudaSetDevice(be->device_id());
+        steer_.clear();
+      }
+#endif
+      prefix_cache_.release(be->native_stream());
+      tree_state_.invalidate();
       drf_destroy();  // drafter hook
       vision_release();
       free_graphs();
@@ -709,11 +751,33 @@ struct Engine {
     finalized = true;
     if (splitk_attn) splitk_prepare();
     pos = 0;
+    {
+      std::vector<inkling2::PrefixVisitDesc> pvd;
+      pvd.reserve(visits.size());
+      for (const Visit& V : visits) {
+        const Layer& L = layers[V.layer];
+        inkling2::PrefixVisitDesc d{};
+        d.sliding = L.sliding;
+        d.nkv = L.nkv;
+        d.hd = L.hd;
+        d.cap = V.cap;
+        d.kv = V.kv;
+        d.kc = V.kc;
+        d.vc = V.vc;
+        d.khist = V.khist;
+        d.vhist = V.vhist;
+        d.ahist = V.ahist;
+        d.mhist = V.mhist;
+        pvd.push_back(d);
+      }
+      prefix_cache_.init(c.hidden, c.conv_k, hr, c.window, std::string(be->name()) == "cuda", std::move(pvd));
+    }
     fast_resolve();  // fast kernels
     f2_resolve();    // fast kernels, second set
   }
 
   void reset() {
+    cancel_.clear();
     const long long H = c.hidden;
     for (Visit& V : visits) {
       const Layer& L = layers[V.layer];
@@ -725,6 +789,8 @@ struct Engine {
       if (V.kv.tags) be->zero(V.kv.tags, (size_t)V.kv.hot_slots * sizeof(int));
     }
     pos = 0;
+    live_tokens_.clear();
+    live_vis_hash_.clear();
     check_backend();
     if (tp_peer) tp_peer->reset();
   }
@@ -758,6 +824,9 @@ struct Engine {
       check_backend();
     }
     pos = n;
+    if ((int)live_tokens_.size() > n) live_tokens_.resize((size_t)n);
+    if ((int)live_vis_hash_.size() > n) live_vis_hash_.resize((size_t)n);
+    prefix_cache_.invalidate_after(n);
     if (tp_peer) tp_peer->truncate(n);
   }
 
@@ -1151,6 +1220,12 @@ struct Engine {
       a.njobs = 1;
       k_gemv(a, INK2_PROF_MATRIX, R);
     }
+#if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+    if (YSKN_UNLIKELY(steer_.has_attn(li))) {
+      f2_flush();
+      steer_.apply_attn<float>(li, ao, R, static_cast<cudaStream_t>(be->native_stream()));
+    }
+#endif
     capture(vi, "attn_out", ao, H);
 
     // 5. short convolution of the attention output (+ residual) and the input
@@ -1249,6 +1324,12 @@ struct Engine {
       experts_multi(V, L, R);
     }
     capture(vi, "expert_out", ey, H);
+#if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+    if (YSKN_UNLIKELY(steer_.has_ffn(li))) {
+      f2_flush();
+      steer_.apply_ffn<float>(li, V.hid, R, static_cast<cudaStream_t>(be->native_stream()));
+    }
+#endif
     capture(vi, "hidden", V.hid, H);
     return V.hid;
   }
@@ -1721,11 +1802,32 @@ struct Engine {
       r0->visit_attn(vi, hidden0, blocks0, mj0, R);
       r1->visit_attn(vi, hidden1, blocks1, mj1, R);
       tp_allreduce(r0->ao, r1->ao, (size_t)R * H);
+#if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+      const int li_tp = r0->visits[vi].layer;
+      if (YSKN_UNLIKELY(r0->steer_.has_attn(li_tp))) {
+        r0->f2_flush();
+        cudaSetDevice(r0->be->device_id());
+        r0->steer_.apply_attn<float>(li_tp, r0->ao, R, static_cast<cudaStream_t>(r0->be->native_stream()));
+        r1->f2_flush();
+        cudaSetDevice(r1->be->device_id());
+        r1->steer_.apply_attn<float>(li_tp, r1->ao, R, static_cast<cudaStream_t>(r1->be->native_stream()));
+      }
+#endif
       r0->visit_moe_part1(vi, hidden0, blocks0, mj0 != nullptr, R);
       r1->visit_moe_part1(vi, hidden1, blocks1, mj1 != nullptr, R);
       tp_allreduce(r0->ey, r1->ey, (size_t)R * H);
       hidden0 = r0->visit_moe_part2(vi, R);
       hidden1 = r1->visit_moe_part2(vi, R);
+#if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+      if (YSKN_UNLIKELY(r0->steer_.has_ffn(li_tp))) {
+        r0->f2_flush();
+        cudaSetDevice(r0->be->device_id());
+        r0->steer_.apply_ffn<float>(li_tp, r0->visits[vi].hid, R, static_cast<cudaStream_t>(r0->be->native_stream()));
+        r1->f2_flush();
+        cudaSetDevice(r1->be->device_id());
+        r1->steer_.apply_ffn<float>(li_tp, r1->visits[vi].hid, R, static_cast<cudaStream_t>(r1->be->native_stream()));
+      }
+#endif
     };
 
     int vi = 0;
@@ -1768,9 +1870,15 @@ struct Engine {
       a.job[0] = job(r->unembed, r->fh, r->logits, r->c.vocab, H, INK2_EPI_SOFTCAP, r->c.logit_cap);
       a.njobs = 1;
       r->k_gemv(a, INK2_PROF_OUTPUT, R);
+      if (YSKN_UNLIKELY(r->suppress_on_ && r->d_suppress_)) {
+        MaskLogitsArgs ma{r->logits, r->d_suppress_, r->c.vocab, R};
+        const size_t total = (size_t)R * (size_t)r->c.vocab;
+        r->run(KID_mask_logits, &ma, (int)((total + 255) / 256), 256, INK2_PROF_OUTPUT);
+      }
       if (R > 1) {
         ArgmaxArgs m{};
         m.logits = r->logits; m.idx = r->amax_idx; m.val = r->amax_val; m.n = r->c.vocab;
+        m.suppress = r->suppress_on_ ? r->d_suppress_ : nullptr;
         r->run(KID_argmax, &m, R, 1024, INK2_PROF_OUTPUT);
       }
     };
@@ -1820,7 +1928,7 @@ struct Engine {
       }
     }
     for (int i = c.loop_end; i < c.layers; ++i, ++vi) hidden = visit(vi, hidden, blocks, nullptr, R);
-    if (!with_logits && !drf) {  // prompt tokens whose prediction nobody reads (drafter hook: it reads fh)
+    if (!with_logits && !drf && !dflash_.active) {  // prompt tokens whose prediction nobody reads (drafter/DFlash2 hook reads fh)
       f2_flush();  // fast kernels, second set (a deferred fxcomb of the last visit)
       return;
     }
@@ -1828,18 +1936,35 @@ struct Engine {
     float* o1[1] = {fh};
     const u16* n1[1] = {final_norm};
     k_bar(bar_job(blocks, hidden, output_query, 1, o1, n1, nullptr), nullptr, R);
+    if (YSKN_UNLIKELY(dflash_.active && dflash_.taps[0])) {
+      const int nfloats = R * H;
+      const int grid = (nfloats + 255) / 256;
+      const int nv = (int)visits.size();
+      for (int ti = 0; ti < 4; ++ti) {
+        const int tv = dflash_.cfg.taps[ti];
+        const float* src = (tv >= 0 && tv < nv) ? visits[tv].hid : fh;
+        CopyF32Args ca{src, dflash_.taps[ti], nfloats};
+        run(KID_copy_f32, &ca, grid, 256, INK2_PROF_COPY);
+      }
+    }
     if (drf) drf_commit(R);  // drafter hook
     if (!with_logits) return;
     GemvArgs a{};
     a.job[0] = job(unembed, fh, logits, c.vocab, H, INK2_EPI_SOFTCAP, c.logit_cap);
     a.njobs = 1;
     k_gemv(a, INK2_PROF_OUTPUT, R);
+    if (YSKN_UNLIKELY(suppress_on_ && d_suppress_)) {
+      MaskLogitsArgs ma{logits, d_suppress_, c.vocab, R};
+      const size_t total = (size_t)R * (size_t)c.vocab;
+      run(KID_mask_logits, &ma, (int)((total + 255) / 256), 256, INK2_PROF_OUTPUT);
+    }
     if (R > 1) {
       ArgmaxArgs m{};
       m.logits = logits;
       m.idx = amax_idx;
       m.val = amax_val;
       m.n = c.vocab;
+      m.suppress = suppress_on_ ? d_suppress_ : nullptr;
       run(KID_argmax, &m, R, 1024, INK2_PROF_OUTPUT);
     }
   }
@@ -1893,9 +2018,10 @@ struct Engine {
       if (tp_size > 1 && tp_peer) {
         auto run_pick = [](Engine* r) {
           int tiles = (r->c.vocab + ink2_pick_tile - 1) / ink2_pick_tile;
-          PickArgs filter{r->logits, nullptr, r->pick_values, r->pick_indices, r->c.vocab};
+          PickArgs filter{r->logits, nullptr, r->pick_values, r->pick_indices, r->c.vocab,
+                          r->suppress_on_ ? r->d_suppress_ : nullptr};
           r->run(KID_pick_tile, &filter, tiles, 256, INK2_PROF_OUTPUT);
-          PickArgs pick{r->pick_values, r->pick_indices, r->amax_val, r->amax_idx, tiles};
+          PickArgs pick{r->pick_values, r->pick_indices, r->amax_val, r->amax_idx, tiles, nullptr};
           r->run(KID_pick_tile, &pick, 1, 256, INK2_PROF_OUTPUT);
         };
         run_pick(this);
@@ -1909,9 +2035,10 @@ struct Engine {
         *top1 = (val1 > val0) ? (idx1 + tp_peer->tp_vocab_off) : idx0;
       } else {
         int tiles = (c.vocab + ink2_pick_tile - 1) / ink2_pick_tile;
-        PickArgs filter{logits, nullptr, pick_values, pick_indices, c.vocab};
+        PickArgs filter{logits, nullptr, pick_values, pick_indices, c.vocab,
+                        suppress_on_ ? d_suppress_ : nullptr};
         run(KID_pick_tile, &filter, tiles, 256, INK2_PROF_OUTPUT);
-        PickArgs pick{pick_values, pick_indices, amax_val, amax_idx, tiles};
+        PickArgs pick{pick_values, pick_indices, amax_val, amax_idx, tiles, nullptr};
         run(KID_pick_tile, &pick, 1, 256, INK2_PROF_OUTPUT);
         be->download(top1, amax_idx, sizeof(*top1));
       }
@@ -1934,6 +2061,16 @@ struct Engine {
     }
     check_backend();
     if (tp_peer) tp_peer->check_backend();
+    const uint64_t vh = (img_row >= 0 && (size_t)img_row < img_row_hash_.size()) ? img_row_hash_[(size_t)img_row] : 0ull;
+    if ((int)live_tokens_.size() == pos) {
+      live_tokens_.push_back(token);
+      live_vis_hash_.push_back(vh);
+    } else {
+      live_tokens_.resize((size_t)pos + 1);
+      live_vis_hash_.resize((size_t)pos + 1);
+      live_tokens_[(size_t)pos] = token;
+      live_vis_hash_[(size_t)pos] = vh;
+    }
     ++pos;
     if (tp_peer) ++tp_peer->pos;
   }
@@ -2033,6 +2170,13 @@ struct Engine {
     }
     check_backend();
     if (tp_peer) tp_peer->check_backend();
+    live_tokens_.resize((size_t)(pos + R));
+    live_vis_hash_.resize((size_t)(pos + R));
+    for (int r = 0; r < R; ++r) {
+      live_tokens_[(size_t)(pos + r)] = ids[r];
+      const int ir = img ? img[r] : -1;
+      live_vis_hash_[(size_t)(pos + r)] = (ir >= 0 && (size_t)ir < img_row_hash_.size()) ? img_row_hash_[(size_t)ir] : 0ull;
+    }
     pos += R;
     if (tp_peer) tp_peer->pos += R;
   }
@@ -2044,8 +2188,35 @@ struct Engine {
   void feed_many(const int* ids, int n, const int* img = nullptr) {
     if (n < 0) fail("negative count");
     if (pos + n > c.max_positions) fail(fmt("context full: %d positions", c.max_positions));
+    if (YSKN_UNLIKELY(cancel_.is_cancelled())) {
+      be->sync();
+      if (tp_peer) tp_peer->be->sync();
+      fail("cancelled");
+    }
     int i = 0;
+    if (prefix_cache_.enabled() && pos == 0 && n > 0 && tp_size == 1) {
+      std::vector<uint64_t> req_vh((size_t)n, 0ull);
+      if (img) {
+        for (int k = 0; k < n; ++k) {
+          const int ir = img[k];
+          if (ir >= 0 && (size_t)ir < img_row_hash_.size()) req_vh[(size_t)k] = img_row_hash_[(size_t)ir];
+        }
+      }
+      const int slot = prefix_cache_.find_best_match(
+          reinterpret_cast<const int32_t*>(ids), n, req_vh.data(), n);
+      if (slot >= 0) {
+        pos = prefix_cache_.restore(slot, live_tokens_, live_vis_hash_, be->native_stream());
+        i = pos;
+      } else {
+        prefix_cache_.record_miss();
+      }
+    }
     while (i < n) {
+      if (YSKN_UNLIKELY(cancel_.is_cancelled())) {
+        be->sync();
+        if (tp_peer) tp_peer->be->sync();
+        fail("cancelled");
+      }
       int left = n - i, R = chunk;
       if (left < R) {
         if (left > logit_rows) {
@@ -2058,6 +2229,10 @@ struct Engine {
       if (R <= 1) step(ids[i], nullptr, false, nullptr, img ? img[i] : -1);
       else pass(ids + i, R, false, nullptr, nullptr, nullptr, img ? img + i : nullptr);
       i += R;
+    }
+    if (prefix_cache_.enabled() && tp_size == 1 && pos > 0) {
+      prefix_cache_.capture(pos, inkling2::PrefixSnapKind::kPromptEnd,
+                            live_tokens_, live_vis_hash_, be->native_stream());
     }
   }
 };
@@ -2237,7 +2412,8 @@ INK2_API int ink2_capabilities(void) {
 #ifdef INK2_WITH_VISION
          | INK2_CAP_VISION
 #endif
-      ;
+         | INK2_CAP_DFLASH2 | INK2_CAP_TREE | INK2_CAP_SUPPRESS | INK2_CAP_PREFIX_CACHE | INK2_CAP_STEER |
+         INK2_CAP_CANCEL;
 }
 
 // After ink2_finalize: 0 = the general kernels, else the compute capability (86, 89, 120, ...) the fast kernels run on
@@ -2409,6 +2585,7 @@ INK2_API int ink2_reset(void* h) {
   API_BEGIN(h)
   e->reset();
   std::fill(e->img_valid.begin(), e->img_valid.end(), (unsigned char)0);  // image rows must be written again
+  std::fill(e->img_row_hash_.begin(), e->img_row_hash_.end(), 0ull);
   return 0;
   API_END
 }
@@ -2871,6 +3048,7 @@ void Engine::vision_release() {
   img_feat = nullptr;
   vis_ready = false;
   img_valid.clear();
+  img_row_hash_.clear();
 }
 
 Engine* vision_engine(void* h, bool need_ready) {
@@ -3001,6 +3179,7 @@ INK2_API int ink2_vision_finalize(void* h) {
   }
   e->img_feat = buf;
   e->img_valid.assign((size_t)e->vis_cfg.max_feature_rows, 0);
+  e->img_row_hash_.assign((size_t)e->vis_cfg.max_feature_rows, 0ull);
   e->vis_ready = true;
   e->free_graphs();  // the embedding kernel now reads the feature buffer: record the passes again
   return 0;
@@ -3038,6 +3217,19 @@ INK2_API int ink2_vision_encode(void* h, const unsigned char* rgb, int width, in
   std::fill(e->img_valid.begin() + row0, e->img_valid.begin() + row0 + n, (unsigned char)0);
   e->check_backend();
   std::fill(e->img_valid.begin() + row0, e->img_valid.begin() + row0 + n, (unsigned char)1);
+  {
+    uint64_t base_h = 14695981039346656037ull;
+    const size_t step = (size_t)rgb_bytes > 4096u ? ((size_t)rgb_bytes / 4096u) : 1u;
+    for (size_t bi = 0; bi < (size_t)rgb_bytes; bi += step) {
+      base_h ^= (uint64_t)rgb[bi];
+      base_h *= 1099511628211ull;
+    }
+    base_h ^= ((uint64_t)width << 32) ^ (uint64_t)height;
+    for (long long k = 0; k < n; ++k) {
+      uint64_t rh = (base_h ^ (uint64_t)(k + 1) * 0x9E3779B97F4A7C15ull) * 0xBF58476D1CE4E5B9ull;
+      e->img_row_hash_[(size_t)(row0 + k)] = rh ? rh : 1ull;
+    }
+  }
   return 0;
 #else
   fail("this library was built without the image tower");
@@ -3056,6 +3248,19 @@ INK2_API int ink2_vision_set_rows(void* h, const unsigned short* bf16, int row0,
   e->be->upload(e->img_feat + (size_t)row0 * (size_t)e->c.hidden, bf16, (size_t)want);
   e->check_backend();
   std::fill(e->img_valid.begin() + row0, e->img_valid.begin() + row0 + n, (unsigned char)1);
+  {
+    const size_t row_bytes = (size_t)e->c.hidden * 2u;
+    const auto* raw = reinterpret_cast<const unsigned char*>(bf16);
+    for (int k = 0; k < n; ++k) {
+      uint64_t rh = 14695981039346656037ull;
+      const unsigned char* rp = raw + (size_t)k * row_bytes;
+      for (size_t bi = 0; bi < row_bytes; ++bi) {
+        rh ^= (uint64_t)rp[bi];
+        rh *= 1099511628211ull;
+      }
+      e->img_row_hash_[(size_t)(row0 + k)] = rh ? rh : 1ull;
+    }
+  }
   return 0;
   API_END
 }
@@ -3151,3 +3356,4 @@ INK2_API int ink2_feed_many_img(void* h, const int* ids, const int* img_row, int
 }
 
 #include "ink2_drafter.inc"  // drafter hook
+#include "ink2_ext.inc"      // unified extension API hook

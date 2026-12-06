@@ -11,7 +11,6 @@ non-streaming JSON responses and Responses SSE lifecycles.
 from __future__ import annotations
 
 import collections
-import hashlib
 import json
 import threading
 import time
@@ -19,6 +18,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .api_common import SingleToolGate, make_tool_call_id, parse_sampling_and_limits
 from .chat import ChatParams, RequestError, Usage
 
 DEFAULT_STORE_ENTRIES = 256
@@ -154,10 +154,7 @@ def parse_response_id(path: str) -> Optional[str]:
 
 def make_call_id(seed: Optional[int], index: int) -> str:
     """Return a deterministic ``call_<sha256>`` when ``seed`` is fixed, else random ``call_<uuid>``."""
-    if seed is not None:
-        digest = hashlib.sha256(f"{seed}:{index}".encode("utf-8")).hexdigest()[:16]
-        return f"call_{digest}"
-    return "call_" + uuid.uuid4().hex[:24]
+    return make_tool_call_id("call_", seed, index)
 
 
 def _extract_text(value: Any, allowed_types: Tuple[str, ...] = _TEXT_PART_TYPES) -> str:
@@ -633,9 +630,7 @@ def parse_request(
     chat_tool_choice, tool_choice_echo = _translate_tool_choice(body.get("tool_choice"))
     response_format, text_echo = _translate_text_format(body.get("text"))
 
-    max_out = body.get("max_output_tokens")
-    if max_out is not None and (isinstance(max_out, bool) or not isinstance(max_out, int) or max_out < 1):
-        raise RequestError("max_output_tokens must be an integer >= 1")
+    limits = parse_sampling_and_limits(body, cfg, max_token_keys=("max_output_tokens",))
 
     raw_kw = body.get("chat_template_kwargs")
     if raw_kw is not None and not isinstance(raw_kw, dict):
@@ -648,17 +643,15 @@ def parse_request(
         "response_format": response_format,
         "parallel_tool_calls": parallel_echo,
     }
-    if max_out is not None:
-        chat_body["max_completion_tokens"] = max_out
     if raw_kw is not None:
         chat_body["chat_template_kwargs"] = dict(raw_kw)
 
-    for key in ("temperature", "top_p", "top_k", "min_p", "seed", "stop", "ignore_eos", "loop_guard", "thinking_budget"):
+    for key in ("stop", "thinking_budget"):
         if key in body:
             chat_body[key] = body[key]
 
     reasoning_echo = _apply_reasoning(body, chat_body, cfg)
-    params = parse_chat_request(chat_body, cfg, images=images)
+    params = parse_chat_request(chat_body, cfg, images=images, _limits=limits)
 
     if response_format is not None and response_format.get("type") == "json_schema" and params.response_format:
         text_echo["format"] = {"type": "json_schema", **params.response_format["json_schema"]}
@@ -765,6 +758,8 @@ class ResponsesResponder:
         timings_fn: Callable[[Usage], dict],
         write_lock: Optional[threading.Lock] = None,
         on_write: Optional[Callable[[], None]] = None,
+        single_tool_gate: Optional[SingleToolGate] = None,
+        on_tool_limit: Optional[Callable[[], None]] = None,
     ):
         self._handler = handler
         self._state = state
@@ -773,6 +768,11 @@ class ResponsesResponder:
         self._timings_fn = timings_fn
         self._write_lock = write_lock if write_lock is not None else threading.Lock()
         self._on_write = on_write
+        self._gate = (
+            single_tool_gate
+            if single_tool_gate is not None
+            else SingleToolGate(enabled=not ctx.parallel_tool_calls, on_limit=on_tool_limit)
+        )
         self.started = False
         self._seq = 0
         self._output: List[dict] = []
@@ -801,11 +801,7 @@ class ResponsesResponder:
         if not self.stream or self.started:
             return
         self.started = True
-        self._handler.send_response(200)
-        self._handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self._handler.send_header("Cache-Control", "no-cache")
-        self._handler.send_header("Connection", "close")
-        self._handler.end_headers()
+        self._handler._start_sse()
         self._send_sse_locked("response.created", response=self._snapshot("in_progress", []))
         self._send_sse_locked("response.in_progress", response=self._snapshot("in_progress", []))
 
@@ -923,8 +919,6 @@ class ResponsesResponder:
             )
 
     def _on_event_locked(self, kind: str, item: Any) -> None:
-        if not self._ctx.parallel_tool_calls and self._call_idx >= 1:
-            return
         if self.stream:
             self._start_locked()
         if kind == "tool_call":
@@ -997,16 +991,18 @@ class ResponsesResponder:
                 )
 
     def on_event(self, kind: str, item: Any) -> None:
-        if not self._ctx.parallel_tool_calls and self._call_idx >= 1:
+        if not self._gate.allow(kind):
             return
         if self.stream:
             with self._write_lock:
                 self._on_event_locked(kind, item)
         else:
             self._on_event_locked(kind, item)
+        if kind == "tool_call":
+            self._gate.after_tool_call()
 
     def finish(self, u: Usage) -> None:
-        status = "incomplete" if u.finish == "length" else "completed"
+        status = "completed" if (self._gate.fired and self._call_idx > 0) else ("incomplete" if u.finish == "length" else "completed")
         item_status = "incomplete" if status == "incomplete" else "completed"
         if self.stream:
             with self._write_lock:

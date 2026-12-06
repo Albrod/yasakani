@@ -24,13 +24,23 @@ import argparse
 import json
 import os
 import struct
+import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
-from safetensors import safe_open
+
+HERE = Path(__file__).resolve().parent
+if __package__:
+    from . import lnord_common as _lc
+    from . import vision_common as _vc
+else:
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import lnord_common as _lc
+    import vision_common as _vc
 
 
 DEFAULT_WEIGHTS_DIR = Path(os.environ["YASAKANI_QWEN4_WEIGHTS_DIR"]) if os.environ.get("YASAKANI_QWEN4_WEIGHTS_DIR") else None
@@ -43,87 +53,38 @@ DT_MXFP8 = 6
 
 
 def load_visual_tensors(weights_dir: Path) -> Dict[str, torch.Tensor]:
-    idx_path = weights_dir / "model.safetensors.index.json"
-    with open(idx_path, "r", encoding="utf-8") as f:
-        wm = json.load(f)["weight_map"]
-
-    by_shard: Dict[str, List[str]] = {}
-    for k, shard in wm.items():
-        if k.startswith("model.visual."):
-            by_shard.setdefault(shard, []).append(k)
-
     sd: Dict[str, torch.Tensor] = {}
-    for shard, keys in sorted(by_shard.items()):
-        with safe_open(str(weights_dir / shard), framework="pt", device="cpu") as sf:
-            for k in sorted(keys):
-                sd[k[len("model.visual.") :]] = sf.get_tensor(k)
+    with _vc.SafetensorsShardIndex(weights_dir, prefixes=("model.visual.",)) as idx:
+        for k in idx.keys():
+            meta = idx.tensor_meta(k)
+            if meta["dtype"] == "BF16":
+                t = torch.from_numpy(idx.load_tensor(k, dtype="bf16_u16")).view(torch.bfloat16)
+            else:
+                t = torch.from_numpy(idx.load_tensor(k, dtype="raw"))
+            sd[k[len("model.visual.") :]] = t
 
     assert len(sd) == 333, f"Expected 333 visual tensors, got {len(sd)}"
     return sd
 
 
-def to_bf16_u16(t: torch.Tensor) -> np.ndarray:
-    return t.to(torch.bfloat16).contiguous().view(torch.uint16).cpu().numpy()
-
-
-def pad_k_to_32(w: torch.Tensor) -> torch.Tensor:
-    assert w.ndim == 2
-    N, K = w.shape
-    rem = K % 32
-    if rem == 0:
-        return w
-    pad = 32 - rem
-    out = torch.zeros((N, K + pad), dtype=w.dtype)
-    out[:, :K] = w
-    return out
+to_bf16_u16 = _vc.to_bf16_u16
+pad_k_to_32 = _lc.pad_k_to_32
 
 
 def quantize_q8_32(w: torch.Tensor) -> Tuple[np.ndarray, np.ndarray, float, Tuple[int, int]]:
     """Quantize [N, K] (padded to K % 32 == 0) to int8 + fp16 per-32 scale."""
-    wp = pad_k_to_32(w)
-    N, Kp = wp.shape
-    wf = wp.float()
-    blk = wf.view(N, Kp // 32, 32)
-    amax = blk.abs().amax(dim=-1, keepdim=True)
-    scale_f16 = (amax / 127.0).to(torch.float16)
-    scale_rt = scale_f16.float()
-    inv = torch.where(scale_rt > 0, 1.0 / scale_rt, torch.zeros_like(scale_rt))
-    q = torch.clamp(torch.round(blk * inv), -127, 127).to(torch.int8)
-    deq = q.float() * scale_rt
-    orig = w.float()
-    deq_trim = deq.view(N, Kp)[:, : w.shape[1]]
-    rel_mse = float(((deq_trim - orig).double().pow(2).sum() / orig.double().pow(2).sum().clamp(min=1e-30)).item())
-    return q.view(N, Kp).cpu().numpy(), scale_f16.view(N, Kp // 32).cpu().numpy(), rel_mse, (N, Kp)
+    q, sc, deq = _lc.quant_q8_32(w, pad_k=True, use_reciprocal=True, return_dequant=True)
+    mse = _lc.rel_mse(w, deq[:, : w.shape[1]])
+    return q.cpu().numpy(), sc.cpu().numpy(), mse, (int(q.shape[0]), int(q.shape[1]))
 
 
 def quantize_mxfp8(w: torch.Tensor) -> Tuple[np.ndarray, np.ndarray, float, Tuple[int, int]]:
     """Quantize [N, K] (padded to K % 32 == 0) to OCP MXFP8 (E4M3 + E8M0 per-32 scale).
     value = e4m3[q] * 2^(e_biased - 127)
     """
-    wp = pad_k_to_32(w)
-    N, Kp = wp.shape
-    wf = wp.float()
-    blk = wf.view(N, Kp // 32, 32)
-    amax = blk.abs().amax(dim=-1, keepdim=True)  # [N, Kp/32, 1]
-
-    # Choose smallest power-of-two scale >= amax / 448.0 so max |x/scale| <= 448 (max normal E4M3).
-    # Clamp exponent to [1, 254] so scale = uint32(e_biased << 23) is always a normal float32 power-of-2!
-    safe_ratio = torch.clamp(amax / 448.0, min=2.0 ** -126)
-    exp_unbiased = torch.ceil(torch.log2(safe_ratio)).to(torch.int32)
-    e_biased = torch.clamp(exp_unbiased + 127, 1, 254).to(torch.uint8)
-    # Zero blocks -> still valid tiny scale 2^-126, q becomes 0
-    scale = torch.ldexp(torch.ones_like(amax), (e_biased.to(torch.int32) - 127))
-    scaled = torch.clamp(blk / scale, -448.0, 448.0)
-    q_fp8 = scaled.to(torch.float8_e4m3fn)
-    deq = q_fp8.float() * scale
-
-    orig = w.float()
-    deq_trim = deq.view(N, Kp)[:, : w.shape[1]]
-    rel_mse = float(((deq_trim - orig).double().pow(2).sum() / orig.double().pow(2).sum().clamp(min=1e-30)).item())
-
-    q_u8 = q_fp8.view(torch.uint8).view(N, Kp).cpu().numpy()
-    sc_u8 = e_biased.view(N, Kp // 32).cpu().numpy()
-    return q_u8, sc_u8, rel_mse, (N, Kp)
+    q_u8, sc_u8, deq = _lc.quant_mxfp8(w, pad_k=True, search_exp=False, return_dequant=True)
+    mse = _lc.rel_mse(w, deq[:, : w.shape[1]])
+    return q_u8.cpu().numpy(), sc_u8.cpu().numpy(), mse, (int(q_u8.shape[0]), int(q_u8.shape[1]))
 
 
 class Yqv4Writer:
@@ -143,9 +104,8 @@ class Yqv4Writer:
         self.cursor = 0
 
     def _align64(self):
-        rem = self.cursor & 63
-        if rem:
-            pad = 64 - rem
+        pad = _vc.align_up(self.cursor, 64) - self.cursor
+        if pad:
             self.chunks.append(b"\x00" * pad)
             self.cursor += pad
 
@@ -219,7 +179,7 @@ class Yqv4Writer:
                 abs_entries.append(ae)
             root = {"model": model_meta, "tensors": abs_entries}
             jbytes = json.dumps(root, separators=(",", ":")).encode("utf-8")
-            needed = (32 + len(jbytes) + 63) & ~63
+            needed = _vc.align_up(32 + len(jbytes), 64)
             if needed == data_offset:
                 break
             data_offset = needed
@@ -236,9 +196,7 @@ class Yqv4Writer:
         assert 32 + len(jbytes) <= data_offset
         hdr_pad = data_offset - (32 + len(jbytes))
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-        with open(tmp_path, "wb") as f:
+        def _emit(f) -> None:
             f.write(b"YQV4")
             f.write(struct.pack("<IQQQ", 1, len(jbytes), data_offset, self.cursor))
             f.write(jbytes)
@@ -246,7 +204,8 @@ class Yqv4Writer:
                 f.write(b"\x00" * hdr_pad)
             for ch in self.chunks:
                 f.write(ch)
-        tmp_path.replace(out_path)
+
+        _vc.atomic_write_bytes(out_path, _emit)
         return data_offset + self.cursor
 
 

@@ -21,76 +21,41 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from ._native import YasakaniError
+from .models_catalog import build_loop_adapter_projection
 
-DEFAULT_LOOP_REPO = "sliderforthewin/Looped-Qwen3.8-27B"
-DEFAULT_LOOP_VERSION = "v3.1"
-DEFAULT_LOOP_FILENAME = "ckpt_200.safetensors"
-DEFAULT_LOOP_META_FILENAME = "ckpt_200.json"
-DEFAULT_LOOP_SHA256 = "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6"
-DEFAULT_LOOP_URL = (
-    "https://huggingface.co/%s/resolve/main/%s/%s"
-    % (DEFAULT_LOOP_REPO, DEFAULT_LOOP_VERSION, DEFAULT_LOOP_FILENAME)
-)
-DEFAULT_LOOP_META_URL = (
-    "https://huggingface.co/%s/resolve/main/%s/%s"
-    % (DEFAULT_LOOP_REPO, DEFAULT_LOOP_VERSION, DEFAULT_LOOP_META_FILENAME)
-)
+_LOOP_PROJ: Dict[str, Any] = build_loop_adapter_projection()
+
+DEFAULT_LOOP_REPO: str = _LOOP_PROJ["DEFAULT_LOOP_REPO"]
+DEFAULT_LOOP_VERSION: str = _LOOP_PROJ["DEFAULT_LOOP_VERSION"]
+DEFAULT_LOOP_FILENAME: str = _LOOP_PROJ["DEFAULT_LOOP_FILENAME"]
+DEFAULT_LOOP_META_FILENAME: str = _LOOP_PROJ["DEFAULT_LOOP_META_FILENAME"]
+DEFAULT_LOOP_SHA256: str = _LOOP_PROJ["DEFAULT_LOOP_SHA256"]
+DEFAULT_LOOP_URL: str = _LOOP_PROJ["DEFAULT_LOOP_URL"]
+DEFAULT_LOOP_META_URL: str = _LOOP_PROJ["DEFAULT_LOOP_META_URL"]
+_DEFAULT_LOOP_OMEGA_GE3: float = _LOOP_PROJ["DEFAULT_LOOP_OMEGA_GE3"]
+_DEFAULT_LOOP_OMEGA_LT3: float = _LOOP_PROJ["DEFAULT_LOOP_OMEGA_LT3"]
 
 # Looped Qwen4-35B-A3B (Open-Channel Pure-Recurrence Adapter v1.0, MIT license)
-QWEN4_LOOP_REPO_ID = "sliderforthewin/Looped-Qwen4-35B-A3B"
-QWEN4_LOOP_REPO = QWEN4_LOOP_REPO_ID
-QWEN4_LOOP_VERSION = "qwen4_v1.0"
-QWEN4_LOOP_FILENAME = "ckpt_best.safetensors"
-QWEN4_LOOP_META_FILENAME = "ckpt_best.json"
-QWEN4_LOOP_SIZE_BYTES = 104613120
-QWEN4_LOOP_SHA256 = "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f"
-QWEN4_LOOP_LICENSE = "MIT"
-QWEN4_LOOP_URL = "https://huggingface.co/%s/resolve/main/%s" % (QWEN4_LOOP_REPO_ID, QWEN4_LOOP_FILENAME)
-QWEN4_LOOP_META_URL = "https://huggingface.co/%s/resolve/main/%s" % (QWEN4_LOOP_REPO_ID, QWEN4_LOOP_META_FILENAME)
+QWEN4_LOOP_REPO_ID: str = _LOOP_PROJ["QWEN4_LOOP_REPO_ID"]
+QWEN4_LOOP_REPO: str = _LOOP_PROJ["QWEN4_LOOP_REPO"]
+QWEN4_LOOP_VERSION: str = _LOOP_PROJ["QWEN4_LOOP_VERSION"]
+QWEN4_LOOP_FILENAME: str = _LOOP_PROJ["QWEN4_LOOP_FILENAME"]
+QWEN4_LOOP_META_FILENAME: str = _LOOP_PROJ["QWEN4_LOOP_META_FILENAME"]
+QWEN4_LOOP_SIZE_BYTES: int = _LOOP_PROJ["QWEN4_LOOP_SIZE_BYTES"]
+QWEN4_LOOP_SHA256: str = _LOOP_PROJ["QWEN4_LOOP_SHA256"]
+QWEN4_LOOP_LICENSE: str = _LOOP_PROJ["QWEN4_LOOP_LICENSE"]
+QWEN4_LOOP_DEFAULT_OMEGA: float = _LOOP_PROJ["QWEN4_LOOP_DEFAULT_OMEGA"]
+QWEN4_LOOP_URL: str = _LOOP_PROJ["QWEN4_LOOP_URL"]
+QWEN4_LOOP_META_URL: str = _LOOP_PROJ["QWEN4_LOOP_META_URL"]
 
-LOOP_ADAPTER_SPECS: Dict[str, Dict[str, Any]] = {
-    "qwen35": {
-        "arch": "qwen35",
-        "repo_id": DEFAULT_LOOP_REPO,
-        "repo": DEFAULT_LOOP_REPO,
-        "version": DEFAULT_LOOP_VERSION,
-        "filename": DEFAULT_LOOP_FILENAME,
-        "meta_filename": DEFAULT_LOOP_META_FILENAME,
-        "sha256": DEFAULT_LOOP_SHA256,
-        "url": DEFAULT_LOOP_URL,
-        "meta_url": DEFAULT_LOOP_META_URL,
-        "license": "MIT",
-        "default_passes": 3,
-    },
-    "qwen4": {
-        "arch": "qwen4",
-        "repo_id": QWEN4_LOOP_REPO_ID,
-        "repo": QWEN4_LOOP_REPO_ID,
-        "version": QWEN4_LOOP_VERSION,
-        "filename": QWEN4_LOOP_FILENAME,
-        "meta_filename": QWEN4_LOOP_META_FILENAME,
-        "size_bytes": QWEN4_LOOP_SIZE_BYTES,
-        "sha256": QWEN4_LOOP_SHA256,
-        "url": QWEN4_LOOP_URL,
-        "meta_url": QWEN4_LOOP_META_URL,
-        "license": QWEN4_LOOP_LICENSE,
-        "default_passes": 3,
-        "default_omega": 0.0,
-        "base_layers": 40,
-        "core_layers": (12, 28),
-    },
-}
+LOOP_ADAPTER_SPECS: Dict[str, Dict[str, Any]] = _LOOP_PROJ["LOOP_ADAPTER_SPECS"]
 
-LOOP_PASSES_MIN = 1
-LOOP_PASSES_MAX = 8
-LOOP_OMEGA_MIN = -1.0
-LOOP_OMEGA_MAX = 1.0
+LOOP_PASSES_MIN: int = _LOOP_PROJ["LOOP_PASSES_MIN"]
+LOOP_PASSES_MAX: int = _LOOP_PROJ["LOOP_PASSES_MAX"]
+LOOP_OMEGA_MIN: float = _LOOP_PROJ["LOOP_OMEGA_MIN"]
+LOOP_OMEGA_MAX: float = _LOOP_PROJ["LOOP_OMEGA_MAX"]
 
-_QWEN4_DIR_CANDIDATES = (
-    QWEN4_LOOP_FILENAME,
-    "ckpt_best_alesha_v3.safetensors",
-    "loop_adapter_mlx.safetensors",
-)
+_QWEN4_DIR_CANDIDATES = _LOOP_PROJ["QWEN4_DIR_CANDIDATES"]
 
 
 def _norm_loop_arch(arch: str) -> str:
@@ -108,8 +73,8 @@ def default_loop_omega(passes: int, *, arch: str = "qwen35") -> float:
     returns ``0.15`` for ``passes >= 3`` and ``0.0`` otherwise.
     """
     if _norm_loop_arch(arch) == "qwen4":
-        return 0.0
-    return 0.15 if int(passes) >= 3 else 0.0
+        return QWEN4_LOOP_DEFAULT_OMEGA
+    return _DEFAULT_LOOP_OMEGA_GE3 if int(passes) >= 3 else _DEFAULT_LOOP_OMEGA_LT3
 
 
 def parse_loop_passes(raw, *, env: bool = True) -> int:

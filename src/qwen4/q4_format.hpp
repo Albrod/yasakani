@@ -8,23 +8,10 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
+#include "../core/mapped_file.hpp"
 #include <nlohmann/json.hpp>
 
 namespace yskn_q4 {
@@ -55,69 +42,58 @@ inline int lnord_k_from_dtype(int dt) {
 struct MmapFile {
   const uint8_t* base = nullptr;
   size_t size = 0;
-#ifdef _WIN32
-  HANDLE hFile = INVALID_HANDLE_VALUE;
-  HANDLE hMap = nullptr;
-#else
-  int fd = -1;
-#endif
 
   MmapFile() = default;
   ~MmapFile() { close(); }
   MmapFile(const MmapFile&) = delete;
   MmapFile& operator=(const MmapFile&) = delete;
+  MmapFile(MmapFile&& o) noexcept : base(o.base), size(o.size), mapped_(std::move(o.mapped_)) {
+    o.base = nullptr;
+    o.size = 0;
+  }
+  MmapFile& operator=(MmapFile&& o) noexcept {
+    if (this != &o) {
+      close();
+      mapped_ = std::move(o.mapped_);
+      base = mapped_.data();
+      size = mapped_.size();
+      o.base = nullptr;
+      o.size = 0;
+    }
+    return *this;
+  }
 
   void open(const std::string& path) {
     close();
-#ifdef _WIN32
-    hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open file: " + path);
-    LARGE_INTEGER li{};
-    if (!GetFileSizeEx(hFile, &li) || li.QuadPart <= 0) {
+    try {
+      mapped_.open(path);
+    } catch (const std::exception& ex) {
+      throw std::runtime_error(std::string("Cannot open file: ") + path + " (" + ex.what() + ")");
+    }
+    if (mapped_.size() == 0 || !mapped_.data()) {
       close();
       throw std::runtime_error("Empty or unreadable file: " + path);
     }
-    size = static_cast<size_t>(li.QuadPart);
-    hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!hMap) {
-      close();
-      throw std::runtime_error("CreateFileMapping failed: " + path);
-    }
-    base = static_cast<const uint8_t*>(MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0));
-    if (!base) {
-      close();
-      throw std::runtime_error("MapViewOfFile failed: " + path);
-    }
-#else
-    fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) throw std::runtime_error("Cannot open file: " + path);
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
-      close();
-      throw std::runtime_error("fstat failed or empty file: " + path);
-    }
-    size = static_cast<size_t>(st.st_size);
-    void* p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (p == MAP_FAILED) {
-      close();
-      throw std::runtime_error("mmap failed: " + path);
-    }
-    base = static_cast<const uint8_t*>(p);
-#endif
+    base = mapped_.data();
+    size = mapped_.size();
   }
 
   void close() noexcept {
-#ifdef _WIN32
-    if (base) { UnmapViewOfFile(base); base = nullptr; }
-    if (hMap) { CloseHandle(hMap); hMap = nullptr; }
-    if (hFile != INVALID_HANDLE_VALUE) { CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE; }
-#else
-    if (base) { munmap(const_cast<uint8_t*>(base), size); base = nullptr; }
-    if (fd >= 0) { ::close(fd); fd = -1; }
-#endif
+    mapped_.close();
+    base = nullptr;
     size = 0;
   }
+
+  void release_file_pages(size_t offset = 0, size_t len = 0) const noexcept {
+    mapped_.release_file_pages(offset, len);
+  }
+
+  const uint8_t* data() const noexcept { return base; }
+  bool is_open() const noexcept { return base != nullptr; }
+  const yskn::core::MappedFile& core() const noexcept { return mapped_; }
+
+ private:
+  yskn::core::MappedFile mapped_;
 };
 
 struct Yqk4Entry {

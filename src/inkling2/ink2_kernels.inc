@@ -1888,7 +1888,7 @@ KERNEL(pick_tile, PickArgs) {
   int winner = 0x00ffffff;  // the engine's supported vocabulary indices are exact float32 integers
   for (int i = begin + KTID; i < end; i += KNT) {
     int id = a.indices ? a.indices[i] : i;
-    float v = a.values[i];
+    float v = (!a.indices && a.suppress && a.suppress[i]) ? KBITS2F(0xff800000u) : a.values[i];
     if (k_pick_before(v,id,best,winner)) { best = v; winner = id; }
   }
   for (int delta = 16; delta; delta >>= 1) {
@@ -1922,7 +1922,7 @@ KERNEL(argmax, ArgmaxArgs) {
   const float* l = a.logits + (size_t)KBID * a.n;
   float best = -3.0e38f, bi = (float)a.n;  // indices < 2^24 are exact as floats
   for (int i = KTID; i < a.n; i += KNT) {
-    float v = l[i];
+    float v = (a.suppress && a.suppress[i]) ? KBITS2F(0xff800000u) : l[i];
     if (v > best) {
       best = v;
       bi = (float)i;
@@ -1953,6 +1953,23 @@ KERNEL(argmax, ArgmaxArgs) {
     a.idx[KBID] = (int)bi;
     a.val[KBID] = best;
   }
+}
+
+// Vocabulary suppression mask: writes -INFINITY to logits[row, v] when suppress[v] != 0.
+KERNEL(mask_logits, MaskLogitsArgs) {
+  if (!a.suppress || a.vocab <= 0 || a.rows <= 0) return;
+  size_t idx = (size_t)KBID * (size_t)KNT + (size_t)KTID;
+  size_t total = (size_t)a.rows * (size_t)a.vocab;
+  if (idx < total) {
+    int v = (int)(idx % (size_t)a.vocab);
+    if (a.suppress[v]) a.logits[idx] = KBITS2F(0xff800000u);
+  }
+}
+
+// Contiguous float32 copy (DFlash2 4-tap capture; CUDA, HIP, and host emulator).
+KERNEL(copy_f32, CopyF32Args) {
+  int i = KBID * KNT + KTID;
+  if (i < a.n) a.dst[i] = a.src[i];
 }
 
 // ===========================================================================

@@ -298,13 +298,28 @@ struct ArgmaxArgs {
   int* idx;             // [rows]
   float* val;           // [rows]
   int n;
+  const u8* suppress;   // optional [n] suppression mask (NULL = inactive, zero overhead)
 };
 constexpr int ink2_pick_tile = 1024;
 struct PickArgs {
   const float* values;
-  const int* indices;  // null on the vocabulary pass
+  const int* indices;   // null on the vocabulary pass
   float* maxima;
   int* winners;
+  int n;
+  const u8* suppress;   // optional [n] suppression mask on vocabulary pass (NULL = inactive)
+};
+// Vocabulary suppression mask: writes -INFINITY into logits[row, v] when suppress[v] != 0.
+struct MaskLogitsArgs {
+  float* logits;        // [rows, vocab]
+  const u8* suppress;   // [vocab]
+  int vocab;
+  int rows;
+};
+// Contiguous float32 copy (used by DFlash2 4-tap capture; works on CUDA, HIP, and CPU emulator).
+struct CopyF32Args {
+  const float* src;
+  float* dst;
   int n;
 };
 
@@ -338,7 +353,8 @@ struct PickArgs {
   X(kv_attention, AttnArgs) X(kv_merge, AttnArgs) X(kv_capture, KvCaptureArgs) X(kv_stripes, AttnArgs) \
   X(pick_tile, PickArgs) X(attn_gqa_splitk, AttnArgs) X(attn_splitk_reduce, AttnArgs) \
   X(attn_rel, AttnArgs) X(attn_flash, AttnArgs) \
-  X(ecomb_sum, ECombArgs) X(ecomb_conv, ECombArgs)
+  X(ecomb_sum, ECombArgs) X(ecomb_conv, ECombArgs) \
+  X(mask_logits, MaskLogitsArgs) X(copy_f32, CopyF32Args)
 
 enum {
 #define X(name, A) KID_##name,

@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 #include "mapped_file.hpp"
+#include "core/h2d_stage.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -57,27 +58,23 @@ void drop_file_cache(int fd) {
 
 cudaError_t copy_weight_to_device(void* dst, const void* src, size_t bytes) {
   if (bytes == 0) return cudaSuccess;
-#if defined(__linux__) && defined(__aarch64__)
-  if (gb10_integrated_gpu()) {
-    // Direct CUDA copies from file-backed mappings can stall on GB10.
-    constexpr size_t chunk = 4 * 1024 * 1024;
-    thread_local std::vector<unsigned char> staging(chunk);
-    for (size_t off = 0; off < bytes;) {
-      const size_t n = std::min(bytes - off, chunk);
-      std::memcpy(staging.data(), static_cast<const unsigned char*>(src) + off, n);
-      const cudaError_t e = cudaMemcpy(static_cast<unsigned char*>(dst) + off, staging.data(), n, cudaMemcpyHostToDevice);
-      if (e != cudaSuccess) return e;
-      // The copied part of the model file is not needed in host memory any more: drop it from the page cache. Kept, a
-      // 12-16 GB model fills the page cache of WSL2, which Windows does not get back; with only ~30 GB of its own on the
-      // RTX Spark, Windows then runs short of memory, the GPU driver crawls, loading stalls, and Windows has stopped with a
-      // blue screen (bug check 0x19C). A region that is not a file mapping is left alone.
+  const yskn::core::H2DStageConfig cfg = yskn::core::read_h2d_stage_config();
+  const bool gb10 = gb10_integrated_gpu();
+  const bool use_staging = cfg.force_mode_set ? cfg.force_enable : (gb10 || yskn::core::device_is_integrated());
+  const bool evict_pages = use_staging || gb10;
+  // Preserve 4 MiB default staging slices on GB10 (sm_121) unless YSKN_H2D_STAGE_MIB overrides it.
+  const char* chunk_env = std::getenv("YSKN_H2D_STAGE_MIB");
+  const size_t chunk_bytes = (gb10 && (!chunk_env || !chunk_env[0])) ? (4ull << 20) : cfg.chunk_bytes;
+  auto copy_chunk = [](void* cdst, const void* csrc, size_t n) -> cudaError_t {
+    return cudaMemcpy(cdst, csrc, n, cudaMemcpyHostToDevice);
+  };
+  auto on_done = [src, evict_pages](size_t off, size_t n) noexcept {
+    // Drop copied model pages from the OS page cache on unified-memory / GB10 systems so WSL2 does not pin host RAM.
+    if (evict_pages) {
       ysknio::release_file_pages(static_cast<const unsigned char*>(src) + off, n);
-      off += n;
     }
-    return cudaSuccess;
-  }
-#endif
-  return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
+  };
+  return yskn::core::staged_h2d_with(dst, src, bytes, use_staging, chunk_bytes, copy_chunk, on_done);
 }
 
 cudaError_t tracked_malloc(void** p, size_t n) {

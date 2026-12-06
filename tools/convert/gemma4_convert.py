@@ -29,48 +29,28 @@ import numpy as np
 import torch
 
 CONV_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(CONV_DIR))
-import trellis_search as TS
-from yskn_convert import (
-    ALIGN,
-    DAMP_IN,
-    DAMP_OUT,
-    HEADER_RESERVE,
-    LABEL_SEED,
-    SCALE512,
-    SIGN_SEED,
-    STATE_BITS,
-    STEPS,
-    T,
-    TAPS,
-    WINDOW,
-    Container,
-    Log,
-    Writer,
-    codes_have,
-    decode_block,
-    encode_body_matrix,
-    encode_matrix,
-    encode_rows,
-    environment,
-    fwht512_rows,
-    input_side,
-    inverse_rotate,
-    load_tables,
-    need_torch,
-    pack_row,
-    pack_warp,
-    quad,
-    rotate_stat,
-    rotate_weight,
-    rotation,
-    row_scale16,
-    row_scale16_direct,
-    save_atomic,
-    sha256_file,
-    sign_vectors,
-    sym_dtype,
-)
+if __package__:
+    from . import lnord_common as _lc
+    from . import trellis_search as TS
+    from . import yskn_convert as _yc
+else:
+    if str(CONV_DIR) not in sys.path:
+        sys.path.insert(0, str(CONV_DIR))
+    import lnord_common as _lc
+    import trellis_search as TS
+    import yskn_convert as _yc
+
+ALIGN, DAMP_IN, DAMP_OUT, HEADER_RESERVE = _yc.ALIGN, _yc.DAMP_IN, _yc.DAMP_OUT, _yc.HEADER_RESERVE
+LABEL_SEED, SCALE512, SIGN_SEED, STATE_BITS = _yc.LABEL_SEED, _yc.SCALE512, _yc.SIGN_SEED, _yc.STATE_BITS
+STEPS, T, TAPS, WINDOW = _yc.STEPS, _yc.T, _yc.TAPS, _yc.WINDOW
+Container, Log, Writer = _yc.Container, _yc.Log, _yc.Writer
+codes_have, decode_block, encode_body_matrix = _yc.codes_have, _yc.decode_block, _yc.encode_body_matrix
+encode_matrix, encode_rows, environment = _yc.encode_matrix, _yc.encode_rows, _yc.environment
+fwht512_rows, input_side, inverse_rotate = _yc.fwht512_rows, _yc.input_side, _yc.inverse_rotate
+load_tables, need_torch, pack_row, pack_warp = _yc.load_tables, _yc.need_torch, _yc.pack_row, _yc.pack_warp
+quad, rotate_stat, rotate_weight, rotation = _yc.quad, _yc.rotate_stat, _yc.rotate_weight, _yc.rotation
+row_scale16, row_scale16_direct, save_atomic = _yc.row_scale16, _yc.row_scale16_direct, _yc.save_atomic
+sha256_file, sign_vectors, sym_dtype = _yc.sha256_file, _yc.sign_vectors, _yc.sym_dtype
 
 need_torch()
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -962,7 +942,7 @@ def convert_bdraft2(drafter_dir: Path, ckpt: StreamingGemma4Checkpoint, out_yskn
                 sb = search(z, None, table32, K, 0)
                 sym[:, b0 // 2 : b0 // 2 + STEPS] = sb.cpu().numpy().astype(sym_dtype(K))
                 q[:, b0 : b0 + T] = decode_block(sb.long(), table32, s, K)
-        rel = float(((q - wr).double() ** 2).sum() / ((wr.double() ** 2).sum().clamp(min=1e-30)))
+        rel = _lc.rel_mse(wr, q)
         words = pack_warp(sym, m, n, K).astype("<u4")
         tensors.append(dict(
             name=yskn_name, role="body", rows=m, cols=n, physical_rows=m, l=STATE_BITS, d=2, t=T, bits=K,

@@ -333,8 +333,7 @@ reserved, the engine takes 16.78 GiB with KV5 and 27.13 GiB with an FP16 cache (
   KV5 took about 3% longer for code. Only CSV to JSON gave the same text with both settings (chapter 7). The released engine has not
   been compared with a plain 8-bit cache for speed.
 
-Source: the rotation is in `src/kvx_codec.cuh`, the encoder in `src/kvq_fast.cuh` and `src/kvq_vit2.cuh`, the reader in `src/q35_atxpk.cu`,
-`src/q35_atxpk3.cuh` and `src/q35_atxpk4.cuh`. The code table is `kvq_u5.bin` in the model folder.
+Source (current RotG4 4-bit KV cache): the rotation and unified codec live in `src/kv/rotg4_codec.cuh` and `src/kvx_codec.cuh`, and the attention readers in `src/q35_atx_kvx.cu`, `src/q35_atx_rotg4.cuh`, `src/q35_atx_rotg4_fa2.cuh`, `src/q35_atx_rotg4_ms.cu`, and `src/q35_atx_rotg4_volta.cuh` (superseding the earlier 0.1.x–0.2.x 5-bit KV5 encoders/readers removed after the RotG4 migration).
 
 ### 6.1 A comparison at the same number of bits (research measurement)
 
@@ -464,9 +463,9 @@ and `src/specx.cpp`.
   again in 4.24 s instead of 8.70 s (quality model, RTX 5090). These extra states are the first to be replaced when a new state is
   needed. They use pinned host memory like the others.
 * **Kernels for long passes.** The matrix product of many rows (`src/q35_g6.cu`, `src/q35_g6_whole.cuh`) keeps the int8 inputs and the
-  exact 64-bit integer sums of chapter 4. The KV5 encoder of many rows (`src/kvq_vit2.cuh`) was reworked, and so was the attention of
-  64 rows at a time after position 4,096 (`src/q35_atxpk4.cuh`), which both the prompt reading and wide copy passes of 64 rows use; the
-  check on the card compares those passes since 0.2.0 (5.4).
+  exact 64-bit integer sums of chapter 4. The multi-row KV cache encoder and 64-row attention past position 4,096 (later unified onto
+  the 4-bit RotG4 path in `src/kv/rotg4_codec.cuh` and `src/q35_atx_rotg4*.cuh`) were reworked for both prompt reading and wide copy
+  passes of 64 rows; the check on the card compares those passes since 0.2.0 (5.4).
 * **The work area and the memory check.** The layer-by-layer reading needs a work area in GPU memory: the int8 weights of one layer and
   the values of up to 8,192 rows. The engine makes it at the first prompt that needs it and keeps it until the model is closed (on the
   RTX 5090 the peak GPU memory is 1,385 to 1,388 MiB higher than with 0.1.7 with the quality model, 1,476 to 1,479 MiB with the fastest

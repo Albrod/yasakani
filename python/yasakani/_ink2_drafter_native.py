@@ -2,7 +2,7 @@
 # Copyright (c) 2026 the YASAKANI authors
 """Drafter methods of Ink2Native (drafter of Inkling-2 Mini, mtp.safetensors).
 
-Installed into _ink2_native.Ink2Native by install() (one line at the end of _ink2_native.py).
+Inherited directly by _ink2_native.Ink2Native via _Ink2DrafterMixin (no runtime patching).
 
     eng.draft_load(path)                       # mode "auto" afterwards; path: mtp.safetensors (BF16 as published)
                                                # or a converted drafter file mtp_<d8|d4|d3>.yskn (tools/convert/inkling2_convert.py)
@@ -334,14 +334,15 @@ def _is_yskn(path):
         return f.read(4) == b"YSKN"
 
 
-def draft_load(self, path, config=None, fold="bf16", calibrate=True, check=True, cut="default"):
+def draft_load(self, path, config=None, fold="bf16", calibrate=True, check=True, cut="default", *, fast_governor=None):
     """Loads the drafter weights to the device: the published mtp.safetensors (BF16) or a converted drafter file
     (.yskn version 2, model.arch "inkling2-drafter": matrices packed, multiplied as stored; check: the CRC-32 of every
     part first). config: the mtp_config dict (default: config.json of the model folder). fold (published file):
     "bf16" (default), "f32" or "both"; a converted file brings its packed folded head (used when it was made with the
     engine's U, else the head is folded again here and sent as fold). Positions seen before are fed again (the drafter
     needs their features). Mode "auto" afterwards. cut: the confidence cut of "auto" (see draft_cut);
-    "default" = DEFAULT_CUT when the library has ink2_spec_pass2."""
+    "default" = DEFAULT_CUT when the library has ink2_spec_pass2. fast_governor: None reads ``self.draft_fast`` for
+    compatibility; True enables Split-K drafter attention (attn_sk=1) and HybridGovernor; False keeps CutGovernor."""
     _lib_ok(self)
     if not os.path.exists(path):
         raise RuntimeError("drafter file not found: %s" % path)
@@ -349,7 +350,7 @@ def draft_load(self, path, config=None, fold="bf16", calibrate=True, check=True,
     self.draft_fold_source = "folded at load"
     self.draft_check_seconds = 0.0
     if _is_yskn(path):
-        return _draft_load_yskn(self, path, config, fold, calibrate, check, cut)
+        return _draft_load_yskn(self, path, config, fold, calibrate, check, cut, fast_governor=fast_governor)
     if config is None:
         with open(os.path.join(self.model_dir, "config.json"), encoding="utf-8") as f:
             config = json.load(f).get("mtp_config")
@@ -438,16 +439,17 @@ def draft_load(self, path, config=None, fold="bf16", calibrate=True, check=True,
         self.lib.ink2_draft_unload(self.h)
         raise
     self.draft_load_seconds = time.perf_counter() - t0
-    return _draft_after_load(self, path, calibrate, cut)
+    return _draft_after_load(self, path, calibrate, cut, fast_governor=fast_governor)
 
 
-def _draft_after_load(self, path, calibrate, cut):
+def _draft_after_load(self, path, calibrate, cut, fast_governor=None):
     """The end of both load paths: governors, mode "auto", the positions seen fed again, calibration, the cut rule."""
     self.draft_path = path
     self._gov = Governor()
     self._cgov = CutGovernor()
     self._cut = None
     self._d_mode, self._d_depth = "auto", 4
+    self._d_attn_sk = 0
     self.spec_stats(reset=True)
     if self.num_seen:  # the drafter needs the features of every position seen
         keep = list(self.seen_ids)
@@ -458,7 +460,10 @@ def _draft_after_load(self, path, calibrate, cut):
     if cut == "default":
         cut = DEFAULT_CUT if getattr(self.lib, "_has_cut", False) else None
     self.draft_cut(cut)
-    ydg.after_load(self)
+    use_fast = bool(getattr(self, "draft_fast", False)) if fast_governor is None else bool(fast_governor)
+    if use_fast:
+        self.draft_attn_sk(1)
+        self.draft_gov("hyb")
     return self
 
 
@@ -514,7 +519,7 @@ def _engine_names(nl):
     return m
 
 
-def _draft_load_yskn(self, path, config, fold, calibrate, check, cut="default"):
+def _draft_load_yskn(self, path, config, fold, calibrate, check, cut="default", *, fast_governor=None):
     """draft_load of a converted drafter file (.yskn version 2): every packed matrix is handed over as stored."""
     from . import ink2_yskn as yk
     caps = int(getattr(self.lib, "caps", 0))
@@ -631,7 +636,7 @@ def _draft_load_yskn(self, path, config, fold, calibrate, check, cut="default"):
     self.draft_format = "yskn %s" % ((model.get("scheme") or {}).get("name", "?"))
     self.draft_packed_sent = sent_packed
     self.draft_load_seconds = time.perf_counter() - t0
-    return _draft_after_load(self, path, calibrate, cut)
+    return _draft_after_load(self, path, calibrate, cut, fast_governor=fast_governor)
 
 
 def draft_packed(self):
@@ -885,9 +890,92 @@ def lib_max_positions(self):
     return lim[3]
 
 
-def install(cls):
-    for f in (draft_load, draft_calibrate, draft_time, draft_loaded, draft_unload, draft_mode, draft_set, draft_propose,
-              draft_commit_features, draft_memory, draft_packed, _row_logits, spec_step, spec_stats, lib_max_positions,
-              draft_conf, draft_propose_conf, draft_cut):
-        setattr(cls, f.__name__, f)
-    ydg.install(cls)
+class _Ink2DrafterMixin:
+    """Explicit mixin supplying drafter and governor methods to Ink2Native (no runtime setattr injection)."""
+
+    def draft_load(self, path, config=None, fold="bf16", calibrate=True, check=True, cut="default", *, fast_governor=None):
+        """Loads the drafter weights to the device (published mtp.safetensors or converted .yskn)."""
+        return draft_load(self, path, config=config, fold=fold, calibrate=calibrate, check=check, cut=cut,
+                          fast_governor=fast_governor)
+
+    def draft_calibrate(self, reps=5):
+        """Measures a draft call of every depth (records their graphs); used by "auto" and spec_stats."""
+        return draft_calibrate(self, reps=reps)
+
+    def draft_time(self, depth, reps=10):
+        """A draft call alone (device synchronised): ms per call as used, and its parts (direct launches)."""
+        return draft_time(self, depth, reps=reps)
+
+    def draft_loaded(self):
+        return draft_loaded(self)
+
+    def draft_unload(self):
+        return draft_unload(self)
+
+    def draft_mode(self, mode=None, depth=None):
+        return draft_mode(self, mode=mode, depth=depth)
+
+    def draft_set(self, name, value):
+        """Drafter options: "fold" 4 / 16 / 32 (the folded head packed / in BF16 / float32)."""
+        return draft_set(self, name, value)
+
+    def draft_propose(self, anchor, pos, depth=MAX_DEPTH):
+        """A draft call alone for `anchor` at position `pos` (state unchanged): the proposed tokens."""
+        return draft_propose(self, anchor, pos, depth=depth)
+
+    def draft_commit_features(self, feats, p0):
+        """Debug: drafter context of positions p0 .. from given features [n, 4, hidden] (engine untouched)."""
+        return draft_commit_features(self, feats, p0)
+
+    def draft_memory(self):
+        return draft_memory(self)
+
+    def draft_packed(self):
+        """Drafter matrices the engine holds packed (0 = all BF16, or a library of drafter interface 1)."""
+        return draft_packed(self)
+
+    def _row_logits(self, row):
+        return _row_logits(self, row)
+
+    def _drafter_spec_step(self, anchor, pick=None, want_logits=False):
+        """Feeds `anchor` and, while drafting is active, up to `depth` proposed tokens in one verification pass."""
+        return spec_step(self, anchor, pick=pick, want_logits=want_logits)
+
+    def spec_step(self, anchor, pick=None, want_logits=False):
+        """Feeds `anchor` and, while drafting is active, up to `depth` proposed tokens in one verification pass.
+        -> (accepted drafts, next token (not fed yet), its logits if want_logits else None)."""
+        return self._drafter_spec_step(anchor, pick, want_logits)
+
+    def spec_stats(self, reset=False):
+        """Counters since the last reset: passes, proposed, accepted, tokens, draft_ms, verify_ms, active_passes, probe_passes, depth_hist."""
+        return spec_stats(self, reset=reset)
+
+    def lib_max_positions(self):
+        return lib_max_positions(self)
+
+    def draft_conf(self):
+        """Confidence of the drafts of the last draft call, float32 [7, 4]."""
+        return draft_conf(self)
+
+    def draft_propose_conf(self, anchor, pos, depth=MAX_DEPTH):
+        """draft_propose and the confidence of its drafts ([depth, 4], see draft_conf)."""
+        return draft_propose_conf(self, anchor, pos, depth=depth)
+
+    def draft_cut(self, rule=None):
+        """Confidence cut of the proposal list at the first unsure draft."""
+        return draft_cut(self, rule=rule)
+
+    def draft_gov(self, kind=None):
+        """The on / off rule of "auto" with the confidence cut: "cut" (CutGovernor, the default), "pos" (PosCutGovernor) or
+        "hyb" (CutGovernor below 8,192 positions, PosCutGovernor from there).
+        Returns the rule in force. A new rule starts with no measurements."""
+        if kind is not None:
+            self._cgov = ydg.make_governor(kind, self.position)
+        return ydg.governor_kind(getattr(self, "_cgov", None))
+
+    def draft_attn_sk(self, mode=None):
+        """Split-K attention of the drafter (DLL option attn_sk): 0 = off (dattn), 1 = full-attention layers, 2 = every layer."""
+        if mode is not None:
+            self.draft_set("attn_sk", int(mode))
+            self._d_attn_sk = int(mode)
+        return getattr(self, "_d_attn_sk", 0)

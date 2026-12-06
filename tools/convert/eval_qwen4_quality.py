@@ -40,35 +40,26 @@ import torch
 import torch.nn.functional as F
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+if __package__:
+    from . import lnord_codec as _lcodec
+    from . import qwen4_lnord_convert as _q4conv
+else:
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import lnord_codec as _lcodec
+    import qwen4_lnord_convert as _q4conv
 
-from lnord_codec import (
-    DT_TO_K,
-    SIGN_SEED,
-    PleSidecarReader,
-    Yqk4Reader,
-    build_lut8_and_gamma,
-    decode_block,
-    fwht512_rows,
-    sign_vectors,
-    unpack_lno_to_sym,
-)
-from qwen4_lnord_convert import (
-    PREFIX,
-    LocalSafetensorsCheckpoint,
-    apply_partial_rope,
-    build_calibration_windows,
-    compute_rope_cos_sin,
-    forward_layer_and_collect_hessians,
-    gather_ple_embeddings_for_windows,
-    gdn_chunk_forward,
-    l2norm,
-    load_tokenizer_any,
-    rms_norm_1plus,
-    rms_norm_gated,
-    _load_layer_bf16,
-)
+DT_TO_K, SIGN_SEED = _lcodec.DT_TO_K, _lcodec.SIGN_SEED
+PleSidecarReader, Yqk4Reader = _lcodec.PleSidecarReader, _lcodec.Yqk4Reader
+build_lut8_and_gamma, decode_block, fwht512_rows = _lcodec.build_lut8_and_gamma, _lcodec.decode_block, _lcodec.fwht512_rows
+sign_vectors, unpack_lno_to_sym, unpack_row_words = _lcodec.sign_vectors, _lcodec.unpack_lno_to_sym, _lcodec.unpack_row_words
+
+PREFIX, LocalSafetensorsCheckpoint = _q4conv.PREFIX, _q4conv.LocalSafetensorsCheckpoint
+apply_partial_rope, build_calibration_windows = _q4conv.apply_partial_rope, _q4conv.build_calibration_windows
+compute_rope_cos_sin, forward_layer_and_collect_hessians = _q4conv.compute_rope_cos_sin, _q4conv.forward_layer_and_collect_hessians
+gather_ple_embeddings_for_windows, gdn_chunk_forward = _q4conv.gather_ple_embeddings_for_windows, _q4conv.gdn_chunk_forward
+l2norm, load_tokenizer_any = _q4conv.l2norm, _q4conv.load_tokenizer_any
+rms_norm_1plus, rms_norm_gated, _load_layer_bf16 = _q4conv.rms_norm_1plus, _q4conv.rms_norm_gated, _q4conv._load_layer_bf16
 
 
 # ============================================================================
@@ -332,7 +323,6 @@ def evaluate_yq4(
         wps = 4 * K_emb
         rw_all = c.array("embed.row", "<u4").reshape(V, ks, wps)
         rw_sub = np.ascontiguousarray(rw_all[uniq_ids])
-        from lnord_codec import unpack_row_words
         sym_sub = torch.from_numpy(unpack_row_words(rw_sub, K_emb).astype(np.int64)).to(device)
         sc_sub = torch.from_numpy(sc_all[uniq_ids].view("<f2").astype(np.float32)).to(device)
         M_sub = torch.empty((len(uniq_ids), H), dtype=torch.float32, device=device)

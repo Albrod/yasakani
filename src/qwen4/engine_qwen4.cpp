@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace yskn_q4 {
@@ -574,6 +575,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
           host_ple_bytes_ = tbytes;
           std::memcpy(h_ple_pinned_, ple_mmap_.base + 512, tbytes);
           ple_meta_.d_ple_fp8 = static_cast<const uint8_t*>(dev_ptr);
+          ple_mmap_.release_file_pages();
           ple_mmap_.close();
         }
       }
@@ -1119,7 +1121,7 @@ void EngineQwen4::ensure_spec_sampling_host_buf() {
   ck(cudaMallocHost(&h_spec_logits_, size_t(V_) * sizeof(float)), "cudaMallocHost h_spec_logits");
 }
 
-void EngineQwen4::compute_slot_logits_to_host(int slot, float* h_out) {
+void EngineQwen4::compute_slot_logits_to_host(int slot, float* h_out, bool apply_suppress) {
   const float* x_row = d_x_ + size_t(slot) * H_;
   const __half* x_h_row = d_x_h_ + size_t(slot) * H_;
   const float* src_dev = d_logits_;
@@ -1139,7 +1141,40 @@ void EngineQwen4::compute_slot_logits_to_host(int slot, float* h_out) {
   }
   ck(cudaMemcpyAsync(h_out, src_dev, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "spec logits d2h");
   ck(cudaStreamSynchronize(st_), "spec logits sync");
-  apply_suppress_host(h_out);
+  if (apply_suppress) apply_suppress_host(h_out);
+}
+
+void EngineQwen4::commit_verify_tokens(const int32_t* ids_batch, int n_commit, int pos0) {
+  const int32_t nc = static_cast<int32_t>(n_commit);
+  Q4DFlash2::set_int_async(d_n_commit_, nc, st_);
+  if (n_gdn_total_ > 0) {
+    launch_q4_gdn_commit_all(d_ver_gdn_q8_, d_ver_gdn_k8_, d_ver_gdn_v8_,
+                             d_ver_gdn_b8_, d_ver_gdn_g8_, d_gdn_S_pool_, d_n_commit_, n_gdn_total_, st_);
+    launch_q4_gdn_conv_commit_all(d_ver_gdn_qkvz8_, d_gdn_conv_pool_, d_n_commit_, n_gdn_total_, st_);
+  }
+  if (n_qsa_total_ > 0) {
+    launch_q4_qsa_restore_all(d_qsa_metas_, d_pos0_, d_n_commit_, n_qsa_total_, st_);
+  }
+  launch_q4_ple_commit_all(
+      (ple_layer_idx_ >= 0) ? layers_[ple_layer_idx_].ple_conv_st : nullptr,
+      d_ple_gvn_, d_ids_, d_ple_ctx2_, d_n_commit_, st_);
+  if (loop_.on) {
+    launch_q4_loop_think_commit(loop_.d_row_think_mask, d_n_commit_, loop_.d_think_state, st_);
+  }
+  if (dflash_) {
+    dflash_->record_commit_kv_dyn(d_n_commit_, d_pos0_, st_);
+    dflash_->set_kv_pos(pos0 + nc);
+  }
+  ck(cudaStreamSynchronize(st_), "verify commit sync");
+  if (n_commit >= 2) {
+    ple_ctx2_h_[0] = ids_batch[n_commit - 2];
+    ple_ctx2_h_[1] = ids_batch[n_commit - 1];
+  } else if (n_commit == 1) {
+    ple_ctx2_h_[0] = ple_ctx2_h_[1];
+    ple_ctx2_h_[1] = ids_batch[0];
+  }
+  hybrid_.append_tokens(ids_batch, n_commit);
+  pos_ = pos0 + n_commit;
 }
 
 void EngineQwen4::ensure_commit_graph() {
@@ -1352,7 +1387,7 @@ void EngineQwen4::reset() {
   logits_dirty_ = false;
   last_logits_slot_ = 0;
   rng_.reseed(samp_cfg_.seed);
-  cancel_flag_.store(false, std::memory_order_relaxed);
+  cancel_token_.clear();
   ck(cudaMemsetAsync(d_bar_, 0, 1024 * sizeof(int32_t), st_), "reset d_bar");
   ple_ctx2_h_[0] = ple_meta_.eos_id;
   ple_ctx2_h_[1] = ple_meta_.eos_id;
@@ -2564,7 +2599,7 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
   const int pos_end = pos_ + N;
   const int dfl_keep_start = std::max(0, pos_end - Q4DFlash2::kWin);
   auto check_prefill_cancel = [&]() {
-    if (cancel_flag_.load(std::memory_order_relaxed)) {
+    if (cancel_token_.is_cancelled()) {
       (void)cudaStreamSynchronize(st_);
       if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
       ple_stage_busy_ = false;
@@ -2691,7 +2726,7 @@ int32_t EngineQwen4::prefill_multimodal(
   const int idx_chunk_cap = (max_ctx_ > 131072) ? 64 : kTmax;
 #endif
   auto check_mm_cancel = [&]() {
-    if (cancel_flag_.load(std::memory_order_relaxed)) {
+    if (cancel_token_.is_cancelled()) {
       (void)cudaStreamSynchronize(st_);
       if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
       ple_stage_busy_ = false;
@@ -3103,6 +3138,250 @@ void EngineQwen4::get_logits(std::vector<float>& out) {
   ck(cudaMemcpyAsync(out.data(), d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "get_logits");
   ck(cudaStreamSynchronize(st_), "get_logits sync");
   apply_suppress_host(out.data());
+}
+
+void EngineQwen4::verify_batch_logits(
+    const int32_t* tokens, int32_t n,
+    float* logits_out, int32_t* argmax_out, float* top1_val_out) {
+  if (!tokens || n < 1 || n > 8) {
+    throw std::invalid_argument("EngineQwen4::verify_batch_logits requires 1 <= n <= 8 and non-null tokens");
+  }
+  if (!logits_out && !argmax_out && !top1_val_out) {
+    throw std::invalid_argument("EngineQwen4::verify_batch_logits requires at least one non-null output buffer");
+  }
+  for (int32_t i = 0; i < n; ++i) {
+    if (tokens[i] < 0 || tokens[i] >= V_) {
+      throw std::invalid_argument("EngineQwen4::verify_batch_logits token ID out of range: " + std::to_string(tokens[i]));
+    }
+  }
+  if (pos_ + n > max_ctx_) {
+    throw std::runtime_error("EngineQwen4::verify_batch_logits exceeds max_ctx");
+  }
+  if (cancel_token_.is_cancelled()) {
+    throw std::runtime_error("EngineQwen4::verify_batch_logits cancelled");
+  }
+
+  auto scan_row_top1 = [&](const float* row, int32_t& out_id, float& out_val) {
+    int32_t best_id = -1;
+    float best_val = 0.0f;
+    const bool check_mask = suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_;
+    for (int v = 0; v < V_; ++v) {
+      if (check_mask && suppress_mask_[static_cast<size_t>(v)]) continue;
+      const float x = row[v];
+      if (!std::isfinite(x)) continue;
+      if (best_id < 0 || x > best_val) {
+        best_id = static_cast<int32_t>(v);
+        best_val = x;
+      }
+    }
+    if (best_id < 0) {
+      best_id = argmax_unmasked_host(row);
+      best_val = (best_id >= 0 && best_id < V_) ? row[best_id] : std::numeric_limits<float>::quiet_NaN();
+    }
+    out_id = best_id;
+    out_val = best_val;
+  };
+
+  if (pos_ + 8 <= max_ctx_ && (!loop_.on || loop_.max_tokens >= 8)) {
+    ensure_verify_buffers();
+    int32_t ids8[8];
+    for (int i = 0; i < n; ++i) ids8[i] = tokens[i];
+    for (int i = n; i < 8; ++i) ids8[i] = tokens[n - 1];
+
+    const int pos0 = pos_;
+    const bool sparse_now = (pos0 + 8 > 2051);
+    const int cur_groups = (pos0 + 8) / 4;
+    const int max_groups_alloc = (max_ctx_ + 3) / 4;
+    const int need_gcap = sparse_now ? std::min(max_groups_alloc, ((cur_groups + 4095) / 4096) * 4096) : 0;
+
+    Q4DFlash2::set_verify_ids8_pos_async(d_ids_, ids8, d_pos0_, pos0, st_);
+    if (ple_is_mmap_) stage_ple_mmap_async(ids8, 8);
+    forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
+    ck(cudaGetLastError(), "verify_batch_logits forward_tokens");
+
+    if (logits_out || top1_val_out || suppress_active_) {
+      if (!logits_out) ensure_spec_sampling_host_buf();
+      for (int k = 0; k < n; ++k) {
+        float* row = logits_out ? (logits_out + size_t(k) * size_t(V_)) : h_spec_logits_;
+        compute_slot_logits_to_host(k, row, /*apply_suppress=*/true);
+        if (argmax_out || top1_val_out) {
+          int32_t best_id = 0;
+          float best_val = 0.0f;
+          scan_row_top1(row, best_id, best_val);
+          if (argmax_out) argmax_out[k] = best_id;
+          if (top1_val_out) top1_val_out[k] = best_val;
+        }
+      }
+      ple_stage_busy_ = false;
+    } else {
+      if (argmax_out) {
+        ck(cudaMemcpyAsync(h_ver_pin_ + 8, d_ver_toks_out_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_),
+           "verify_batch d2h8");
+      }
+      ck(cudaStreamSynchronize(st_), "verify_batch sync");
+      ple_stage_busy_ = false;
+      if (argmax_out) {
+        for (int k = 0; k < n; ++k) argmax_out[k] = h_ver_pin_[8 + k];
+      }
+    }
+
+    commit_verify_tokens(ids8, n, pos0);
+    logits_dirty_ = true;
+    last_logits_slot_ = n - 1;
+    return;
+  }
+
+  // Fallback when fewer than 8 slots remain before max_ctx_ (or loop_.max_tokens < 8).
+  if (!logits_out && top1_val_out) ensure_spec_sampling_host_buf();
+  for (int k = 0; k < n; ++k) {
+    const int32_t nxt = decode_one(tokens[k], /*use_graph=*/false, /*update_draft=*/true);
+    if (logits_out || top1_val_out) {
+      float* row = logits_out ? (logits_out + size_t(k) * size_t(V_)) : h_spec_logits_;
+      ck(cudaMemcpyAsync(row, d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_), "verify_batch tail d2h");
+      ck(cudaStreamSynchronize(st_), "verify_batch tail sync");
+      apply_suppress_host(row);
+      if (argmax_out || top1_val_out) {
+        int32_t best_id = 0;
+        float best_val = 0.0f;
+        scan_row_top1(row, best_id, best_val);
+        if (argmax_out) argmax_out[k] = best_id;
+        if (top1_val_out) top1_val_out[k] = best_val;
+      }
+    } else if (argmax_out) {
+      argmax_out[k] = nxt;
+    }
+  }
+}
+
+void EngineQwen4::verify_nll(
+    const int32_t* tokens, int32_t n_tokens, int32_t eval_start,
+    float* nll_out, int32_t* argmax_out, float* margin_out,
+    int32_t* nonfinite_out) {
+  if (!tokens || n_tokens < 2 || eval_start < 0 || eval_start >= n_tokens - 1) {
+    throw std::invalid_argument("EngineQwen4::verify_nll requires n_tokens >= 2 and 0 <= eval_start < n_tokens - 1");
+  }
+  if (!nll_out && !argmax_out && !margin_out && !nonfinite_out) {
+    throw std::invalid_argument("EngineQwen4::verify_nll requires at least one non-null output buffer");
+  }
+  for (int32_t i = 0; i < n_tokens; ++i) {
+    if (tokens[i] < 0 || tokens[i] >= V_) {
+      throw std::invalid_argument("EngineQwen4::verify_nll token ID out of range: " + std::to_string(tokens[i]));
+    }
+  }
+  const int32_t n_feed = n_tokens - 1;
+  if (pos_ + n_feed > max_ctx_) {
+    throw std::runtime_error("EngineQwen4::verify_nll exceeds max_ctx");
+  }
+  if (cancel_token_.is_cancelled()) {
+    throw std::runtime_error("EngineQwen4::verify_nll cancelled");
+  }
+
+  if (eval_start > 0) {
+    std::vector<int32_t> prefix(tokens, tokens + eval_start);
+    (void)prefill(prefix, nullptr);
+  }
+
+  ensure_spec_sampling_host_buf();
+  const int32_t n_eval = n_tokens - eval_start - 1;
+  int64_t total_nonfinite = 0;
+
+  auto eval_row = [&](const float* logits, int32_t target, int32_t out_i) {
+    double top1_val = -std::numeric_limits<double>::infinity();
+    double top2_val = -std::numeric_limits<double>::infinity();
+    int32_t top1_id = 0;
+    int64_t row_nf = 0;
+    for (int v = 0; v < V_; ++v) {
+      const float xf = logits[v];
+      if (!std::isfinite(xf)) {
+        ++row_nf;
+        continue;
+      }
+      const double x = static_cast<double>(xf);
+      if (x > top1_val) {
+        top2_val = top1_val;
+        top1_val = x;
+        top1_id = static_cast<int32_t>(v);
+      } else if (x > top2_val) {
+        top2_val = x;
+      }
+    }
+    if (row_nf > 0) {
+      const int64_t cap = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+      total_nonfinite = std::min<int64_t>(cap, total_nonfinite + row_nf);
+      if (nll_out) nll_out[out_i] = std::numeric_limits<float>::quiet_NaN();
+      if (argmax_out) argmax_out[out_i] = top1_id;
+      if (margin_out) margin_out[out_i] = std::numeric_limits<float>::quiet_NaN();
+      return;
+    }
+    if (nll_out) {
+      double sum_exp = 0.0;
+      for (int v = 0; v < V_; ++v) {
+        sum_exp += std::exp(static_cast<double>(logits[v]) - top1_val);
+      }
+      const double lse = top1_val + std::log(sum_exp);
+      double nll = lse - static_cast<double>(logits[target]);
+      if (nll < 0.0 && nll > -1e-6) nll = 0.0;
+      nll_out[out_i] = static_cast<float>(nll);
+    }
+    if (argmax_out) argmax_out[out_i] = top1_id;
+    if (margin_out) {
+      margin_out[out_i] = (V_ >= 2 && std::isfinite(top2_val))
+                              ? static_cast<float>(top1_val - top2_val)
+                              : 0.0f;
+    }
+  };
+
+  int32_t done = 0;
+  while (done < n_eval) {
+    if (cancel_token_.is_cancelled()) {
+      (void)cudaStreamSynchronize(st_);
+      if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
+      ple_stage_busy_ = false;
+      throw std::runtime_error("EngineQwen4::verify_nll cancelled");
+    }
+    const int chunk = std::min<int>(8, n_eval - done);
+    const int32_t* chunk_toks = tokens + eval_start + done;
+
+    if (pos_ + 8 <= max_ctx_ && (!loop_.on || loop_.max_tokens >= 8)) {
+      ensure_verify_buffers();
+      int32_t ids8[8];
+      for (int i = 0; i < chunk; ++i) ids8[i] = chunk_toks[i];
+      for (int i = chunk; i < 8; ++i) ids8[i] = chunk_toks[chunk - 1];
+
+      const int pos0 = pos_;
+      const bool sparse_now = (pos0 + 8 > 2051);
+      const int cur_groups = (pos0 + 8) / 4;
+      const int max_groups_alloc = (max_ctx_ + 3) / 4;
+      const int need_gcap = sparse_now ? std::min(max_groups_alloc, ((cur_groups + 4095) / 4096) * 4096) : 0;
+
+      Q4DFlash2::set_verify_ids8_pos_async(d_ids_, ids8, d_pos0_, pos0, st_);
+      if (ple_is_mmap_) stage_ple_mmap_async(ids8, 8);
+      forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
+      ck(cudaGetLastError(), "verify_nll forward_tokens");
+
+      for (int k = 0; k < chunk; ++k) {
+        compute_slot_logits_to_host(k, h_spec_logits_, /*apply_suppress=*/false);
+        eval_row(h_spec_logits_, tokens[eval_start + done + k + 1], done + k);
+      }
+      ple_stage_busy_ = false;
+      commit_verify_tokens(ids8, chunk, pos0);
+      logits_dirty_ = true;
+      last_logits_slot_ = chunk - 1;
+    } else {
+      for (int k = 0; k < chunk; ++k) {
+        (void)decode_one(chunk_toks[k], /*use_graph=*/false, /*update_draft=*/true);
+        ck(cudaMemcpyAsync(h_spec_logits_, d_logits_, size_t(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_),
+           "verify_nll tail d2h");
+        ck(cudaStreamSynchronize(st_), "verify_nll tail sync");
+        eval_row(h_spec_logits_, tokens[eval_start + done + k + 1], done + k);
+      }
+    }
+    done += chunk;
+  }
+
+  if (nonfinite_out) {
+    *nonfinite_out = static_cast<int32_t>(total_nonfinite);
+  }
 }
 
 void EngineQwen4::profile_decode(int iters) {

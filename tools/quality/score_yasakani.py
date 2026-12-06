@@ -11,13 +11,11 @@ read every window 16 tokens at a time (teacher forcing: the tokens of the window
 logits of the whole vocabulary at the same positions and computes, with the formulas of kld_base.py (the ones of llama.cpp's
 perplexity tool): the mean KL divergence from the reference, how often the most likely next token is the same, and the perplexity.
 
---kv default  the engine as the package starts it: the compressed key-value cache KV5
---kv int8     YSKN_TB_CAP=0.  With the released yskn.dll the keys and values are still rounded by KV5 and only kept unpacked in
-              8-bit form (not a plain 8-bit cache, which the released engine cannot run).  With a library built with YSKN_KVX_MODE=2 it
-              is the plain 8-bit cache (BUILDING.md, "Measurement builds").
---kv fp16     an FP16 key-value cache, the setting of the YASAKANI rows of the quality table in docs/MEASUREMENTS.md.  The
-              yskn.dll of the releases always rounds the cache with KV5, has no FP16 cache and refuses this setting; a library built
-              with YSKN_KVX_MODE=0 runs it (BUILDING.md, "Measurement builds").
+--kv default  the engine as the package starts it (unified RotG4 4-bit key-value cache).
+--kv int8     legacy CLI alias kept for compatibility; current builds select KV format at compile time via YSKN_KVX_MODE
+              (BUILDING.md, "Measurement builds") and ignore legacy runtime KV env vars.
+--kv fp16     legacy CLI alias kept for compatibility; build with YSKN_KVX_MODE=0 for FP16 measurement builds
+              (BUILDING.md, "Measurement builds").
 
 The prompt reading is the one `yasakani chat` uses on GPU 0 (YASAKANI_PREFILL, else auto: the new reading on cards of 30,000 MiB
 or more, the reading of 0.1.7 on smaller cards and cards of unknown memory); the line printed at start says which.
@@ -67,7 +65,16 @@ def main():
     rd = KldReader(a.reference)
     n_ctx, first, rows, vocab = rd.n_ctx, rd.first, rd.rows, rd.V
     pack = ModelPack.load(a.model_dir)
-    over = {"fp16": {"YSKN_Q35_KV8": "0", "YSKN_Q35_KV_FP16": "1", "YSKN_TB_CAP": "0"}, "int8": {"YSKN_TB_CAP": "0"}, "default": {}}[a.kv]
+    # Current engine builds select KV format at compile time (YSKN_KVX_MODE) and use unified RotG4 by default;
+    # legacy runtime KV env overrides are no longer read by engine35.cpp.
+    over = {}
+    if a.kv != "default":
+        print(
+            "note: --kv %s does not set runtime KV env overrides on current engine builds (selected at compile time via YSKN_KVX_MODE)"
+            % a.kv,
+            file=sys.stderr,
+            flush=True,
+        )
     plan = gpus.ContextPlan()                    # the prompt reading and the edit copy as `yasakani chat` chooses them on GPU 0
     gpus.use_prefill(plan, gpus.prefill_mode_of(None), gpus.detect(0))
     gpus.use_edit_copy(plan, gpus.edit_copy_of(None))

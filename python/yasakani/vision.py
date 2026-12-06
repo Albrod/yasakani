@@ -13,12 +13,13 @@ import os
 from pathlib import Path
 import struct
 import sys
-import tempfile
 import threading
 from urllib.parse import unquote, urlsplit
 import warnings
 
 import numpy as np
+
+from .core.image_cache import CachedVisualEntry, UnifiedImageCache
 
 MARKER = "<|vision_start|><|image_pad|><|vision_end|>"
 MAX_IMAGE_BYTES = 24 * 1024 * 1024
@@ -343,7 +344,81 @@ def build_visual_prompt(prompt, images, image_id, *, max_tokens=None, max_ctx=No
         delta=offset - len(ids))
 
 
-class VisionProcessor:
+def _dict_to_entry(item: dict) -> CachedVisualEntry:
+    return CachedVisualEntry(
+        features=item["features"],
+        grid=item.get("grid"),
+        positions=item.get("positions"),
+    )
+
+
+def _entry_to_dict(entry: CachedVisualEntry) -> dict:
+    out = {"features": entry.features}
+    if entry.grid is not None:
+        out["grid"] = entry.grid
+    if entry.positions is not None:
+        out["positions"] = entry.positions
+    return out
+
+
+class _VisualCacheMixin:
+    """Shared memory+disk visual feature cache backed by :class:`UnifiedImageCache`."""
+
+    cache: Path | None
+    _cache: UnifiedImageCache
+
+    def _init_visual_cache(self) -> None:
+        self._cache = UnifiedImageCache(
+            max_bytes=MEMORY_CACHE_BYTES,
+            disk_dir=self.cache,
+            savez_fn=lambda *a, **k: np.savez(*a, **k),
+        )
+
+    @property
+    def _memory(self) -> OrderedDict:
+        with self._cache._lock:
+            return OrderedDict((k, _entry_to_dict(v)) for k, v in self._cache._items.items())
+
+    @property
+    def _memory_bytes(self) -> int:
+        return self._cache.bytes
+
+    def _validate_disk_item(self, item: dict) -> None:
+        validate_features(item)
+
+    def _cached(self, key: str):
+        """Features from the memory or the disk cache, or None.  A damaged or unreadable disk entry counts as missing."""
+        self._cache.max_bytes = MEMORY_CACHE_BYTES
+        self._cache.disk_dir = self.cache
+        prev_disk_hits = self._cache._disk_hits
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        item = _entry_to_dict(entry)
+        if self._cache._disk_hits > prev_disk_hits:
+            try:
+                self._validate_disk_item(item)
+            except Exception:                                    # noqa: BLE001 - it is encoded and written again
+                with self._cache._lock:
+                    gone = self._cache._items.pop(key, None)
+                    if gone is not None:
+                        self._cache._bytes -= gone.nbytes
+                return None
+        return item
+
+    def _remember(self, key: str, item: dict) -> None:
+        self._cache.max_bytes = MEMORY_CACHE_BYTES
+        self._cache.put(key, _dict_to_entry(item), write_disk=False)
+
+    def _store(self, key: str, item: dict) -> None:
+        """Write a disk cache entry under a temporary name, then rename it: a reader never sees a half-written file."""
+        if not self.cache:
+            return
+        self._cache.disk_dir = self.cache
+        self._cache._write_disk(key, _dict_to_entry(item))
+
+
+class VisionProcessor(_VisualCacheMixin):
     """Lazy CPU encoder with a bounded memory cache and optional disk cache. Calls are serialized.
 
     ``threads``: CPU threads of the encoder (None: one per physical core).  ``max_image_tokens``: llama.cpp downsizes every image to
@@ -376,8 +451,7 @@ class VisionProcessor:
             allow_local_files = str(_absolute(allow_local_files))
         self.allow_local_files = allow_local_files or False  # False, True (any path) or the folder local files must be in
         self._encoder = None
-        self._memory = OrderedDict()
-        self._memory_bytes = 0
+        self._init_visual_cache()
         self._identity = None
         self._lock = threading.RLock()
 
@@ -435,56 +509,6 @@ class VisionProcessor:
         paths += sorted(self.llama_dir.glob(lib_name("ggml*")))
         files = [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
         return json.dumps(["b10488-cpu-bf16-rne-v2", self.threads, self.max_image_tokens, files] + (["gpu"] if self.gpu else [])).encode()
-
-    def _cached(self, key):
-        """Features from the memory or the disk cache, or None.  A damaged or unreadable disk entry counts as missing."""
-        if key in self._memory:
-            self._memory.move_to_end(key)
-            return self._memory[key]
-        path = self.cache / (key + ".npz") if self.cache else None
-        if not path or not path.is_file():
-            return None
-        try:                                                 # our own handle: closed even when numpy cannot read the file
-            with path.open("rb") as stream, np.load(stream, allow_pickle=False) as stored:
-                item = {k: stored[k].copy() for k in ("features", "positions", "grid")}
-            validate_features(item)
-        except Exception:                                    # noqa: BLE001 - it is encoded and written again
-            return None
-        self._remember(key, item)
-        return item
-
-    def _remember(self, key, item):
-        old_same = self._memory.pop(key, None)
-        if old_same is not None:
-            self._memory_bytes -= sum(v.nbytes for v in old_same.values())
-        size = sum(v.nbytes for v in item.values())
-        while self._memory and self._memory_bytes + size > MEMORY_CACHE_BYTES:      # least recently used first
-            _, old = self._memory.popitem(last=False)
-            self._memory_bytes -= sum(v.nbytes for v in old.values())
-        if size <= MEMORY_CACHE_BYTES:
-            self._memory[key] = item
-            self._memory_bytes += size
-
-    def _store(self, key, item):
-        """Write a disk cache entry under a temporary name, then rename it: a reader never sees a half-written file."""
-        if not self.cache:
-            return
-        path, tmp = self.cache / (key + ".npz"), None
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=key[:16] + ".", suffix=".tmp")
-            with os.fdopen(fd, "wb") as stream:
-                np.savez(stream, **item)
-            os.replace(tmp, path)
-            tmp = None
-        except Exception as ex:                              # noqa: BLE001 - the cache only saves time
-            print("note: the image cache was not written (%s)" % ex, file=sys.stderr, flush=True)
-        finally:
-            if tmp is not None:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
 
     def prepare(self, prompt, sources, fmt, max_tokens, max_ctx=None):
         """Read, check and encode the images of one request; returns the expanded prompt ids and the visual input.
@@ -555,8 +579,7 @@ class VisionProcessor:
             if self._encoder is not None:
                 self._encoder.close()
                 self._encoder = None
-            self._memory.clear()
-            self._memory_bytes = 0
+            self._cache.clear()
 
 
 def ink2_grid_size(width: int, height: int) -> tuple[int, int]:
@@ -640,7 +663,7 @@ def validate_vision_limits(max_image_tokens=DEFAULT_IMAGE_TOKENS, max_request_im
     return mit, mrit
 
 
-class Ink2NativeVision:
+class Ink2NativeVision(_VisualCacheMixin):
     """Native GPU vision encoder wrapper for Inkling-2 with bounded LRU memory cache and optional disk cache."""
 
     def __init__(self, engine, *, cache=None, allow_local_files=False,
@@ -653,10 +676,12 @@ class Ink2NativeVision:
             allow_local_files = str(_absolute(allow_local_files))
         self.allow_local_files = allow_local_files or False
         self.hidden_size = int(getattr(getattr(engine, "pack", None), "hidden_size", INK2_HIDDEN))
-        self._memory = OrderedDict()
-        self._memory_bytes = 0
+        self._init_visual_cache()
         self._identity = None
         self._lock = threading.RLock()
+
+    def _validate_disk_item(self, item: dict) -> None:
+        validate_ink2_features(item, hidden_size=self.hidden_size)
 
     def check(self):
         if not getattr(self.engine, "supports_ink2_vision", False):
@@ -680,54 +705,6 @@ class Ink2NativeVision:
                     st = p.stat()
                     files.append((str(p.resolve()), st.st_size, st.st_mtime_ns))
         return json.dumps(["ink2-gpu-bf16-v1", self.max_image_tokens, self.hidden_size, files]).encode()
-
-    def _cached(self, key):
-        if key in self._memory:
-            self._memory.move_to_end(key)
-            return self._memory[key]
-        path = self.cache / (key + ".npz") if self.cache else None
-        if not path or not path.is_file():
-            return None
-        try:
-            with path.open("rb") as stream, np.load(stream, allow_pickle=False) as stored:
-                item = {k: stored[k].copy() for k in ("features", "grid")}
-            validate_ink2_features(item, hidden_size=self.hidden_size)
-        except Exception:                                    # noqa: BLE001 - damaged cache entry is re-encoded
-            return None
-        self._remember(key, item)
-        return item
-
-    def _remember(self, key, item):
-        old_same = self._memory.pop(key, None)
-        if old_same is not None:
-            self._memory_bytes -= sum(v.nbytes for v in old_same.values())
-        size = sum(v.nbytes for v in item.values())
-        while self._memory and self._memory_bytes + size > MEMORY_CACHE_BYTES:
-            _, old = self._memory.popitem(last=False)
-            self._memory_bytes -= sum(v.nbytes for v in old.values())
-        if size <= MEMORY_CACHE_BYTES:
-            self._memory[key] = item
-            self._memory_bytes += size
-
-    def _store(self, key, item):
-        if not self.cache:
-            return
-        path, tmp = self.cache / (key + ".npz"), None
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=key[:16] + ".", suffix=".tmp")
-            with os.fdopen(fd, "wb") as stream:
-                np.savez(stream, **item)
-            os.replace(tmp, path)
-            tmp = None
-        except Exception as ex:                              # noqa: BLE001
-            print("note: the image cache was not written (%s)" % ex, file=sys.stderr, flush=True)
-        finally:
-            if tmp is not None:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
 
     def prepare(self, prompt, sources, fmt, max_tokens, max_ctx=None):
         from .chat import RequestError
@@ -789,5 +766,4 @@ class Ink2NativeVision:
 
     def close(self):
         with self._lock:
-            self._memory.clear()
-            self._memory_bytes = 0
+            self._cache.clear()

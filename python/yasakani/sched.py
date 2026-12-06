@@ -62,13 +62,89 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 import numpy as np
 
 from ._native import YasakaniError
-from .engine import CONTEXT_MARGIN, MS_ROWS, Engine, GenResult, MsInfo, Sampling, ms_accept, stop_pair
+from .engine import CONTEXT_MARGIN, MS_ROWS, GenResult, MsInfo, Sampling, ms_accept, stop_pair
 from .runtime import EOS_IDS
+
+_DEFAULT_STOPS = object()
+
+
+@runtime_checkable
+class SlotEngineProtocol(Protocol):
+    """Structural engine interface served by :class:`Scheduler` (decoupled from any single architecture).
+
+    Optional architecture-specific overrides (resolved via ``getattr`` fallbacks so minimal test doubles remain compatible):
+    ``default_stop_ids``, ``context_margin``, ``read_speed_profile``, ``normalize_sampling(s)``, ``resolve_stop_pair(stop_ids)``,
+    ``visual_input(...)``, ``clear_visual()``, ``ms_save_bytes``, ``ms_save``, ``ms_restore``, ``host_buffer``.
+    """
+    max_ctx: int
+    ms_drafter: bool
+    supports_visual: bool
+    supports_save: bool
+    supports_logits: bool
+
+    def ms_open(self, n_slots: int, *, drafter: bool = True) -> Any: ...
+    def ms_load(self, slot: int) -> None: ...
+    def ms_unload(self, slot: int, ids: Sequence[int]) -> None: ...
+    def ms_pass(self, slots: Sequence[int], toks: Sequence[int], dev: Optional[Sequence[int]] = None,
+                *, tops: bool = False) -> Any: ...
+    def ms_commit(self, slots: Sequence[int], n_accept: Sequence[int]) -> None: ...
+    def ms_flush(self) -> None: ...
+    def live_drop(self) -> None: ...
+    def set_sampling(self, s: Sampling) -> Sampling: ...
+    def plan(self, n_prompt: int, max_new: int) -> int: ...
+    def generate(self, prompt: Sequence[int], max_new: int, *, stop_ids: Optional[Sequence[int]] = ...,
+                 on_tokens: Optional[Callable[[np.ndarray], None]] = None, spec: Optional[Dict[str, int]] = None,
+                 poll_s: float = ..., frontier: bool = False) -> GenResult: ...
+    def cancel(self) -> None: ...
+    def reset(self) -> None: ...
+    def prefill_logits(self, ids: Sequence[int], *, reset: bool = True) -> np.ndarray: ...
+    def step_logits(self, token_id: int) -> np.ndarray: ...
+
+
+def _engine_default_stop_ids(engine: Any) -> Tuple[int, ...]:
+    ids = getattr(engine, "default_stop_ids", None)
+    if ids is not None:
+        return tuple(int(x) for x in ids)
+    pack = getattr(engine, "pack", None)
+    eos = getattr(pack, "eos_ids", None) if pack is not None else None
+    if eos is not None:
+        return tuple(int(x) for x in eos)
+    return EOS_IDS
+
+
+def _engine_context_margin(engine: Any) -> int:
+    m = getattr(engine, "context_margin", None)
+    return CONTEXT_MARGIN if m is None else int(m)
+
+
+def _engine_normalize_sampling(engine: Any, s: Sampling) -> Sampling:
+    fn = getattr(engine, "normalize_sampling", None)
+    if callable(fn):
+        return fn(s)
+    return s.normalized()
+
+
+def _engine_resolve_stop_pair(engine: Any, stop_ids: Optional[Sequence[int]]) -> Tuple[int, ...]:
+    fn = getattr(engine, "resolve_stop_pair", None)
+    if callable(fn):
+        return tuple(int(x) for x in fn(stop_ids))
+    if stop_ids is None:
+        return ()
+    spec = getattr(engine, "spec", None)
+    if isinstance(spec, dict) and "eos1" in spec and "eos2" in spec:
+        return stop_pair(stop_ids, spec)
+    s = [int(x) for x in stop_ids]
+    if not s:
+        defs = _engine_default_stop_ids(engine)
+        if not defs:
+            return ()
+        return (defs[0], defs[1] if len(defs) > 1 else defs[0])
+    return (s[0], s[1] if len(s) > 1 else s[0])
 
 STREAM_ROWS = 8                    # rows of one stream in a pass at most: its frontier and up to 7 drafts
 RETRY_AFTER_S = 2                  # what a server tells a client that found the queue full
@@ -93,13 +169,14 @@ WAIT_FLOOR_S = 0.25                # a new request takes a place kept for a next
                                    # long as reading that conversation again would take (what the keep saves) and this much more (auto)
 
 
-def read_seconds(n_tokens: int) -> float:
-    """About how long reading a prompt of ``n_tokens`` from the start takes (:data:`READ_S`)."""
+def read_seconds(n_tokens: int, profile: Optional[Sequence[Tuple[int, float]]] = None) -> float:
+    """About how long reading a prompt of ``n_tokens`` from the start takes (:data:`READ_S` or ``profile``)."""
+    pts = tuple(profile) if (profile and len(profile) >= 2) else READ_S
     n = max(0, int(n_tokens))
-    for (n0, s0), (n1, s1) in zip(READ_S, READ_S[1:]):
+    for (n0, s0), (n1, s1) in zip(pts, pts[1:]):
         if n <= n1:
             return s0 + (s1 - s0) * (n - n0) / (n1 - n0)
-    (n0, s0), (n1, s1) = READ_S[-2], READ_S[-1]
+    (n0, s0), (n1, s1) = pts[-2], pts[-1]
     return s1 + (s1 - s0) * (n - n1) / (n1 - n0)
 
 
@@ -122,6 +199,8 @@ class Stage:
     visual: Optional[dict] = None
     kind: str = "gen"
     later: bool = False
+    reset: bool = True
+    token_id: int = 0
 
 
 class Ticket:
@@ -369,7 +448,7 @@ class Scheduler:
     :meth:`turn_wait_s`).  ``trace`` (a list, for tests): what the scheduler
     did, round by round."""
 
-    def __init__(self, engine: Engine, n_slots: int, *, rows: int = MS_ROWS, max_queue: int = 64, reuse: bool = True,
+    def __init__(self, engine: SlotEngineProtocol, n_slots: int, *, rows: int = MS_ROWS, max_queue: int = 64, reuse: bool = True,
                  drafter: bool = True, back_to_one: bool = True, keep_turn: Optional[float] = None, max_wait: Optional[float] = None,
                  save_mib: int = 0, save_min_tokens: int = SAVE_MIN_TOKENS, trace: Optional[list] = None):
         if not 1 <= int(rows) <= MS_ROWS:
@@ -421,7 +500,9 @@ class Scheduler:
         self._solo_movable = False
         self._want_move = False
         self._busy: Optional[Ticket] = None                 # the ticket the scheduler works on outside the slots (admission, back)
-        self._excl = None                                   # the request with image input that has the carrier to itself
+        self._excl = None                                   # the owner with exclusive carrier access (visual and/or logits)
+        self._excl_vis = False                              # True while self._excl holds visual_input
+        self._excl_logits = False                           # True while self._excl holds exclusive carrier logits
         self._vis_cm = None
         self._stop = False
         self._error: Optional[BaseException] = None
@@ -492,7 +573,8 @@ class Scheduler:
         KEEP_TURN_MIN_S and at most KEEP_TURN_MAX_S."""
         if self.keep_turn is not None:
             return self.keep_turn
-        return min(KEEP_TURN_MAX_S, max(KEEP_TURN_MIN_S, read_seconds(n_tokens)))
+        profile = getattr(self.engine, "read_speed_profile", None)
+        return min(KEEP_TURN_MAX_S, max(KEEP_TURN_MIN_S, read_seconds(n_tokens, profile)))
 
     def turn_wait_s(self, n_tokens: int) -> float:
         """How long a new request waits at most for the place of a stream kept for a next turn (``n_tokens`` in its KV), counted while
@@ -503,7 +585,8 @@ class Scheduler:
         taken (RESERVE_S)."""
         if self.max_wait is not None:
             return self.max_wait
-        return WAIT_FLOOR_S + min(KEEP_TURN_MAX_S, read_seconds(n_tokens))
+        profile = getattr(self.engine, "read_speed_profile", None)
+        return WAIT_FLOOR_S + min(KEEP_TURN_MAX_S, read_seconds(n_tokens, profile))
 
     def _wait_of(self, h: _Held) -> float:
         return self.turn_wait_s(len(h.tokens) + 1)
@@ -550,7 +633,9 @@ class Scheduler:
 
     def _later(self, stage: Stage) -> bool:
         """A stage of a request that has started (not a new request): not counted against max_queue, and admitted first."""
-        return stage.kind == "visual_end" or stage.later or (stage.affinity is not None and self._knows(stage.affinity))
+        return (stage.kind in ("visual_end", "logits_step", "logits_end")
+                or stage.later
+                or (stage.affinity is not None and self._knows(stage.affinity)))
 
     def _claim_for(self, stage: Stage, view: "_View") -> Optional[_Held]:
         """The stream a new request claims when it is submitted, as the next turn of a closed request: a stream kept for that turn
@@ -649,9 +734,19 @@ class Scheduler:
         return running
 
     def _drop_cancelled_waiting(self) -> None:
-        for t in [w for w in self._waiting if w.cancelled and w.stage.kind in ("gen", "visual")]:
+        for t in [w for w in self._waiting if w.stage.kind == "logits_end"
+                  and not (self._excl is w.stage.affinity and self._excl_logits)]:
             self._waiting.remove(t)
-            if t.stage.kind == "visual":
+            self._send(t, ("done", None))
+            self._cond.notify_all()
+        for t in [w for w in self._waiting if (
+                (w.cancelled and w.stage.kind in ("gen", "visual"))
+                or ((w.cancelled or getattr(w.stage.affinity, "_cancelled", False))
+                    and (w.stage.kind == "logits_prefill"
+                         or (w.stage.kind == "logits_step"
+                             and not (self._excl is w.stage.affinity and self._excl_logits)))))]:
+            self._waiting.remove(t)
+            if t.stage.kind in ("visual", "logits_prefill", "logits_step"):
                 self._send(t, ("error", YasakaniError("request cancelled")))
             else:
                 n = len(t.stage.prompt)
@@ -681,7 +776,7 @@ class Scheduler:
         kw = self._kw_set(view.now, self._kw_on)             # the clock until now
         first, head = [], None                               # a running request's next stage comes first (its stream held or not),
         for t in self._waiting:                              # and the next turn of a closed request whose stream is kept for it
-            if t.stage.kind == "visual_end" or self._later(t.stage):
+            if t.stage.kind in ("visual_end", "logits_end") or self._later(t.stage):
                 first.append((t, False))
             elif self._resumes(t.stage, view):
                 first.append((t, True))
@@ -702,7 +797,7 @@ class Scheduler:
         for t, resumes in first:
             if aged is not None and resumes and t.t_submit > head.t_submit:
                 continue                                     # the new request waited long enough: before the next turns after it
-            if t.stage.kind != "visual_end" and not self._fits(t.stage, others, view):
+            if t.stage.kind not in ("visual_end", "logits_end") and not self._fits(t.stage, others, view):
                 later_waits = True
                 continue
             self._waiting.remove(t)
@@ -762,7 +857,9 @@ class Scheduler:
         """Whether the stage can be admitted now (see :meth:`_plan`; ``age``: a new request's kept wait)."""
         if st.kind == "gen":
             return self._plan(st, others_wait, view, age) is not None
-        if st.kind == "visual":                              # setting image input drops the carrier's stream: a kept one goes into a slot
+        if st.kind in ("visual", "logits_prefill"):          # exclusive carrier drops the carrier's stream: a kept one goes into a slot
+            if st.kind == "logits_prefill" and self._carrier is not None and self._carrier.owner is st.affinity:
+                return True
             view = view or _View()
             if age is not None:
                 view = view.aged(age, self._wait_of)
@@ -936,6 +1033,12 @@ class Scheduler:
             return self._visual_begin(t)
         if st.kind == "visual_end":
             return self._visual_end(t)
+        if st.kind == "logits_prefill":
+            return self._logits_prefill(t)
+        if st.kind == "logits_step":
+            return self._logits_step(t)
+        if st.kind == "logits_end":
+            return self._logits_end(t)
         try:
             limit = self.engine.plan(len(st.prompt), st.max_new) + 1
         except ValueError as ex:                             # as on the single path: the prompt leaves no room
@@ -952,7 +1055,7 @@ class Scheduler:
             return None
         on_carrier, src, dest = plan
         alone = dest is None
-        x = _Stream(t, limit, stop_pair(st.stop_ids, self.engine.spec))
+        x = _Stream(t, limit, _engine_resolve_stop_pair(self.engine, st.stop_ids))
         x.t_admit = time.perf_counter()
         x.kept_wait = kept_wait
         cont = self._carrier if on_carrier else (src.held if src is not None else None)
@@ -982,7 +1085,7 @@ class Scheduler:
         elif not on_carrier:
             self.engine.live_drop()                          # never continue the stream of another request by chance
         self._carrier = None
-        self.engine.set_sampling(st.sampling or Sampling())
+        self.engine.set_sampling(st.sampling or _engine_normalize_sampling(self.engine, Sampling()))
         self.perf["reads"] += 1
         self._log("read", t.id, -1 if src is None else src.idx, on_carrier, alone, -1 if dest is None else dest.idx)
         if alone:
@@ -1219,7 +1322,7 @@ class Scheduler:
             if self._waiting and self.n_slots > 1:
                 return False
         return (not x.ticket.cancelled and x.remaining >= 2
-                and self.engine.max_ctx - len(x.seq) - CONTEXT_MARGIN >= 1)
+                and self.engine.max_ctx - len(x.seq) - _engine_context_margin(self.engine) >= 1)
 
     def _back(self, x: _Stream) -> None:
         """The last running stream goes back to the carrier alone."""
@@ -1242,7 +1345,7 @@ class Scheduler:
         na = len(act)
         per = min(STREAM_ROWS, self.rows // na)
         extra = self.rows - per * na if per < STREAM_ROWS else 0
-        drafter = self.engine.ms_drafter
+        drafter = bool(getattr(self.engine, "ms_drafter", False))
         slots: List[int] = []
         toks: List[int] = []
         dev: List[int] = []
@@ -1289,17 +1392,60 @@ class Scheduler:
         p["engine_s"] += (t2 - t1) + (t4 - t3)
         p["pass_s"] += time.perf_counter() - t0
 
-    # ---- image input ---------------------------------------------------------------------------------------------------------
+    # ---- exclusive carrier: image input & constrained logits -----------------------------------------------------------------
+    def _release_excl(self, owner, *, vis: bool = False, logits: bool = False) -> None:
+        """Release ``vis`` and/or ``logits`` exclusive carrier flags for ``owner``; wake others only when both are False."""
+        with self._cond:
+            if self._excl is not owner:
+                return
+            did_vis = bool(vis and self._excl_vis)
+            did_logits = bool(logits and self._excl_logits)
+            if not did_vis and not did_logits:
+                return
+            cm = self._vis_cm if did_vis else None
+            if did_vis:
+                self._vis_cm = None
+                self._excl_vis = False
+            if did_logits:
+                self._excl_logits = False
+            still_vis = self._excl_vis
+        try:
+            if did_logits:
+                live_drop = getattr(self.engine, "live_drop", None)
+                if callable(live_drop):
+                    try:
+                        live_drop()
+                    except Exception:                        # noqa: BLE001
+                        pass
+                if not still_vis:
+                    clear_vis = getattr(self.engine, "clear_visual", None)
+                    if callable(clear_vis):
+                        try:
+                            clear_vis()
+                        except Exception:                    # noqa: BLE001
+                            pass
+            if cm is not None:
+                cm.__exit__(None, None, None)                # clears the image input (a reset of the carrier)
+        finally:
+            with self._cond:
+                self._carrier = None
+                if self._excl is owner and not self._excl_vis and not self._excl_logits:
+                    self._excl = None
+                self._cond.notify_all()
+
     def _visual_begin(self, t: Ticket) -> None:
+        owner = t.stage.affinity
         with self._cond:
             if t.cancelled:
                 return self._send(t, ("error", YasakaniError("request cancelled")))
-        view = None
-        if t.newcomer:                                       # it may have waited for kept places: where the carrier's stream goes
-            with self._cond:
-                view = _View().aged(max(0.0, self._kw_clock - t.kw0), self._wait_of)
-        self._park(view=view)                                # setting image input resets the carrier
-        self.engine.ms_flush()
+            already_excl = self._excl is owner
+        if not already_excl:
+            view = None
+            if t.newcomer:                                   # it may have waited for kept places: where the carrier's stream goes
+                with self._cond:
+                    view = _View().aged(max(0.0, self._kw_clock - t.kw0), self._wait_of)
+            self._park(view=view)                            # setting image input resets the carrier
+            self.engine.ms_flush()
         cm = self.engine.visual_input(**t.stage.visual)
         try:
             cm.__enter__()
@@ -1314,23 +1460,106 @@ class Scheduler:
                     pass
                 self._cond.notify_all()
                 return self._send(t, ("error", YasakaniError("request cancelled")))
-            self._vis_cm, self._excl = cm, t.stage.affinity
+            self._vis_cm = cm
+            self._excl = owner
+            self._excl_vis = True
             t.acquired = True
             self._cond.notify_all()
         self._log("visual", t.id)
         self._send(t, ("done", None))
 
     def _visual_end(self, t: Ticket) -> None:
-        with self._cond:
-            if self._excl is not t.stage.affinity:
-                cm = None
-            else:
-                cm, self._vis_cm, self._excl, self._carrier = self._vis_cm, None, None, None
-                self._cond.notify_all()
-        if cm is not None:
-            cm.__exit__(None, None, None)                    # clears the image input (a reset of the carrier)
+        self._release_excl(t.stage.affinity, vis=True)
         self._log("visual_end", t.id)
         self._send(t, ("done", None))
+
+    def _logits_prefill(self, t: Ticket) -> None:
+        st = t.stage
+        owner = st.affinity
+        with self._cond:
+            if t.cancelled or getattr(owner, "_cancelled", False):
+                return self._send(t, ("error", YasakaniError("request cancelled")))
+            already_vis = self._excl is owner and self._excl_vis
+            already_logits = self._excl is owner and self._excl_logits
+        self.engine.ms_flush()
+        if not already_vis and not already_logits:
+            if self._carrier is not None and self._carrier.owner is not owner:
+                view = None
+                if t.newcomer:
+                    with self._cond:
+                        view = _View().aged(max(0.0, self._kw_clock - t.kw0), self._wait_of)
+                self._park(view=view)
+        with self._cond:
+            self._carrier = None
+        try:
+            logits = np.array(self.engine.prefill_logits(st.prompt, reset=bool(st.reset)), copy=True)
+        except Exception as ex:                              # noqa: BLE001
+            if already_logits:
+                self._release_excl(owner, logits=True)
+            else:
+                live_drop = getattr(self.engine, "live_drop", None)
+                if callable(live_drop):
+                    try:
+                        live_drop()
+                    except Exception:                        # noqa: BLE001
+                        pass
+            return self._send(t, ("error", ex))
+        with self._cond:
+            if t.cancelled or getattr(owner, "_cancelled", False):
+                drop_needed = True
+            else:
+                drop_needed = False
+                self._excl = owner
+                self._excl_logits = True
+                t.acquired = True
+                self._cond.notify_all()
+        if drop_needed:
+            if already_logits:
+                self._release_excl(owner, logits=True)
+            else:
+                live_drop = getattr(self.engine, "live_drop", None)
+                if callable(live_drop):
+                    try:
+                        live_drop()
+                    except Exception:                        # noqa: BLE001
+                        pass
+                with self._cond:
+                    self._carrier = None
+                    self._cond.notify_all()
+            return self._send(t, ("error", YasakaniError("request cancelled")))
+        self._log("logits_prefill", t.id)
+        self._send(t, ("done", logits))
+
+    def _logits_step(self, t: Ticket) -> None:
+        st = t.stage
+        owner = st.affinity
+        with self._cond:
+            cancelled = t.cancelled or getattr(owner, "_cancelled", False)
+            owns = self._excl is owner and self._excl_logits
+        if cancelled:
+            if owns:
+                self._release_excl(owner, logits=True)
+            return self._send(t, ("error", YasakaniError("request cancelled")))
+        if not owns:
+            return self._send(t, ("error", RuntimeError("step_logits without prefill_logits")))
+        try:
+            logits = np.array(self.engine.step_logits(int(st.token_id)), copy=True)
+        except Exception as ex:                              # noqa: BLE001
+            self._release_excl(owner, logits=True)
+            return self._send(t, ("error", ex))
+        with self._cond:
+            cancelled = t.cancelled or getattr(owner, "_cancelled", False)
+        if cancelled:
+            self._release_excl(owner, logits=True)
+            return self._send(t, ("error", YasakaniError("request cancelled")))
+        self._send(t, ("done", logits))
+
+    def _logits_end(self, t: Ticket) -> None:
+        self._release_excl(t.stage.affinity, logits=True)
+        self._log("logits_end", t.id)
+        with self._cond:
+            self._send(t, ("done", None))
+            self._cond.notify_all()
 
     # ---- failure and stop ----------------------------------------------------------------------------------------------------
     def _all_tickets(self) -> List[Ticket]:
@@ -1358,7 +1587,19 @@ class Scheduler:
                 s.stream = None
         for t in self._all_tickets():
             self._send(t, ("error", YasakaniError("the server is stopping")))
+        if self._excl_logits and self._error is None:
+            live_drop = getattr(self.engine, "live_drop", None)
+            if callable(live_drop):
+                try:
+                    live_drop()
+                except Exception:                            # noqa: BLE001  stopping anyway
+                    pass
         cm, self._vis_cm = self._vis_cm, None
+        with self._cond:
+            self._excl = None
+            self._excl_vis = False
+            self._excl_logits = False
+            self._cond.notify_all()
         if cm is not None and self._error is None:
             try:
                 cm.__exit__(None, None, None)
@@ -1366,6 +1607,9 @@ class Scheduler:
                 pass
         self._free_saved()
         self._count()
+
+
+SlotScheduler = Scheduler
 
 
 class ScheduledEngine:
@@ -1392,6 +1636,9 @@ class ScheduledEngine:
         self._keep_s = 0.0                                   # close(keep_s): its last stream is kept this long for the next turn
         self._t_closed = 0.0                                 # when it closed (perf_counter)
         self._last_n = 0                                     # the tokens of its last stream (the prompt and the ids of its last stage)
+        self._cancelled = False
+        self._has_logits = False
+        self._logits_end_ticket: Optional[Ticket] = None
 
     @property
     def max_ctx(self) -> int:
@@ -1399,7 +1646,7 @@ class ScheduledEngine:
 
     @property
     def pack(self):
-        return self.engine.pack
+        return getattr(self.engine, "pack", None)
 
     @property
     def suppressed_ids(self):
@@ -1407,20 +1654,59 @@ class ScheduledEngine:
 
     @property
     def supports_visual(self) -> bool:
-        return self.engine.supports_visual
+        return bool(getattr(self.engine, "supports_visual", False))
+
+    @property
+    def supports_logits(self) -> bool:
+        return (callable(getattr(self.engine, "prefill_logits", None))
+                and callable(getattr(self.engine, "step_logits", None))
+                and bool(getattr(self.engine, "supports_logits", True)))
+
+    @property
+    def default_stop_ids(self) -> Tuple[int, ...]:
+        return _engine_default_stop_ids(self.engine)
+
+    @property
+    def context_margin(self) -> int:
+        return _engine_context_margin(self.engine)
+
+    def normalize_sampling(self, s: Sampling) -> Sampling:
+        return _engine_normalize_sampling(self.engine, s)
+
+    def resolve_stop_pair(self, stop_ids: Optional[Sequence[int]]) -> Tuple[int, ...]:
+        return _engine_resolve_stop_pair(self.engine, stop_ids)
 
     def plan(self, n_prompt: int, max_new: int) -> int:
         return self.engine.plan(n_prompt, max_new)
 
     def set_sampling(self, s: Sampling) -> Sampling:
         """The request's sampling (with its seed), used by all of its stages."""
-        self.sampling = s.normalized()
+        self.sampling = _engine_normalize_sampling(self.engine, s)
         return self.sampling
 
     def cancel(self) -> None:
+        self._cancelled = True
         t = self._ticket
         if t is not None:
             t.cancel()
+        else:
+            cond = getattr(self._sched, "_cond", None)
+            if cond is None:
+                self._has_logits = False
+                return
+            with cond:
+                if (self._sched._excl is self and self._sched._excl_logits
+                        and not self._sched._stop and self._sched._error is None
+                        and (self._logits_end_ticket is None or self._logits_end_ticket.closed)):
+                    end_t = Ticket(Stage([], 0, None, None, self, None, "logits_end", later=True), self._sched)
+                    self._sched._waiting.append(end_t)
+                    self._logits_end_ticket = end_t
+                    cond.notify_all()
+                self._has_logits = False
+
+    def reset(self) -> None:
+        """Release any held exclusive carrier logits session for this request."""
+        self.end_logits()
 
     def close(self, keep_s: float = 0.0, *, next_turn: bool = False) -> None:
         """The request is done (close it before its answer goes out: its next turn may come at once).  ``next_turn`` (an answer whose
@@ -1428,6 +1714,7 @@ class ScheduledEngine:
         continues it (read first, as a later stage is), as long as the scheduler keeps such a stream of its length
         (:meth:`Scheduler.turn_keep_s`); ``keep_s`` > 0 gives that time instead.  The first such request claims the stream, which then
         stays kept until that request is served."""
+        self.end_logits()
         if self._open:
             if next_turn and keep_s <= 0.0 and self._last_n > 0:
                 keep_s = self._sched.turn_keep_s(self._last_n)
@@ -1510,7 +1797,7 @@ class ScheduledEngine:
             raise failure
         return r
 
-    def generate(self, prompt: Sequence[int], max_new: int, *, stop_ids: Optional[Sequence[int]] = EOS_IDS,
+    def generate(self, prompt: Sequence[int], max_new: int, *, stop_ids: Optional[Sequence[int]] = _DEFAULT_STOPS,
                  on_tokens: Optional[Callable[[np.ndarray], None]] = None, spec: Optional[Dict[str, int]] = None,
                  poll_s: Optional[float] = None, frontier: bool = False) -> GenResult:
         """As :meth:`Engine.generate`.  The request's later stages (a prompt that continues an earlier stage of this request) continue
@@ -1519,13 +1806,87 @@ class ScheduledEngine:
             raise ValueError("per-request speculation settings are not used when requests are served in parallel")
         if frontier:
             raise ValueError("the frontier form is the scheduler's own")
+        if self._has_logits:
+            self.end_logits()
+        self._cancelled = False
         p = [int(x) for x in np.asarray(prompt, dtype=np.int64).ravel()]
         limit = self.engine.plan(len(p), max_new) + 1          # raises as on the single path
-        st = Stage(p, int(max_new), None if stop_ids is None else tuple(int(x) for x in stop_ids),
-                   self.sampling or Sampling().normalized(), self)
+        resolved_stops = (_engine_default_stop_ids(self.engine) if stop_ids is _DEFAULT_STOPS
+                          else (None if stop_ids is None else tuple(int(x) for x in stop_ids)))
+        st = Stage(p, int(max_new), resolved_stops,
+                   self.sampling or _engine_normalize_sampling(self.engine, Sampling()), self)
         r = self._wait(self._submit(st), on_tokens, limit)
         self.results.append(r)
         return r
+
+    def prefill_logits(self, ids: Sequence[int], reset: bool = True) -> np.ndarray:
+        """Acquire exclusive carrier logits access, prefill ``ids``, and return a copy of the next-token float32 logits."""
+        if not self.supports_logits:
+            raise YasakaniError("the engine library does not support yskn_prefill / yskn_logits")
+        p = [int(x) for x in np.asarray(ids, dtype=np.int64).ravel()]
+        if not p:
+            raise ValueError("prefill_logits requires at least one token id")
+        if reset:
+            self._cancelled = False
+        t = self._submit(Stage(p, 0, None, None, self, None, "logits_prefill", reset=bool(reset)))
+        try:
+            logits = self._wait(t)
+        except BaseException:
+            need_end = False
+            with self._sched._cond:
+                if t.acquired or (self._sched._excl is self and self._sched._excl_logits):
+                    need_end = True
+                elif not t.closed:
+                    t._cancel.set()
+                    self._sched._cond.notify_all()
+            if need_end:
+                self._has_logits = True
+                self.end_logits()
+            raise
+        self._has_logits = True
+        return logits
+
+    def step_logits(self, token_id: int) -> np.ndarray:
+        """Advance the exclusive carrier logits state by ``token_id`` and return a copy of the next-token float32 logits."""
+        if not self.supports_logits:
+            raise YasakaniError("the engine library does not support yskn_prefill / yskn_logits")
+        if self._cancelled:
+            if self._has_logits:
+                self.end_logits()
+            raise YasakaniError("request cancelled")
+        t = self._submit(Stage([], 0, None, None, self, None, "logits_step", token_id=int(token_id)))
+        try:
+            return self._wait(t)
+        except BaseException:
+            self.end_logits()
+            raise
+
+    def end_logits(self) -> None:
+        """Release exclusive carrier logits access (re-entrant safe: preserves active ``visual_input`` lock on the same owner)."""
+        cond = getattr(self._sched, "_cond", None)
+        if cond is None:
+            self._has_logits = False
+            self._logits_end_ticket = None
+            return
+        with cond:
+            self._has_logits = False
+            if self._sched._stop or self._sched._error is not None:
+                self._logits_end_ticket = None
+                return
+            if self._logits_end_ticket is not None and not self._logits_end_ticket.closed:
+                t = self._logits_end_ticket
+            elif self._sched._excl is self and self._sched._excl_logits:
+                t = Ticket(Stage([], 0, None, None, self, None, "logits_end", later=True), self._sched)
+                self._sched._waiting.append(t)
+                self._logits_end_ticket = t
+                cond.notify_all()
+            else:
+                self._logits_end_ticket = None
+                return
+            while not t.closed and not self._sched._stop and self._sched._error is None:
+                cond.wait(0.05)
+            if self._logits_end_ticket is t:
+                self._logits_end_ticket = None
 
     @contextmanager
     def visual_input(self, features, slots, positions=None, delta=0, n_prompt=None):
@@ -1543,7 +1904,7 @@ class ScheduledEngine:
         finally:
             need_end = False
             with self._sched._cond:
-                if t.acquired or self._sched._excl is self:
+                if t.acquired or (self._sched._excl is self and self._sched._excl_vis):
                     need_end = True
                 elif not t.closed:
                     t._cancel.set()

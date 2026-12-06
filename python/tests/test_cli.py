@@ -471,23 +471,25 @@ class V063CliRegressionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Qwen4 folder rejected by report
+            # Qwen4 folder is unlocked for report (widecheck capability marked skipped, not rejected as Qwen3.8-only)
             q4 = root / "q4"
             q4.mkdir()
             (q4 / "yasakani.json").write_text(json.dumps({"architecture": "qwen4_moe"}), encoding="utf-8")
-            args = cli.build_parser().parse_args(["report", str(q4)])
-            with self.assertRaisesRegex(YasakaniError, "Qwen3.8-27B"):
-                report.run_report(args)
+            self.assertEqual(report._detect_report_target(q4), ("qwen4", "qwen4"))
+            spec_q4, caps_q4 = report.capabilities_for("qwen4")
+            self.assertFalse(spec_q4.supports_wide)
+            self.assertTrue(caps_q4["supports_editbench"])
 
-            # Gemma 4 folder rejected by report AND rejects --mmproj in _open_stack
+            # Gemma 4 folder is unlocked for report (widecheck skipped) AND still rejects --mmproj in _open_stack
             g4 = root / "g4"
             g4.mkdir()
             for fn in ("gemma4_31b_k6.yskn", "gemma4_bdraft2_k8.yskn", "tokenizer.json", "tokenizer_config.json"):
                 (g4 / fn).write_bytes(b"x")
             (g4 / "yasakani.json").write_text(json.dumps({"architecture": "gemma4"}), encoding="utf-8")
-            args_r = cli.build_parser().parse_args(["report", str(g4)])
-            with self.assertRaisesRegex(YasakaniError, "Gemma 4"):
-                report.run_report(args_r)
+            self.assertEqual(report._detect_report_target(g4), ("gemma4", "gemma4"))
+            spec_g4, caps_g4 = report.capabilities_for("gemma4")
+            self.assertFalse(spec_g4.supports_wide)
+            self.assertTrue(caps_g4["supports_editbench"])
             args_v = cli.build_parser().parse_args(["serve", str(g4), "--mmproj", "mm.gguf"])
             with self.assertRaisesRegex(YasakaniError, "Gemma 4"):
                 cli._open_stack(args_v, warm=False)
