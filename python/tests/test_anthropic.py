@@ -15,6 +15,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from unittest import mock
 
 import numpy as np
 from jinja2.ext import loopcontrols
@@ -22,6 +23,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from tests import support
 from yasakani import anthropic
+from yasakani import server as ysrv
 from yasakani.chat import ChatRunner, RequestError, Usage
 from yasakani.runtime import EOS_IDS, IM_START
 from yasakani.sched import QueueFull, Scheduler
@@ -166,6 +168,34 @@ def _parse_sse(raw: bytes) -> List[Tuple[str, dict]]:
         if ev_name is not None and ev_data is not None:
             events.append((ev_name, json.loads(ev_data)))
     return events
+
+
+def _read_http_response(sock: socket.socket, buf: bytearray) -> Tuple[int, dict, bytes]:
+    """Read one complete HTTP/1.1 response (status, headers, Content-Length body) from ``sock``."""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise AssertionError(f"unexpected EOF reading HTTP headers; buffer={bytes(buf)!r}")
+        buf.extend(chunk)
+    head_end = buf.index(b"\r\n\r\n")
+    head_bytes = bytes(buf[:head_end])
+    del buf[: head_end + 4]
+    lines = head_bytes.decode("latin-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    cl = int(headers.get("content-length", "0"))
+    while len(buf) < cl:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise AssertionError(f"unexpected EOF reading HTTP body ({len(buf)}/{cl} bytes)")
+        buf.extend(chunk)
+    body = bytes(buf[:cl])
+    del buf[:cl]
+    return status, headers, body
 
 
 class AnthropicStubIntegrationTests(unittest.TestCase):
@@ -573,7 +603,9 @@ class AnthropicStubIntegrationTests(unittest.TestCase):
         ).encode("ascii") + body)
         got = b""
         while got.count(b"event: content_block_delta") < 2:
-            got += s.recv(4096)
+            chunk = s.recv(4096)
+            self.assertTrue(chunk, f"unexpected EOF waiting for SSE deltas; received={got!r}")
+            got += chunk
         s.close()
 
         t0 = time.time()
@@ -620,6 +652,94 @@ class AnthropicStubIntegrationTests(unittest.TestCase):
         self.assertEqual(evs[0][0], "message_start")
         self.assertEqual(evs[-1][0], "message_stop")
         self.stub.model(self.engine, on=False, eos_every=0, vocab=64)
+
+    def test_disable_parallel_tool_use_enforces_single_call(self):
+        self.start()
+        tools = [
+            {
+                "name": "get_weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+            }
+        ]
+        two_calls = (
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nOsaka\n</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>"
+        )
+
+        # Non-streaming with disable_parallel_tool_use=True stops after the first call
+        self.stub.push(self.ids(two_calls) + [EOS])
+        status, _, raw = self.post("/v1/messages", {
+            "model": "qwen3.8-27b",
+            "max_tokens": 512,
+            "seed": 42,
+            "tools": tools,
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
+            "messages": [{"role": "user", "content": "Weather in Osaka and Tokyo?"}],
+        })
+        self.assertEqual(status, 200, raw)
+        msg = json.loads(raw.decode("utf-8"))
+        self.assertEqual(msg["stop_reason"], "tool_use")
+        self.assertIsNone(msg["stop_sequence"])
+        self.assertEqual(len(msg["content"]), 1)
+        self.assertEqual(msg["content"][0]["name"], "get_weather")
+        self.assertEqual(msg["content"][0]["input"], {"city": "Osaka"})
+
+        # Streaming with disable_parallel_tool_use=True emits only the first tool_use block
+        self.stub.clear_scripts()
+        self.stub.push(self.ids(two_calls) + [EOS])
+        status, _, raw = self.post("/v1/messages", {
+            "model": "qwen3.8-27b",
+            "max_tokens": 512,
+            "seed": 42,
+            "stream": True,
+            "tools": tools,
+            "tool_choice": {"type": "any", "disable_parallel_tool_use": True},
+            "messages": [{"role": "user", "content": "Weather in Osaka and Tokyo?"}],
+        })
+        self.assertEqual(status, 200, raw)
+        events = _parse_sse(raw)
+        starts = [p for ev, p in events if ev == "content_block_start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["content_block"]["name"], "get_weather")
+        self.assertEqual(events[-2][1]["delta"]["stop_reason"], "tool_use")
+
+        # disable_parallel_tool_use=True with type="auto" and plain text still ends normally
+        self.stub.clear_scripts()
+        self.stub.push(self.ids("No tool needed.") + [EOS])
+        status, _, raw = self.post("/v1/messages", {
+            "model": "qwen3.8-27b",
+            "max_tokens": 128,
+            "tools": tools,
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
+            "messages": [{"role": "user", "content": "Just say hi"}],
+        })
+        self.assertEqual(status, 200, raw)
+        msg_text = json.loads(raw.decode("utf-8"))
+        self.assertEqual(msg_text["stop_reason"], "end_turn")
+        self.assertEqual(msg_text["content"], [{"type": "text", "text": "No tool needed."}])
+
+    def test_sse_keepalive_comments_on_messages_stream(self):
+        self.start()
+        self.stub.push(self.ids("hi") + self.ids("!") + [EOS])
+        self.stub.delay_us(60000)
+        with mock.patch.object(ysrv, "SSE_KEEPALIVE_INTERVAL_S", 0.03), \
+             mock.patch.object(ysrv, "SSE_CANCEL_POLL_S", 0.03):
+            status, _, raw = self.post("/v1/messages", {
+                "model": "qwen3.8-27b",
+                "max_tokens": 32,
+                "stream": True,
+                "messages": [{"role": "user", "content": "slow stream"}],
+            })
+        self.assertEqual(status, 200, raw)
+        frames = [f for f in raw.decode("utf-8").split("\n\n") if f]
+        keepalives = [f for f in frames if f == ": keepalive"]
+        self.assertGreaterEqual(len(keepalives), 1, frames)
+        self.assertTrue(frames[-1].startswith("event: message_stop\n"), frames[-1])
+        events = _parse_sse(raw)
+        self.assertEqual(events[0][0], "message_start")
+        self.assertEqual(events[-1][0], "message_stop")
+        deltas = [p["delta"]["text"] for ev, p in events if ev == "content_block_delta"]
+        self.assertEqual("".join(deltas), "hi!")
 
 
 class AnthropicTranslationAndErrorTests(unittest.TestCase):
@@ -728,12 +848,15 @@ class AnthropicTranslationAndErrorTests(unittest.TestCase):
             f"x-api-key: s3cret\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n"
         ).encode("ascii") + payload
         with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            buf = bytearray()
             s.sendall(unauth)
-            r1 = s.recv(4096)
-            self.assertIn(b"401", r1.splitlines()[0])
+            st1, _, b1 = _read_http_response(s, buf)
+            self.assertEqual(st1, 401)
+            self.assertEqual(json.loads(b1.decode("utf-8"))["error"]["type"], "authentication_error")
             s.sendall(authed)
-            r2 = s.recv(4096)
-            self.assertIn(b"200", r2.splitlines()[0])
+            st2, _, b2 = _read_http_response(s, buf)
+            self.assertEqual(st2, 200)
+            self.assertEqual(json.loads(b2.decode("utf-8"))["type"], "message")
 
         # Other Anthropic error statuses: 403, 404, 413, 503 loading
         code, raw = self._req(port, "POST", "/v1/messages", valid_body, headers={"x-api-key": "s3cret"}, host=f"evil.example:{port}")
@@ -815,6 +938,18 @@ class AnthropicTranslationAndErrorTests(unittest.TestCase):
         msg = json.loads(raw.decode("utf-8"))
         self.assertEqual(msg["content"][0], {"type": "thinking", "thinking": "", "signature": ""})
         self.assertEqual(msg["content"][1], {"type": "text", "text": "public answer"})
+
+    def test_json_null_and_non_object_bodies_return_400_without_hanging(self):
+        _, _, _, port = self._start_mock_server()
+        for path in ("/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions"):
+            for payload in (b"null", b"[]", b"123", b'"str"'):
+                code, raw = self._req(port, "POST", path, payload)
+                self.assertEqual(code, 400, (path, payload, raw))
+                err = json.loads(raw.decode("utf-8"))
+                self.assertIn("JSON object", err["error"]["message"])
+                if path.startswith("/v1/messages"):
+                    self.assertEqual(err["type"], "error")
+                    self.assertEqual(err["error"]["type"], "invalid_request_error")
 
     def test_base64_and_url_images_and_tool_result_images(self):
         # Vision off -> 400 Anthropic error

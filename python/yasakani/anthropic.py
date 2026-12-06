@@ -65,8 +65,15 @@ def usage_payload(prompt_tokens: int, output_tokens: int, cached_tokens: int) ->
     }
 
 
-def stop_reason_and_sequence(usage: Usage, *, has_tool_calls: bool = False) -> Tuple[str, Optional[str]]:
+def stop_reason_and_sequence(
+    usage: Usage,
+    *,
+    has_tool_calls: bool = False,
+    single_tool_stopped: bool = False,
+) -> Tuple[str, Optional[str]]:
     """Map YASAKANI ``Usage`` to Anthropic ``(stop_reason, stop_sequence)``."""
+    if single_tool_stopped and has_tool_calls:
+        return "tool_use", None
     if usage.finish == "length":
         return "max_tokens", None
     if usage.finish == "tool_calls" or (has_tool_calls and usage.finish == "stop"):
@@ -247,7 +254,7 @@ def _translate_messages(messages: Any, system_text: Optional[str]) -> List[dict]
     return out
 
 
-def _translate_tools(tools: Any, tool_choice: Any) -> Tuple[Optional[List[dict]], Optional[str]]:
+def _translate_tools(tools: Any, tool_choice: Any) -> Tuple[Optional[List[dict]], Optional[str], bool]:
     cleaned: Optional[List[dict]] = None
     if tools is not None:
         if not isinstance(tools, list):
@@ -275,7 +282,7 @@ def _translate_tools(tools: Any, tool_choice: Any) -> Tuple[Optional[List[dict]]
         cleaned = clean_tools(raw_tools)
 
     if tool_choice is None:
-        return cleaned, None
+        return cleaned, None, False
     if not isinstance(tool_choice, dict):
         raise RequestError("tool_choice must be an object")
     disable_parallel = tool_choice.get("disable_parallel_tool_use", False)
@@ -283,13 +290,13 @@ def _translate_tools(tools: Any, tool_choice: Any) -> Tuple[Optional[List[dict]]
         raise RequestError("tool_choice.disable_parallel_tool_use must be a boolean")
     kind = tool_choice.get("type")
     if kind == "auto":
-        return cleaned, None
+        return cleaned, None, disable_parallel
     if kind == "none":
-        return None, None
+        return None, None, False
     if kind == "any":
         if not cleaned:
             raise RequestError("tool_choice 'any' needs tools")
-        return cleaned, "required"
+        return cleaned, "required", disable_parallel
     if kind == "tool":
         name = tool_choice.get("name")
         if not isinstance(name, str) or not name:
@@ -297,7 +304,7 @@ def _translate_tools(tools: Any, tool_choice: Any) -> Tuple[Optional[List[dict]]
         filtered = [t for t in (cleaned or []) if t["function"]["name"] == name]
         if not filtered:
             raise RequestError(f"tool_choice names a tool that is not in tools: {json.dumps(name)[:80]}")
-        return filtered, "required"
+        return filtered, "required", disable_parallel
     raise RequestError("tool_choice.type must be auto, any, none, or tool")
 
 
@@ -432,7 +439,7 @@ def parse_messages_request(
         vision_problem=getattr(cfg, "vision_problem", ""),
     )
 
-    tools, tool_choice = _translate_tools(body.get("tools"), body.get("tool_choice"))
+    tools, tool_choice, disable_parallel_tool_use = _translate_tools(body.get("tools"), body.get("tool_choice"))
     thinking_budget, kw, response_format, omitted_thinking = _translate_thinking_and_output(body, cfg)
 
     seed = body.get("seed")
@@ -457,6 +464,7 @@ def parse_messages_request(
     opts = {
         "stream": stream,
         "omitted_thinking": omitted_thinking,
+        "disable_parallel_tool_use": disable_parallel_tool_use,
         "model": model,
     }
     return params, opts
@@ -503,6 +511,24 @@ def _tool_args_dict(item: dict) -> dict:
     return {}
 
 
+class _SingleToolGate:
+    """Stop after the first emitted ``tool_call`` when ``disable_parallel_tool_use`` is active."""
+
+    def __init__(self, enabled: bool = False, on_limit: Optional[Callable[[], None]] = None):
+        self.enabled = bool(enabled)
+        self._on_limit = on_limit
+        self.stopped = False
+
+    def allow(self) -> bool:
+        return not self.stopped
+
+    def mark_tool_call(self) -> None:
+        if self.enabled and not self.stopped:
+            self.stopped = True
+            if self._on_limit is not None:
+                self._on_limit()
+
+
 class AnthropicStream:
     """Incremental block sequencer emitting Anthropic Messages SSE events."""
 
@@ -515,6 +541,8 @@ class AnthropicStream:
         prompt_tokens: int,
         seed: Optional[int],
         omitted_thinking: bool = False,
+        disable_parallel_tool_use: bool = False,
+        on_tool_limit: Optional[Callable[[], None]] = None,
     ):
         self._write = write_event
         self._msg_id = msg_id
@@ -522,6 +550,7 @@ class AnthropicStream:
         self._prompt_tokens = max(0, int(prompt_tokens))
         self._seed = seed
         self._omitted_thinking = omitted_thinking
+        self._gate = _SingleToolGate(disable_parallel_tool_use, on_tool_limit)
         self._next_index = 0
         self._open_kind: Optional[str] = None
         self._open_index: Optional[int] = None
@@ -566,6 +595,8 @@ class AnthropicStream:
         return idx
 
     def emit(self, kind: str, item: Any) -> None:
+        if not self._gate.allow():
+            return
         if kind == "reasoning":
             if not item:
                 return
@@ -598,10 +629,15 @@ class AnthropicStream:
                 {"index": idx, "delta": {"type": "input_json_delta", "partial_json": json.dumps(args, ensure_ascii=False)}},
             )
             self._write("content_block_stop", {"index": idx})
+            self._gate.mark_tool_call()
 
     def finish(self, usage: Usage) -> None:
         self._close_open()
-        stop_reason, stop_seq = stop_reason_and_sequence(usage, has_tool_calls=self._tool_idx > 0)
+        stop_reason, stop_seq = stop_reason_and_sequence(
+            usage,
+            has_tool_calls=self._tool_idx > 0,
+            single_tool_stopped=self._gate.stopped,
+        )
         self._write(
             "message_delta",
             {
@@ -615,15 +651,27 @@ class AnthropicStream:
 class AnthropicCollector:
     """Coalesce runner emissions into an Anthropic non-streaming ``message`` object."""
 
-    def __init__(self, *, msg_id: str, model: str, seed: Optional[int], omitted_thinking: bool = False):
+    def __init__(
+        self,
+        *,
+        msg_id: str,
+        model: str,
+        seed: Optional[int],
+        omitted_thinking: bool = False,
+        disable_parallel_tool_use: bool = False,
+        on_tool_limit: Optional[Callable[[], None]] = None,
+    ):
         self._msg_id = msg_id
         self._model = model
         self._seed = seed
         self._omitted_thinking = omitted_thinking
+        self._gate = _SingleToolGate(disable_parallel_tool_use, on_tool_limit)
         self._blocks: List[dict] = []
         self._tool_idx = 0
 
     def emit(self, kind: str, item: Any) -> None:
+        if not self._gate.allow():
+            return
         if kind == "reasoning":
             if not item:
                 return
@@ -651,9 +699,14 @@ class AnthropicCollector:
                     "input": _tool_args_dict(item),
                 }
             )
+            self._gate.mark_tool_call()
 
     def message(self, usage: Usage) -> dict:
-        stop_reason, stop_seq = stop_reason_and_sequence(usage, has_tool_calls=self._tool_idx > 0)
+        stop_reason, stop_seq = stop_reason_and_sequence(
+            usage,
+            has_tool_calls=self._tool_idx > 0,
+            single_tool_stopped=self._gate.stopped,
+        )
         return {
             "id": self._msg_id,
             "type": "message",

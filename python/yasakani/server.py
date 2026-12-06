@@ -758,6 +758,9 @@ def make_handler(state: ApiState):
             except (json.JSONDecodeError, UnicodeDecodeError):
                 self._error(400, "the request body is not valid JSON")
                 return None
+            if not isinstance(body, dict):
+                self._error(400, "the request body must be a JSON object")
+                return None
             if not cfg.sampling_defaults and getattr(runner, "sampling_defaults", None):
                 cfg.sampling_defaults = dict(runner.sampling_defaults)
             return body
@@ -820,7 +823,7 @@ def make_handler(state: ApiState):
             return reply_fn(runner, body, params, prepared, sched=state.sched)
 
         def _execute_reply(self, runner: ChatRunner, params: ChatParams, prepared, *, stream: bool, sched,
-                           make_stream=None, on_emit=None, on_finish=None) -> bool:
+                           make_stream=None, on_emit=None, on_finish=None, cancel_ref=None) -> bool:
             started = [False]
             write_lock = threading.RLock()
             last_write = [time.monotonic()]
@@ -849,6 +852,8 @@ def make_handler(state: ApiState):
                 from .sched import ScheduledEngine
                 # Keep disconnect detection active both while queued/prefilling and during long silent/buffered phases.
                 eng = ScheduledEngine(sched, client_gone=is_client_gone)
+            if cancel_ref is not None:
+                cancel_ref[0] = getattr(eng if eng is not None else getattr(runner, "engine", None), "cancel", None)
 
             def generated(u):
                 """The request generates nothing more: its view of the scheduler is closed before the end of the answer goes out (the
@@ -857,7 +862,7 @@ def make_handler(state: ApiState):
                 ScheduledEngine.close and Scheduler.turn_keep_s."""
                 if eng is not None and not closed[0]:
                     closed[0] = True
-                    eng.close(next_turn=u.finish == "tool_calls")
+                    eng.close(next_turn=not disconnected.is_set() and u.finish == "tool_calls")
 
             def _reset_single_engine() -> None:
                 if eng is None:
@@ -1090,7 +1095,14 @@ def make_handler(state: ApiState):
             msg_id = "msg_" + uuid.uuid4().hex[:24]
             stream = bool(opts.get("stream"))
             omitted_thinking = bool(opts.get("omitted_thinking"))
+            disable_parallel = bool(opts.get("disable_parallel_tool_use"))
             prompt_tokens = len(prepared[0]) if prepared is not None else 0
+            cancel_ref = [None]
+
+            def cancel_active():
+                fn = cancel_ref[0]
+                if callable(fn):
+                    fn()
 
             if stream:
                 def make_stream(send_sse):
@@ -1101,6 +1113,7 @@ def make_handler(state: ApiState):
                     sw = anthropic.AnthropicStream(
                         write_sse, msg_id=msg_id, model=cfg.model_id, prompt_tokens=prompt_tokens,
                         seed=params.seed, omitted_thinking=omitted_thinking,
+                        disable_parallel_tool_use=disable_parallel, on_tool_limit=cancel_active,
                     )
 
                     def on_start():
@@ -1114,15 +1127,19 @@ def make_handler(state: ApiState):
                         lambda code, msg: write_sse("error", {"error": anthropic.error_payload(code, msg)["error"]}),
                     )
 
-                return self._execute_reply(runner, params, prepared, stream=True, sched=sched, make_stream=make_stream)
-
+                return self._execute_reply(
+                    runner, params, prepared, stream=True, sched=sched,
+                    make_stream=make_stream, cancel_ref=cancel_ref,
+                )
             collector = anthropic.AnthropicCollector(
                 msg_id=msg_id, model=cfg.model_id, seed=params.seed, omitted_thinking=omitted_thinking,
+                disable_parallel_tool_use=disable_parallel, on_tool_limit=cancel_active,
             )
             return self._execute_reply(
                 runner, params, prepared, stream=False, sched=sched,
                 on_emit=collector.emit,
                 on_finish=lambda u: self._json(200, collector.message(u)),
+                cancel_ref=cancel_ref,
             )
 
     return Handler
