@@ -33,7 +33,7 @@ __host__ __device__ __forceinline__ float bits_to_f32(uint32_t u) {
   return __uint_as_float(u);
 #else
   float f = 0.0f;
-  std::memcpy(&f, &u, sizeof(float));
+  __builtin_memcpy(&f, &u, sizeof(float));
   return f;
 #endif
 }
@@ -43,7 +43,7 @@ __host__ __device__ __forceinline__ uint32_t f32_to_bits(float f) {
   return __float_as_uint(f);
 #else
   uint32_t u = 0;
-  std::memcpy(&u, &f, sizeof(uint32_t));
+  __builtin_memcpy(&u, &f, sizeof(uint32_t));
   return u;
 #endif
 }
@@ -156,7 +156,7 @@ __host__ __device__ __forceinline__ __half_raw __nv_cvt_fp8_to_halfraw(
                             ? yskn_fp8_detail::e4m3_to_f16_bits(x)
                             : yskn_fp8_detail::e5m2_to_f16_bits(x);
   __half_raw r{};
-  std::memcpy(&r, &bits, sizeof(bits));
+  __builtin_memcpy(&r, &bits, sizeof(bits));
   return r;
 }
 
@@ -171,7 +171,7 @@ __host__ __device__ __forceinline__ __half2_raw __nv_cvt_fp8x2_to_halfraw2(
       (fp8_interpretation == __NV_E4M3) ? yskn_fp8_detail::e4m3_to_f16_bits(b1)
                                         : yskn_fp8_detail::e5m2_to_f16_bits(b1)};
   __half2_raw r{};
-  std::memcpy(&r, bits, sizeof(bits));
+  __builtin_memcpy(&r, bits, sizeof(bits));
   return r;
 }
 

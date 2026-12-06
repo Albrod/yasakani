@@ -119,6 +119,14 @@ if(YSKN_HIP)
   target_include_directories(yskn BEFORE PRIVATE src/hip/compat)
   target_include_directories(yskn PRIVATE "${ROCM_ROOT}/include")
   target_compile_definitions(yskn PRIVATE __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
+  # --rocm-path alone does not always resolve the ROCm device library (the amdgcn bitcode): on the Windows
+  # ROCm SDK layout (ROCM_ROOT=_rocm_sdk_core) clang stops with "cannot find ROCm device library; provide
+  # its path via '--rocm-path' or '--rocm-device-lib-path'". Pass the bitcode directory explicitly when it
+  # exists, so the same CMakeLists builds against a Linux /opt/rocm and a Windows SDK layout alike.
+  set(_YSKN_HIP_DEVLIB_FLAGS "")
+  if(EXISTS "${ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+    set(_YSKN_HIP_DEVLIB_FLAGS "--rocm-device-lib-path=${ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+  endif()
   set(_HIP_ARCH_FLAGS "")
   set(_YSKN_HIP_ALL_GFX12 ON)
   foreach(arch IN LISTS YSKN_HIP_ARCHITECTURES)
@@ -135,7 +143,7 @@ if(YSKN_HIP)
   endif()
   set_source_files_properties(${YSKN_GPU_SRCS} PROPERTIES
     LANGUAGE CXX
-    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};${_YSKN_HIP_DEVLIB_FLAGS};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
   )
   set_source_files_properties(${YSKN_HOST_SRCS} PROPERTIES
     COMPILE_OPTIONS "-O3;-Wno-unused-result"
@@ -246,13 +254,13 @@ if(YSKN_WITH_QWEN4)
     endif()
     set_source_files_properties(${YSKN_Q4_GPU_SRCS} PROPERTIES
       LANGUAGE CXX
-      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;${_YSKN_Q4_RDNA4_INCLUDE};-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};${_YSKN_HIP_DEVLIB_FLAGS};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;${_YSKN_Q4_RDNA4_INCLUDE};-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
     )
     if(_YSKN_HIP_ALL_GFX12)
       # The host engine picks its kernels from the compute capability that q4_hip.h reports, so it is compiled the same way.
       set_source_files_properties(${YSKN_Q4_HOST_SRCS} PROPERTIES
         LANGUAGE CXX
-        COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;${_YSKN_Q4_RDNA4_INCLUDE};-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+        COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};${_YSKN_HIP_DEVLIB_FLAGS};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;${_YSKN_Q4_RDNA4_INCLUDE};-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
       )
     else()
       set_source_files_properties(${YSKN_Q4_HOST_SRCS} PROPERTIES
@@ -414,11 +422,11 @@ if(YSKN_HIP_INK2)
   endif()
   set_source_files_properties(${YSKN_INK2_GPU_STRICT_SRCS} PROPERTIES
     LANGUAGE CXX
-    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};${_YSKN_HIP_DEVLIB_FLAGS};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-ffp-contract=off;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
   )
   set_source_files_properties(${YSKN_INK2_GPU_FAST_SRCS} PROPERTIES
     LANGUAGE CXX
-    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+    COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};${_YSKN_HIP_DEVLIB_FLAGS};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;-O3;-fvisibility=hidden;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
   )
   set_source_files_properties(${YSKN_INK2_HOST_SRCS} PROPERTIES
     COMPILE_OPTIONS "-O2;-fvisibility=hidden;-ffp-contract=off;-Wno-unused-result"
