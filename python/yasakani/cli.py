@@ -669,7 +669,7 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         eng.close()
         raise
     _say("model ready in %.0f s (context %d tokens)" % (time.time() - t0, eng.max_ctx))
-    note = _gpu_memory_warning(det.gpu.index if det.gpu else (0 if len(det.gpus) < 2 else None))    # nvidia-smi's row, when it is known
+    note = _gpu_memory_warning(det.gpu.index if det.gpu else (det.gpus[0].index if len(det.gpus) == 1 else None))    # nvidia-smi's row, when it is known
     if note:
         _say(note)
     return pack, eng, fmt, runner
@@ -2057,7 +2057,7 @@ def _qwen4_open_stack(args, *, warm: bool = True):
     _say("model ready in %.1f s (context %d tokens, KV=%s %d B/tok, PLE=%s%s)" % (
         time.time() - t0, eng.max_ctx, plan.kv_mode_name, eng.kv_bytes_per_tok, eng.ple_mode_name,
         ", loop=T%d" % loop_passes if loop_passes > 1 else ""))
-    note = _gpu_memory_warning(det.gpu.index if det.gpu else (0 if len(det.gpus) < 2 else None))
+    note = _gpu_memory_warning(det.gpu.index if det.gpu else (det.gpus[0].index if len(det.gpus) == 1 else None))
     if note:
         _say(note)
     return info, eng, fmt, runner, plan
