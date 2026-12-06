@@ -36,7 +36,7 @@ __host__ __device__ __forceinline__ uint32_t f32_to_bits(float f) {
   return __float_as_uint(f);
 #else
   uint32_t u = 0;
-  std::memcpy(&u, &f, sizeof(uint32_t));
+  __builtin_memcpy(&u, &f, sizeof(uint32_t));
   return u;
 #endif
 }
@@ -77,7 +77,7 @@ __host__ __device__ __forceinline__ __half_raw __nv_cvt_fp4_to_halfraw(
   static_assert(sizeof(__half_raw) == sizeof(uint16_t), "__half_raw size mismatch");
   const uint16_t bits = yskn_fp4_detail::e2m1_to_f16_bits(static_cast<uint32_t>(x) & 0x0Fu);
   __half_raw r{};
-  std::memcpy(&r, &bits, sizeof(bits));
+  __builtin_memcpy(&r, &bits, sizeof(bits));
   return r;
 }
 
@@ -88,7 +88,7 @@ __host__ __device__ __forceinline__ __half2_raw __nv_cvt_fp4x2_to_halfraw2(
       yskn_fp4_detail::e2m1_to_f16_bits(static_cast<uint32_t>(x) & 0x0Fu),
       yskn_fp4_detail::e2m1_to_f16_bits((static_cast<uint32_t>(x) >> 4) & 0x0Fu)};
   __half2_raw r{};
-  std::memcpy(&r, bits, sizeof(bits));
+  __builtin_memcpy(&r, bits, sizeof(bits));
   return r;
 }
 
