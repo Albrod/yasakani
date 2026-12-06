@@ -159,3 +159,48 @@ class LoopWatchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LongPeriodTests(unittest.TestCase):
+    """Repeating units longer than PERIOD_MAX (a whole sentence or paragraph) are found by the long scan."""
+
+    def setUp(self):
+        self.rng = np.random.default_rng(7)
+
+    def tokens(self, n):
+        return self.rng.integers(100, 30000, size=n).astype(np.int32)
+
+    def test_paragraph_loop_in_the_answer(self):
+        para = self.tokens(130)
+        ids = np.concatenate([self.tokens(500), np.tile(para, 40)])
+        for c in (1, 7, 64, 1000):
+            h = watch(ids, [c] * (len(ids) // c + 2), in_reasoning=False)
+            self.assertIsNotNone(h)
+            where, kind, at, period = h
+            self.assertEqual((where, kind, period), ("answer", "repeat", 130))
+            self.assertLess(at, 500 + 130 * 12)
+
+    def test_paragraph_loop_in_the_thinking(self):
+        ids = np.concatenate([self.tokens(300), np.tile(self.tokens(200), 10)])
+        h = watch(ids, [5] * (len(ids) // 5 + 2), in_reasoning=True)
+        self.assertEqual(h[:2], ("reasoning", "repeat"))
+        self.assertEqual(h[3], 200)
+
+    def test_two_copies_are_not_a_loop(self):
+        block = self.tokens(400)                          # e.g. the same function written twice
+        ids = np.concatenate([self.tokens(300), block, block, self.tokens(1500)])
+        self.assertIsNone(watch(ids, [16] * (len(ids) // 16 + 2), in_reasoning=False))
+
+    def test_varied_text_is_not_a_loop(self):
+        ids = self.tokens(6000)
+        self.assertIsNone(watch(ids, [9] * (len(ids) // 9 + 2), in_reasoning=False))
+
+    def test_short_loops_keep_their_exact_position(self):
+        ids = np.concatenate([self.tokens(400), np.tile(self.tokens(5), 400)])
+        for c in (1, 64):
+            self.assertEqual(watch(ids, [c] * (len(ids) // c + 2), in_reasoning=False),
+                             reference(ids, in_reasoning=False))
+
+    def test_disabled(self):
+        ids = np.concatenate([self.tokens(500), np.tile(self.tokens(130), 40)])
+        self.assertIsNone(watch(ids, [8] * (len(ids) // 8 + 2), in_reasoning=False, loops=False))
