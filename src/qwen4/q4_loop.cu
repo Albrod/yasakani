@@ -843,8 +843,13 @@ __device__ __forceinline__ uint2 q4l_f4_to_h2x2(float4 v) {
   const __half2 h0 = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
   const __half2 h1 = __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
   uint2 pk;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__clang__)
   __builtin_memcpy(&pk.x, &h0, 4);
   __builtin_memcpy(&pk.y, &h1, 4);
+#else
+  std::memcpy(&pk.x, &h0, 4);
+  std::memcpy(&pk.y, &h1, 4);
+#endif
   return pk;
 }
 
