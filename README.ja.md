@@ -6,6 +6,9 @@
 
 YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B** と **Qwen4-35B-A3B**（および試験的に **Inkling-2 Mini**・**Gemma 4 31B**）を高速に動かすローカル推論エンジンです（開発者の実機検証は RTX 5090 のみ）。初回セットアップからブラウザーだけで完結でき、チャット・会話分岐・診断テレメトリ・ファイル添付編集をネット接続なしで使えます。Cursor・Cline・Continue・Claude Code などの開発ツールからも OpenAI 互換 API（`http://127.0.0.1:8765/v1`）でそのまま接続できます。
 
+* **v0.7.1 の主な更新**：
+  * **Qwen4-35B-A3B・Looped-Qwen4 のホスト RAM 会話キャッシュ対応（`serve --conv-cache-mib`・[#65](https://github.com/yasakani-dev/yasakani/pull/65)・[#66](https://github.com/yasakani-dev/yasakani/pull/66)・`@Albrod`）**：`--conv-cache-mib` を汎用契約 `yasakani.conv_cache` へ共通化し、`yskn_qwen4.dll` に状態保存 v3 ABI（`yskn_q4_state_version`・`yskn_q4_state_bytes/save/restore`・`yskn_q4_host_pinned/_free`、計 39 シンボル）を追加しました。GDN・QSA RotG4/BF16・PLE・DFlash2 リング・ハイブリッド先読み履歴に加え、Looped-Qwen4（`--loop T`）の追加パス状態と `<think>` 確定フラグまで丸ごとピン留めホスト RAM へ保存し、読み込み固有 ID と CRC32C を検査した上でビット完全一致で復元します。待機中にクライアントが切断した依頼でエンジン内の会話がリセットされる問題も修正しました。寄稿者 `@Albrod` 氏による RTX 3090（24 GB・Linux・P2＋ドラフター・約 7.4K / 51K / 8.6K の 3 会話×4 ターン）実機報告では、再開時の初回応答待ちが中央値 `2.03 秒`／最大 `14.7 秒` から **中央値 `112.3 ms`／最大 `176.7 ms`** へ短縮し、`12/12` 件の完全一致が確認されています（`--loop 2` 時は中央値 `157.1 ms`。開発者手元の物理実機検証は RTX 5090 のみで RTX 30 / 40 実機は未実測です）。
+  * **Windows ROCm RDNA 4 向け Qwen4 ビルド修正（[#64](https://github.com/yasakani-dev/yasakani/pull/64)・`@Parumezatizu`）＆ `selfcheck` の M=1/M=8 系統基準修正（[#67](https://github.com/yasakani-dev/yasakani/pull/67)・`@Albrod`）**：Windows ROCm SDK 構成で `<ROCM_ROOT>/lib/llvm/amdgcn/bitcode` がある場合に `--rocm-device-lib-path` を自動付与し、HIP/Clang 側デバイス関数の `__builtin_memcpy` 対応を取り込みました（Windows NVCC + MSVC 互換のため `src/qwen4/q4_loop.cu` へ `#if defined(__HIP_PLATFORM_AMD__) || defined(__clang__)` ガードを追加。寄稿者は Windows 11＋ROCm 7.14・RX 9060 XT `gfx1200` で確認、開発者は Linux ROCm 6.4.1 `gfx1201`/`gfx1100` クロスビルドで確認）。また `selfcheck.py` / `report.py` で Qwen4・Inkling-2 の新規参照ファイルに系統基準 `3.0` を書き出し、`0.7.0` 作成・キー欠落の参照ファイルも明示的なカスタム値を壊さずに系統基準で判定するよう修正しています。`yskn_qwen4.dll`（`37,909,504` B）を再ビルドし、`yskn.dll`・`yskn_inkling2.dll`・`yasakani-harness-0.7.0.zip` は `0.7.0` と同一です（取得済みモデルの再取得は不要です）。
 * **v0.7.0 の主な更新**：
   * **Python 推論コア統一・データ駆動カタログ・CLI/API 共通化・汎用 `--parallel`（`python/yasakani/`）**：全 4 モデル系統を共通推論コア（`core/`・12 状態 `TurnOrchestrator` FSM・`ModelRegistry`・`families/*`）へ統一し、Inkling-2 のモンキーパッチ 4 層を全廃しました（ランナー側 `-1,934` 行削減）。データ駆動の `models_catalog.json` と汎用 `ResourcePlanner`（`TP=N`・DGX Spark `sm_121`・16 GB 自動先読み余白保護・Arm64 ページキャッシュ解放）も導入しています。あわせて宣言的オプション検査の `cli_common`（全 4 系統の非対応フラグを事前検出）、`api_common`（`AnthropicResponder` 統合と `/v1/responses` の `parallel_tool_calls=False` 中断を修正する `SingleToolGate`）、および `SlotScheduler`＋再入可能排他キャリアロジットにより `response_format`（`json_schema`）と `tool_choice="required"` の `--parallel >= 2` 並列実行を解放しました。
   * **ゼロコスト共通ネイティブコア・cuBLAS 非依存 Inkling-2・統一 v2 C99 ABI（`src/`・`include/`）**：共通ネイティブ基盤（`src/core/`・`src/prim/`・`src/kv/rotg4_codec.cuh`・`src/tp/tp2_comm`）を切り出し、Qwen4 の Windows 日本語パス読込（`CreateFileW`）を修正しました。ロックフリーの入力読込途中キャンセルとゼロコスト `--steer` も各エンジンへ展開し、重複・旧式の C++/CUDA 49 ファイルを整理しています（`-32K+` 行削減により `yskn.dll` を大幅軽量化）。さらに cuBLAS 非依存の統一 Inkling-2 エンジン（`src/inkling2/` 6 段階移植：`set_suppress`・RotG4-128 `Ink2PrefixCache`・cuBLAS 非依存 TreeDraft/Select/Commit・DFlash2・決定論的リジェクションサンプリング・UTF-8 ローダー）を完成させ、CMake から `CUDA::cublas` を完全撤廃しました（`-DYSKN_BUILD_INK2=ON`）。既存の 100% 互換 ABI＋Qwen4 検証 ABI 2 件追加（`31 → 33` シンボル）に加え、制御面 `yskn::IEngine` と統一 `include/yskn_v2_abi.h`（ABI `20000`・40 シンボル）も新設しています。
@@ -46,7 +49,7 @@ YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B** と **Qwe
 * **v0.4.4 の主な更新**：**Looped Qwen3.8-27B（LOOPthinkingモード `T=2 / T=3`）** を `yskn.dll` とブラウザー画面へ統合しました（[詳細](#044-で変わったこと)）。
 * **v0.4.0〜v0.4.3 の主な更新**：**Gemma 4 31B Dense** 試験対応（[0.4.3](#043-で変わったこと)）やブラウザー UI 強化（[0.4.2](#042-で変わったこと)）、12 GB 帯向け軽量モデル 8.42 GB（[0.4.1](#041-で変わったこと)）のほか、多段ブランチ先読みツリー・2〜64行ビット完全一致・パターン置換再利用（[0.4.0](#040-で変わったこと)）を備えています。
 
-**[Windows 版をダウンロード（v0.7.0）](https://github.com/yasakani-dev/yasakani/releases/download/v0.7.0/yasakani-quickstart-0.7.0.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.7.0) · [雑談・質問（Discussions）](https://github.com/yasakani-dev/yasakani/discussions) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.7.0/fast_live_uncut.mp4)
+**[Windows 版をダウンロード（v0.7.1）](https://github.com/yasakani-dev/yasakani/releases/download/v0.7.1/yasakani-quickstart-0.7.1.zip)** · [配布ファイルと SHA-256](https://github.com/yasakani-dev/yasakani/releases/tag/v0.7.1) · [雑談・質問（Discussions）](https://github.com/yasakani-dev/yasakani/discussions) · [8エンジンとの速度比較](docs/MEASUREMENTS.ja.md#思考なしreadme-と同じ表反復等を除いた平均toks) · [量子化方式と変換ツール（Apache-2.0）](tools/convert/README.md) · [コード編集の実演動画](https://github.com/yasakani-dev/yasakani/releases/download/v0.7.1/fast_live_uncut.mp4)
 
 <a name="2-つのモデル"></a>
 <a name="必要なもの"></a>
@@ -90,7 +93,7 @@ YASAKANI は Windows・Linux PC の NVIDIA RTX 1枚で **Qwen3.8-27B** と **Qwe
 
 Windows 11（64 ビット）・Python 3.10 以上・NVIDIA ドライバー 580 以上・Visual C++ 2015–2022 ランタイム（x64）・ディスク空き容量約 20 GB を用意します。
 
-1. `yasakani-quickstart-0.7.0.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
+1. `yasakani-quickstart-0.7.1.zip` を `C:\yasakani` のような英数字だけのフォルダーに展開します（Linux はクローン後に `./START.sh` を実行）。
 2. **`START.cmd`** をダブルクリックします（Linux は `./START.sh`）。すぐにブラウザーのセットアップ画面が開き、GPU の自動診断・6 モデルの視覚選択・ダウンロード進捗・点検バッジまでコマンド入力なしで完結します（従来のコンソールメニューを出す時は `START.cmd --menu`）。
 3. 2 回目以降は `START.cmd` を開くだけでブラウザー画面（`127.0.0.1` のみで動作）が直接立ち上がります。
 

@@ -110,15 +110,15 @@ class PackagingAndSafetyTests(unittest.TestCase):
                 self.assertLess(p.stat().st_size, QS.MAX_START_FILE, p.name)
 
     def test_version_constants(self):
-        self.assertEqual(QS.QS_VERSION, "0.7.0")
-        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.7.0-win-x64.zip")
-        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.0/" + QS.ENGINE_ZIP)
+        self.assertEqual(QS.QS_VERSION, "0.7.1")
+        self.assertEqual(QS.ENGINE_ZIP, "yasakani-0.7.1-win-x64.zip")
+        self.assertEqual(QS.ENGINE_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.1/" + QS.ENGINE_ZIP)
         self.assertEqual(QS.HARNESS_VERSION, "0.7.0")
-        self.assertEqual(QS.HARNESS_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.0/yasakani-harness-0.7.0.zip")
+        self.assertEqual(QS.HARNESS_URL, "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.1/yasakani-harness-0.7.0.zip")
         self.assertRegex(QS.ENGINE_SHA256, r"^[0-9a-f]{64}$")
         self.assertEqual(QS.LOOP_MAX, 3)
         readme = README_PATH.read_text(encoding="utf-8")
-        self.assertIn("YASAKANI quickstart 0.7.0", readme)
+        self.assertIn("YASAKANI quickstart 0.7.1", readme)
         self.assertIn("Qwen4-35B-A3B", readme)
 
     def test_csp_and_zero_external_assets(self):

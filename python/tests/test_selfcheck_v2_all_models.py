@@ -748,6 +748,8 @@ class Qwen4SelfcheckV2Tests(unittest.TestCase):
             # 6c. A reference written by 0.7.0 (generic 0.05 copied into a Qwen4 file) reads as "no limit given": the
             #     Qwen4 limit applies; an explicit limit other than the generic one is still honoured
             legacy = json.loads(ref_file.read_text(encoding="utf-8"))
+            legacy["yasakani"] = "0.7.0"
+            legacy["engine_version"] = "0.7.0"
             legacy["thresholds"]["m1_m8_max_abs_logit_diff"] = sc.M1_M8_MAX_ABS_LOGIT_DIFF
             ref_legacy = root / "q4_v2_ref_070.json"
             ref_legacy.write_text(json.dumps(legacy), encoding="utf-8")
