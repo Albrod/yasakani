@@ -579,6 +579,193 @@ __global__ void __launch_bounds__(64, 12) k_hc_up_mix_mean_q8_pdl(
   }
 }
 
+#if defined(YSKN_HIP_RDNA4)
+using hc_v4u_hip = unsigned int __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 hc_nt_u4_hip(const uint4* p) {
+  const hc_v4u_hip v = __builtin_nontemporal_load(reinterpret_cast<const hc_v4u_hip*>(p));
+  return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+// 512B-burst contiguous NT M=1 HC_down+inj (Q8_32) for RDNA4: all 4 bursts/warp issued upfront!
+__global__ void __launch_bounds__(128, 8) k_hc_down_inj_q8_m1_hip(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
+    const uint16_t* __restrict__ W_inj, const float* __restrict__ Hn,
+    const int32_t* __restrict__ Hn_qx, const float* __restrict__ Hn_xsc,
+    float* __restrict__ lo_out, __half* __restrict__ lo_h_out, float* __restrict__ inj_out) {
+  __shared__ float s_red[4];
+  const int t = static_cast<int>(blockIdx.y);
+  if (static_cast<int>(blockIdx.x) >= 256) {
+    hc_inj_cta_bf16_128<false>(W_inj, Hn + size_t(t) * 8192, inj_out, static_cast<int>(blockIdx.x) - 256, t);
+    return;
+  }
+  const int row    = static_cast<int>(blockIdx.x);
+  const int warp   = threadIdx.x >> 5;
+  const int lane   = threadIdx.x & 31;
+  const int b_lane = lane >> 1;  // 0..15
+  const int h      = lane & 1;   // 0..1
+
+  const uint4*  W_u4 = reinterpret_cast<const uint4*>(Wq + size_t(row) * 8192);
+  const __half* W_sc = Ws + size_t(row) * 256;
+  const uint4*  X_u4 = reinterpret_cast<const uint4*>(Hn_qx + size_t(t) * 2048);
+  const float*  X_sc = Hn_xsc + size_t(t) * 256;
+
+  const int b0 = (warp * 4 + 0) * 16 + b_lane;
+  const int b1 = b0 + 16;
+  const int b2 = b0 + 32;
+  const int b3 = b0 + 48;
+
+  const uint4 w0 = hc_nt_u4_hip(W_u4 + b0 * 2 + h);
+  const uint4 w1 = hc_nt_u4_hip(W_u4 + b1 * 2 + h);
+  const uint4 w2 = hc_nt_u4_hip(W_u4 + b2 * 2 + h);
+  const uint4 w3 = hc_nt_u4_hip(W_u4 + b3 * 2 + h);
+  const float s0 = (h == 0) ? __half2float(__ldg(W_sc + b0)) : 0.0f;
+  const float s1 = (h == 0) ? __half2float(__ldg(W_sc + b1)) : 0.0f;
+  const float s2 = (h == 0) ? __half2float(__ldg(W_sc + b2)) : 0.0f;
+  const float s3 = (h == 0) ? __half2float(__ldg(W_sc + b3)) : 0.0f;
+
+  auto acc_burst = [&](uint4 wv, float ws, int b, float acc_in) -> float {
+    const uint4 xv = X_u4[b * 2 + h];
+    int d = 0;
+    d = yskn_hip::dp4a_ss(wv.x, xv.x, d);
+    d = yskn_hip::dp4a_ss(wv.y, xv.y, d);
+    d = yskn_hip::dp4a_ss(wv.z, xv.z, d);
+    d = yskn_hip::dp4a_ss(wv.w, xv.w, d);
+    d += __shfl_xor_sync(0xffffffffu, d, 1);
+    return fmaf(static_cast<float>(d), ws * X_sc[b], acc_in);
+  };
+
+  float acc = acc_burst(w0, s0, b0, 0.0f);
+  acc = acc_burst(w1, s1, b1, acc);
+  acc = acc_burst(w2, s2, b2, acc);
+  acc = acc_burst(w3, s3, b3, acc);
+
+  acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+  acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+  acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+  acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+  if (lane == 0) s_red[warp] = acc;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const float v = ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3])) * 0.25f;
+    const float act = v / (1.0f + expf(-v));
+    lo_out[size_t(t) * 256 + row] = act;
+    if (lo_h_out) lo_h_out[size_t(t) * 256 + row] = __float2half_rn(act);
+  }
+}
+
+// 64-CTA x 256-thr (8 warps = 32 ch = 1 exact Q8_32 block/CTA!) pipelined 512B-burst HC_up + fused Q8 activation quant!
+__global__ void __launch_bounds__(256, 4) k_hc_up_mix_mean_q8_m1_hip(
+    const int8_t* __restrict__ Wq, const __half* __restrict__ Ws,
+    const float* __restrict__ Hn, const float* __restrict__ lo256,
+    float* __restrict__ x_out, __half* __restrict__ x_h_out,
+    int32_t* __restrict__ x_qx_out, float* __restrict__ x_xsc_out) {
+  __shared__ __align__(16) int32_t s_qx[64];
+  __shared__ float s_xsc[8];
+  __shared__ float s_d[4][32];
+
+  const int bid    = static_cast<int>(blockIdx.x);   // 0..63 (1 Q8_32 block = 32 ch)
+  const int t      = static_cast<int>(blockIdx.y);
+  const int tid    = static_cast<int>(threadIdx.x);  // 0..255 (8 warps)
+  const int warp   = tid >> 5;                       // 0..7
+  const int lane   = tid & 31;
+  const int half_w = lane >> 4;                      // 0..1 (2 adjacent ch -> 512B burst!)
+  const int sub    = lane & 15;                      // 0..15 (uint4 index in 256B row)
+  const int blk    = sub >> 1;                       // 0..7  (Q8_32 block index)
+  const int c_base = bid * 32;
+  const int c0     = c_base + warp * 4 + half_w;
+  const int c1     = c0 + 2;
+
+  const uint4*  Wu_u4 = reinterpret_cast<const uint4*>(Wq);
+  const __half* Wu_sc = Ws;
+
+  uint4 wa = hc_nt_u4_hip(Wu_u4 + size_t(c0) * 16 + sub);
+  uint4 wb = hc_nt_u4_hip(Wu_u4 + size_t(c1) * 16 + sub);
+  float sa = __half2float(__ldg(Wu_sc + size_t(c0) * 8 + blk));
+  float sb = __half2float(__ldg(Wu_sc + size_t(c1) * 8 + blk));
+
+  {
+    const float v = lo256[size_t(t) * 256 + tid];
+    const float am = q4_warp_max(fabsf(v));
+    const float sc = am * (1.0f / 127.0f);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const int qi = max(-127, min(127, __float2int_rn(v * inv)));
+    const uint32_t q0 = uint32_t(qi) & 0xFFu;
+    const uint32_t q1 = __shfl_down_sync(0xffffffffu, q0, 1);
+    const uint32_t q2 = __shfl_down_sync(0xffffffffu, q0, 2);
+    const uint32_t q3 = __shfl_down_sync(0xffffffffu, q0, 3);
+    if ((lane & 3) == 0) {
+      s_qx[warp * 8 + (lane >> 2)] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    }
+    if (lane == 0) s_xsc[warp] = sc;
+  }
+  __syncthreads();
+
+  const uint4 xv = reinterpret_cast<const uint4*>(s_qx)[sub];
+  const float xs = s_xsc[blk];
+
+  #pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    uint4 wa_n, wb_n;
+    float sa_n = 0.0f, sb_n = 0.0f;
+    if (s < 3) {
+      const size_t rn0 = size_t((s + 1) * 2048 + c0);
+      const size_t rn1 = size_t((s + 1) * 2048 + c1);
+      wa_n = hc_nt_u4_hip(Wu_u4 + rn0 * 16 + sub);
+      wb_n = hc_nt_u4_hip(Wu_u4 + rn1 * 16 + sub);
+      sa_n = __half2float(__ldg(Wu_sc + rn0 * 8 + blk));
+      sb_n = __half2float(__ldg(Wu_sc + rn1 * 8 + blk));
+    }
+    int da = 0, db = 0;
+    da = yskn_hip::dp4a_ss(wa.x, xv.x, da); da = yskn_hip::dp4a_ss(wa.y, xv.y, da);
+    da = yskn_hip::dp4a_ss(wa.z, xv.z, da); da = yskn_hip::dp4a_ss(wa.w, xv.w, da);
+    db = yskn_hip::dp4a_ss(wb.x, xv.x, db); db = yskn_hip::dp4a_ss(wb.y, xv.y, db);
+    db = yskn_hip::dp4a_ss(wb.z, xv.z, db); db = yskn_hip::dp4a_ss(wb.w, xv.w, db);
+    da += __shfl_xor_sync(0xffffffffu, da, 1);
+    db += __shfl_xor_sync(0xffffffffu, db, 1);
+    float fa = static_cast<float>(da) * (sa * xs);
+    float fb = static_cast<float>(db) * (sb * xs);
+    #pragma unroll
+    for (int o = 2; o <= 8; o <<= 1) {
+      fa += __shfl_xor_sync(0xffffffffu, fa, o);
+      fb += __shfl_xor_sync(0xffffffffu, fb, o);
+    }
+    if (sub == 0) {
+      s_d[s][warp * 4 + half_w]     = fa;
+      s_d[s][warp * 4 + 2 + half_w] = fb;
+    }
+    if (s < 3) { wa = wa_n; wb = wb_n; sa = sa_n; sb = sb_n; }
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    const int co = c_base + tid;
+    const size_t hbase = size_t(t) * 8192 + co;
+    float sum = (1.0f / (1.0f + expf(-s_d[0][tid]))) * Hn[hbase + 0 * 2048];
+    sum = fmaf(1.0f / (1.0f + expf(-s_d[1][tid])), Hn[hbase + 1 * 2048], sum);
+    sum = fmaf(1.0f / (1.0f + expf(-s_d[2][tid])), Hn[hbase + 2 * 2048], sum);
+    sum = fmaf(1.0f / (1.0f + expf(-s_d[3][tid])), Hn[hbase + 3 * 2048], sum);
+    const float out_v = 0.25f * sum;
+    x_out[size_t(t) * 2048 + co] = out_v;
+    if (x_h_out) x_h_out[size_t(t) * 2048 + co] = __float2half_rn(out_v);
+    if (x_qx_out && x_xsc_out) {
+      const float am = q4_warp_max(fabsf(out_v));
+      const float sc = am * (1.0f / 127.0f);
+      const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+      const int qi = max(-127, min(127, __float2int_rn(out_v * inv)));
+      const uint32_t q0 = uint32_t(qi) & 0xFFu;
+      const uint32_t q1 = __shfl_down_sync(0xffffffffu, q0, 1);
+      const uint32_t q2 = __shfl_down_sync(0xffffffffu, q0, 2);
+      const uint32_t q3 = __shfl_down_sync(0xffffffffu, q0, 3);
+      if ((tid & 3) == 0) {
+        x_qx_out[(size_t(t) * 64 + bid) * 8 + (tid >> 2)] =
+            int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+      }
+      if (tid == 0) x_xsc_out[size_t(t) * 64 + bid] = sc;
+    }
+  }
+}
+#endif
+
 // 512 CTAs x 64 thr (2 warps/CTA, 2 cols/warp = 12 CTAs/SM -> 2x MLP + 2x fewer lo256 L1 reads!)
 template <bool UsePDL>
 __global__ void __launch_bounds__(64, 12) k_hc_up_mix_mean_nvfp4_pdl(
@@ -872,6 +1059,11 @@ void launch_q4_hc_down_inj_act(const Q4Weight& down_w, const Q4Weight* inj_bf16_
   const uint16_t* winj = inj_bf16_opt ? static_cast<const uint16_t*>(inj_bf16_opt->data) : nullptr;
   const bool pdl1 = (T == 1 && q4_pdl_enabled(1));
   if (down_w.dtype == 2) {
+#if defined(YSKN_HIP_RDNA4)
+    k_hc_down_inj_q8_m1_hip<<<dim3(gx, T), 128, 0, s>>>(
+        static_cast<const int8_t*>(down_w.data), static_cast<const __half*>(down_w.scale),
+        winj, Hn, Hn_qx, Hn_xsc, lo_out, lo_h_out, inj_out_opt);
+#else
     if (pdl1) {
       q4_launch_pdl<1>(dim3(gx, 1), dim3(128), 0, s, k_hc_down_inj_q8_pdl<true>,
                        static_cast<const int8_t*>(down_w.data), static_cast<const __half*>(down_w.scale),
@@ -881,6 +1073,7 @@ void launch_q4_hc_down_inj_act(const Q4Weight& down_w, const Q4Weight* inj_bf16_
           static_cast<const int8_t*>(down_w.data), static_cast<const __half*>(down_w.scale),
           winj, Hn, Hn_qx, Hn_xsc, lo_out, lo_h_out, inj_out_opt);
     }
+#endif
   } else if (down_w.dtype == 3) {
     if (pdl1) {
       q4_launch_pdl<1>(dim3(gx, 1), dim3(128), 0, s, k_hc_down_inj_nvfp4_pdl<true>,
@@ -906,10 +1099,17 @@ void launch_q4_hc_down_inj_act(const Q4Weight& down_w, const Q4Weight* inj_bf16_
 
 void launch_q4_hc_up_mix_mean(const Q4Weight& up_w, const float* Hn,
                               const float* lo256, const __half* lo256_h,
-                              float* x_out, __half* x_h_out, int T, cudaStream_t s) {
+                              float* x_out, __half* x_h_out, int T, cudaStream_t s,
+                              int32_t* x_qx_out, float* x_xsc_out) {
   const dim3 grid(512, T);
   const bool pdl1 = (T == 1 && q4_pdl_enabled(1));
   if (up_w.dtype == 2) {
+#if defined(YSKN_HIP_RDNA4)
+    k_hc_up_mix_mean_q8_m1_hip<<<dim3(64, T), 256, 0, s>>>(
+        static_cast<const int8_t*>(up_w.data), static_cast<const __half*>(up_w.scale),
+        Hn, lo256, x_out, x_h_out, x_qx_out, x_xsc_out);
+#else
+    (void)x_qx_out; (void)x_xsc_out;
     if (pdl1) {
       q4_launch_pdl<1>(grid, dim3(64), 0, s, k_hc_up_mix_mean_q8_pdl<true>,
                        static_cast<const int8_t*>(up_w.data), static_cast<const __half*>(up_w.scale),
@@ -919,6 +1119,7 @@ void launch_q4_hc_up_mix_mean(const Q4Weight& up_w, const float* Hn,
           static_cast<const int8_t*>(up_w.data), static_cast<const __half*>(up_w.scale),
           Hn, lo256, x_out, x_h_out);
     }
+#endif
   } else if (up_w.dtype == 3) {
     if (pdl1) {
       q4_launch_pdl<1>(grid, dim3(64), 0, s, k_hc_up_mix_mean_nvfp4_pdl<true>,

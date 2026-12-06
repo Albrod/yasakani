@@ -172,7 +172,11 @@ __global__ void __launch_bounds__(256, 3) k_gdn_state_m1_128b_pdl(
   float* S_h = S + size_t(h) * 128 * 128 + vc0;
   #pragma unroll
   for (int i = 0; i < 16; ++i) {
+#if defined(YSKN_HIP_RDNA4)
+    sreg[i] = S_h[(rg * 16 + i) * 128 + col];
+#else
     sreg[i] = q4_ldcg_f32(S_h + (rg * 16 + i) * 128 + col);
+#endif
   }
 
   if constexpr (UsePDL) q4_pdl_wait();
@@ -287,7 +291,11 @@ __global__ void __launch_bounds__(256, 3) k_gdn_state_m8_128b_pdl(
   float* S_h = S + size_t(h) * 128 * 128 + vc0;
   #pragma unroll
   for (int i = 0; i < 16; ++i) {
+#if defined(YSKN_HIP_RDNA4)
+    sreg[i] = S_h[(rg * 16 + i) * 128 + col];
+#else
     sreg[i] = q4_ldcg_f32(S_h + (rg * 16 + i) * 128 + col);
+#endif
   }
 
   if constexpr (UsePDL) q4_pdl_wait();
@@ -411,7 +419,11 @@ __global__ void __launch_bounds__(64, 8) k_gdn_state_generic_t(
   float* S_h = S + size_t(h) * 128 * 128 + vc0 + v_off;
   #pragma unroll
   for (int i = 0; i < 32; ++i) {
+#if defined(YSKN_HIP_RDNA4)
+    sreg[i] = S_h[(k_base + i) * 128];
+#else
     sreg[i] = q4_ldcg_f32(S_h + (k_base + i) * 128);
+#endif
   }
 
   for (int t = 0; t < T; ++t) {
@@ -851,7 +863,11 @@ __global__ void __launch_bounds__(256, 3) k_gdn_commit_all30(
   float sreg[16];
   #pragma unroll
   for (int i = 0; i < 16; ++i) {
+#if defined(YSKN_HIP_RDNA4)
+    sreg[i] = S_h[(rg * 16 + i) * 128 + col];
+#else
     sreg[i] = q4_ldcg_f32(S_h + (rg * 16 + i) * 128 + col);
+#endif
   }
 
   if (tid < n_commit * 32) {

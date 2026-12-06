@@ -8,7 +8,7 @@
 //   - 1-expert-per-CTA contiguous-burst atomic W2 eliminates SMEM/sync/pair_out/reduce8
 // ============================================================================
 #include "q4_moe_turbo.cuh"
-#if !Q4_IS_HIP
+#if !Q4_IS_HIP || defined(YSKN_HIP_RDNA4)
 #include "q4_quant_dev.cuh"
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -201,7 +201,11 @@ __device__ __forceinline__ uint16_t ldro_u16(const uint16_t* p) {
   return __ldg(p);
 #else
   uint16_t r;
+#if defined(YSKN_HIP_RDNA4)
+  r = __ldg(reinterpret_cast<const unsigned short*>(p));
+#else
   asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(r) : "l"(p));
+#endif
   return r;
 #endif
 }

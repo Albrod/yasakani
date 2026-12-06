@@ -50,6 +50,12 @@
 
 #include <nlohmann/json.hpp>
 
+#if defined(YSKN_HIP_RDNA4)
+// The vision tower uses ldmatrix / cp.async tiles that have no RDNA 4 port: it keeps the portable path of the other HIP targets.
+#undef Q4_HAS_SM80
+#define Q4_HAS_SM80 0
+#endif
+
 namespace yskn_q4 {
 namespace {
 
@@ -1481,7 +1487,11 @@ bool Qwen4VisionEngine::load(const std::string& yskn_path, int initial_max_patch
   }
 
   // Select Volta/AMD WMMA path vs sm_80+ BF16 TC path at runtime
+#if defined(YSKN_HIP_RDNA4)
+  impl_->use_volta = true;   // see Q4_HAS_SM80 above
+#else
   impl_->use_volta = !q4_runtime_has_sm80(k_gemm<EP_BIAS_F32, DT_BF16>);
+#endif
   cudaError_t ce = cudaSuccess;
   if (!impl_->use_volta) {
     // Configure dynamic shared memory for FlashAttention (56,320 bytes > 48 KB default)

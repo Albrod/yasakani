@@ -130,6 +130,28 @@ cudaError_t q4_dense_gemv_q8(
     const Q4Q8WeightView& w, const int32_t* qx, const float* xsc, float* y_out,
     int T, bool use_pdl, cudaStream_t stream);
 
+#if defined(YSKN_HIP_RDNA4)
+// Fused M=1 Q8_32 K=2048 GEMV (gdn.qkvz) + BF16 [64, 2048] GEMV (gdn.ab) in 1 launch (0-ULP exact!)
+cudaError_t q4_dense_gemv_q8_gdn_ab_m1_hip(
+    const Q4Q8WeightView& w_qkvz, const uint16_t* w_ab_bf16,
+    const float* x_f32, const int32_t* qx, const float* xsc,
+    float* y_qkvz, float* y_ab, cudaStream_t stream);
+
+// Fused M=1 dual Q8_32 K=2048 GEMV sharing (qx, xsc): e.g. qsa.qkv + qsa.idx_qk direct to d_qsa_in, or ple.key + ple.val!
+cudaError_t q4_dense_gemv_q8_pair_m1_hip(
+    const Q4Q8WeightView& w0, const Q4Q8WeightView& w1,
+    const int32_t* qx, const float* xsc,
+    float* y0, float* y1, cudaStream_t stream);
+
+// 1-Kernel 64-CTA x 256-thr Fused M=1 Q8_32 HC_pre (HC_down + W_inj + split-phase barrier + HC_up + optional Q8 quant)
+cudaError_t q4_hc_pre_fused_q8_m1_hip(
+    Q4DenseTurboWorkspace& ws,
+    const Q4Q8WeightView& down, const uint16_t* w_inj_bf16_opt, const Q4Q8WeightView& up,
+    const float* Hn, const int32_t* Hn_qx, const float* Hn_xsc,
+    float* x_out, __half* x_h_out, float* inj_out_opt,
+    int32_t* x_qx_out_opt, float* x_xsc_out_opt, cudaStream_t stream);
+#endif
+
 cudaError_t q4_dense_gemv_lnord(
     Q4DenseTurboWorkspace& ws, const Q4LnordDenseWeightView& w,
     const float* x_f32, float* y_out, int T,

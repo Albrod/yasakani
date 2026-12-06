@@ -139,7 +139,10 @@ __device__ __forceinline__ uint8_t q4_f32_to_e4m3_u8(float x) {
 // Host-side runtime SM80+ capability check (false on HIP, forced V100/AMD sim, YSKN_VOLTA_PATH=1, CC<8, or PTX<80)
 template <typename KernelFn>
 inline bool q4_runtime_has_sm80(KernelFn probe_fn) {
-#if Q4_IS_HIP || defined(YSKN_FORCE_SM70_PATH) || defined(YSKN_FORCE_AMD_SIM_PATH)
+#if defined(YSKN_HIP_RDNA4) && !defined(YSKN_FORCE_AMD_SIM_PATH)
+  (void)probe_fn;
+  return true;   // RDNA 4: the tensor-core kernels run on gfx12 WMMA (src/hip/qwen4/q4_hip.h)
+#elif Q4_IS_HIP || defined(YSKN_FORCE_SM70_PATH) || defined(YSKN_FORCE_AMD_SIM_PATH)
   (void)probe_fn;
   return false;
 #else
@@ -180,6 +183,9 @@ __device__ __forceinline__ float q4_warp_max(float v) {
   return v;
 }
 
+#if defined(YSKN_HIP_RDNA4)
+#include "../hip/qwen4/q4_quant_dev_hip.inc"
+#else
 // Cache-streaming PTX loads (L1::no_allocate + L2::256B prefetch for reused/shared weights on Blackwell!)
 __device__ __forceinline__ uint4 q4_ldl2pf_u4(const uint4* p) {
 #if Q4_HAS_SM90
@@ -507,6 +513,7 @@ __device__ __forceinline__ void q4_pdl_wait() {
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
+#endif  // YSKN_HIP_RDNA4
 
 // PDL domain bits for runtime verification/bisect:
 //   bit0(1)=HC, bit1(2)=GDN, bit2(4)=QSA, bit3(8)=Linear/Router/Head, bit4(16)=MoE_W13_W2, bit5(32)=Argmax
@@ -577,6 +584,9 @@ inline void q4_launch_pdl(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Ke
 // CUDA-Graph-safe sense-reversing GPU-scope barrier (zero host reset across infinite graph replays!).
 // Requires gridDim.x == n_ctas <= max_resident_ctas (e.g. <= num_sms).
 // Each barrier site uses a dedicated pair (bar_cnt, bar_gen) spaced >= 128B apart.
+#if defined(YSKN_HIP_RDNA4)
+#include "../hip/qwen4/q4_gpu_barrier_hip.inc"
+#else
 __device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_gen, int n_ctas) {
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -623,6 +633,7 @@ __device__ __forceinline__ void q4_gpu_barrier(int32_t* bar_cnt, int32_t* bar_ge
   }
   __syncthreads();
 }
+#endif  // YSKN_HIP_RDNA4
 
 __device__ __forceinline__ float q4_e4m3_f32(uint8_t b) {
   const uint16_t h = uint16_t(((uint32_t(b) & 0x80u) << 8) | ((uint32_t(b) & 0x7Fu) << 7));
