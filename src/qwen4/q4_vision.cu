@@ -25,6 +25,7 @@
 #else
 #include "q4_vision.hpp"
 #endif
+#include "q4_h2d_stage.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -1500,8 +1501,7 @@ bool Qwen4VisionEngine::load(const std::string& yskn_path, int initial_max_patch
     return false;
   }
   impl_->weight_bytes = static_cast<size_t>(data_sz);
-  ce = cudaMemcpyAsync(impl_->d_weights, mf.base + data_off, static_cast<size_t>(data_sz),
-                       cudaMemcpyHostToDevice, stream);
+  ce = q4_h2d_staged(impl_->d_weights, mf.base + data_off, static_cast<size_t>(data_sz), stream);
   if (ce != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
     if (err) *err = std::string("Weight H2D copy failed: ") + cudaGetErrorString(cudaGetLastError());
     unload();

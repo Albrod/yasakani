@@ -2,6 +2,7 @@
 // YASAKANI Qwen4-35B-A3B Standalone Engine Implementation
 // (v7: DenseTurbo 1-KRN Out+HC / 1-KRN HC_pre / 1020-CTA Head + Prefill BF16-TC + DFlash2 + Native LNORD + PLE4)
 #include "engine_qwen4.hpp"
+#include "q4_h2d_stage.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -251,7 +252,7 @@ void* EngineQwen4::alloc_gpu(size_t bytes) {
 float* EngineQwen4::upload_f32(const Yqk4Container& c, const std::string& name) {
   const auto& e = c.entry(name);
   float* p = static_cast<float*>(alloc_gpu(e.bytes));
-  ck(cudaMemcpy(p, c.ptr(name), e.bytes, cudaMemcpyHostToDevice), name.c_str());
+  ck(q4_h2d_staged(p, c.ptr(name), e.bytes), name.c_str());
   return p;
 }
 
@@ -273,7 +274,7 @@ float* EngineQwen4::upload_f16_as_tau(const Yqk4Container& c, const std::string&
   ck(cudaMalloc(&tmp, std::max<size_t>(e.bytes, 256)), "tmp f16 sc");
   // Copy on the same stream as the kernel that reads it: a cudaMemcpy from pageable (mmapped) memory may return
   // before the DMA completes, and st_ is non-blocking, so it is not ordered after the legacy-stream copy.
-  ck(cudaMemcpyAsync(tmp, c.ptr(sc_name), e.bytes, cudaMemcpyHostToDevice, st_), sc_name.c_str());
+  ck(q4_h2d_staged(tmp, c.ptr(sc_name), e.bytes, st_), sc_name.c_str());
   float* d_tau = static_cast<float*>(alloc_gpu(count * sizeof(float)));
   launch_q4_f16_to_tau(tmp, gamma_K, d_tau, count, st_);
   ck(cudaStreamSynchronize(st_), "f16_to_tau sync");
@@ -293,7 +294,7 @@ Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& n
       throw std::runtime_error("Invalid BF16 byte size for linear weight: " + name);
     }
     void* d = alloc_gpu(e.bytes);
-    ck(cudaMemcpy(d, c.ptr(name), e.bytes, cudaMemcpyHostToDevice), name.c_str());
+    ck(q4_h2d_staged(d, c.ptr(name), e.bytes), name.c_str());
     w.data = d;
   } else if (c.has(name + ".q")) {
     const auto& eq = c.entry(name + ".q");
@@ -303,8 +304,8 @@ Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& n
     w.cols = eq.shape[1];
     void* dq = alloc_gpu(eq.bytes);
     void* ds = alloc_gpu(es.bytes);
-    ck(cudaMemcpy(dq, c.ptr(name + ".q"), eq.bytes, cudaMemcpyHostToDevice), (name + ".q").c_str());
-    ck(cudaMemcpy(ds, c.ptr(name + ".s"), es.bytes, cudaMemcpyHostToDevice), (name + ".s").c_str());
+    ck(q4_h2d_staged(dq, c.ptr(name + ".q"), eq.bytes), (name + ".q").c_str());
+    ck(q4_h2d_staged(ds, c.ptr(name + ".s"), es.bytes), (name + ".s").c_str());
     w.data = dq;
     w.scale = ds;
   } else if (c.has(name + ".w")) {
@@ -317,9 +318,9 @@ Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& n
     void* dw = alloc_gpu(ew.bytes);
     void* ds = alloc_gpu(es.bytes);
     void* d_o = alloc_gpu(eo.bytes);
-    ck(cudaMemcpy(dw, c.ptr(name + ".w"), ew.bytes, cudaMemcpyHostToDevice), (name + ".w").c_str());
-    ck(cudaMemcpy(ds, c.ptr(name + ".s"), es.bytes, cudaMemcpyHostToDevice), (name + ".s").c_str());
-    ck(cudaMemcpy(d_o, c.ptr(name + ".o"), eo.bytes, cudaMemcpyHostToDevice), (name + ".o").c_str());
+    ck(q4_h2d_staged(dw, c.ptr(name + ".w"), ew.bytes), (name + ".w").c_str());
+    ck(q4_h2d_staged(ds, c.ptr(name + ".s"), es.bytes), (name + ".s").c_str());
+    ck(q4_h2d_staged(d_o, c.ptr(name + ".o"), eo.bytes), (name + ".o").c_str());
     w.data = dw;
     w.scale = ds;
     w.outer = static_cast<const float*>(d_o);
@@ -331,8 +332,8 @@ Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& n
     w.cols = em.shape[1];
     void* dm = alloc_gpu(em.bytes);
     void* de = alloc_gpu(ee.bytes);
-    ck(cudaMemcpy(dm, c.ptr(name + ".m"), em.bytes, cudaMemcpyHostToDevice), (name + ".m").c_str());
-    ck(cudaMemcpy(de, c.ptr(name + ".e"), ee.bytes, cudaMemcpyHostToDevice), (name + ".e").c_str());
+    ck(q4_h2d_staged(dm, c.ptr(name + ".m"), em.bytes), (name + ".m").c_str());
+    ck(q4_h2d_staged(de, c.ptr(name + ".e"), ee.bytes), (name + ".e").c_str());
     w.data = dm;
     w.scale = de;
   } else if (c.has(name + ".row")) {
@@ -347,8 +348,8 @@ Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& n
     w.lnord_k = k;
     void* dr = alloc_gpu(er.bytes);
     void* ds = alloc_gpu(esc.bytes);
-    ck(cudaMemcpy(dr, c.ptr(name + ".row"), er.bytes, cudaMemcpyHostToDevice), (name + ".row").c_str());
-    ck(cudaMemcpy(ds, c.ptr(name + ".sc"), esc.bytes, cudaMemcpyHostToDevice), (name + ".sc").c_str());
+    ck(q4_h2d_staged(dr, c.ptr(name + ".row"), er.bytes), (name + ".row").c_str());
+    ck(q4_h2d_staged(ds, c.ptr(name + ".sc"), esc.bytes), (name + ".sc").c_str());
     w.data = dr;
     w.scale = ds;
     w.lut_f16 = d_lnord_lut_f16_[ki];
@@ -364,7 +365,7 @@ Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& n
     w.cols = el.shape[1];
     w.lnord_k = k;
     void* dl = alloc_gpu(el.bytes);
-    ck(cudaMemcpy(dl, c.ptr(name + ".lno"), el.bytes, cudaMemcpyHostToDevice), (name + ".lno").c_str());
+    ck(q4_h2d_staged(dl, c.ptr(name + ".lno"), el.bytes), (name + ".lno").c_str());
     w.data = dl;
     w.scale = upload_f16_as_tau(c, name + ".sc", lnord_gamma_[ki]);
     w.lut8 = d_lnord_lut8_[ki];
@@ -512,13 +513,13 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     if (c.has("lnord.lut_k" + ks_str)) {
       const auto& e = c.entry("lnord.lut_k" + ks_str);
       d_lnord_lut_f16_[ki] = static_cast<uint16_t*>(alloc_gpu(e.bytes));
-      ck(cudaMemcpy(d_lnord_lut_f16_[ki], c.ptr("lnord.lut_k" + ks_str), e.bytes, cudaMemcpyHostToDevice), "lut_f16");
+      ck(q4_h2d_staged(d_lnord_lut_f16_[ki], c.ptr("lnord.lut_k" + ks_str), e.bytes), "lut_f16");
       has_lnord_ = true;
     }
     if (c.has("lnord.lut8_k" + ks_str)) {
       const auto& e = c.entry("lnord.lut8_k" + ks_str);
       d_lnord_lut8_[ki] = static_cast<uint16_t*>(alloc_gpu(e.bytes));
-      ck(cudaMemcpy(d_lnord_lut8_[ki], c.ptr("lnord.lut8_k" + ks_str), e.bytes, cudaMemcpyHostToDevice), "lut8");
+      ck(q4_h2d_staged(d_lnord_lut8_[ki], c.ptr("lnord.lut8_k" + ks_str), e.bytes), "lut8");
       has_lnord_ = true;
     }
     if (c.has("lnord.gamma_k" + ks_str)) {
@@ -754,7 +755,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     auto up_raw = [&](const std::string& n) -> void* {
       const auto& e = c.entry(n);
       void* d = alloc_gpu(e.bytes);
-      ck(cudaMemcpy(d, c.ptr(n), e.bytes, cudaMemcpyHostToDevice), n.c_str());
+      ck(q4_h2d_staged(d, c.ptr(n), e.bytes), n.c_str());
       return d;
     };
 

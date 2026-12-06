@@ -10,6 +10,7 @@
 #include "q4_dflash2.hpp"
 #include "q4_quant_dev.cuh"
 #include "q4_dense_turbo.cuh"
+#include "q4_h2d_stage.hpp"
 #ifndef Q4_IS_HIP
 #if defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP) || defined(__HIPCC__)
 #define Q4_IS_HIP 1
@@ -2586,7 +2587,7 @@ void Q4DFlash2::init(const std::string& yskn_path, const DFlashWeight& embed_tok
     const auto& e = get_e(name);
     if (e.dtype != DT_BF16) throw std::runtime_error("Q4DFlash2: expected BF16 for " + name);
     void* d = alloc_gpu(e.bytes);
-    cuda_chk(cudaMemcpy(d, mf.base + e.offset, e.bytes, cudaMemcpyHostToDevice), "upload_bf16");
+    cuda_chk(q4_h2d_staged(d, mf.base + e.offset, e.bytes), "upload_bf16");
     return static_cast<const uint16_t*>(d);
   };
 
@@ -2597,11 +2598,11 @@ void Q4DFlash2::init(const std::string& yskn_path, const DFlashWeight& embed_tok
     w.rows = e.shape[0];
     w.cols = e.shape[1];
     void* d = alloc_gpu(e.bytes);
-    cuda_chk(cudaMemcpy(d, mf.base + e.offset, e.bytes, cudaMemcpyHostToDevice), "upload_w_data");
+    cuda_chk(q4_h2d_staged(d, mf.base + e.offset, e.bytes), "upload_w_data");
     w.data = d;
     if (e.dtype == DT_Q8_32) {
       void* s = alloc_gpu(e.scale_bytes);
-      cuda_chk(cudaMemcpy(s, mf.base + e.scale_offset, e.scale_bytes, cudaMemcpyHostToDevice), "upload_w_scale");
+      cuda_chk(q4_h2d_staged(s, mf.base + e.scale_offset, e.scale_bytes), "upload_w_scale");
       w.scale = s;
     }
     return w;
