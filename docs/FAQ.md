@@ -533,7 +533,7 @@ yasakani serve --model-dir ./models/qwen4-35b-a3b --conv-cache-mib 8192
 
 * A conversation takes about 73 MiB plus 5,760 bytes per token (with the drafter loaded, about 10 MiB more): about 0.25 GiB for 32,000 tokens and 0.8 GiB for 128,000. Saving or bringing back one of 2,600 tokens took 15 to 17 ms.
 * A state that does not match the loaded engine (another model, settings or load, or damaged) is refused before anything is written, and the turn is read from the start.
-* Conversations with images are not kept. With `--loop T` (more than 1), the option is off and `serve` says so.
+* Conversations with images are not kept. With `--loop T` (Looped-Qwen4), the state of the extra passes is kept too: a conversation takes about 30 MiB plus 2,308 bytes per token more for each pass after the first (2,600 tokens: 124 MiB with `--loop 2`, 169 MiB with `--loop 3` and the drafter), and a state saved with other loop settings is refused. An older engine library that cannot keep it turns the option off with `--loop` and `serve` says so.
 
 RTX 3090 (24 GB, Linux), P2 weights, drafter on, greedy: 3 conversations of about 7,400, 51,000 and 8,600 tokens, 4 turns each, sent together each turn. All 12 answers were the same as the conversations served one after the other. A turn that came back started its answer 112 ms (median) after it left the queue, against 2 to 15 s to read the conversation again without the option.
 

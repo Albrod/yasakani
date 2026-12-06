@@ -43,8 +43,9 @@ def _hook(st: Any, logits: np.ndarray) -> int:
 class StateMockDll(MockQwen4CDll):
     """MockQwen4CDll + yskn_q4_state_bytes/save/restore and yskn_q4_host_pinned/_free."""
 
-    def __init__(self, *, support_state: bool = True, support_pinned: bool = True, **kw: Any):
+    def __init__(self, *, support_state: bool = True, support_pinned: bool = True, state_version: int = 0, **kw: Any):
         kw.setdefault("logits_hook", _hook)
+        self.state_version = state_version     # 0 = no yskn_q4_state_version export (a library before blob v3)
         self.support_state = support_state
         self.support_pinned = support_pinned
         self.fail_save_code = None
@@ -139,6 +140,8 @@ class StateMockDll(MockQwen4CDll):
             reg("yskn_q4_state_bytes", I32, [P, C.POINTER(U64)], _bytes)
             reg("yskn_q4_state_save", I32, [P, P, U64, C.POINTER(U64)], _save)
             reg("yskn_q4_state_restore", I32, [P, P, U64], _restore)
+        if self.state_version:
+            reg("yskn_q4_state_version", I32, [], lambda: self.state_version)
         if self.support_pinned:
             reg("yskn_q4_host_pinned", I32, [U64, C.POINTER(P)], _pinned)
             reg("yskn_q4_host_pinned_free", I32, [P], _pinned_free)
@@ -435,6 +438,24 @@ class TestQwen4ServeConvCache(unittest.TestCase):
         with _engine(StateMockDll()) as eng2:
             self.assertIn("2048 MiB", ycli._qwen4_setup_conv_cache(eng2, 2048, loop_passes=1))
             self.assertIsNotNone(eng2.conv_cache)
+
+    def test_state_version_of_the_library(self):
+        # blob v3 (Looped-Qwen4 extra passes) is announced by yskn_q4_state_version; a library with the state calls but
+        # without it saves v2 (no loop state), and one without the state calls saves nothing
+        with _engine(StateMockDll(state_version=3)) as eng:
+            self.assertEqual(eng.state_version, 3)
+        with _engine(StateMockDll()) as eng:
+            self.assertEqual(eng.state_version, 2)
+        with _engine(StateMockDll(support_state=False)) as eng:
+            self.assertEqual(eng.state_version, 0)
+
+    def test_setup_on_with_looped_qwen4_when_the_library_saves_the_loop(self):
+        # a library whose blob carries the extra passes (v3) keeps the cache on with --loop T
+        from yasakani import cli as ycli
+        with _engine(StateMockDll(state_version=3)) as eng:
+            note = ycli._qwen4_setup_conv_cache(eng, 2048, loop_passes=3)
+            self.assertIsNotNone(eng.conv_cache)
+            self.assertIn("2048 MiB", note)
 
     def test_health_reports_the_cache(self):
         import http.client

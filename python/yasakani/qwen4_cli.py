@@ -653,11 +653,12 @@ def cmd_verify(args) -> int:
 def setup_conv_cache(eng, mib: int, loop_passes: int = 1) -> Optional[str]:
     """serve --conv-cache-mib for Qwen4 (one conversation in the engine at a time): when a request for another conversation
     comes, the one in the engine is saved to pinned host memory and continued when it comes back.  Returns a line to print, or
-    None when the cache is off (0).  Off with --loop T > 1: the saved state does not carry the extra-pass state of the loop."""
+    None when the cache is off (0).  With --loop T > 1 only when the library saves the extra-pass state of the loop (blob v3)."""
     if mib <= 0:
         return None
-    if int(loop_passes) > 1:
-        return "note: --conv-cache-mib %d is not supported with --loop %d yet: the conversation cache is off" % (mib, int(loop_passes))
+    if int(loop_passes) > 1 and eng.supports_state and int(getattr(eng, "state_version", 2)) < 3:
+        return ("note: this Qwen4 engine library does not save the --loop state: --conv-cache-mib %d is off with --loop %d"
+                % (mib, int(loop_passes)))
     if not eng.supports_state:
         return "note: this Qwen4 engine library cannot save conversations (no yskn_q4_state_*): --conv-cache-mib %d is off" % mib
     return _hooks().cli_mod._setup_conv_cache(eng, mib)

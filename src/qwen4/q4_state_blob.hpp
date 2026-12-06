@@ -3,16 +3,19 @@
 // The saved conversation state of the Qwen4 engine (yskn_q4_state_save / _restore): header, payload size, CRC32C and the
 // checks a blob passes before anything of it is written to the engine.  Host only (no CUDA), so that it is tested on CPU.
 //
-// Blob (v2) = Q4StateHeader (112 bytes, little-endian, fixed-width fields) + device payload + host section, in this order:
+// Blob (v3) = Q4StateHeader (136 bytes, little-endian, fixed-width fields) + device payload + host section, in this order:
 //   GDN recurrent S pool [n_gdn,32,128,128] f32, GDN conv pool [n_gdn,8192,3] f32, PLE conv [8192,9] f32 (if the engine has
 //   the PLE layer), PLE context on the device (2 int32);
-//   per QSA layer: RotG4 -> kp, vp (per KV head h=0,1 the rows [0,pos) x 128 B), ks, vs (per head [0,pos) x 8 B), ksink, vsink,
+//   (with Looped-Qwen4 the GDN pools hold the base layers and then the extra-pass slots: n_gdn = the total);
+//   per QSA layer (the base layers, then the QSA slots of the extra passes in pass order; n_qsa = the total): RotG4 -> kp, vp (per KV head h=0,1 the rows [0,pos) x 128 B), ks, vs (per head [0,pos) x 8 B), ksink, vsink,
 //   kring, vring (whole), rtag (whole); BF16 KV -> k, v (per head [0,pos) x 512 B); then the indexer: idx_kp_fp8 of the
 //   pos/4 complete groups (x 128 B), idx_kp_sc (x 4 B), the tail (128 f32 + pos0 + len);
-//   the drafter rings (5 layers x K, V, whole) when a drafter is loaded; the logits of the last position (V f32);
+//   the drafter rings (5 layers x K, V, whole) when a drafter is loaded; the committed <think> flag of Looped-Qwen4 (int32,
+//   only when loop_passes > 1); the logits of the last position (V f32);
 //   last the host section: the hybrid lookup controller (HybridSpecController::save_host_state in engine_qwen4.hpp:
 //   kQ4HostFixedBytes + 4 bytes per token when the lookup is on).  crc_payload covers everything after the header.
 //   v1 blobs (no host section) are refused: restoring one would leave the lookup history of another conversation.
+//   v2 blobs are refused too (no loop settings).  With T = 1 the v3 payload is the v2 one, byte for byte.
 #pragma once
 
 #include <cstddef>
@@ -31,7 +34,8 @@
 
 namespace yskn_q4 {
 
-constexpr uint32_t kQ4StateVersion = 2;
+constexpr uint32_t kQ4StateVersion = 3;
+constexpr int32_t kQ4LoopMaxPasses = 8;
 
 // What the engine is; a blob is only restored into an engine whose values are all equal.
 struct Q4StateConfig {
@@ -42,6 +46,11 @@ struct Q4StateConfig {
   int32_t has_draft = 0;     // a DFlash2 drafter is loaded (its rings are saved)
   int32_t tap_mode = 0;      // the drafter tap mode
   int32_t hybrid_on = 0;     // the hybrid n-gram lookup is on (its token history is saved in the host section)
+  // v3, Looped-Qwen4 (1 = no loop; then the other loop fields are 0)
+  int32_t loop_passes = 1;   // T
+  int32_t loop_core_start = 0, loop_core_end = 0;  // the repeated layers [start, end)
+  int32_t loop_think_only = 0;
+  int32_t loop_omega_bits = 0;  // the bits of the LoopCD omega (float); it can change after the load
 };
 
 #pragma pack(push, 1)
@@ -61,9 +70,11 @@ struct Q4StateHeader {
   int32_t reserved0, reserved1;    // 0
   int32_t hybrid_on;      // v2: Q4StateConfig::hybrid_on
   uint32_t host_bytes;    // v2: bytes of the host section (the last ones of the blob)
+  int32_t loop_passes, loop_core_start, loop_core_end, loop_think_only, loop_omega_bits;  // v3: Q4StateConfig
+  int32_t reserved2;      // 0
 };
 #pragma pack(pop)
-static_assert(sizeof(Q4StateHeader) == 112, "Q4StateHeader layout");
+static_assert(sizeof(Q4StateHeader) == 136, "Q4StateHeader layout");
 
 // ---- CRC32C (Castagnoli, reflected 0x82F63B78; crc32c("123456789") = 0xE3069283) --------------------------------------------
 namespace detail {
@@ -164,6 +175,7 @@ inline uint64_t q4_state_payload_bytes(const Q4StateConfig& c, int32_t pos) {
   uint64_t n = uint64_t(c.n_gdn) * (kQ4GdnSBytes + kQ4GdnConvBytes) + (c.has_ple_conv ? kQ4PleConvBytes : 0) + 2 * 4;
   n += uint64_t(c.n_qsa) * q4_state_qsa_layer_bytes(c, P);
   if (c.has_draft) n += 5ull * 2 * kQ4DraftRingBytes;
+  if (c.loop_passes > 1) n += 4;  // the <think> flag
   return n + uint64_t(c.V) * 4;
 }
 
@@ -191,6 +203,8 @@ inline Q4StateHeader q4_state_make_header(const Q4StateConfig& c, uint64_t insta
   h.kv_rotg4 = c.kv_rotg4; h.ple_mode = c.ple_mode; h.has_ple_conv = c.has_ple_conv; h.has_draft = c.has_draft;
   h.tap_mode = c.tap_mode;
   h.hybrid_on = c.hybrid_on;
+  h.loop_passes = c.loop_passes; h.loop_core_start = c.loop_core_start; h.loop_core_end = c.loop_core_end;
+  h.loop_think_only = c.loop_think_only; h.loop_omega_bits = c.loop_omega_bits;
   h.host_bytes = uint32_t(q4_state_host_bytes(c, pos));
   h.pos = pos; h.rope_delta = rope_delta; h.draft_kv_pos = draft_kv_pos;
   h.ple_ctx2_0 = ple_ctx2_0; h.ple_ctx2_1 = ple_ctx2_1;
@@ -221,14 +235,21 @@ inline bool q4_state_check(const void* blob, uint64_t n, const Q4StateConfig& c,
   }
   if (h.n_gdn != c.n_gdn || h.n_qsa != c.n_qsa || h.H != c.H || h.V != c.V || h.max_ctx != c.max_ctx ||
       h.kv_rotg4 != c.kv_rotg4 || h.ple_mode != c.ple_mode || h.has_ple_conv != c.has_ple_conv ||
-      h.has_draft != c.has_draft || h.tap_mode != c.tap_mode || h.hybrid_on != c.hybrid_on)
+      h.has_draft != c.has_draft || h.tap_mode != c.tap_mode || h.hybrid_on != c.hybrid_on ||
+      h.loop_passes != c.loop_passes || h.loop_core_start != c.loop_core_start || h.loop_core_end != c.loop_core_end ||
+      h.loop_think_only != c.loop_think_only)
     return no("saved with other engine settings");
+  if (h.loop_passes < 1 || h.loop_passes > kQ4LoopMaxPasses) return no("bad saved loop passes");
+  if (h.loop_passes == 1 ? (h.loop_core_start != 0 || h.loop_core_end != 0 || h.loop_think_only != 0 || h.loop_omega_bits != 0)
+                         : (h.loop_core_start < 0 || h.loop_core_end <= h.loop_core_start))
+    return no("bad saved loop settings");
+  if (h.loop_omega_bits != c.loop_omega_bits) return no("saved with another loop omega");
   if (h.instance_id != instance_id) return no("saved by another load of the model");
   if (h.pos < 1 || h.pos > c.max_ctx) return no("bad saved position " + std::to_string(h.pos));
   if (h.rope_delta != 0) return no("multimodal state is not restored");
   if (h.draft_kv_pos < 0 || h.draft_kv_pos > h.pos) return no("bad saved drafter position");
   if (h.ple_ctx2_0 < 0 || h.ple_ctx2_0 >= c.V || h.ple_ctx2_1 < 0 || h.ple_ctx2_1 >= c.V) return no("bad saved PLE context");
-  if (h.reserved0 != 0 || h.reserved1 != 0) return no("bad saved state header (reserved fields)");
+  if (h.reserved0 != 0 || h.reserved1 != 0 || h.reserved2 != 0) return no("bad saved state header (reserved fields)");
   if (h.host_bytes != q4_state_host_bytes(c, h.pos)) return no("bad saved state host section size");
   const uint64_t need = q4_state_blob_bytes(c, h.pos);
   if (h.total_bytes != need || n != need)
