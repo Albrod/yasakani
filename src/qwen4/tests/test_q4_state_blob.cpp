@@ -24,6 +24,17 @@ static Q4StateConfig cfg_p2(bool rotg4 = true, bool draft = true, bool hybrid = 
   return c;
 }
 
+// Looped-Qwen4 with T passes: the counts are the totals (base layers + the slots of the T-1 extra passes over the core
+// [12,28) = 12 GDN + 4 QSA per extra pass; engine_qwen4.cpp constructor), and the loop settings of the load.
+static Q4StateConfig cfg_loop(int T, bool rotg4 = true, bool draft = true) {
+  Q4StateConfig c = cfg_p2(rotg4, draft);
+  c.n_gdn += 12 * (T - 1);
+  c.n_qsa += 4 * (T - 1);
+  c.loop_passes = T;
+  if (T > 1) { c.loop_core_start = 12; c.loop_core_end = 28; c.loop_think_only = 1; c.loop_omega_bits = 0; }
+  return c;
+}
+
 // the payload written by hand from the buffers of engine_qwen4.cpp (constructor) and q4_dflash2.cu (init)
 static uint64_t by_hand(const Q4StateConfig& c, uint64_t P) {
   uint64_t n = uint64_t(c.n_gdn) * 32 * 128 * 128 * 4 + uint64_t(c.n_gdn) * 8192 * 3 * 4;   // GDN S + conv
@@ -35,6 +46,7 @@ static uint64_t by_hand(const Q4StateConfig& c, uint64_t P) {
   q += (P / 4) * (128 + 4) + 128 * 4 + 4 + 4;                                                // indexer + tail
   n += uint64_t(c.n_qsa) * q;
   if (c.has_draft) n += 5 * 2 * (2 * 2048 * 128 * 2);                                        // DFlash2 rings
+  if (c.loop_passes > 1) n += 4;                                                             // <think> flag
   n += uint64_t(c.V) * 4;                                                                    // logits
   return n;
 }
@@ -78,7 +90,7 @@ int main() {
     }
   }
   // ---- header: fixed layout, magic bytes on disk ----
-  CHECK(sizeof(Q4StateHeader) == 112);
+  CHECK(sizeof(Q4StateHeader) == 136);
   {
     auto b = make_blob(cfg_p2(), 42, 1024);
     CHECK(std::memcmp(b.data(), "YQ4S", 4) == 0);
@@ -88,7 +100,9 @@ int main() {
     CHECK(why.empty());
     CHECK(h.pos == 1024 && h.draft_kv_pos == 1024 && h.ple_ctx2_0 == 248044 && h.ple_ctx2_1 == 1234);
     CHECK(h.total_bytes == b.size() && h.header_bytes == sizeof(Q4StateHeader));
-    CHECK(h.version == 2 && kQ4StateVersion == 2);
+    CHECK(h.version == 3 && kQ4StateVersion == 3);
+    CHECK(h.loop_passes == 1 && h.loop_core_start == 0 && h.loop_core_end == 0 && h.loop_think_only == 0 &&
+          h.loop_omega_bits == 0 && h.reserved2 == 0);
     CHECK(h.host_bytes == 744 + 4 * 1024);
     CHECK(b.size() == q4_state_blob_bytes(cfg_p2(), 1024));
     // the host section is the last host_bytes of the blob, after the device payload
@@ -106,7 +120,26 @@ int main() {
       CHECK(q4_state_blob_bytes(cfg_p2(true, true, hy), P) ==
             sizeof(Q4StateHeader) + by_hand(cfg_p2(true, true, hy), P) + host_by_hand(cfg_p2(true, true, hy), P));
     }
-  CHECK(q4_state_blob_bytes(cfg_p2(), 32768) == 112ull + 277548120ull + 744ull + 4ull * 32768);
+  CHECK(q4_state_blob_bytes(cfg_p2(), 32768) == 136ull + 277548120ull + 744ull + 4ull * 32768);
+  // ---- v3, Looped-Qwen4: the extra-pass slots (12 GDN + 4 QSA per extra pass, core [12,28)) and the <think> flag ----
+  for (int T : {2, 3, 8})
+    for (bool rot : {true, false})
+      for (bool dr : {true, false})
+        for (int P : {1, 3, 1024, 4099, 32768})
+          CHECK(q4_state_payload_bytes(cfg_loop(T, rot, dr), P) == by_hand(cfg_loop(T, rot, dr), P));
+  // T=1 is the v2 payload, byte for byte (no flag, no slots)
+  for (int P : {1, 4099, 32768}) CHECK(q4_state_payload_bytes(cfg_loop(1), P) == q4_state_payload_bytes(cfg_p2(), P));
+  CHECK(q4_state_payload_bytes(cfg_loop(1), 32768) == 277548120ull);
+  // one extra pass = 30,681,120 B fixed + 2,308 B per token (the engine planner) + the 4 B flag, P multiple of 4
+  for (int P : {1024, 32768})
+    CHECK(q4_state_payload_bytes(cfg_loop(2), P) - q4_state_payload_bytes(cfg_loop(1), P) == 30681120ull + 2308ull * P + 4);
+  CHECK(q4_state_payload_bytes(cfg_loop(3), 32768) - q4_state_payload_bytes(cfg_loop(2), 32768) == 30681120ull + 2308ull * 32768);
+  // the biggest engine (T=8, 1M context, full) in 64 bits: no overflow
+  {
+    Q4StateConfig big = cfg_loop(8); big.max_ctx = 1048576;
+    CHECK(q4_state_payload_bytes(big, 1048576) == by_hand(big, 1048576));
+    CHECK(q4_state_payload_bytes(big, 1048576) > (1ull << 32));
+  }
   // ---- refusals: every one before anything is written ----
   {
     const Q4StateConfig c = cfg_p2();
@@ -176,6 +209,75 @@ int main() {
     std::string why;
     CHECK(!q4_state_check(nullptr, 0, c, 42, nullptr, &why) && !why.empty());
     CHECK(!q4_state_check(good.data(), 50, c, 42, nullptr, &why));
+  }
+  // ---- v3 refusals: a v2 blob, and the loop settings of the load ----
+  {
+    const Q4StateConfig c = cfg_loop(3);
+    const auto good = make_blob(c, 42, 4099);
+    CHECK(!refused(good, c, 42, "loop T=3 into the same engine"));
+    auto patch = [&](void (*edit)(Q4StateHeader&)) {
+      auto x = good; Q4StateHeader h; std::memcpy(&h, x.data(), sizeof h); edit(h);
+      h.crc_header = 0; h.crc_header = q4_crc32c(0, &h, sizeof h);
+      std::memcpy(x.data(), &h, sizeof h); return x; };
+    {
+      std::string why;
+      const auto v2 = patch([](Q4StateHeader& h) { h.version = 2; });
+      CHECK(refused(v2, c, 42, "version 2"));
+      CHECK(!q4_state_check(v2.data(), v2.size(), c, 42, nullptr, &why) && why.find("version 2") != std::string::npos);
+    }
+    // each loop setting of the engine differs from the blob: refused as other settings
+    for (int k = 0; k < 4; ++k) {
+      Q4StateConfig o = c;
+      int32_t* f[] = {&o.loop_passes, &o.loop_core_start, &o.loop_core_end, &o.loop_think_only};
+      *f[k] ^= 1;
+      std::string why;
+      CHECK(refused(good, o, 42, "other loop settings"));
+      CHECK(!q4_state_check(good.data(), good.size(), o, 42, nullptr, &why) && why.find("settings") != std::string::npos);
+    }
+    // omega is the one loop setting that changes after the load (yskn_q4_set_loop_omega): its own reason
+    {
+      Q4StateConfig o = c;
+      const float w = 0.25f;
+      std::memcpy(&o.loop_omega_bits, &w, 4);
+      std::string why;
+      CHECK(refused(good, o, 42, "another loop omega"));
+      CHECK(!q4_state_check(good.data(), good.size(), o, 42, nullptr, &why) && why.find("omega") != std::string::npos);
+      // -0.0 and +0.0 are different bits: refused too (the engine compares the setting it continues with)
+      Q4StateConfig nz = c; nz.loop_omega_bits = int32_t(0x80000000u);
+      CHECK(refused(good, nz, 42, "omega -0.0"));
+      // a blob saved with omega 0.25 carries it: the engine at 0.25 takes it, the one at 0 does not
+      const auto b25 = make_blob(o, 42, 4099);
+      Q4StateHeader h25; std::memcpy(&h25, b25.data(), sizeof h25);
+      CHECK(h25.loop_omega_bits == o.loop_omega_bits);
+      CHECK(!refused(b25, o, 42, "omega 0.25 into omega 0.25"));
+      CHECK(refused(b25, c, 42, "omega 0.25 into omega 0"));
+    }
+    CHECK(refused(patch([](Q4StateHeader& h) { h.reserved2 = 1; }), c, 42, "reserved2"));
+    // a T=1 engine never takes a loop blob, nor the other way round
+    CHECK(refused(good, cfg_loop(1), 42, "loop blob into a T=1 engine"));
+    CHECK(refused(make_blob(cfg_loop(1), 42, 4099), c, 42, "T=1 blob into a loop engine"));
+    // header sanity, with the engine claiming the same values (a damaged engine side must not let them through)
+    {
+      Q4StateConfig s = c; s.loop_passes = 9;
+      CHECK(refused(make_blob(s, 42, 64), s, 42, "loop_passes > 8"));
+      s = c; s.loop_passes = 0;
+      CHECK(refused(make_blob(s, 42, 64), s, 42, "loop_passes 0"));
+      s = c; s.loop_core_start = 28; s.loop_core_end = 12;
+      CHECK(refused(make_blob(s, 42, 64), s, 42, "empty core"));
+      s = c; s.loop_core_start = 12; s.loop_core_end = 12;
+      CHECK(refused(make_blob(s, 42, 64), s, 42, "core of 0 layers"));
+      s = cfg_loop(1); s.loop_core_end = 28;
+      CHECK(refused(make_blob(s, 42, 64), s, 42, "T=1 with a core"));
+      s = cfg_loop(1); s.loop_omega_bits = 1;
+      CHECK(refused(make_blob(s, 42, 64), s, 42, "T=1 with an omega"));
+    }
+    // the <think> flag is the last 4 bytes of the device payload, right before the logits: a bit there is caught
+    {
+      Q4StateHeader h; std::memcpy(&h, good.data(), sizeof h);
+      const size_t flag = sizeof(Q4StateHeader) + q4_state_payload_bytes(c, 4099) - size_t(c.V) * 4 - 4;
+      auto b = good; b[flag] ^= 1;
+      CHECK(refused(b, c, 42, "think flag bit"));
+    }
   }
   // ---- CRC cost (measured, not asserted): the blob of P2 at 32K with drafter ----
   {

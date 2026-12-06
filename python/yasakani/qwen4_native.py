@@ -390,12 +390,17 @@ STATE_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_state_save": ([P, P, U64, C.POINTER(U64)], I32),
     "yskn_q4_state_restore": ([P, P, U64], I32),
 }
+# The version of the saved state blob (3 = it carries the extra passes of Looped-Qwen4); absent before v3.
+STATE_VERSION_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_state_version": ([], I32),
+}
 PINNED_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_host_pinned": ([U64, C.POINTER(P)], I32),
     "yskn_q4_host_pinned_free": ([P], I32),
 }
 OPTIONAL_SIGNATURES.update(STATE_SIGNATURES)
 OPTIONAL_SIGNATURES.update(PINNED_SIGNATURES)
+OPTIONAL_SIGNATURES.update(STATE_VERSION_SIGNATURES)
 
 
 
@@ -675,6 +680,14 @@ class Qwen4NativeLib:
     def supports_state(self) -> bool:
         """The library can save the conversation state to host memory and restore it (yskn_q4_state_*)."""
         return all(name in self.fn for name in STATE_SIGNATURES)
+
+    @property
+    def state_version(self) -> int:
+        """Version of the saved state blob: 0 = cannot save, 2 = no Looped-Qwen4 state, 3 = carries the extra passes."""
+        if not self.supports_state:
+            return 0
+        f = self.fn.get("yskn_q4_state_version")
+        return int(f()) if f is not None else 2
 
     @property
     def supports_pinned(self) -> bool:
@@ -1390,6 +1403,10 @@ class Qwen4Engine:
     @property
     def supports_state(self) -> bool:
         return self.lib.supports_state
+
+    @property
+    def state_version(self) -> int:
+        return self.lib.state_version
 
     @property
     def conv_cache(self) -> Any:

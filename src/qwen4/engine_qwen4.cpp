@@ -4285,8 +4285,8 @@ void EngineQwen4::profile_verify_m8(int iters) {
 // ---- saved conversation state (yskn_q4_state_*, the conversation cache) -------------------------------------------------------
 Q4StateConfig EngineQwen4::state_config() const {
   Q4StateConfig c;
-  c.n_gdn = n_gdn_base_;   // the layers of the model; the extra-pass slots of --loop are not saved (refused below)
-  c.n_qsa = n_qsa_base_;
+  c.n_gdn = n_gdn_total_;  // the layers of the model, then the extra-pass slots of Looped-Qwen4 (--loop T)
+  c.n_qsa = n_qsa_total_;
   c.H = H_;
   c.V = V_;
   c.max_ctx = max_ctx_;
@@ -4296,6 +4296,13 @@ Q4StateConfig EngineQwen4::state_config() const {
   c.has_draft = dflash_ ? 1 : 0;
   c.tap_mode = dflash_tap_mode_;
   c.hybrid_on = hybrid_.enabled() ? 1 : 0;
+  if (loop_.on) {
+    c.loop_passes = loop_.cfg.num_passes;
+    c.loop_core_start = loop_.cfg.core_start;
+    c.loop_core_end = loop_.cfg.core_end;
+    c.loop_think_only = loop_.cfg.cd_think_only ? 1 : 0;
+    std::memcpy(&c.loop_omega_bits, &loop_.cfg.cd_omega, sizeof(float));
+  }
   return c;
 }
 
@@ -4304,33 +4311,45 @@ Q4StateConfig EngineQwen4::state_config() const {
 template <class F>
 void EngineQwen4::state_segments(F&& f) const {
   const size_t P = size_t(pos_ > 0 ? pos_ : 0), M = size_t(max_ctx_);
-  if (n_gdn_base_ > 0) {
-    f(d_gdn_S_pool_, size_t(n_gdn_base_) * kQ4GdnSBytes);
-    f(d_gdn_conv_pool_, size_t(n_gdn_base_) * kQ4GdnConvBytes);
+  // the pools hold the base layers [0, n_gdn_base_) and then the extra-pass slots [n_gdn_base_, n_gdn_total_)
+  if (n_gdn_total_ > 0) {
+    f(d_gdn_S_pool_, size_t(n_gdn_total_) * kQ4GdnSBytes);
+    f(d_gdn_conv_pool_, size_t(n_gdn_total_) * kQ4GdnConvBytes);
   }
   if (state_config().has_ple_conv) f(layers_[ple_layer_idx_].ple_conv_st, kQ4PleConvBytes);
   f(d_ple_ctx2_, 2 * sizeof(int32_t));
+  // one QSA layer (a base layer or an extra-pass slot: the same buffers, the same layout [2 KV heads, max_ctx])
+  auto qsa = [&](const Q4RotG4Layer& rotg4, uint16_t* k_bf16, uint16_t* v_bf16, uint8_t* idx_kp_fp8, float* idx_kp_sc,
+                 float* idx_tail_k, int32_t* idx_tail_pos0, int32_t* idx_tail_len) {
+    if (rotg4.enabled) {
+      for (int h = 0; h < 2; ++h) f(rotg4.kp + (size_t(h) * M) * 128, P * 128);
+      for (int h = 0; h < 2; ++h) f(rotg4.vp + (size_t(h) * M) * 128, P * 128);
+      for (int h = 0; h < 2; ++h) f(rotg4.ks + size_t(h) * M, P * 8);
+      for (int h = 0; h < 2; ++h) f(rotg4.vs + size_t(h) * M, P * 8);
+      f(rotg4.ksink, kQ4SinkBytes);
+      f(rotg4.vsink, kQ4SinkBytes);
+      f(rotg4.kring, kQ4RingBytes);
+      f(rotg4.vring, kQ4RingBytes);
+      f(rotg4.rtag, kQ4RtagBytes);
+    } else {
+      for (int h = 0; h < 2; ++h) f(k_bf16 + (size_t(h) * M) * 256, P * 256 * 2);
+      for (int h = 0; h < 2; ++h) f(v_bf16 + (size_t(h) * M) * 256, P * 256 * 2);
+    }
+    f(idx_kp_fp8, (P / 4) * 128);
+    f(idx_kp_sc, (P / 4) * 4);
+    f(idx_tail_k, 128 * 4);
+    f(idx_tail_pos0, 4);
+    f(idx_tail_len, 4);
+  };
   for (const auto& lw : layers_) {
     if (!lw.is_qsa) continue;
-    if (lw.rotg4.enabled) {
-      for (int h = 0; h < 2; ++h) f(lw.rotg4.kp + (size_t(h) * M) * 128, P * 128);
-      for (int h = 0; h < 2; ++h) f(lw.rotg4.vp + (size_t(h) * M) * 128, P * 128);
-      for (int h = 0; h < 2; ++h) f(lw.rotg4.ks + size_t(h) * M, P * 8);
-      for (int h = 0; h < 2; ++h) f(lw.rotg4.vs + size_t(h) * M, P * 8);
-      f(lw.rotg4.ksink, kQ4SinkBytes);
-      f(lw.rotg4.vsink, kQ4SinkBytes);
-      f(lw.rotg4.kring, kQ4RingBytes);
-      f(lw.rotg4.vring, kQ4RingBytes);
-      f(lw.rotg4.rtag, kQ4RtagBytes);
-    } else {
-      for (int h = 0; h < 2; ++h) f(lw.k_bf16 + (size_t(h) * M) * 256, P * 256 * 2);
-      for (int h = 0; h < 2; ++h) f(lw.v_bf16 + (size_t(h) * M) * 256, P * 256 * 2);
+    qsa(lw.rotg4, lw.k_bf16, lw.v_bf16, lw.idx_kp_fp8, lw.idx_kp_sc, lw.idx_tail_k, lw.idx_tail_pos0, lw.idx_tail_len);
+  }
+  for (const auto& pass_slots : loop_slots_) {  // Looped-Qwen4: the QSA slots of each extra pass, in pass order
+    for (const auto& sl : pass_slots) {
+      if (!sl.is_qsa) continue;
+      qsa(sl.rotg4, sl.k_bf16, sl.v_bf16, sl.idx_kp_fp8, sl.idx_kp_sc, sl.idx_tail_k, sl.idx_tail_pos0, sl.idx_tail_len);
     }
-    f(lw.idx_kp_fp8, (P / 4) * 128);
-    f(lw.idx_kp_sc, (P / 4) * 4);
-    f(lw.idx_tail_k, 128 * 4);
-    f(lw.idx_tail_pos0, 4);
-    f(lw.idx_tail_len, 4);
   }
   if (dflash_) {
     for (int l = 0; l < Q4DFlash2::kLayers; ++l) {
@@ -4338,17 +4357,16 @@ void EngineQwen4::state_segments(F&& f) const {
       f(dflash_->ring_v(l), Q4DFlash2::kRingBytes);
     }
   }
+  if (loop_.on) f(loop_.d_think_state, sizeof(int32_t));  // the committed <think> flag (k_q4_loop_think_commit)
   f(d_logits_, size_t(V_) * sizeof(float));
 }
 
 uint64_t EngineQwen4::state_bytes() const {
-  if (loop_.on) throw Q4StateBadCall("state_bytes: not supported with Looped-Qwen4 (--loop T > 1)");
   if (pos_ < 1) throw Q4StateBadCall("state_bytes: the engine holds no conversation (position 0)");
   return q4_state_blob_bytes(state_config(), pos_);
 }
 
 uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
-  if (loop_.on) throw Q4StateBadCall("state_save: not supported with Looped-Qwen4 (--loop T > 1)");
   if (pos_ < 1) throw Q4StateBadCall("state_save: the engine holds no conversation (position 0)");
   if (rope_delta_ != 0) throw Q4StateBadCall("state_save: multimodal (3D MRoPE) state is not saved");
   const Q4StateConfig cfg = state_config();
@@ -4384,7 +4402,6 @@ uint64_t EngineQwen4::state_save(void* host, uint64_t cap) {
 }
 
 void EngineQwen4::state_restore(const void* host, uint64_t n) {
-  if (loop_.on) throw Q4StateBadCall("state_restore: not supported with Looped-Qwen4 (--loop T > 1)");
   const Q4StateConfig cfg = state_config();
   Q4StateHeader hd{};
   std::string why;

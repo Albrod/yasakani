@@ -321,6 +321,8 @@ YSKN_Q4_API int32_t yskn_q4_set_sampling(yskn_q4_engine* e,
 }
 
 // ---- saved conversation state (the conversation cache) -----------------------------------------------------------------------
+YSKN_Q4_API int32_t yskn_q4_state_version(void) { return int32_t(yskn_q4::kQ4StateVersion); }
+
 YSKN_Q4_API int32_t yskn_q4_state_bytes(const yskn_q4_engine* e, uint64_t* out_n) {
   clear_err();
   if (!e || !e->eng || !out_n) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_state_bytes arguments");
