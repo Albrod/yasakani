@@ -355,6 +355,24 @@ STEER_STATS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_steer_reset_stats": ([P], I32),
 }
 
+STEER_TEST_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_steer_test_apply": (
+        [
+            C.POINTER(C.c_char_p),
+            I32,
+            I32,
+            I32,
+            I32,
+            I32,
+            I32,
+            C.POINTER(F32),
+            C.POINTER(U64),
+            C.POINTER(U64),
+        ],
+        I32,
+    ),
+}
+
 # Additive process-wide token suppression C ABI extension (bound optionally so legacy DLLs keep supports_suppress=False).
 SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
@@ -647,6 +665,7 @@ class Qwen4NativeLib:
             LOOP_SIGNATURES,
             STEER_SIGNATURES,
             STEER_STATS_SIGNATURES,
+            STEER_TEST_SIGNATURES,
             SUPPRESS_SIGNATURES,
             VERIFY_SIGNATURES,
         ):

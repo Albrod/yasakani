@@ -60,9 +60,9 @@ from pathlib import Path
 import types
 from typing import Any, Dict, Optional, Protocol
 
-QS_VERSION = "0.7.1"
-ENGINE_ZIP = "yasakani-0.7.1-win-x64.zip"
-ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.1/" + ENGINE_ZIP
+QS_VERSION = "0.7.2"
+ENGINE_ZIP = "yasakani-0.7.2-win-x64.zip"
+ENGINE_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v0.7.2/" + ENGINE_ZIP
 ENGINE_SHA256 = "3e739dc48d6bff937bef4e18357945208c3782663e845f5ca93d5ce03d5fb1d7"
 # Does the engine zip of ENGINE_SHA256 read images (the image part of Inkling-2 Mini: capability CAP_VISION of its library)?  The
 # zips of 0.3.5 and later do; the 0.3.4 zip did not.  The launcher always installs that zip, so this is what yasakani/inkling2.py
@@ -86,10 +86,10 @@ QWEN4_LOOP_ROTG4_EXTRA_B_PER_TOK = 2308
 QWEN4_LOOP_BF16_EXTRA_B_PER_TOK = 8324
 
 # ---- Integrated DeepSeek Harness (zero-telemetry local agent workspace)
-HARNESS_VERSION = "0.7.1"
+HARNESS_VERSION = "0.7.2"
 HARNESS_ZIP = "yasakani-harness-%s.zip" % HARNESS_VERSION
 HARNESS_URL = "https://github.com/yasakani-dev/yasakani/releases/download/v%s/%s" % (QS_VERSION, HARNESS_ZIP)
-HARNESS_SHA256 = "dbfe04e9de975dd6f126e4b17c9efbc04a96a88ff380a539c42ba2cf1ae1e723"
+HARNESS_SHA256 = "6d52def324b305c090373c4ae5f88924001e13c112d63d50481478f644ef0501"
 DSH_VERSION = "0.2.1-rc.2"
 DSH_NODE_MIN = 24
 DSH_NODE_VERSION = "v24.16.0"
