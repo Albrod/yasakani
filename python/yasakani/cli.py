@@ -255,6 +255,12 @@ def _add_suppress_args(sp: argparse.ArgumentParser) -> None:
                     help="allow --suppress-tokens to include special, control (<think>, <tool_call>, <tool_response>) or EOS tokens")
 
 
+def _add_opencc_args(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--opencc", default=None, metavar="CONFIG",
+                    help="streaming OpenCC output filter for prose and reasoning (for example s2tw or s2twp, or a .json path; "
+                         "none/off disables; default: $YASAKANI_OPENCC, else none); leaves tool-call payloads verbatim")
+
+
 def _suppress_paths(args) -> List[Path]:
     given = getattr(args, "suppress_tokens", None)
     if given:
@@ -495,15 +501,25 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
         raise YasakaniError("--loop is for Qwen3.8-27B and Qwen4-35B-A3B model folders only (not for %s)"
                             % cli_common.FAMILY_LABELS.get(family, family))
     fmt = ChatFormatter(pack.root)
+    from .opencc_filter import attach_close_cleanup, open_converter, resolve_opencc_config
+    opencc_cfg = resolve_opencc_config(args) if cmd in ("serve", "chat") else None
+    opencc_conv = open_converter(opencc_cfg) if opencc_cfg else None
+    if opencc_conv is not None:
+        fmt.opencc = opencc_conv
     if pack.is_hf_inkling2:
         _validate_ink2_vision_args(args)
         vision = None
     else:
         vision = _vision(args)                   # wrong image input options fail here, before the long load
-    suppress_ids = pack.load_suppress_tokens(
-        suppress_paths,
-        allow_special=bool(getattr(args, "allow_suppress_special", False)),
-    ) if suppress_paths else ()
+    try:
+        suppress_ids = pack.load_suppress_tokens(
+            suppress_paths,
+            allow_special=bool(getattr(args, "allow_suppress_special", False)),
+        ) if suppress_paths else ()
+    except BaseException:
+        if opencc_conv is not None:
+            opencc_conv.close()
+        raise
     args.suppress_hash = suppress_fingerprint(suppress_ids)
     tp_pair = gpus.tp_multi_gpu()
     det_device = tp_pair[0] if (tp_pair is not None and args.device == 0) else args.device
@@ -620,11 +636,19 @@ def _open_stack(args, *, warm: bool = True, parallel: int = 1, allow_suppress: b
     wide = "off" if pack.is_hf_inkling2 else widecheck.mode_of(getattr(args, "wide", None))         # 0.1.7: a wrong YASAKANI_WIDE fails here, before the long load
     _say("loading the model (%s of weights) ..." % _human(pack.weights.stat().st_size))
     t0 = time.time()
-    eng = Engine(pack, max_ctx=max_ctx, device=device, dll=args.dll, profile=profile, wide=wide, **({"lib": lib} if lib is not None else {}))
+    try:
+        eng = Engine(pack, max_ctx=max_ctx, device=device, dll=args.dll, profile=profile, wide=wide, **({"lib": lib} if lib is not None else {}))
+    except BaseException:
+        if opencc_conv is not None:
+            opencc_conv.close()
+        raise
+    attach_close_cleanup(eng, opencc_conv)
     try:
         if suppress_ids:
             eng.set_suppress(suppress_ids)
             _say("suppressing %d output token(s) for this process from %s" % (len(suppress_ids), ", ".join(p.name for p in suppress_paths)))
+        if opencc_conv is not None:
+            _say("output OpenCC: %s" % opencc_cfg)
         ignored = sorted(set(eng.removed_env) | set(replaced))
         if ignored:
             _say("note: ignored %d YSKN_* setting(s) from the environment: %s" % (len(ignored), ", ".join(ignored)))
@@ -1572,6 +1596,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("serve", help="start the OpenAI-compatible server")
     _add_engine_args(sp)
     _add_suppress_args(sp)
+    _add_opencc_args(sp)
     _add_yarn2_args(sp)
     _add_loop_args(sp)
     _add_steer_args(sp)
@@ -1618,6 +1643,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("chat", help="talk to the model in the terminal")
     _add_engine_args(sp)
     _add_suppress_args(sp)
+    _add_opencc_args(sp)
     _add_yarn2_args(sp)
     _add_loop_args(sp)
     _add_steer_args(sp)

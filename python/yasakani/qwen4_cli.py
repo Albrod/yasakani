@@ -424,20 +424,30 @@ def open_stack(args, *, warm: bool = True):
     if not (root / "tiktoken.model").is_file() and info.get("tokenizer") is not None:
         tok_root = info["tokenizer"].parent
     fmt = Qwen4ChatFormatter(tok_root)
-    if suppress_paths:
-        q4_tok = getattr(fmt, "tok", None)
-        tok_vs = getattr(q4_tok, "vocab_size", None)
-        q4_vocab = tok_vs if isinstance(tok_vs, int) and not isinstance(tok_vs, bool) and tok_vs > 0 else 248320
-        suppress_ids = c.load_qwen4_suppress_tokens(
-            suppress_paths,
-            vocab_size=q4_vocab,
-            tok=q4_tok,
-            tok_root=tok_root,
-            tokenizer_path=info.get("tokenizer"),
-            allow_special=bool(getattr(args, "allow_suppress_special", False)),
-        )
-    else:
-        suppress_ids = ()
+    from .opencc_filter import attach_close_cleanup, open_converter, resolve_opencc_config
+    opencc_cfg = resolve_opencc_config(args) if cmd in ("serve", "chat") else None
+    opencc_conv = open_converter(opencc_cfg) if opencc_cfg else None
+    if opencc_conv is not None:
+        fmt.opencc = opencc_conv
+    try:
+        if suppress_paths:
+            q4_tok = getattr(fmt, "tok", None)
+            tok_vs = getattr(q4_tok, "vocab_size", None)
+            q4_vocab = tok_vs if isinstance(tok_vs, int) and not isinstance(tok_vs, bool) and tok_vs > 0 else 248320
+            suppress_ids = c.load_qwen4_suppress_tokens(
+                suppress_paths,
+                vocab_size=q4_vocab,
+                tok=q4_tok,
+                tok_root=tok_root,
+                tokenizer_path=info.get("tokenizer"),
+                allow_special=bool(getattr(args, "allow_suppress_special", False)),
+            )
+        else:
+            suppress_ids = ()
+    except BaseException:
+        if opencc_conv is not None:
+            opencc_conv.close()
+        raise
     args.suppress_hash = c.suppress_fingerprint(suppress_ids)
     note = h.gpus_mod.untested_note(det)
     if note:
@@ -466,20 +476,28 @@ def open_stack(args, *, warm: bool = True):
         except YasakaniError:
             q4_dll = None
     if suppress_ids and not Qwen4NativeLib(q4_dll).supports_suppress:
+        if opencc_conv is not None:
+            opencc_conv.close()
         raise YasakaniError("this Qwen4 engine library does not support --suppress-tokens (yskn_q4_set_suppress)")
-    with qwen4_loop_env_scope(loop_env, clear_when_off=(loop_passes <= 1)):
-        eng = Qwen4Engine(
-            info["weights"],
-            ple_path,
-            max_ctx=cur_plan.max_ctx,
-            device=device,
-            kv_mode=cur_plan.kv_mode,
-            ple_mode=cur_plan.ple_mode,
-            draft_path=active_draft,
-            draft_mode=cur_plan.draft_mode_code,
-            use_graph=True,
-            dll=q4_dll,
-        )
+    try:
+        with qwen4_loop_env_scope(loop_env, clear_when_off=(loop_passes <= 1)):
+            eng = Qwen4Engine(
+                info["weights"],
+                ple_path,
+                max_ctx=cur_plan.max_ctx,
+                device=device,
+                kv_mode=cur_plan.kv_mode,
+                ple_mode=cur_plan.ple_mode,
+                draft_path=active_draft,
+                draft_mode=cur_plan.draft_mode_code,
+                use_graph=True,
+                dll=q4_dll,
+            )
+    except BaseException:
+        if opencc_conv is not None:
+            opencc_conv.close()
+        raise
+    attach_close_cleanup(eng, opencc_conv)
     if loop_passes > 1 and not getattr(eng, "supports_loop", False):
         try:
             eng.close()
@@ -508,6 +526,8 @@ def open_stack(args, *, warm: bool = True):
             n_sup = eng.set_suppress(suppress_ids)
             h.say("suppressing %d output token(s) for this process from %s" % (
                 n_sup, ", ".join(sp.name for sp in suppress_paths)))
+        if opencc_conv is not None:
+            h.say("output OpenCC: %s" % opencc_cfg)
         keep_vision_resident = bool(
             vision_path is not None
             and (
