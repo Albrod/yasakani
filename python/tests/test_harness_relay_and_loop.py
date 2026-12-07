@@ -621,6 +621,10 @@ class LoopedQwen4AndQwen38Tests(unittest.TestCase):
     def test_find_loop_adapter_qwen4_and_qwen38_resolution_order(self):
         self.assertEqual(H.LOOP_FILE, "ckpt_200.safetensors")
         self.assertEqual(H.LOOP_FILE_QWEN4, "ckpt_best.safetensors")
+        self.assertEqual(
+            H.LOOP_CACHE_SUBDIRS_QWEN4,
+            (("loop_adapters", "qwen4_v2.2"), ("loop_adapters", "qwen4_v1.0"), ("loop_adapters", "qwen4")),
+        )
         self.assertIn("YSKN_Q4_LOOP_ADAPTER", H.LOOP_ENV_KEYS)
 
         with tempfile.TemporaryDirectory(prefix="yskn_loop_find_") as td:
@@ -664,11 +668,17 @@ class LoopedQwen4AndQwen38Tests(unittest.TestCase):
                 # Qwen3.8 unaffected
                 self.assertEqual(Path(H.find_loop_adapter(None, str(home), str(q38_dir))), q38_cache.resolve())
 
-                # 4. Canonical `loop_adapters/qwen4_v1.0/ckpt_best.safetensors` overrides `qwen4/`
+                # 4. Legacy `loop_adapters/qwen4_v1.0/ckpt_best.safetensors` overrides `qwen4/`
                 q4_cache_v10 = cache / "loop_adapters" / "qwen4_v1.0" / "ckpt_best.safetensors"
                 q4_cache_v10.parent.mkdir(parents=True)
                 q4_cache_v10.write_bytes(b"Q4_V10")
                 self.assertEqual(Path(H.find_loop_adapter(None, str(home), str(q4_dir))), q4_cache_v10.resolve())
+
+                # 4b. Canonical `loop_adapters/qwen4_v2.2/ckpt_best.safetensors` overrides `qwen4_v1.0/`
+                q4_cache_v22 = cache / "loop_adapters" / "qwen4_v2.2" / "ckpt_best.safetensors"
+                q4_cache_v22.parent.mkdir(parents=True)
+                q4_cache_v22.write_bytes(b"Q4_V22")
+                self.assertEqual(Path(H.find_loop_adapter(None, str(home), str(q4_dir))), q4_cache_v22.resolve())
 
                 # 5. `<home>/models/loop_adapter/ckpt_best.safetensors` overrides cache
                 q4_home_adp = home / "models" / "loop_adapter" / "ckpt_best.safetensors"
@@ -773,6 +783,8 @@ class LoopedQwen4AndQwen38Tests(unittest.TestCase):
         self.assertIn("YASAKANI harness 0.7.1", txt)
         self.assertIn("yasakani-quickstart-0.7.1.zip", txt)
         self.assertIn("ckpt_best.safetensors", txt)
+        self.assertIn("qwen4_v2.2/", txt)
+        self.assertIn("qwen4_v1.0/", txt)
         self.assertIn("Qwen3.8-27B / Qwen4-35B-A3B", txt)
         self.assertIn("Qwen3.8-27B and Qwen4-35B-A3B", txt)
 

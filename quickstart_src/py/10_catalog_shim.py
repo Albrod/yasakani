@@ -409,8 +409,8 @@ T = {
         "en": "Downloading optional LOOPthinking adapter (Looped Qwen3.8-27B, ~251 MB, MIT)...",
     },
     "loop_dl_qwen4": {
-        "ja": "LOOPthinkingモード用アダプター（Looped-Qwen4-35B-A3B・約 99.8 MB・MIT・sliderforthewin/Looped-Qwen4-35B-A3B）を取得しています…",
-        "en": "Downloading optional LOOPthinking adapter (Looped-Qwen4-35B-A3B, ~99.8 MB, MIT, sliderforthewin/Looped-Qwen4-35B-A3B)...",
+        "ja": "LOOPthinkingモード用アダプター（Looped-Qwen4-35B-A3B・約 48.9 MB・MIT・sliderforthewin/Looped-Qwen4-35B-A3B）を取得しています…",
+        "en": "Downloading optional LOOPthinking adapter (Looped-Qwen4-35B-A3B, ~48.9 MB, MIT, sliderforthewin/Looped-Qwen4-35B-A3B)...",
     },
     "loop_dl_fail": {
         "ja": "LOOPthinkingモード用アダプターを取得できませんでした（{e}）。標準モード（T=1）のまま続けます。",

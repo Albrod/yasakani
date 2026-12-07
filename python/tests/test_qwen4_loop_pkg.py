@@ -209,12 +209,26 @@ class _MockQwen4LoopDll(_StrictAttrMockBase):
 class TestQwen4LoopAdapter(unittest.TestCase):
     def test_qwen4_constants_and_specs_registry(self):
         self.assertEqual(la.QWEN4_LOOP_REPO_ID, "sliderforthewin/Looped-Qwen4-35B-A3B")
-        self.assertEqual(la.QWEN4_LOOP_VERSION, "qwen4_v1.0")
+        self.assertEqual(la.QWEN4_LOOP_VERSION, "qwen4_v2.2")
         self.assertEqual(la.QWEN4_LOOP_FILENAME, "ckpt_best.safetensors")
         self.assertEqual(la.QWEN4_LOOP_META_FILENAME, "ckpt_best.json")
-        self.assertEqual(la.QWEN4_LOOP_SIZE_BYTES, 104613120)
+        self.assertEqual(la.QWEN4_LOOP_SIZE_BYTES, 51253824)
         self.assertEqual(
             la.QWEN4_LOOP_SHA256,
+            "c1c81ce74de1d82389cdc172cbd4ff01404f2877853b45532389dcbdbb0f54cc",
+        )
+        self.assertEqual(
+            la.QWEN4_LOOP_URL,
+            "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/bdabe89eb9e7092e92821529d646ede5bf5c368d/ckpt_best.safetensors",
+        )
+        self.assertEqual(
+            la.QWEN4_LOOP_META_URL,
+            "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/bdabe89eb9e7092e92821529d646ede5bf5c368d/ckpt_best.json",
+        )
+        self.assertEqual(la.QWEN4_LOOP_LEGACY_V1_VERSION, "qwen4_v1.0")
+        self.assertEqual(la.QWEN4_LOOP_LEGACY_V1_SIZE_BYTES, 104613120)
+        self.assertEqual(
+            la.QWEN4_LOOP_LEGACY_V1_SHA256,
             "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f",
         )
         self.assertEqual(la.QWEN4_LOOP_LICENSE, "MIT")
@@ -227,11 +241,25 @@ class TestQwen4LoopAdapter(unittest.TestCase):
         self.assertEqual(q4s["meta_filename"], la.QWEN4_LOOP_META_FILENAME)
         self.assertEqual(q4s["size_bytes"], la.QWEN4_LOOP_SIZE_BYTES)
         self.assertEqual(q4s["sha256"], la.QWEN4_LOOP_SHA256)
+        self.assertEqual(q4s["url"], la.QWEN4_LOOP_URL)
+        self.assertEqual(q4s["meta_url"], la.QWEN4_LOOP_META_URL)
         self.assertEqual(q4s["license"], "MIT")
-        # Legacy Qwen3.8 spec untouched
+        # Qwen3.8 spec commit-pinned while keeping exact v3.1 SHA-256 unchanged
         q35s = la.LOOP_ADAPTER_SPECS["qwen35"]
         self.assertEqual(q35s["repo_id"], la.DEFAULT_LOOP_REPO)
         self.assertEqual(q35s["filename"], la.DEFAULT_LOOP_FILENAME)
+        self.assertEqual(
+            la.DEFAULT_LOOP_SHA256,
+            "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6",
+        )
+        self.assertEqual(
+            la.DEFAULT_LOOP_URL,
+            "https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/689aa0f7a9ed2e07dae9e56843da45991111a3fa/v3.1/ckpt_200.safetensors",
+        )
+        self.assertEqual(
+            la.DEFAULT_LOOP_META_URL,
+            "https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/689aa0f7a9ed2e07dae9e56843da45991111a3fa/v3.1/ckpt_200.json",
+        )
 
     def test_default_loop_omega_qwen4_vs_qwen35_backward_compat(self):
         # Qwen3.8 legacy behavior: 100% preserved
@@ -256,8 +284,14 @@ class TestQwen4LoopAdapter(unittest.TestCase):
 
     def test_real_adapter_sha256_and_directory_resolution_or_mock_fallback(self):
         if REAL_ADAPTER_FILE.is_file():
-            self.assertEqual(REAL_ADAPTER_FILE.stat().st_size, la.QWEN4_LOOP_SIZE_BYTES)
-            self.assertEqual(la.sha256_file(REAL_ADAPTER_FILE).lower(), la.QWEN4_LOOP_SHA256)
+            got_pair = (REAL_ADAPTER_FILE.stat().st_size, la.sha256_file(REAL_ADAPTER_FILE).lower())
+            self.assertIn(
+                got_pair,
+                {
+                    (la.QWEN4_LOOP_SIZE_BYTES, la.QWEN4_LOOP_SHA256),
+                    (la.QWEN4_LOOP_LEGACY_V1_SIZE_BYTES, la.QWEN4_LOOP_LEGACY_V1_SHA256),
+                },
+            )
             # Explicit file & explicit directory resolution on the real adapter tree
             self.assertEqual(la.resolve_qwen4_loop_adapter(explicit=REAL_ADAPTER_FILE), REAL_ADAPTER_FILE.resolve())
             self.assertEqual(la.resolve_qwen4_loop_adapter(explicit=REAL_ADAPTER_DIR), REAL_ADAPTER_FILE.resolve())
@@ -422,6 +456,87 @@ class TestQwen4LoopAdapter(unittest.TestCase):
                 got2 = la.resolve_qwen4_loop_adapter(download=True, cache_dir=cdir, fetcher=fake_good_fetch)
                 self.assertEqual(got2, got)
                 self.assertEqual(fetched_urls, [])
+
+    def test_legacy_v1_local_compat_and_strict_v22_download(self):
+        v22_payload = b"qwen4-v2.2-stripped-adapter-bytes"
+        v22_sha = hashlib.sha256(v22_payload).hexdigest()
+        v10_payload = b"qwen4-v1.0-legacy-adapter-bytes-longer"
+        v10_sha = hashlib.sha256(v10_payload).hexdigest()
+        meta_json = json.dumps({"format": "looped-qwen4-exp-v2.2"}).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mdir = root / "model_q4"
+            mdir.mkdir()
+            cache_base = root / "cache_root"
+            v10_dir = cache_base / "loop_adapters" / la.QWEN4_LOOP_LEGACY_V1_VERSION
+            v22_dir = cache_base / "loop_adapters" / la.QWEN4_LOOP_VERSION
+
+            with mock.patch.object(la, "QWEN4_LOOP_SHA256", v22_sha), \
+                 mock.patch.object(la, "QWEN4_LOOP_SIZE_BYTES", len(v22_payload)), \
+                 mock.patch.object(la, "QWEN4_LOOP_LEGACY_V1_SHA256", v10_sha), \
+                 mock.patch.object(la, "QWEN4_LOOP_LEGACY_V1_SIZE_BYTES", len(v10_payload)), \
+                 mock.patch.dict(os.environ, {"YASAKANI_CACHE_DIR": str(cache_base)}, clear=False):
+                os.environ.pop("YASAKANI_Q4_LOOP_ADAPTER", None)
+                os.environ.pop("YASAKANI_LOOP_ADAPTER", None)
+
+                # Missing adapter error advertises ~48.9 MiB and qwen4_v2.2 destination
+                with self.assertRaises(YasakaniError) as miss_ctx:
+                    la.resolve_qwen4_loop_adapter(download=False)
+                self.assertIn("~48.9 MiB", str(miss_ctx.exception))
+                self.assertIn("qwen4_v2.2", str(miss_ctx.exception))
+
+                # 1. Existing verified legacy v1.0 in <model_dir>/loop_adapter/ is accepted offline
+                in_mdir = mdir / "loop_adapter" / la.QWEN4_LOOP_FILENAME
+                in_mdir.parent.mkdir(parents=True, exist_ok=True)
+                in_mdir.write_bytes(v10_payload)
+                self.assertTrue(la.is_qwen4_loop_cached(mdir))
+                self.assertTrue(la.is_qwen4_loop_cached(mdir, verify_sha256=True))
+                self.assertEqual(
+                    la.resolve_qwen4_loop_adapter(model_dir=mdir, download=False),
+                    in_mdir.resolve(),
+                )
+                in_mdir.unlink()
+
+                # 2. Existing verified legacy v1.0 in cache subdir qwen4_v1.0/ is accepted when download=False
+                v10_dir.mkdir(parents=True, exist_ok=True)
+                v10_file = v10_dir / la.QWEN4_LOOP_FILENAME
+                v10_file.write_bytes(v10_payload)
+                self.assertTrue(la.is_qwen4_loop_cached())
+                self.assertTrue(la.is_qwen4_loop_cached(verify_sha256=True))
+                self.assertEqual(
+                    la.resolve_qwen4_loop_adapter(model_dir=mdir, download=False),
+                    v10_file.resolve(),
+                )
+
+                # 3. Corrupt file in qwen4_v1.0/ is rejected
+                v10_file.write_bytes(b"corrupt-legacy-bytes")
+                self.assertFalse(la.is_qwen4_loop_cached(verify_sha256=True))
+                with self.assertRaises(YasakaniError) as bad_v1_ctx:
+                    la.resolve_qwen4_loop_adapter(model_dir=mdir, download=False)
+                self.assertIn("SHA-256", str(bad_v1_ctx.exception))
+                v10_file.write_bytes(v10_payload)
+
+                # 4. download=True strictly enforces v2.2 SHA-256 (rejects downloaded v1.0 payload!)
+                def fetch_legacy_v1(url: str, dst: Path, cb):
+                    dst.write_bytes(v10_payload if url.endswith(".safetensors") else meta_json)
+
+                with self.assertRaises(YasakaniError) as dl_v1_ctx:
+                    la.resolve_qwen4_loop_adapter(download=True, fetcher=fetch_legacy_v1)
+                self.assertIn("SHA-256", str(dl_v1_ctx.exception))
+                self.assertFalse((v22_dir / la.QWEN4_LOOP_FILENAME).exists())
+
+                # 5. download=True fetches v2.2 into qwen4_v2.2/ even if legacy qwen4_v1.0/ exists
+                def fetch_v22(url: str, dst: Path, cb):
+                    dst.write_bytes(v22_payload if url.endswith(".safetensors") else meta_json)
+
+                got_v22 = la.resolve_qwen4_loop_adapter(download=True, fetcher=fetch_v22)
+                self.assertEqual(got_v22, (v22_dir / la.QWEN4_LOOP_FILENAME).resolve())
+                # And offline resolution now prefers qwen4_v2.2/ over legacy qwen4_v1.0/
+                self.assertEqual(
+                    la.resolve_qwen4_loop_adapter(model_dir=mdir, download=False),
+                    got_v22,
+                )
 
 
 # ---- 2. VRAM Planner Tests across All GPU Tiers & T=1/2/3 -----------------------------------------------------------

@@ -1061,7 +1061,7 @@ function paintLoop(can, custom) {
   if (key === loopShown) return;
   loopShown = key;
   const dlTip = !cfg.loop_installed
-    ? (q4 ? '+99.8 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)' : '+251 MB (MIT: sliderforthewin/Looped-Qwen3.8-27B)')
+    ? (q4 ? '+48.9 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)' : '+251 MB (MIT: sliderforthewin/Looped-Qwen3.8-27B)')
     : '';
   const qbox = $('lp_quick'); qbox.textContent = '';
   const box = $('loop_btns'); box.textContent = '';

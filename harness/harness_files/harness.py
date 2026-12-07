@@ -73,7 +73,7 @@ LOOP_MODELS = _HARNESS_CATALOG["LOOP_MODELS"] if _HARNESS_CATALOG else ("quality
 LOOP_FILE = _HARNESS_CATALOG["LOOP_FILE"] if _HARNESS_CATALOG else "ckpt_200.safetensors"
 LOOP_FILE_QWEN4 = _HARNESS_CATALOG["LOOP_FILE_QWEN4"] if _HARNESS_CATALOG else "ckpt_best.safetensors"
 LOOP_CACHE_SUBDIR = ("loop_adapters", "v3.1")
-LOOP_CACHE_SUBDIRS_QWEN4 = (("loop_adapters", "qwen4_v1.0"), ("loop_adapters", "qwen4"))
+LOOP_CACHE_SUBDIRS_QWEN4 = (("loop_adapters", "qwen4_v2.2"), ("loop_adapters", "qwen4_v1.0"), ("loop_adapters", "qwen4"))
 LOOP_QWEN4_DIR_CANDIDATES = (
     _HARNESS_CATALOG["LOOP_QWEN4_DIR_CANDIDATES"]
     if _HARNESS_CATALOG
@@ -2057,7 +2057,7 @@ def main(argv=None):
     ap.add_argument(
         "--loop-adapter",
         help="path to the LOOPthinking adapter file for Qwen3.8-27B (ckpt_200.safetensors) or Qwen4-35B-A3B (ckpt_best.safetensors) "
-             "(default: <model-dir>/loop_adapter or ~/.cache/yasakani/loop_adapters/{v3.1,qwen4_v1.0})",
+             "(default: <model-dir>/loop_adapter or ~/.cache/yasakani/loop_adapters/{v3.1,qwen4_v2.2})",
     )
     ap.add_argument("--engine-port", type=int, default=8765)
     ap.add_argument("--web-port", type=int, default=3180)        # not 3080, the usual port of a DeepSeek Harness the user may run himself:
@@ -2244,7 +2244,7 @@ def main(argv=None):
     loop_adapter = find_loop_adapter(a.loop_adapter, home, mdir)
     is_q4_initial = (detect_model_family(mdir, hint=model) == "qwen4")
     expected_loop_file = LOOP_FILE_QWEN4 if is_q4_initial else LOOP_FILE
-    expected_loop_cache = "~/.cache/yasakani/loop_adapters/qwen4_v1.0/" if is_q4_initial else "~/.cache/yasakani/loop_adapters/v3.1/"
+    expected_loop_cache = "~/.cache/yasakani/loop_adapters/qwen4_v2.2/" if is_q4_initial else "~/.cache/yasakani/loop_adapters/v3.1/"
     if a.loop and a.loop > 1:
         if not multi and not is_loop_capable_dir(mdir, hint=model):
             ui.say("loop_unsupported", p=a.loop, m=model_short_name(ui, model, mdir))

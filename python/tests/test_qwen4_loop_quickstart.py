@@ -7,7 +7,7 @@ Covers:
    with ``layer_labels`` 40L/56L/72L and default ``omega=0.0``, while Qwen3.8 keeps 64L/80L/96L
    and ``omega=0.15`` and Inkling-2 / Gemma 4 stay ``loop_supported=False``.
 2. Local discovery order (``<model_dir>/loop_adapter/ckpt_best.safetensors`` then
-   ``~/.cache/yasakani/loop_adapters/qwen4_v1.0/ckpt_best.safetensors``), mocked auto-download with
+   ``~/.cache/yasakani/loop_adapters/qwen4_v2.2/ckpt_best.safetensors``), mocked auto-download with
    progress reporting, strict SHA-256 verification (accept valid / reject & clean up corrupt temp files).
 3. Safe context recalculation via ``plan_qwen4(..., loop_passes=T)`` when supported plus standalone
    fallback VRAM math across 12/16/24/32 GB tiers.
@@ -17,7 +17,7 @@ Covers:
    ``/webchat/switch_model``, ``/webchat/setup/start``) including legacy custom v1 Qwen4 folders
    and non-destructive preservation of the v1->v2 one-click upgrade flow.
 6. ``quickstart/chat.html`` CSP compliance, symmetric JA/EN ``TEXT`` keys, Qwen4 (40L/56L/72L) vs
-   Qwen3.8 (64L/80L/96L) label rendering, ``+99.8 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)``
+   Qwen3.8 (64L/80L/96L) label rendering, ``+48.9 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)``
    guidance, and ``node --check`` zero-error syntax check.
 
 Strictly CPU-only: never initializes CUDA/HIP and never accesses the network.
@@ -117,24 +117,32 @@ def _make_legacy_v1_qwen4_folder(root: Path, model_key: str = "qwen4-35b-a3b-bal
 class TestQwen4LoopMetadataAndModels(unittest.TestCase):
     def test_contract_constants_match_design_and_lane2_interface(self):
         self.assertEqual(QS.QWEN4_LOOP_REPO_ID, "sliderforthewin/Looped-Qwen4-35B-A3B")
-        self.assertEqual(QS.QWEN4_LOOP_VERSION, "qwen4_v1.0")
+        self.assertEqual(QS.QWEN4_LOOP_VERSION, "qwen4_v2.2")
         self.assertEqual(QS.QWEN4_LOOP_FILENAME, "ckpt_best.safetensors")
         self.assertEqual(QS.QWEN4_LOOP_META_FILENAME, "ckpt_best.json")
-        self.assertEqual(QS.QWEN4_LOOP_BYTES, 104613120)
-        self.assertAlmostEqual(QS.QWEN4_LOOP_SIZE_MB, 99.8, places=1)
+        self.assertEqual(QS.QWEN4_LOOP_BYTES, 51253824)
+        self.assertAlmostEqual(QS.QWEN4_LOOP_SIZE_MB, 48.9, places=1)
         self.assertEqual(
             QS.QWEN4_LOOP_SHA256,
-            "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f",
+            "c1c81ce74de1d82389cdc172cbd4ff01404f2877853b45532389dcbdbb0f54cc",
         )
         self.assertEqual(QS.QWEN4_LOOP_LICENSE, "MIT")
         self.assertEqual(QS.QWEN4_LOOP_DEFAULT_OMEGA, 0.0)
         self.assertEqual(
             QS.QWEN4_LOOP_URL,
-            "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/ckpt_best.safetensors",
+            "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/bdabe89eb9e7092e92821529d646ede5bf5c368d/ckpt_best.safetensors",
         )
         self.assertEqual(
             QS.QWEN4_LOOP_META_URL,
-            "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/main/ckpt_best.json",
+            "https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/bdabe89eb9e7092e92821529d646ede5bf5c368d/ckpt_best.json",
+        )
+        self.assertEqual(
+            QS.LOOP_URL,
+            "https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/689aa0f7a9ed2e07dae9e56843da45991111a3fa/v3.1/ckpt_200.safetensors",
+        )
+        self.assertEqual(
+            QS.LOOP_META_URL,
+            "https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/689aa0f7a9ed2e07dae9e56843da45991111a3fa/v3.1/ckpt_200.json",
         )
 
     def test_all_four_qwen4_tiers_and_v1_folders_enable_loop_with_40_56_72_labels(self):
@@ -154,7 +162,7 @@ class TestQwen4LoopMetadataAndModels(unittest.TestCase):
                 self.assertTrue(row["loop_supported"], mkey)
                 self.assertEqual(row["loop_arch"], "qwen4", mkey)
                 self.assertEqual(row["loop_layer_labels"], {"1": "40L", "2": "56L", "3": "72L"}, mkey)
-                self.assertAlmostEqual(row["loop_size_mb"], 99.8, places=1, msg=mkey)
+                self.assertAlmostEqual(row["loop_size_mb"], 48.9, places=1, msg=mkey)
                 self.assertEqual(row["loop_repo"], "sliderforthewin/Looped-Qwen4-35B-A3B", mkey)
                 self.assertEqual(row["loop_license"], "MIT", mkey)
                 self.assertEqual(row["loop_default_omega"], 0.0, mkey)
@@ -465,7 +473,7 @@ class TestQwen4LoopHttpEndpoints(unittest.TestCase):
                     self.assertTrue(cfg["loop_supported"])
                     self.assertEqual(cfg["loop_arch"], "qwen4")
                     self.assertEqual(cfg["loop_layer_labels"], {"1": "40L", "2": "56L", "3": "72L"})
-                    self.assertAlmostEqual(cfg["loop_size_mb"], 99.8, places=1)
+                    self.assertAlmostEqual(cfg["loop_size_mb"], 48.9, places=1)
                     self.assertEqual(cfg["loop_repo"], "sliderforthewin/Looped-Qwen4-35B-A3B")
                     self.assertEqual(cfg["loop_license"], "MIT")
                     self.assertEqual(cfg["loop_default_omega"], 0.0)
@@ -610,7 +618,7 @@ class TestChatHtmlQwen4LoopUI(unittest.TestCase):
 
         # 2. Required Qwen4 LOOPthinking UI & preserved v2-upgrade / ROCm markers
         for marker in (
-            "+99.8 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)",
+            "+48.9 MB (MIT: sliderforthewin/Looped-Qwen4-35B-A3B)",
             "lp_pop_title_q4",
             "lp_hint_dl_q4",
             "lp_hint_ok_q4",

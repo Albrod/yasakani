@@ -47,7 +47,7 @@ START_HARNESS.cmd がすること
   - `--loop 2..3`（LOOPthinking モード）は Qwen3.8-27B / Qwen4-35B-A3B に対応しています（Gemma 4・Inkling-2 には適用しません）。
     アダプター（Qwen3.8-27B：`ckpt_200.safetensors`、Qwen4-35B-A3B：`ckpt_best.safetensors`）は `--loop-adapter`、
     `<モデルフォルダー>/loop_adapter/`、`<モデルフォルダー>/`、`models/loop_adapter/`、`~/.cache/yasakani/loop_adapters/`
-    （Qwen3.8：`v3.1/`、Qwen4：`qwen4_v1.0/` または `qwen4/`）の順に探します。
+    （Qwen3.8：`v3.1/`、Qwen4：`qwen4_v2.2/`・`qwen4_v1.0/`・`qwen4/`）の順に探します。
   - モデルがファイルを書きかえてよいかどうかは、入力欄の下で選べます（読み取り専用／作業フォルダーへの書き込み）。
     モデルはコマンドも実行できます。大事なファイルのある場所を作業フォルダーにする時は、気をつけてください。
   - 最初は、一番長く考える設定（思考量 high）です。入力欄の下のモデル名のボタンから変えられます。
@@ -118,7 +118,7 @@ Good to know
   - `--loop 2..3` (LOOPthinking mode) applies to Qwen3.8-27B and Qwen4-35B-A3B (never passed to Gemma 4 or Inkling-2).
     The adapter (`ckpt_200.safetensors` for Qwen3.8-27B, `ckpt_best.safetensors` for Qwen4-35B-A3B) is searched in
     `--loop-adapter`, `<model-dir>/loop_adapter/`, `<model-dir>/`, `models/loop_adapter/`, and
-    `~/.cache/yasakani/loop_adapters/` (`v3.1/` for Qwen3.8-27B, `qwen4_v1.0/` or `qwen4/` for Qwen4-35B-A3B).
+    `~/.cache/yasakani/loop_adapters/` (`v3.1/` for Qwen3.8-27B, `qwen4_v2.2/`, `qwen4_v1.0/`, or `qwen4/` for Qwen4-35B-A3B).
   - "Read Only / Workspace Write" under the message box decides whether the model may change files. The model can also run
     commands. Take care when the work folder holds files that matter.
   - A new session starts with the model's longest thinking setting (high). The button with the model name, under the message
