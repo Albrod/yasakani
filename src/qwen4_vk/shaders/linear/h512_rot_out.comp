@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// In-place H512 output inverse rotation: `y = D_out @ H512 @ y` (0 SMEM).
+// Exact match to `q4_lnord_dense.cu::k_lnord_rot_out_inplace`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer InOutY         { float y[]; };
+layout(std430, binding = 1) readonly buffer SgOut { uint sg_out[]; };  // packed 4x int8
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint N;  // multiple of 512
+} pc;
+
+void main() {
+  uint G = pc.N >> 9u;
+  uint g = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
+  uint lane = gl_LocalInvocationID.x & 31u;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T || g >= G) return;
+
+  uint y_base = t * pc.N + g * 512u;
+  uint sg_base = g * 512u;
+
+  float v[16];
+  for (int i = 0; i < 16; ++i) {
+    v[i] = y[y_base + lane + uint(i) * 32u];
+  }
+
+  wfwht512(v, lane);
+
+  for (int i = 0; i < 16; ++i) {
+    uint c = lane + uint(i) * 32u;
+    uint sgw = sg_out[(sg_base + c) >> 2u];
+    float sg = float(bitfieldExtract(int(sgw), int(((sg_base + c) & 3u) * 8u), 8));
+    y[y_base + c] = q4_mul(q4_mul(v[i], Q4_LNORD_K512), sg);
+  }
+}

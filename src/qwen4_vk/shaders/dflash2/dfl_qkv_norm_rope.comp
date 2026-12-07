@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 Q/K RMSNorm (RAW BF16) + NeoX RoPE (HD=128, portable `trig.glsl` Q40 sincos).
+//   mode = 0: draft block QKV ([8, 2560] -> FP32 q[8,16,128], kblk[8,2,128], vblk[8,2,128])
+//             Grid: (8, 20, 1), local_size_x = 128
+//   mode = 1: commit_kv circular ring ([mc, 512] -> packed BF16 rk[2,2048,128], rv[2,2048,128])
+//             Grid: (mc, 4, 1), local_size_x = 128
+// Static SMEM: sh4[4] + v128[128] = 528 B.
+// Matches `src/qwen4/q4_dflash2.cu::k_dfl_qkv_norm_rope` & `k_dfl_ctx_kv_ring`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuf     { float src_f32[]; };
+layout(std430, binding = 1) readonly buffer QnBuf      { uint  qn_bf16[]; };
+layout(std430, binding = 2) readonly buffer KnBuf      { uint  kn_bf16[]; };
+layout(std430, binding = 3) readonly buffer RopeInvBuf { float rope_inv[]; };
+layout(std430, binding = 4) writeonly buffer QOutBuf   { float q_out[]; };
+layout(std430, binding = 5) writeonly buffer KOutBuf   { uint  k_out[]; };
+layout(std430, binding = 6) writeonly buffer VOutBuf   { uint  v_out[]; };
+
+layout(push_constant) uniform Push {
+  uint  mode;  // 0 = draft block QKV, 1 = commit_kv ring
+  uint  mc;
+  int   pos0;
+  float eps;
+  uint  _p0;
+  uint  _p1;
+} pc;
+
+shared float sh4[4];
+shared float v128[128];
+
+float load_qn(uint d) {
+  uint w = qn_bf16[d >> 1u];
+  return bf16_to_f32(((d & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+}
+
+float load_kn(uint d) {
+  uint w = kn_bf16[d >> 1u];
+  return bf16_to_f32(((d & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+}
+
+float norm_rope128(float x, float w, int pos) {
+  uint d = gl_LocalInvocationID.x;
+  float s = subgroupAdd(x * x);
+  if (gl_SubgroupInvocationID == 0u) sh4[gl_SubgroupID] = s;
+  barrier();
+  float rr = inversesqrt((sh4[0] + sh4[1] + sh4[2] + sh4[3]) * (1.0 / 128.0) + pc.eps);
+  v128[d] = rr * x * w;
+  barrier();
+  uint i = d & 63u;
+  vec2 sc = yskn_sincos_reduced(float(pos) * rope_inv[i]);
+  float sn = sc.x;
+  float cs = sc.y;
+  return (d < 64u) ? (v128[d] * cs - v128[d + 64u] * sn) : (v128[d] * cs + v128[d - 64u] * sn);
+}
+
+void main() {
+  uint m = gl_WorkGroupID.x;
+  uint y = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  if (m >= pc.mc) return;
+  int pm = pc.pos0 + int(m);
+
+  if (pc.mode == 0u) {
+    // Draft block QKV: src_f32 [8, 2560]
+    uint src_base = m * 2560u;
+    if (y >= 18u) {
+      uint hv = y - 18u;  // 0..1
+      float vv = src_f32[src_base + 2048u + 256u + hv * 128u + d];
+      v_out[(m * 2u + hv) * 128u + d] = floatBitsToUint(vv);
+      return;
+    }
+    if (y < 16u) {
+      float x = src_f32[src_base + y * 128u + d];
+      q_out[(m * 16u + y) * 128u + d] = norm_rope128(x, load_qn(d), pm);
+    } else {
+      uint hk = y - 16u;
+      float x = src_f32[src_base + 2048u + hk * 128u + d];
+      k_out[(m * 2u + hk) * 128u + d] = floatBitsToUint(norm_rope128(x, load_kn(d), pm));
+    }
+  } else {
+    // commit_kv circular ring: src_f32 [mc, 512], packed BF16 output rk/rv [2, 2048, 64] uint
+    uint h = y & 1u;
+    uint ring_slot = uint(pm) & 2047u;
+    uint dst_u32 = (h * 2048u + ring_slot) * 64u + (d >> 1u);
+    uint src_base = m * 512u;
+    if (y >= 2u) {
+      float vv = src_f32[src_base + 256u + h * 128u + d];
+      uint b = f32_to_bf16(vv);
+      uint p = subgroupShuffleXor(b, 1u);
+      if ((d & 1u) == 0u) {
+        v_out[dst_u32] = b | (p << 16u);
+      }
+      return;
+    }
+    float x = src_f32[src_base + h * 128u + d];
+    float kr = norm_rope128(x, load_kn(d), pm);
+    uint b = f32_to_bf16(kr);
+    uint p = subgroupShuffleXor(b, 1u);
+    if ((d & 1u) == 0u) {
+      k_out[dst_u32] = b | (p << 16u);
+    }
+  }
+}

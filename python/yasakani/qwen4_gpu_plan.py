@@ -809,7 +809,9 @@ def plan_qwen4(
     gpu_backend = getattr(det_gpu, "backend", None) if det_gpu is not None else None
     gpu_arch: Optional[str] = None
     if det_gpu is not None:
-        if getattr(det_gpu, "rocm_arch", None):
+        if getattr(det_gpu, "vulkan_driver", None):
+            gpu_arch = str(det_gpu.vulkan_driver)
+        elif getattr(det_gpu, "rocm_arch", None):
             gpu_arch = str(det_gpu.rocm_arch)
         elif getattr(det_gpu, "compute_cap", None):
             cc = det_gpu.compute_cap
@@ -823,6 +825,10 @@ def plan_qwen4(
             ram_avail_mib = ram.available_mib
     elif ram_avail_mib is None and ram_total_mib is not None:
         ram_avail_mib = int(round(ram_total_mib * DEFAULT_RAM_AVAIL_RATIO))
+
+    # On Vulkan UMA devices without VK_EXT_memory_budget, cap estimated free heap to available Host RAM.
+    if gpu_backend == "vulkan" and vram_free_mib is not None and ram_avail_mib is not None:
+        vram_free_mib = min(int(vram_free_mib), int(ram_avail_mib))
 
     ple_plan = plan_ple_mode(
         ram_total_mib,

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Subblock directional steering shader (`steer_v1`):
+//   1 WG (256 threads) per token `t`.
+//   Static SMEM: s_y[2048] + s_out[2048] + s_red[8] = 16,416 B (<= 32,768 B Honeykrisp limit).
+//   Exact mathematical match to `src/qwen4/q4_steer.cu::k_q4_steer_subblock_smem`:
+//     for k in 0..K-1:
+//       sc = scales[scale_off + k]
+//       if (sc == 0) continue
+//       ck = dot(in_vecs[in_off + k*D ..], s_y)
+//       wk = sc * ck
+//       if (wk != 0) s_out -= wk * out_vecs[out_off + k*D ..]
+//     if (preserve_norm && any_edit && norm_after > 1e-8):
+//       s_out *= norm_before / norm_after
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer YBuf { float y[]; };
+layout(std430, binding = 1) readonly buffer InVecs { float in_vecs[]; };
+layout(std430, binding = 2) readonly buffer OutVecs { float out_vecs[]; };
+layout(std430, binding = 3) readonly buffer Scales { float scales[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint D;
+  uint K;
+  uint preserve_norm;
+  uint in_off;     // float offset into in_vecs
+  uint out_off;    // float offset into out_vecs
+  uint scale_off;  // float offset into scales
+} pc;
+
+shared float s_y[2048];
+shared float s_out[2048];
+shared float s_red[8];
+
+float block_sum(float v) {
+  v = subgroupAdd(v);
+  if (gl_SubgroupInvocationID == 0u) {
+    s_red[gl_SubgroupID] = v;
+  }
+  barrier();
+  float tot = 0.0;
+  for (uint w = 0u; w < 8u; ++w) {
+    tot += s_red[w];
+  }
+  barrier();
+  return tot;
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  if (t >= pc.T) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint D = pc.D;
+  uint base = t * D;
+
+  for (uint d = tid; d < D; d += 256u) {
+    float v = y[base + d];
+    s_y[d] = v;
+    s_out[d] = v;
+  }
+  barrier();
+
+  float norm_before = 0.0;
+  if (pc.preserve_norm != 0u) {
+    float ss = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      float v = s_y[d];
+      ss = fma(v, v, ss);
+    }
+    norm_before = sqrt(block_sum(ss));
+  }
+
+  bool any_edit = false;
+  for (uint k = 0u; k < pc.K; ++k) {
+    float sc = scales[pc.scale_off + k];
+    if (sc == 0.0) continue;
+    uint q_base = pc.in_off + k * D;
+    uint p_base = pc.out_off + k * D;
+    float dot_part = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      dot_part = fma(in_vecs[q_base + d], s_y[d], dot_part);
+    }
+    float ck = block_sum(dot_part);
+    float wk = sc * ck;
+    if (wk != 0.0) {
+      any_edit = true;
+      for (uint d = tid; d < D; d += 256u) {
+        s_out[d] = fma(-wk, out_vecs[p_base + d], s_out[d]);
+      }
+      barrier();
+    }
+  }
+
+  if (pc.preserve_norm != 0u && any_edit) {
+    float ss_after = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      float v = s_out[d];
+      ss_after = fma(v, v, ss_after);
+    }
+    float norm_after = sqrt(block_sum(ss_after));
+    if (norm_after > 1e-8) {
+      float ratio = q4_div_rne(norm_before, norm_after);
+      for (uint d = tid; d < D; d += 256u) {
+        s_out[d] *= ratio;
+      }
+      barrier();
+    }
+  }
+
+  for (uint d = tid; d < D; d += 256u) {
+    y[base + d] = s_out[d];
+  }
+}

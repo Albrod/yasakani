@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Fused HC Up (Q8_32, [8192, 256]) + sigmoid(gate) * Hn + 4-stream mean -> x_out[T, 2048].
+// Grid: (H_dim / 4, T, 1) = (512, T, 1), Local: 64 (2 subgroups of 32, 2 cols/subgroup). Static SMEM: 288 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly  buffer InWq    { uvec4 Wq[];    };
+layout(std430, binding = 1) readonly  buffer InWs    { uint  Ws[];    };
+layout(std430, binding = 2) readonly  buffer InHn    { float Hn[];    };
+layout(std430, binding = 3) readonly  buffer InLo    { vec4  lo256[]; };
+layout(std430, binding = 4) writeonly buffer OutX    { float x_out[]; };
+
+layout(push_constant) uniform Push {
+  uint H_dim;  // 2048
+} pc;
+
+shared int   s_qx[64];
+shared float s_xsc[8];
+
+void main() {
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;  // 0..63
+  uint sg = gl_SubgroupID;            // 0..1
+  uint lane = gl_SubgroupInvocationID;// 0..31
+
+  // 1-pass cooperative Q8_32 quant of lo256[t, 0..255] into SMEM (64 threads x vec4 = 256 floats)
+  {
+    uint b = tid >> 3u;
+    uint sl = tid & 7u;
+    vec4 lv = lo256[t * 64u + tid];
+    float am = max(max(abs(lv.x), abs(lv.y)), max(abs(lv.z), abs(lv.w)));
+    am = max(am, subgroupShuffleXor(am, 4u));
+    am = max(am, subgroupShuffleXor(am, 2u));
+    am = max(am, subgroupShuffleXor(am, 1u));
+    float sc = am * (1.0 / 127.0);
+    float inv = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    uint q0 = uint(clamp(q4_rne_i32(lv.x * inv), -127, 127)) & 0xFFu;
+    uint q1 = uint(clamp(q4_rne_i32(lv.y * inv), -127, 127)) & 0xFFu;
+    uint q2 = uint(clamp(q4_rne_i32(lv.z * inv), -127, 127)) & 0xFFu;
+    uint q3 = uint(clamp(q4_rne_i32(lv.w * inv), -127, 127)) & 0xFFu;
+    s_qx[tid] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+    if (sl == 0u) s_xsc[b] = sc;
+  }
+  barrier();
+
+  uint c0 = (gl_WorkGroupID.x * 2u + sg) * 2u;
+  uint c1 = c0 + 1u;
+  uint stream = lane >> 3u;  // 0..3
+  uint sub = lane & 7u;      // 0..7 (32-elem Q8 block of lo256)
+  uint row0 = stream * pc.H_dim + c0;
+  uint row1 = stream * pc.H_dim + c1;
+
+  uvec4 x0 = uvec4(uint(s_qx[sub * 8u + 0u]), uint(s_qx[sub * 8u + 1u]),
+                   uint(s_qx[sub * 8u + 2u]), uint(s_qx[sub * 8u + 3u]));
+  uvec4 x1 = uvec4(uint(s_qx[sub * 8u + 4u]), uint(s_qx[sub * 8u + 5u]),
+                   uint(s_qx[sub * 8u + 6u]), uint(s_qx[sub * 8u + 7u]));
+  float xs = s_xsc[sub];
+
+  // Row 0
+  uvec4 w0a = Wq[row0 * 16u + sub * 2u + 0u];
+  uvec4 w0b = Wq[row0 * 16u + sub * 2u + 1u];
+  uint ws0_u16 = (Ws[row0 * 4u + (sub >> 1u)] >> ((sub & 1u) * 16u)) & 0xFFFFu;
+  float v0 = float(q4_dp4a_32(w0a, w0b, x0, x1)) * (f16_to_f32(ws0_u16) * xs);
+
+  // Row 1
+  uvec4 w1a = Wq[row1 * 16u + sub * 2u + 0u];
+  uvec4 w1b = Wq[row1 * 16u + sub * 2u + 1u];
+  uint ws1_u16 = (Ws[row1 * 4u + (sub >> 1u)] >> ((sub & 1u) * 16u)) & 0xFFFFu;
+  float v1 = float(q4_dp4a_32(w1a, w1b, x0, x1)) * (f16_to_f32(ws1_u16) * xs);
+
+  v0 += subgroupShuffleXor(v0, 4u); v1 += subgroupShuffleXor(v1, 4u);
+  v0 += subgroupShuffleXor(v0, 2u); v1 += subgroupShuffleXor(v1, 2u);
+  v0 += subgroupShuffleXor(v0, 1u); v1 += subgroupShuffleXor(v1, 1u);
+
+  uint hn_base = (t * 4u + stream) * pc.H_dim;
+  float t0 = (sub == 0u) ? (q4_sigmoid(v0) * Hn[hn_base + c0]) : 0.0;
+  float t1 = (sub == 0u) ? (q4_sigmoid(v1) * Hn[hn_base + c1]) : 0.0;
+
+  t0 += subgroupShuffleXor(t0, 16u); t1 += subgroupShuffleXor(t1, 16u);
+  t0 += subgroupShuffleXor(t0, 8u);  t1 += subgroupShuffleXor(t1, 8u);
+
+  if (lane == 0u) {
+    x_out[t * pc.H_dim + c0] = t0 * 0.25;
+    x_out[t * pc.H_dim + c1] = t1 * 0.25;
+  }
+}

@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Q8_32 Linear GEMV/GEMM (`Y[T, N] = (add ? Y : 0) + Qx[T, K] @ Wq[N, K]^T`).
+// 4 subgroups/WG (4 rows/WG), tiles up to 4 tokens per pass for 4x weight reuse.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer WQuant { uvec4 Wq[]; };  // [N, K/16] (2 uvec4 per 32-elem block)
+layout(std430, binding = 1) readonly buffer WScale { uint Ws[]; };   // [N, K/32] FP16 packed 2/uint
+layout(std430, binding = 2) readonly buffer XQuant { uvec4 Qx[]; };  // [T, K/16]
+layout(std430, binding = 3) readonly buffer XScale { float Xsc[]; }; // [T, K/32]
+layout(std430, binding = 4) buffer OutY            { float Y[]; };
+
+layout(push_constant) uniform Push {
+  uint N;
+  uint K;  // multiple of 32
+  uint T;
+  uint add_flag;
+} pc;
+
+void main() {
+  uint sg = gl_LocalInvocationID.x >> 5u;    // 0..3
+  uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+  uint row = gl_WorkGroupID.x * 4u + sg;
+  uint t0 = gl_WorkGroupID.y * 4u;
+  if (row >= pc.N || t0 >= pc.T) return;
+
+  uint nt = min(4u, pc.T - t0);
+  uint blks = pc.K >> 5u;
+  uint w_blk_base = row * blks;
+  uint x_blk0 = t0 * blks;
+  uint x_blk1 = (nt > 1u) ? ((t0 + 1u) * blks) : x_blk0;
+  uint x_blk2 = (nt > 2u) ? ((t0 + 2u) * blks) : x_blk0;
+  uint x_blk3 = (nt > 3u) ? ((t0 + 3u) * blks) : x_blk0;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+  for (uint b = lane; b < blks; b += 32u) {
+    uint wb = w_blk_base + b;
+    uvec4 w0 = Wq[wb * 2u + 0u];
+    uvec4 w1 = Wq[wb * 2u + 1u];
+    uint sw = Ws[wb >> 1u];
+    float wsc = f16_to_f32(((wb & 1u) != 0u) ? (sw >> 16u) : (sw & 0xFFFFu));
+
+    {
+      uint xb = x_blk0 + b;
+      int dp = q4_dp4a_32(w0, w1, Qx[xb * 2u + 0u], Qx[xb * 2u + 1u]);
+      acc0 = fma(float(dp), wsc * Xsc[xb], acc0);
+    }
+    if (nt > 1u) {
+      uint xb = x_blk1 + b;
+      int dp = q4_dp4a_32(w0, w1, Qx[xb * 2u + 0u], Qx[xb * 2u + 1u]);
+      acc1 = fma(float(dp), wsc * Xsc[xb], acc1);
+    }
+    if (nt > 2u) {
+      uint xb = x_blk2 + b;
+      int dp = q4_dp4a_32(w0, w1, Qx[xb * 2u + 0u], Qx[xb * 2u + 1u]);
+      acc2 = fma(float(dp), wsc * Xsc[xb], acc2);
+    }
+    if (nt > 3u) {
+      uint xb = x_blk3 + b;
+      int dp = q4_dp4a_32(w0, w1, Qx[xb * 2u + 0u], Qx[xb * 2u + 1u]);
+      acc3 = fma(float(dp), wsc * Xsc[xb], acc3);
+    }
+  }
+
+  acc0 = subgroupAdd(acc0);
+  if (nt > 1u) acc1 = subgroupAdd(acc1);
+  if (nt > 2u) acc2 = subgroupAdd(acc2);
+  if (nt > 3u) acc3 = subgroupAdd(acc3);
+
+  if (lane == 0u) {
+    uint o0 = t0 * pc.N + row;
+    Y[o0] = (pc.add_flag != 0u) ? (Y[o0] + acc0) : acc0;
+    if (nt > 1u) {
+      uint o1 = (t0 + 1u) * pc.N + row;
+      Y[o1] = (pc.add_flag != 0u) ? (Y[o1] + acc1) : acc1;
+    }
+    if (nt > 2u) {
+      uint o2 = (t0 + 2u) * pc.N + row;
+      Y[o2] = (pc.add_flag != 0u) ? (Y[o2] + acc2) : acc2;
+    }
+    if (nt > 3u) {
+      uint o3 = (t0 + 3u) * pc.N + row;
+      Y[o3] = (pc.add_flag != 0u) ? (Y[o3] + acc3) : acc3;
+    }
+  }
+}

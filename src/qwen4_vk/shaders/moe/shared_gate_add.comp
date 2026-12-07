@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Shared Expert Gated Residual Add: `moe_out[t, c] += sh_g[t] * sh_out[t, c]`.
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer ShG   { float sh_g[]; };
+layout(std430, binding = 1) readonly buffer ShOut { float sh_out[]; };
+layout(std430, binding = 2) buffer MoeOut         { float moe_out[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint H;
+} pc;
+
+void main() {
+  uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T || c >= pc.H) return;
+
+  uint idx = t * pc.H + c;
+  moe_out[idx] = fma(sh_g[t], sh_out[idx], moe_out[idx]);
+}

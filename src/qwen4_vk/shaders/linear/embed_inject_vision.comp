@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Inject pre-encoded BF16 vision embeddings into 4-stream H at `vis_pos_idx[k]`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer OutH             { float H_inout[]; };
+layout(std430, binding = 1) readonly buffer VisBf16 { uint vis_bf16[]; };
+layout(std430, binding = 2) readonly buffer PosIdx  { int vis_pos_idx[]; };
+
+layout(push_constant) uniform Push {
+  uint n_vis_toks;
+  uint H_dim;
+} pc;
+
+void main() {
+  uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  uint k = gl_WorkGroupID.y;
+  if (k >= pc.n_vis_toks || c >= pc.H_dim) return;
+
+  int tok_pos = vis_pos_idx[k];
+  if (tok_pos < 0) return;
+
+  uint elem = k * pc.H_dim + c;
+  uint w = vis_bf16[elem >> 1u];
+  uint b16 = ((elem & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
+  float v = bf16_to_f32(b16);
+
+  uint base = uint(tok_pos) * (4u * pc.H_dim);
+  H_inout[base + 0u * pc.H_dim + c] = v;
+  H_inout[base + 1u * pc.H_dim + c] = v;
+  H_inout[base + 2u * pc.H_dim + c] = v;
+  H_inout[base + 3u * pc.H_dim + c] = v;
+}

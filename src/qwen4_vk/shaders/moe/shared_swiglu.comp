@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Shared Expert SwiGLU supporting both contiguous `[gate[I], up[I]]` and interleaved `[g0, u0, ...]`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InGu  { float gu[]; };
+layout(std430, binding = 1) writeonly buffer OutA { float act[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint I;
+  uint contiguous_gu;
+} pc;
+
+void main() {
+  uint j = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T || j >= pc.I) return;
+
+  uint base = t * (2u * pc.I);
+  float g = (pc.contiguous_gu != 0u) ? gu[base + j] : gu[base + 2u * j];
+  float u = (pc.contiguous_gu != 0u) ? gu[base + pc.I + j] : gu[base + 2u * j + 1u];
+  act[t * pc.I + j] = q4_silu(g) * u;
+}

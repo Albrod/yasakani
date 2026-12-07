@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Open-Channel Pure-Recurrence Loop Adapter: `HCWorkspaceEntry` (3-stage shader).
+//   stage = 0: per-stream GroupedRMSNorm(s_prev), GroupedRMSNorm(anchor), and (rms_a, s_scale)
+//              Grid: (4, M, 1), local_size_x = 256
+//   stage = 1: Low-Rank Stage A over virtual concat [ns_buf(8192), na_buf(8192)] -> ws_mid[M, rank]
+//              Grid: (rank, M, 1), local_size_x = 256
+//   stage = 2: Finalize B_t projection + optional delta_rms_match + gated residual -> h_out[M, 8192]
+//              Grid: (4, M, 1), local_size_x = 256
+// Static SMEM: smid[512] + 3 * s_red[8] = 2,144 B (<= 32,768 B Honeykrisp limit).
+// Exact mathematical match to `src/qwen4/q4_loop.cu::launch_q4_loop_workspace_entry`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer AnchorBuf  { vec4  anchor[]; };
+layout(std430, binding = 1) readonly buffer SPrevBuf   { vec4  s_prev[]; };
+layout(std430, binding = 2) readonly buffer NormSBuf   { vec4  norm_s_w1p[]; };
+layout(std430, binding = 3) readonly buffer NormABuf   { vec4  norm_a_w1p[]; };
+layout(std430, binding = 4) readonly buffer EntryABuf  { uvec4 entry_a_bf16[]; };
+layout(std430, binding = 5) readonly buffer EntryBTBuf { uvec2 entry_b_t_bf16[]; };
+layout(std430, binding = 6) readonly buffer GsBuf      { vec4  gs_eff[]; };
+layout(std430, binding = 7) readonly buffer GmBuf      { vec4  gm_eff[]; };
+layout(std430, binding = 8) buffer NsBuf               { vec4  ns_buf[]; };
+layout(std430, binding = 9) buffer NaBuf               { vec4  na_buf[]; };
+layout(std430, binding = 10) buffer StatsBuf           { float ws_stats[]; };
+layout(std430, binding = 11) buffer MidBuf             { float ws_mid[]; };
+layout(std430, binding = 12) writeonly buffer HOutBuf  { vec4  h_out[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint rank;
+  uint flags;  // bit 0 = s_hat_rms_match, bit 1 = delta_rms_match
+  uint stage;  // 0 = ws_prep, 1 = stageA_2in, 2 = ws_fin
+  float eps;
+} pc;
+
+shared float smid[512];
+shared float s_red0[8];
+shared float s_red1[8];
+shared float s_red2[8];
+
+void run_ws_prep() {
+  uint s = gl_WorkGroupID.x;  // 0..3
+  uint t = gl_WorkGroupID.y;  // 0..M-1
+  if (t >= pc.M) return;
+  uint tid = gl_LocalInvocationID.x;  // 0..255
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint base4 = (t * 4u + s) * 512u;
+  uint wbase4 = s * 512u;
+
+  vec4 av0 = anchor[base4 + tid];
+  vec4 av1 = anchor[base4 + tid + 256u];
+  vec4 sv0 = s_prev[base4 + tid];
+  vec4 sv1 = s_prev[base4 + tid + 256u];
+  vec4 ws0 = norm_s_w1p[wbase4 + tid];
+  vec4 ws1 = norm_s_w1p[wbase4 + tid + 256u];
+  vec4 wa0 = norm_a_w1p[wbase4 + tid];
+  vec4 wa1 = norm_a_w1p[wbase4 + tid + 256u];
+
+  float ss_a = subgroupAdd(dot(av0, av0) + dot(av1, av1));
+  float ss_s = subgroupAdd(dot(sv0, sv0) + dot(sv1, sv1));
+  if (lane == 0u) {
+    s_red0[warp] = ss_a;
+    s_red1[warp] = ss_s;
+  }
+  barrier();
+
+  float tot_a = 0.0;
+  float tot_s = 0.0;
+  for (uint w = 0u; w < 8u; ++w) {
+    tot_a += s_red0[w];
+    tot_s += s_red1[w];
+  }
+  float mean_a = tot_a * (1.0 / 2048.0);
+  float mean_s = tot_s * (1.0 / 2048.0);
+  float rms_a = sqrt(mean_a + pc.eps);
+  float inv_a = inversesqrt(mean_a + pc.eps);
+  float inv_s = inversesqrt(mean_s + pc.eps);
+
+  vec4 nsv0 = sv0 * inv_s * ws0;
+  vec4 nsv1 = sv1 * inv_s * ws1;
+  vec4 nav0 = av0 * inv_a * wa0;
+  vec4 nav1 = av1 * inv_a * wa1;
+  ns_buf[base4 + tid] = nsv0;
+  ns_buf[base4 + tid + 256u] = nsv1;
+  na_buf[base4 + tid] = nav0;
+  na_buf[base4 + tid + 256u] = nav1;
+
+  uint st_idx = (t * 4u + s) * 2u;
+  if ((pc.flags & 1u) != 0u) {
+    float ss_ns = subgroupAdd(dot(nsv0, nsv0) + dot(nsv1, nsv1));
+    if (lane == 0u) s_red2[warp] = ss_ns;
+    barrier();
+    if (tid == 0u) {
+      float tot_ns = 0.0;
+      for (uint w = 0u; w < 8u; ++w) tot_ns += s_red2[w];
+      float rms_ns = sqrt(tot_ns * (1.0 / 2048.0) + pc.eps);
+      ws_stats[st_idx + 0u] = rms_a;
+      ws_stats[st_idx + 1u] = rms_a / rms_ns;
+    }
+  } else {
+    if (tid == 0u) {
+      ws_stats[st_idx + 0u] = rms_a;
+      ws_stats[st_idx + 1u] = rms_a;
+    }
+  }
+}
+
+void run_stageA_2in() {
+  uint r = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (r >= pc.rank || t >= pc.M) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  // EntryA row has 16384 BF16 = 2048 uvec4 (first 1024 for ns_buf, next 1024 for na_buf).
+  uint a_row = r * 2048u;
+  uint x_row = t * 2048u;
+  float acc = 0.0;
+
+  for (uint iter = 0u; iter < 4u; ++iter) {
+    uint i = iter * 256u + tid;
+    uvec4 av = entry_a_bf16[a_row + i];
+    vec4 v0 = ns_buf[x_row + 2u * i + 0u];
+    vec4 v1 = ns_buf[x_row + 2u * i + 1u];
+    vec2 p0 = unpack_bf16x2(av.x);
+    vec2 p1 = unpack_bf16x2(av.y);
+    vec2 p2 = unpack_bf16x2(av.z);
+    vec2 p3 = unpack_bf16x2(av.w);
+    acc = fma(v0.x, p0.x, acc);
+    acc = fma(v0.y, p0.y, acc);
+    acc = fma(v0.z, p1.x, acc);
+    acc = fma(v0.w, p1.y, acc);
+    acc = fma(v1.x, p2.x, acc);
+    acc = fma(v1.y, p2.y, acc);
+    acc = fma(v1.z, p3.x, acc);
+    acc = fma(v1.w, p3.y, acc);
+  }
+  for (uint iter = 0u; iter < 4u; ++iter) {
+    uint i = iter * 256u + tid;
+    uvec4 av = entry_a_bf16[a_row + 1024u + i];
+    vec4 v0 = na_buf[x_row + 2u * i + 0u];
+    vec4 v1 = na_buf[x_row + 2u * i + 1u];
+    vec2 p0 = unpack_bf16x2(av.x);
+    vec2 p1 = unpack_bf16x2(av.y);
+    vec2 p2 = unpack_bf16x2(av.z);
+    vec2 p3 = unpack_bf16x2(av.w);
+    acc = fma(v0.x, p0.x, acc);
+    acc = fma(v0.y, p0.y, acc);
+    acc = fma(v0.z, p1.x, acc);
+    acc = fma(v0.w, p1.y, acc);
+    acc = fma(v1.x, p2.x, acc);
+    acc = fma(v1.y, p2.y, acc);
+    acc = fma(v1.z, p3.x, acc);
+    acc = fma(v1.w, p3.y, acc);
+  }
+
+  acc = subgroupAdd(acc);
+  if (lane == 0u) s_red0[warp] = acc;
+  barrier();
+  if (tid == 0u) {
+    float tot = 0.0;
+    for (uint w = 0u; w < 8u; ++w) tot += s_red0[w];
+    ws_mid[t * pc.rank + r] = tot;
+  }
+}
+
+void run_ws_fin() {
+  uint s = gl_WorkGroupID.x;  // 0..3
+  uint t = gl_WorkGroupID.y;  // 0..M-1
+  if (t >= pc.M) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint col4_0 = s * 512u + tid;
+  uint col4_1 = col4_0 + 256u;
+  vec4 dv0 = vec4(0.0);
+  vec4 dv1 = vec4(0.0);
+
+  for (uint r0 = 0u; r0 < pc.rank; r0 += 512u) {
+    uint rcnt = min(512u, pc.rank - r0);
+    for (uint rl = tid; rl < rcnt; rl += 256u) {
+      smid[rl] = ws_mid[t * pc.rank + r0 + rl];
+    }
+    barrier();
+    for (uint rl = 0u; rl < rcnt; ++rl) {
+      float m = smid[rl];
+      uint row_off = (r0 + rl) * 2048u;
+      uvec2 b0 = entry_b_t_bf16[row_off + col4_0];
+      uvec2 b1 = entry_b_t_bf16[row_off + col4_1];
+      dv0 = fma(vec4(m), vec4(unpack_bf16x2(b0.x), unpack_bf16x2(b0.y)), dv0);
+      dv1 = fma(vec4(m), vec4(unpack_bf16x2(b1.x), unpack_bf16x2(b1.y)), dv1);
+    }
+    barrier();
+  }
+
+  uint st_idx = (t * 4u + s) * 2u;
+  float rms_a = ws_stats[st_idx + 0u];
+  float s_scale = ws_stats[st_idx + 1u];
+
+  float d_scale = 1.0;
+  if ((pc.flags & 2u) != 0u) {
+    float ss_d = subgroupAdd(dot(dv0, dv0) + dot(dv1, dv1));
+    if (lane == 0u) s_red0[warp] = ss_d;
+    barrier();
+    float tot_d = 0.0;
+    for (uint w = 0u; w < 8u; ++w) tot_d += s_red0[w];
+    d_scale = rms_a * inversesqrt(tot_d * (1.0 / 2048.0) + pc.eps);
+  }
+
+  uint base4 = (t * 4u + s) * 512u;
+  uint wbase4 = s * 512u;
+  vec4 av0 = anchor[base4 + tid];
+  vec4 av1 = anchor[base4 + tid + 256u];
+  vec4 nsv0 = ns_buf[base4 + tid];
+  vec4 nsv1 = ns_buf[base4 + tid + 256u];
+  vec4 gsv0 = gs_eff[wbase4 + tid];
+  vec4 gsv1 = gs_eff[wbase4 + tid + 256u];
+  vec4 gmv0 = gm_eff[wbase4 + tid];
+  vec4 gmv1 = gm_eff[wbase4 + tid + 256u];
+
+  h_out[base4 + tid] = fma(gmv0, dv0 * d_scale, fma(gsv0, nsv0 * s_scale - av0, av0));
+  h_out[base4 + tid + 256u] = fma(gmv1, dv1 * d_scale, fma(gsv1, nsv1 * s_scale - av1, av1));
+}
+
+void main() {
+  if (pc.stage == 0u) {
+    run_ws_prep();
+  } else if (pc.stage == 1u) {
+    run_stageA_2in();
+  } else {
+    run_ws_fin();
+  }
+}

@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Restore rejected RotG4 ring slots [n_commit .. 7] after speculative verify_m8.
+// Matches `k_qsa_rotg4_restore8` (q4_qsa_rotg4.cu:1091-1102).
+// Grid: (8, 2, 1), Local: 128. Static SMEM: 0 B.
+#version 460
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer InSnapT   { int  snap_rtag8[]; };
+layout(std430, binding = 1) readonly  buffer InSnapK   { uint snap_rk8[];   };
+layout(std430, binding = 2) readonly  buffer InSnapV   { uint snap_rv8[];   };
+layout(std430, binding = 3) writeonly buffer OutRtag   { int  rtag[];       };
+layout(std430, binding = 4) writeonly buffer OutKring  { uint kring_u32[];  };
+layout(std430, binding = 5) writeonly buffer OutVring  { uint vring_u32[];  };
+
+layout(push_constant) uniform Push {
+  int pos0;
+  int n_commit;
+} pc;
+
+void main() {
+  uint t = gl_WorkGroupID.x;  // 0..7
+  if (int(t) < pc.n_commit) return;
+  uint kh = gl_WorkGroupID.y;  // 0..1
+  uint d2 = gl_LocalInvocationID.x;  // 0..127
+
+  uint rslot = uint(pc.pos0 + int(t)) & 511u;
+  if (kh == 0u && d2 == 0u) {
+    rtag[rslot] = snap_rtag8[t];
+  }
+  uint src_idx = (t * 2u + kh) * 128u + d2;
+  uint dst_idx = (kh * 512u + rslot) * 128u + d2;
+  kring_u32[dst_idx] = snap_rk8[src_idx];
+  vring_u32[dst_idx] = snap_rv8[src_idx];
+}

@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Fused HC Down (Q8_32, [rows_down, cols] -> SiLU(0.25 * dot)) + optional HC Inj (BF16, [rows_inj, cols] -> 2*sigmoid(0.25 * dot)).
+// Grid: (rows_down + (has_inj ? rows_inj : 0), T, 1), Local: 128 (4 subgroups of 32). Static SMEM: 16 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer InWq    { uvec4 Wq[];     };
+layout(std430, binding = 1) readonly  buffer InWs    { uint  Ws[];     };
+layout(std430, binding = 2) readonly  buffer InWinj  { uvec4 W_inj[];  };
+layout(std430, binding = 3) readonly  buffer InHn    { vec4  Hn[];     };
+layout(std430, binding = 4) readonly  buffer InHnQx  { uvec4 Hn_qx[];  };
+layout(std430, binding = 5) readonly  buffer InHnXsc { float Hn_xsc[]; };
+layout(std430, binding = 6) writeonly buffer OutLo   { float lo_out[]; };
+layout(std430, binding = 7) writeonly buffer OutInj  { float inj_out[];};
+
+layout(push_constant) uniform Push {
+  uint rows_down;
+  uint rows_inj;
+  uint cols;
+  uint has_inj;
+} pc;
+
+shared float s_red[4];
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  if (blk >= pc.rows_down) {
+    if (pc.has_inj == 0u) return;
+    uint r = blk - pc.rows_down;
+    if (r >= pc.rows_inj) return;
+    uint n_u4 = pc.cols >> 3u;  // 8 BF16 per uvec4
+    uint w_base = r * n_u4;
+    uint x_base = t * (pc.cols >> 2u);  // vec4 stride
+    float acc = 0.0;
+    for (uint i = tid; i < n_u4; i += 128u) {
+      uvec4 wv = W_inj[w_base + i];
+      vec4 x0 = Hn[x_base + 2u * i + 0u];
+      vec4 x1 = Hn[x_base + 2u * i + 1u];
+      vec2 w0 = unpack_bf16x2(wv.x);
+      vec2 w1 = unpack_bf16x2(wv.y);
+      vec2 w2 = unpack_bf16x2(wv.z);
+      vec2 w3 = unpack_bf16x2(wv.w);
+      acc += w0.x * x0.x + w0.y * x0.y + w1.x * x0.z + w1.y * x0.w +
+             w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
+    }
+    acc = q4_subgroup_sum(acc);
+    if (lane == 0u) s_red[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+      float v = ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3])) * 0.25;
+      inj_out[t * pc.rows_inj + r] = 2.0 * q4_sigmoid(v);
+    }
+    return;
+  }
+
+  uint row = blk;
+  uint n_blk = pc.cols >> 5u;  // 32-elem Q8 blocks
+  uint w_blk_base = row * n_blk;
+  uint x_blk_base = t * n_blk;
+
+  float acc = 0.0;
+  for (uint b = tid; b < n_blk; b += 128u) {
+    uint wb = w_blk_base + b;
+    uint xb = x_blk_base + b;
+    uvec4 w0 = Wq[wb * 2u + 0u];
+    uvec4 w1 = Wq[wb * 2u + 1u];
+    uvec4 x0 = Hn_qx[xb * 2u + 0u];
+    uvec4 x1 = Hn_qx[xb * 2u + 1u];
+    int d = q4_dp4a_32(w0, w1, x0, x1);
+    uint ws_u16 = (Ws[wb >> 1u] >> ((wb & 1u) * 16u)) & 0xFFFFu;
+    float ws = f16_to_f32(ws_u16);
+    acc += float(d) * (ws * Hn_xsc[xb]);
+  }
+  acc = q4_subgroup_sum(acc);
+  if (lane == 0u) s_red[sg] = acc;
+  barrier();
+  if (tid == 0u) {
+    float v = ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3])) * 0.25;
+    lo_out[t * pc.rows_down + row] = q4_silu(v);
+  }
+}

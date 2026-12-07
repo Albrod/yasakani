@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// GDN Chunk-32 WY Prefill Stage 2 (Honeykrisp <= 24 KiB SMEM budget!).
+// Keeps S[128, 32] in registers (16 FP32 regs/thread, 0 SMEM for S!) and computes:
+//   Delta = U - W @ S
+//   O = Q_tilde @ S + A @ Delta -> core_out[t0 .. t0 + c_len)
+//   S = exp(gam_end) * S + K_tilde^T @ Delta
+// Grid: (32 V-heads, 4 V-tiles of 32, 1), Local: 256 (8 subgroups x 32 V-cols).
+// Static SMEM: 22,656 B (22.125 KiB <= 24 KiB!).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InQ     { float q[];        };
+layout(std430, binding = 1) readonly  buffer InK     { float k[];        };
+layout(std430, binding = 2) readonly  buffer InG     { float g[];        };
+layout(std430, binding = 3) readonly  buffer InW     { float wy_w[];     };
+layout(std430, binding = 4) readonly  buffer InU     { float wy_u[];     };
+layout(std430, binding = 5) readonly  buffer InA     { float wy_a[];     };
+layout(std430, binding = 6)           buffer InOutS  { float S[];        };
+layout(std430, binding = 7) writeonly buffer OutCore { float core_out[]; };
+
+layout(push_constant) uniform Push {
+  uint t0;
+  uint c_len;  // 1..32
+} pc;
+
+shared float s_tile[32][128];    // 16,384 B (W -> Q_tilde -> K_tilde)
+shared float s_D[32][32];        //  4,096 B (Delta tile)
+shared float s_part[2][8][32];   //  2,048 B (2-row K-reduction buffer)
+shared float s_gam[32];          //    128 B
+
+void main() {
+  uint h = gl_WorkGroupID.x;          // 0..31 (V head)
+  uint kh = h >> 1u;                  // 0..15 (QK head)
+  uint vc0 = gl_WorkGroupID.y * 32u;  // 0, 32, 64, 96
+  uint tid = gl_LocalInvocationID.x;  // 0..255
+  uint rg = tid >> 5u;                // 0..7 (8 K-row groups of 16)
+  uint col = tid & 31u;               // 0..31 (32 contiguous V-cols)
+
+  uint S_h = h * 16384u + vc0 + col;
+  uint k_row0 = rg * 16u;
+
+  float s0  = S[S_h + (k_row0 +  0u) * 128u];
+  float s1  = S[S_h + (k_row0 +  1u) * 128u];
+  float s2  = S[S_h + (k_row0 +  2u) * 128u];
+  float s3  = S[S_h + (k_row0 +  3u) * 128u];
+  float s4  = S[S_h + (k_row0 +  4u) * 128u];
+  float s5  = S[S_h + (k_row0 +  5u) * 128u];
+  float s6  = S[S_h + (k_row0 +  6u) * 128u];
+  float s7  = S[S_h + (k_row0 +  7u) * 128u];
+  float s8  = S[S_h + (k_row0 +  8u) * 128u];
+  float s9  = S[S_h + (k_row0 +  9u) * 128u];
+  float s10 = S[S_h + (k_row0 + 10u) * 128u];
+  float s11 = S[S_h + (k_row0 + 11u) * 128u];
+  float s12 = S[S_h + (k_row0 + 12u) * 128u];
+  float s13 = S[S_h + (k_row0 + 13u) * 128u];
+  float s14 = S[S_h + (k_row0 + 14u) * 128u];
+  float s15 = S[S_h + (k_row0 + 15u) * 128u];
+
+  // 0. Compute cumulative log-decay s_gam[0..31] and load W[32][128] into s_tile
+  if (tid == 0u) {
+    float acc = 0.0;
+    for (uint i = 0u; i < 32u; ++i) {
+      float gv = (i < pc.c_len) ? g[(pc.t0 + i) * 32u + h] : 0.0;
+      acc = q4_add(acc, gv);
+      s_gam[i] = acc;
+    }
+  }
+  uint wu_base = h * 4096u;
+  for (uint idx = tid; idx < 4096u; idx += 256u) {
+    s_tile[idx >> 7u][idx & 127u] = wy_w[wu_base + idx];
+  }
+  barrier();
+
+  // 1. Delta = U - W @ S -> s_D[32][32]
+  for (uint r0 = 0u; r0 < 32u; r0 += 2u) {
+    float p0 = 0.0, p1 = 0.0;
+    p0 = fma(s_tile[r0     ][k_row0 +  0u], s0,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  0u], s0,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  1u], s1,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  1u], s1,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  2u], s2,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  2u], s2,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  3u], s3,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  3u], s3,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  4u], s4,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  4u], s4,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  5u], s5,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  5u], s5,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  6u], s6,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  6u], s6,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  7u], s7,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  7u], s7,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  8u], s8,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  8u], s8,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  9u], s9,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  9u], s9,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 10u], s10, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 10u], s10, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 11u], s11, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 11u], s11, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 12u], s12, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 12u], s12, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 13u], s13, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 13u], s13, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 14u], s14, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 14u], s14, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 15u], s15, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 15u], s15, p1);
+    s_part[0][rg][col] = p0;
+    s_part[1][rg][col] = p1;
+    barrier();
+
+    if (rg < 2u) {
+      uint r = r0 + rg;
+      float ws =
+          ((s_part[rg][0][col] + s_part[rg][1][col]) + (s_part[rg][2][col] + s_part[rg][3][col])) +
+          ((s_part[rg][4][col] + s_part[rg][5][col]) + (s_part[rg][6][col] + s_part[rg][7][col]));
+      float uv = wy_u[wu_base + r * 128u + vc0 + col];
+      s_D[r][col] = q4_sub(uv, ws);
+    }
+    barrier();
+  }
+
+  // 2. Load Q_tilde = exp(gam_r) * Q into s_tile, compute O = Q_tilde @ S + A @ Delta -> core_out
+  for (uint idx = tid; idx < 4096u; idx += 256u) {
+    uint r = idx >> 7u;
+    uint d = idx & 127u;
+    float qv = (r < pc.c_len) ? q4_mul(q[((pc.t0 + r) * 16u + kh) * 128u + d], exp(s_gam[r])) : 0.0;
+    s_tile[r][d] = qv;
+  }
+  barrier();
+
+  uint a_base = h * 1024u;
+  for (uint r0 = 0u; r0 < 32u; r0 += 2u) {
+    float p0 = 0.0, p1 = 0.0;
+    p0 = fma(s_tile[r0     ][k_row0 +  0u], s0,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  0u], s0,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  1u], s1,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  1u], s1,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  2u], s2,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  2u], s2,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  3u], s3,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  3u], s3,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  4u], s4,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  4u], s4,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  5u], s5,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  5u], s5,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  6u], s6,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  6u], s6,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  7u], s7,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  7u], s7,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  8u], s8,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  8u], s8,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 +  9u], s9,  p0); p1 = fma(s_tile[r0 + 1u][k_row0 +  9u], s9,  p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 10u], s10, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 10u], s10, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 11u], s11, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 11u], s11, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 12u], s12, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 12u], s12, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 13u], s13, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 13u], s13, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 14u], s14, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 14u], s14, p1);
+    p0 = fma(s_tile[r0     ][k_row0 + 15u], s15, p0); p1 = fma(s_tile[r0 + 1u][k_row0 + 15u], s15, p1);
+    s_part[0][rg][col] = p0;
+    s_part[1][rg][col] = p1;
+    barrier();
+
+    if (rg < 2u) {
+      uint r = r0 + rg;
+      if (r < pc.c_len) {
+        float qs =
+            ((s_part[rg][0][col] + s_part[rg][1][col]) + (s_part[rg][2][col] + s_part[rg][3][col])) +
+            ((s_part[rg][4][col] + s_part[rg][5][col]) + (s_part[rg][6][col] + s_part[rg][7][col]));
+        float ad = 0.0;
+        for (uint kk = 0u; kk <= r; ++kk) {
+          ad = fma(wy_a[a_base + r * 32u + kk], s_D[kk][col], ad);
+        }
+        core_out[((pc.t0 + r) * 32u + h) * 128u + vc0 + col] = q4_add(qs, ad);
+      }
+    }
+    barrier();
+  }
+
+  // 3. S = exp(gam_end) * S + K_tilde^T @ Delta directly in registers
+  float g_end = s_gam[31];
+  float dec_end = exp(g_end);
+  s0  = q4_mul(s0,  dec_end); s1  = q4_mul(s1,  dec_end);
+  s2  = q4_mul(s2,  dec_end); s3  = q4_mul(s3,  dec_end);
+  s4  = q4_mul(s4,  dec_end); s5  = q4_mul(s5,  dec_end);
+  s6  = q4_mul(s6,  dec_end); s7  = q4_mul(s7,  dec_end);
+  s8  = q4_mul(s8,  dec_end); s9  = q4_mul(s9,  dec_end);
+  s10 = q4_mul(s10, dec_end); s11 = q4_mul(s11, dec_end);
+  s12 = q4_mul(s12, dec_end); s13 = q4_mul(s13, dec_end);
+  s14 = q4_mul(s14, dec_end); s15 = q4_mul(s15, dec_end);
+
+  for (uint idx = tid; idx < 4096u; idx += 256u) {
+    uint r = idx >> 7u;
+    uint d = idx & 127u;
+    float kv = (r < pc.c_len) ? q4_mul(k[((pc.t0 + r) * 16u + kh) * 128u + d], exp(q4_sub(g_end, s_gam[r]))) : 0.0;
+    s_tile[r][d] = kv;
+  }
+  barrier();
+
+  for (uint r = 0u; r < pc.c_len; ++r) {
+    float dv = s_D[r][col];
+    s0  = fma(s_tile[r][k_row0 +  0u], dv, s0);
+    s1  = fma(s_tile[r][k_row0 +  1u], dv, s1);
+    s2  = fma(s_tile[r][k_row0 +  2u], dv, s2);
+    s3  = fma(s_tile[r][k_row0 +  3u], dv, s3);
+    s4  = fma(s_tile[r][k_row0 +  4u], dv, s4);
+    s5  = fma(s_tile[r][k_row0 +  5u], dv, s5);
+    s6  = fma(s_tile[r][k_row0 +  6u], dv, s6);
+    s7  = fma(s_tile[r][k_row0 +  7u], dv, s7);
+    s8  = fma(s_tile[r][k_row0 +  8u], dv, s8);
+    s9  = fma(s_tile[r][k_row0 +  9u], dv, s9);
+    s10 = fma(s_tile[r][k_row0 + 10u], dv, s10);
+    s11 = fma(s_tile[r][k_row0 + 11u], dv, s11);
+    s12 = fma(s_tile[r][k_row0 + 12u], dv, s12);
+    s13 = fma(s_tile[r][k_row0 + 13u], dv, s13);
+    s14 = fma(s_tile[r][k_row0 + 14u], dv, s14);
+    s15 = fma(s_tile[r][k_row0 + 15u], dv, s15);
+  }
+
+  S[S_h + (k_row0 +  0u) * 128u] = s0;
+  S[S_h + (k_row0 +  1u) * 128u] = s1;
+  S[S_h + (k_row0 +  2u) * 128u] = s2;
+  S[S_h + (k_row0 +  3u) * 128u] = s3;
+  S[S_h + (k_row0 +  4u) * 128u] = s4;
+  S[S_h + (k_row0 +  5u) * 128u] = s5;
+  S[S_h + (k_row0 +  6u) * 128u] = s6;
+  S[S_h + (k_row0 +  7u) * 128u] = s7;
+  S[S_h + (k_row0 +  8u) * 128u] = s8;
+  S[S_h + (k_row0 +  9u) * 128u] = s9;
+  S[S_h + (k_row0 + 10u) * 128u] = s10;
+  S[S_h + (k_row0 + 11u) * 128u] = s11;
+  S[S_h + (k_row0 + 12u) * 128u] = s12;
+  S[S_h + (k_row0 + 13u) * 128u] = s13;
+  S[S_h + (k_row0 + 14u) * 128u] = s14;
+  S[S_h + (k_row0 + 15u) * 128u] = s15;
+}

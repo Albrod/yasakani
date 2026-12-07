@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 grouped dynamic convolution (side 1 finish) + residual add + next RMSNorm + activation prep.
+// Grid: (8, 1, 1), local_size_x = 256. Static SMEM: s_w[8] = 32 B.
+// When `is_final != 0`: row 0 updates `h` only; rows 1..7 write normalized outputs to slots 0..6 (`d_hf`).
+// Matches `src/qwen4/q4_dflash2.cu::k_dfl_gconv_res_rmsnorm_prep`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer YBuf     { float y_proj[]; };
+layout(std430, binding = 1) readonly buffer DynBuf   { float dyn[]; };
+layout(std430, binding = 2) readonly buffer BaseBuf  { uint  base_bf16[]; };
+layout(std430, binding = 3) buffer HBuf              { float h_inout[]; };
+layout(std430, binding = 4) readonly buffer NextLn   { uint  next_ln_bf16[]; };
+layout(std430, binding = 5) writeonly buffer XOutBuf { float x_out[]; };
+layout(std430, binding = 6) writeonly buffer XbfBuf  { uint  x_bf16[]; };
+layout(std430, binding = 7) writeonly buffer QxBuf   { uint  qx_u32[]; };
+layout(std430, binding = 8) writeonly buffer XsBuf   { float xs_f32[]; };
+
+layout(push_constant) uniform Push {
+  uint  is_final;
+  uint  prep_flags;  // bit 0 = BF16, bit 1 = Q8_32
+  float eps;
+  uint  _pad;
+} pc;
+
+shared float s_w[8];
+
+float load_bf16_base(uint idx) {
+  uint w = base_bf16[idx >> 1u];
+  return bf16_to_f32(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+}
+
+float load_bf16_ln(uint idx) {
+  uint w = next_ln_bf16[idx >> 1u];
+  return bf16_to_f32(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+}
+
+void main() {
+  uint m = gl_WorkGroupID.x;  // 0..7
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint dm_base = m * 512u + 256u;  // side = 1
+  uint b1_off = 4096u;             // side = 1
+
+  float hv[8];
+  float sq = 0.0;
+  for (uint b = 0u; b < 8u; ++b) {
+    uint blk = warp * 8u + b;
+    uint c = blk * 32u + lane;
+    uint g = c >> 4u;
+    float v = (load_bf16_base(b1_off + c) + dyn[dm_base + g]) * y_proj[m * 2048u + c];
+    if (m > 0u) {
+      v += (load_bf16_base(b1_off + 2048u + c) + dyn[dm_base + 128u + g]) * y_proj[(m - 1u) * 2048u + c];
+    }
+    float nh = h_inout[m * 2048u + c] + v;
+    h_inout[m * 2048u + c] = nh;
+    hv[b] = nh;
+    sq = fma(nh, nh, sq);
+  }
+
+  if (pc.is_final != 0u && m == 0u) {
+    return;
+  }
+
+  sq = subgroupAdd(sq);
+  if (lane == 0u) s_w[warp] = sq;
+  barrier();
+  float tot = 0.0;
+  for (uint k = 0u; k < 8u; ++k) tot += s_w[k];
+  float r = inversesqrt(tot * (1.0 / 2048.0) + pc.eps);
+
+  uint out_m = (pc.is_final != 0u) ? (m - 1u) : m;
+  for (uint b = 0u; b < 8u; ++b) {
+    uint blk = warp * 8u + b;
+    uint c = blk * 32u + lane;
+    float xn = hv[b] * r * load_bf16_ln(c);
+    x_out[out_m * 2048u + c] = xn;
+
+    if ((pc.prep_flags & 1u) != 0u) {
+      uint bf = f32_to_bf16(xn);
+      uint bp = subgroupShuffleXor(bf, 1u);
+      if ((lane & 1u) == 0u) {
+        x_bf16[out_m * 1024u + (c >> 1u)] = bf | (bp << 16u);
+      }
+    }
+    if ((pc.prep_flags & 2u) != 0u) {
+      float amax = subgroupMax(abs(xn));
+      float sc = amax * (1.0 / 127.0);
+      float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+      int q = clamp(q4_rne_i32(xn * inv), -127, 127);
+      uint qb = uint(q) & 0xFFu;
+      uint bl = lane & ~3u;
+      uint q0 = subgroupShuffle(qb, bl + 0u);
+      uint q1 = subgroupShuffle(qb, bl + 1u);
+      uint q2 = subgroupShuffle(qb, bl + 2u);
+      uint q3 = subgroupShuffle(qb, bl + 3u);
+      if ((lane & 3u) == 0u) {
+        qx_u32[out_m * 512u + (c >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+      }
+      if (lane == 0u) {
+        xs_f32[out_m * 64u + blk] = sc;
+      }
+    }
+  }
+}

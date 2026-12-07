@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Step-0 smoke compute shader exercising all frozen primitives in `vk_common.glsl` & `trig.glsl`:
+//   - BF16 & FP16 round-trip / RNE conversions
+//   - OCP FP8 E4M3FN encode/decode matching `q4_quant_dev.cuh`
+//   - `q4_kvx_sign` & `wfwht256` forward/inverse roundtrip
+//   - `wfwht512` (0-SMEM in-subgroup register FWHT, 32 lanes x 16 elems) forward/inverse roundtrip
+//   - `yskn_sincos_reduced` (`trig.glsl`) at small & large (1M-ctx) angles
+//   - `subgroupAdd` / `subgroupMax` & `dotPacked4x8EXT`
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define Q4_USE_WFWHT256
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InF32  { float in_f32[]; };
+layout(std430, binding = 1) readonly buffer InU32  { uint  in_u32[]; };
+layout(std430, binding = 2) writeonly buffer OutF32 { float out_f32[]; };
+layout(std430, binding = 3) writeonly buffer OutU32 { uint  out_u32[]; };
+
+layout(push_constant) uniform Push {
+  uint n_elem;      // 256
+  float test_angle; // large angle for trig.glsl test (e.g. 1000000.0)
+} pc;
+
+void main() {
+  uint d = gl_LocalInvocationID.x;  // 0..255
+  uint lane = gl_SubgroupInvocationID;
+
+  // 1. BF16 encode/decode
+  float v = in_f32[d];
+  uint b16 = f32_to_bf16(v);
+  out_u32[d] = b16;
+  out_f32[d] = bf16_to_f32(b16);
+
+  // 2. OCP FP8 E4M3FN encode/decode across 256 values
+  uint e8 = f32_to_e4m3(v);
+  out_u32[256u + d] = e8;
+  out_f32[256u + d] = e4m3_to_f32(d);  // full 256-entry decode table!
+
+  // 3. q4_kvx_sign + wfwht256 forward + inverse roundtrip
+  out_f32[512u + d] = q4_kvx_sign(d);
+  float r256 = wfwht256(v, d, false);
+  float inv256 = wfwht256(r256, d, true);
+  out_f32[768u + d] = inv256;
+
+  // 4. In-subgroup wfwht512 forward + inverse roundtrip (subgroup 0 handles 512 elements)
+  if (gl_SubgroupID == 0u) {
+    float x[16];
+    for (int i = 0; i < 16; ++i) {
+      x[i] = in_f32[(lane + uint(i) * 32u) & 255u];
+    }
+    wfwht512(x, lane);
+    for (int i = 0; i < 16; ++i) x[i] *= Q4_LNORD_K512;
+    wfwht512(x, lane);
+    for (int i = 0; i < 16; ++i) x[i] *= Q4_LNORD_K512;
+    for (int i = 0; i < 16; ++i) {
+      out_f32[1024u + lane + uint(i) * 32u] = x[i];
+    }
+  }
+
+  // 5. Subgroup sum/max + dotPacked4x8EXT + trig.glsl (subgroup 0, lane 0..31)
+  if (gl_SubgroupID == 0u) {
+    float ssum = q4_subgroup_sum(float(lane + 1u));
+    float smax = q4_subgroup_max(float(lane + 1u));
+    uvec4 w0 = uvec4(in_u32[0], in_u32[1], in_u32[2], in_u32[3]);
+    uvec4 w1 = uvec4(in_u32[4], in_u32[5], in_u32[6], in_u32[7]);
+    uvec4 x0 = uvec4(in_u32[8], in_u32[9], in_u32[10], in_u32[11]);
+    uvec4 x1 = uvec4(in_u32[12], in_u32[13], in_u32[14], in_u32[15]);
+    int dp32 = q4_dp4a_32(w0, w1, x0, x1);
+    vec2 sc_small = yskn_sincos_reduced(0.75);
+    vec2 sc_big = yskn_sincos_reduced(pc.test_angle);
+    if (lane == 0u) {
+      out_u32[512u] = gl_SubgroupSize;
+      out_u32[513u] = uint(dp32);
+      out_f32[1536u] = ssum;
+      out_f32[1537u] = smax;
+      out_f32[1538u] = sc_small.x;
+      out_f32[1539u] = sc_small.y;
+      out_f32[1540u] = sc_big.x;
+      out_f32[1541u] = sc_big.y;
+    }
+  }
+}

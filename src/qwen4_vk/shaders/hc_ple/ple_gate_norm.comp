@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Layer-1 PLE gate & RMSNorm (`k_ple_gate_and_norm`, q4_hc_ple.cu:753-811).
+// Grid: (4, T, 1), Local: 256 (8 subgroups of 32). Static SMEM: 96 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InH       { float H[];       };
+layout(std430, binding = 1) readonly  buffer InPleKey  { float ple_key[]; };
+layout(std430, binding = 2) readonly  buffer InPleVal  { float ple_val[]; };
+layout(std430, binding = 3) readonly  buffer InWk      { float wk[];      };
+layout(std430, binding = 4) readonly  buffer InWq      { float wq[];      };
+layout(std430, binding = 5) readonly  buffer InWc      { float wc[];      };
+layout(std430, binding = 6) writeonly buffer OutGv     { float gv_out[];  };
+layout(std430, binding = 7) writeonly buffer OutGvn    { float gvn_out[]; };
+
+layout(push_constant) uniform Push {
+  float eps;
+} pc;
+
+shared float s0[8];
+shared float s1[8];
+shared float s2[8];
+
+void main() {
+  uint s = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint base = (t * 4u + s) * 2048u;
+  uint vbase = t * 2048u;
+  uint wbase = s * 2048u;
+
+  float sk = 0.0;
+  float sq = 0.0;
+  for (uint c = tid; c < 2048u; c += 256u) {
+    float kv = ple_key[base + c];
+    float qv = H[base + c];
+    sk += kv * kv;
+    sq += qv * qv;
+  }
+  sk = q4_subgroup_sum(sk);
+  sq = q4_subgroup_sum(sq);
+  if (lane == 0u) {
+    s0[sg] = sk;
+    s1[sg] = sq;
+  }
+  barrier();
+
+  float tk = (s0[0] + s0[1]) + (s0[2] + s0[3]) + (s0[4] + s0[5]) + (s0[6] + s0[7]);
+  float tq = (s1[0] + s1[1]) + (s1[2] + s1[3]) + (s1[4] + s1[5]) + (s1[6] + s1[7]);
+  float rk = inversesqrt(tk * (1.0 / 2048.0) + pc.eps);
+  float rq = inversesqrt(tq * (1.0 / 2048.0) + pc.eps);
+
+  float d = 0.0;
+  float sv = 0.0;
+  for (uint c = tid; c < 2048u; c += 256u) {
+    float kn = ple_key[base + c] * rk * wk[wbase + c];
+    float qn = H[base + c] * rq * wq[wbase + c];
+    d += kn * qn;
+    float vv = ple_val[vbase + c];
+    sv += vv * vv;
+  }
+  d = q4_subgroup_sum(d);
+  sv = q4_subgroup_sum(sv);
+  if (lane == 0u) {
+    s0[sg] = d;
+    s2[sg] = sv;
+  }
+  barrier();
+
+  float td = (s0[0] + s0[1]) + (s0[2] + s0[3]) + (s0[4] + s0[5]) + (s0[6] + s0[7]);
+  float tv = (s2[0] + s2[1]) + (s2[2] + s2[3]) + (s2[4] + s2[5]) + (s2[6] + s2[7]);
+
+  float sc = td * Q4_INV_SQRT2048;
+  float mag = sqrt(max(abs(sc), 1e-6));
+  float sg_in = ((floatBitsToUint(sc) & 0x80000000u) != 0u) ? -mag : mag;
+  float g = q4_sigmoid(sg_in);
+  float rgv = inversesqrt((g * g) * (tv * (1.0 / 2048.0)) + pc.eps);
+
+  for (uint c = tid; c < 2048u; c += 256u) {
+    float gv = g * ple_val[vbase + c];
+    gv_out[base + c] = gv;
+    gvn_out[base + c] = gv * rgv * wc[wbase + c];
+  }
+}

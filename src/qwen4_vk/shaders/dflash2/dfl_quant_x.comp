@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 activation prep: FP32 [M, K] -> Q8_32 packed (qx u32, xs f32) and/or BF16 packed u32.
+// 0 B SMEM. Matches `src/qwen4/q4_dflash2.cu::k_dfl_quant_x_q8` & `k_dfl_f32_to_bf16_pad8`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer XBuf     { float x_f32[]; };
+layout(std430, binding = 1) writeonly buffer QxBuf   { uint  qx_u32[]; };
+layout(std430, binding = 2) writeonly buffer XsBuf   { float xs_f32[]; };
+layout(std430, binding = 3) writeonly buffer XbfBuf  { uint  x_bf16_u32[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint K;
+  uint flags;  // bit 0 = write BF16, bit 1 = write Q8_32
+  uint _pad;
+} pc;
+
+void main() {
+  uint m = gl_WorkGroupID.y;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint blk = gl_WorkGroupID.x * 4u + warp;
+  uint nblks = pc.K >> 5u;
+  if (m >= pc.M || blk >= nblks) return;
+
+  uint c = blk * 32u + lane;
+  float v = x_f32[m * pc.K + c];
+
+  if ((pc.flags & 1u) != 0u) {
+    uint b = f32_to_bf16(v);
+    uint p = subgroupShuffleXor(b, 1u);
+    if ((lane & 1u) == 0u) {
+      x_bf16_u32[m * (pc.K >> 1u) + (blk << 4u) + (lane >> 1u)] = b | (p << 16u);
+    }
+  }
+  if ((pc.flags & 2u) != 0u) {
+    float amax = subgroupMax(abs(v));
+    float sc = amax * (1.0 / 127.0);
+    float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    int q = clamp(q4_rne_i32(v * inv), -127, 127);
+    uint qb = uint(q) & 0xFFu;
+    uint base_lane = lane & ~3u;
+    uint b0 = subgroupShuffle(qb, base_lane + 0u);
+    uint b1 = subgroupShuffle(qb, base_lane + 1u);
+    uint b2 = subgroupShuffle(qb, base_lane + 2u);
+    uint b3 = subgroupShuffle(qb, base_lane + 3u);
+    if ((lane & 3u) == 0u) {
+      qx_u32[m * (pc.K >> 2u) + (blk << 3u) + (lane >> 2u)] =
+          b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    }
+    if (lane == 0u) {
+      xs_f32[m * nblks + blk] = sc;
+    }
+  }
+}

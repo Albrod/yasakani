@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Per-32-element activation quantizer for Q8_32 linear projections.
+// Exact match to `q4_quant_dev.cuh::q4_quant_x_q8_smem`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer InX   { float x[]; };
+layout(std430, binding = 1) writeonly buffer OutQ { uint qx[]; };
+layout(std430, binding = 2) writeonly buffer OutS { float xsc[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint K;  // multiple of 32
+} pc;
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint lane = gl_LocalInvocationID.x;  // 0..31
+  uint blks = pc.K >> 5u;
+  if (t >= pc.T || blk >= blks) return;
+
+  float v = x[t * pc.K + blk * 32u + lane];
+  float am = subgroupMax(abs(v));
+  float sc = q4_mul(am, 1.0 / 127.0);
+  float inv = (sc > 0.0) ? q4_div_rne(1.0, sc) : 0.0;
+  int qi = clamp(q4_rne_i32(q4_mul(v, inv)), -127, 127);
+
+  uint q0 = uint(qi) & 0xFFu;
+  uint q1 = subgroupShuffleXor(q0, 1u);
+  uint q2 = subgroupShuffleXor(q0, 2u);
+  uint q3 = subgroupShuffleXor(q0, 3u);
+
+  if ((lane & 3u) == 0u) {
+    qx[(t * blks + blk) * 8u + (lane >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+  }
+  if (lane == 0u) {
+    xsc[t * blks + blk] = sc;
+  }
+}

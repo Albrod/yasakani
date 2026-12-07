@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Stage 2 of 2-stage batched argmax: reduces `n_blocks <= 256` partial winners per token.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InVal  { float bv_in[]; };
+layout(std430, binding = 1) readonly buffer InIdx  { int bi_in[]; };
+layout(std430, binding = 2) writeonly buffer OutId { int out_toks[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint n_blocks;
+} pc;
+
+shared float sv[8];
+shared int si[8];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T) return;
+
+  uint base = t * pc.n_blocks;
+  float bv = (tid < pc.n_blocks) ? bv_in[base + tid] : uintBitsToFloat(0xFF800000u);
+  int bi = (tid < pc.n_blocks) ? bi_in[base + tid] : 0x7FFFFFFF;
+
+  for (uint o = 16u; o > 0u; o >>= 1u) {
+    float ov = subgroupShuffleXor(bv, o);
+    int oi = subgroupShuffleXor(bi, o);
+    if (ov > bv || (ov == bv && oi < bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+
+  if ((tid & 31u) == 0u) {
+    sv[tid >> 5u] = bv;
+    si[tid >> 5u] = bi;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float fv = sv[0];
+    int fi = si[0];
+    for (int k = 1; k < 8; ++k) {
+      if (sv[k] > fv || (sv[k] == fv && si[k] < fi)) {
+        fv = sv[k];
+        fi = si[k];
+      }
+    }
+    out_toks[t] = (fi == 0x7FFFFFFF) ? 0 : fi;
+  }
+}

@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Fused HC Up (BF16, [8192, 256]) + sigmoid(gate) * Hn + 4-stream mean -> x_out[T, 2048].
+// Grid: (H_dim / 4, T, 1) = (512, T, 1), Local: 128 (4 subgroups of 32, 1 col/subgroup). Static SMEM: 1024 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer InW     { uvec4 W[];     };
+layout(std430, binding = 1) readonly  buffer InHn    { float Hn[];    };
+layout(std430, binding = 2) readonly  buffer InLo    { vec4  lo256[]; };
+layout(std430, binding = 3) writeonly buffer OutX    { float x_out[]; };
+
+layout(push_constant) uniform Push {
+  uint H_dim;  // 2048
+} pc;
+
+shared vec4 s_lo[64];
+
+void main() {
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;            // 0..3
+  uint lane = gl_SubgroupInvocationID;// 0..31
+
+  if (tid < 64u) {
+    s_lo[tid] = lo256[t * 64u + tid];
+  }
+  barrier();
+
+  uint c = gl_WorkGroupID.x * 4u + sg;
+  uint stream = lane >> 3u;  // 0..3
+  uint sub = lane & 7u;      // 0..7 (32 floats = 4 uvec4 BF16)
+  uint row = stream * pc.H_dim + c;
+
+  float val = 0.0;
+  for (uint k = 0u; k < 4u; ++k) {
+    uint i = sub * 4u + k;
+    uvec4 wv = W[row * 32u + i];
+    vec4 x0 = s_lo[2u * i + 0u];
+    vec4 x1 = s_lo[2u * i + 1u];
+    vec2 w0 = unpack_bf16x2(wv.x);
+    vec2 w1 = unpack_bf16x2(wv.y);
+    vec2 w2 = unpack_bf16x2(wv.z);
+    vec2 w3 = unpack_bf16x2(wv.w);
+    val += w0.x * x0.x + w0.y * x0.y + w1.x * x0.z + w1.y * x0.w +
+           w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
+  }
+
+  val += subgroupShuffleXor(val, 4u);
+  val += subgroupShuffleXor(val, 2u);
+  val += subgroupShuffleXor(val, 1u);
+
+  float term = (sub == 0u) ? (q4_sigmoid(val) * Hn[(t * 4u + stream) * pc.H_dim + c]) : 0.0;
+  term += subgroupShuffleXor(term, 16u);
+  term += subgroupShuffleXor(term, 8u);
+
+  if (lane == 0u) {
+    x_out[t * pc.H_dim + c] = term * 0.25;
+  }
+}

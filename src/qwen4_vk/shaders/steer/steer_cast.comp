@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Universal Stackable Subblock Directional Steering (`steer_v1` erasure + `steer_v2` CAST)
+// for Qwen4-35B-A3B. Exact match to `src/qwen4/q4_steer.cu` `k_q4_steer_subblock_smem`.
+// Workgroup handles 1 token `t = gl_WorkGroupID.x` with `D <= 2048` in shared memory
+// (16,640 B SMEM <= 32 KiB Honeykrisp budget).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "vk_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer YBuf { float y[]; };
+layout(std430, set = 0, binding = 1) readonly buffer InVecs { float in_vecs[]; };
+layout(std430, set = 0, binding = 2) readonly buffer OutVecs { float out_vecs[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Scales { float scales[]; };
+layout(std430, set = 0, binding = 4) readonly buffer GateVecs { float gate_vecs[]; };
+layout(std430, set = 0, binding = 5) readonly buffer AddVecs { float add_vecs[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Taus { float taus[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Caps { float caps[]; };
+layout(std430, set = 0, binding = 8) readonly buffer Alphas { float alphas[]; };
+layout(std430, set = 0, binding = 9) buffer StatsBuf { uint stats_u32[]; };  // [fired_lo, fired_hi, total_lo, total_hi]
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint D;
+  uint K;
+  uint M;
+  uint preserve_norm;
+  uint in_off;
+  uint out_off;
+  uint scale_off;
+  uint gate_off;
+  uint add_off;
+  uint scalar_off;
+} pc;
+
+shared float s_y[2048];
+shared float s_out[2048];
+shared float s_red[64];
+
+float block_sum(float v) {
+  v = subgroupAdd(v);
+  if (gl_SubgroupInvocationID == 0u) {
+    s_red[gl_SubgroupID] = v;
+  }
+  barrier();
+  float tot = 0.0;
+  for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+    tot += s_red[w];
+  }
+  barrier();
+  return tot;
+}
+
+void stats_inc(uint lo_idx, uint hi_idx) {
+  uint old_lo = atomicAdd(stats_u32[lo_idx], 1u);
+  if (old_lo == 0xFFFFFFFFu) {
+    atomicAdd(stats_u32[hi_idx], 1u);
+  }
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  if (t >= pc.T) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint D = pc.D;
+  uint base = t * D;
+
+  for (uint d = tid; d < D; d += 256u) {
+    float v = y[base + d];
+    s_y[d] = v;
+    s_out[d] = v;
+  }
+  barrier();
+
+  float norm_before = 0.0;
+  if (pc.preserve_norm != 0u || pc.M > 0u) {
+    float ss = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      float v = s_y[d];
+      ss = fma(v, v, ss);
+    }
+    norm_before = sqrt(block_sum(ss));
+  }
+
+  bool any_edit = false;
+  for (uint k = 0u; k < pc.K; ++k) {
+    float sc = scales[pc.scale_off + k];
+    if (sc == 0.0) continue;
+    uint q_base = pc.in_off + k * D;
+    uint p_base = pc.out_off + k * D;
+    float dot_part = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      dot_part = fma(in_vecs[q_base + d], s_y[d], dot_part);
+    }
+    float ck = block_sum(dot_part);
+    float wk = sc * ck;
+    if (wk != 0.0) {
+      any_edit = true;
+      for (uint d = tid; d < D; d += 256u) {
+        s_out[d] = fma(-wk, out_vecs[p_base + d], s_out[d]);
+      }
+      barrier();
+    }
+  }
+
+  for (uint m = 0u; m < pc.M; ++m) {
+    float al = alphas[pc.scalar_off + m];
+    float cap = caps[pc.scalar_off + m];
+    if (al == 0.0 || cap <= 0.0) continue;
+    uint g_base = pc.gate_off + m * D;
+    uint v_base = pc.add_off + m * D;
+    float gdot = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      gdot = fma(gate_vecs[g_base + d], s_y[d], gdot);
+    }
+    float gsum = block_sum(gdot);
+    float cos_val = (norm_before > 1e-8) ? q4_div_rne(gsum, norm_before) : 0.0;
+    if (tid == 0u) {
+      stats_inc(2u, 3u);
+    }
+    float excess = cos_val - taus[pc.scalar_off + m];
+    if (excess > 0.0) {
+      float clamped = min(excess, cap);
+      float coeff = al * clamped;
+      if (coeff != 0.0) {
+        any_edit = true;
+        if (tid == 0u) {
+          stats_inc(0u, 1u);
+        }
+        for (uint d = tid; d < D; d += 256u) {
+          s_out[d] = fma(coeff, add_vecs[v_base + d], s_out[d]);
+        }
+        barrier();
+      }
+    }
+  }
+
+  if (pc.preserve_norm != 0u && any_edit) {
+    float ss_after = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      float v = s_out[d];
+      ss_after = fma(v, v, ss_after);
+    }
+    float norm_after = sqrt(block_sum(ss_after));
+    if (norm_after > 1e-8) {
+      float ratio = q4_div_rne(norm_before, norm_after);
+      for (uint d = tid; d < D; d += 256u) {
+        s_out[d] *= ratio;
+      }
+      barrier();
+    }
+  }
+
+  for (uint d = tid; d < D; d += 256u) {
+    y[base + d] = s_out[d];
+  }
+}

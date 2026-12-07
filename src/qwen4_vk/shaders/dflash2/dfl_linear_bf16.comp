@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Self-contained DFlash2 BF16 linear projection `Y[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T` (`M <= 8`).
+// Used for `sel.hp` ([256, 2048] BF16) and BF16-mode DFlash2 containers. 0 B SMEM.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer WBuf { uvec4 W_bf16[]; };
+layout(std430, binding = 1) readonly buffer XBuf { uvec4 X_bf16[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float Y[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint N;
+  uint K;
+  uint _pad;
+} pc;
+
+float dot_bf16x8(uvec4 w, uvec4 x) {
+  vec4 w0 = vec4(unpack_bf16x2(w.x), unpack_bf16x2(w.y));
+  vec4 w1 = vec4(unpack_bf16x2(w.z), unpack_bf16x2(w.w));
+  vec4 x0 = vec4(unpack_bf16x2(x.x), unpack_bf16x2(x.y));
+  vec4 x1 = vec4(unpack_bf16x2(x.z), unpack_bf16x2(x.w));
+  return dot(w0, x0) + dot(w1, x1);
+}
+
+void main() {
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint row = gl_WorkGroupID.x * 4u + warp;
+  if (row >= pc.N || pc.M == 0u) return;
+
+  uint k8 = pc.K >> 3u;
+  uint row_off = row * k8;
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+  for (uint i = lane; i < k8; i += 32u) {
+    uvec4 wv = W_bf16[row_off + i];
+    if (pc.M > 0u) a0 += dot_bf16x8(wv, X_bf16[0u * k8 + i]);
+    if (pc.M > 1u) a1 += dot_bf16x8(wv, X_bf16[1u * k8 + i]);
+    if (pc.M > 2u) a2 += dot_bf16x8(wv, X_bf16[2u * k8 + i]);
+    if (pc.M > 3u) a3 += dot_bf16x8(wv, X_bf16[3u * k8 + i]);
+    if (pc.M > 4u) a4 += dot_bf16x8(wv, X_bf16[4u * k8 + i]);
+    if (pc.M > 5u) a5 += dot_bf16x8(wv, X_bf16[5u * k8 + i]);
+    if (pc.M > 6u) a6 += dot_bf16x8(wv, X_bf16[6u * k8 + i]);
+    if (pc.M > 7u) a7 += dot_bf16x8(wv, X_bf16[7u * k8 + i]);
+  }
+
+  if (pc.M > 0u) { float s = subgroupAdd(a0); if (lane == 0u) Y[0u * pc.N + row] = s; }
+  if (pc.M > 1u) { float s = subgroupAdd(a1); if (lane == 0u) Y[1u * pc.N + row] = s; }
+  if (pc.M > 2u) { float s = subgroupAdd(a2); if (lane == 0u) Y[2u * pc.N + row] = s; }
+  if (pc.M > 3u) { float s = subgroupAdd(a3); if (lane == 0u) Y[3u * pc.N + row] = s; }
+  if (pc.M > 4u) { float s = subgroupAdd(a4); if (lane == 0u) Y[4u * pc.N + row] = s; }
+  if (pc.M > 5u) { float s = subgroupAdd(a5); if (lane == 0u) Y[5u * pc.N + row] = s; }
+  if (pc.M > 6u) { float s = subgroupAdd(a6); if (lane == 0u) Y[6u * pc.N + row] = s; }
+  if (pc.M > 7u) { float s = subgroupAdd(a7); if (lane == 0u) Y[7u * pc.N + row] = s; }
+}

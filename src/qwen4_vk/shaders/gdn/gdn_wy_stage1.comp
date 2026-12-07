@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// GDN Chunk-32 WY Prefill Stage 1 (Honeykrisp <= 24 KiB SMEM budget!).
+// Computes for 1 chunk [t0 .. t0 + c_len) (c_len <= 32, zero-padded to 32):
+//   M = tril_strict(beta_i * exp(gam_i - gam_j) * K K^T)
+//   T = (I + M)^{-1} (exact FP32 forward substitution)
+//   A = tril_incl(exp(gam_i - gam_j) * Q K^T) -> wy_a[32, 32, 32]
+//   W = T @ (beta * exp(gam) * K)             -> wy_w[32, 32, 128]
+//   U = T @ (beta * V)                        -> wy_u[32, 32, 128]
+// Grid: (32 V-heads, 1, 1), Local: 128 (4 subgroups of 32). Static SMEM: 20,864 B (20.375 KiB).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer InQ    { float q[];    };
+layout(std430, binding = 1) readonly  buffer InK    { float k[];    };
+layout(std430, binding = 2) readonly  buffer InV    { float v[];    };
+layout(std430, binding = 3) readonly  buffer InBeta { float beta[]; };
+layout(std430, binding = 4) readonly  buffer InG    { float g[];    };
+layout(std430, binding = 5) writeonly buffer OutW   { float wy_w[]; };
+layout(std430, binding = 6) writeonly buffer OutU   { float wy_u[]; };
+layout(std430, binding = 7) writeonly buffer OutA   { float wy_a[]; };
+
+layout(push_constant) uniform Push {
+  uint t0;
+  uint c_len;  // 1..32
+} pc;
+
+shared float s_K[32][128];   // 16,384 B (holds K, then K_scaled, then beta*V)
+shared float s_MT[32][32];   //  4,096 B (holds M, then overwritten with T)
+shared float s_g[32];        //    128 B
+shared float s_gam[32];      //    128 B
+shared float s_beta[32];     //    128 B
+
+void main() {
+  uint h = gl_WorkGroupID.x;          // 0..31 (V head)
+  uint kh = h >> 1u;                  // 0..15 (QK head)
+  uint tid = gl_LocalInvocationID.x;  // 0..127
+  uint sg = gl_SubgroupID;            // 0..3
+  uint lane = gl_SubgroupInvocationID;// 0..31
+
+  // 0. Load g, beta, K[32][128] (zero-padded for rows >= c_len)
+  if (tid < 32u) {
+    bool valid = (tid < pc.c_len);
+    s_g[tid] = valid ? g[(pc.t0 + tid) * 32u + h] : 0.0;
+    s_beta[tid] = valid ? beta[(pc.t0 + tid) * 32u + h] : 0.0;
+  }
+  for (uint r = 0u; r < 32u; ++r) {
+    s_K[r][tid] = (r < pc.c_len) ? k[((pc.t0 + r) * 16u + kh) * 128u + tid] : 0.0;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float acc = 0.0;
+    for (uint i = 0u; i < 32u; ++i) {
+      acc = q4_add(acc, s_g[i]);
+      s_gam[i] = acc;
+    }
+  }
+  barrier();
+
+  // 1. M = tril_strict(beta_i * exp(gam_i - gam_j) * K K^T) -> s_MT[32][32]
+  for (uint r = sg; r < 32u; r += 4u) {
+    float kr0 = s_K[r][lane * 4u + 0u];
+    float kr1 = s_K[r][lane * 4u + 1u];
+    float kr2 = s_K[r][lane * 4u + 2u];
+    float kr3 = s_K[r][lane * 4u + 3u];
+    float br = s_beta[r];
+    float gr = s_gam[r];
+    for (uint c = 0u; c < 32u; ++c) {
+      if (r > c) {
+        float dp = fma(kr0, s_K[c][lane * 4u + 0u],
+                   fma(kr1, s_K[c][lane * 4u + 1u],
+                   fma(kr2, s_K[c][lane * 4u + 2u],
+                       kr3 * s_K[c][lane * 4u + 3u])));
+        dp = q4_subgroup_sum(dp);
+        if (lane == 0u) {
+          s_MT[r][c] = q4_mul(q4_mul(br, exp(q4_sub(gr, s_gam[c]))), dp);
+        }
+      } else if (lane == 0u) {
+        s_MT[r][c] = 0.0;
+      }
+    }
+  }
+  barrier();
+
+  // 2. Exact FP32 Forward Substitution: T = (I + M)^{-1} in registers, then store to s_MT
+  //    4 threads per column j = tid >> 2 (0..31), sub = tid & 3 (0..3)
+  {
+    uint j = tid >> 2u;
+    uint sub = tid & 3u;
+    float tc0 = (0u * 4u + sub == j) ? 1.0 : 0.0;
+    float tc1 = (1u * 4u + sub == j) ? 1.0 : 0.0;
+    float tc2 = (2u * 4u + sub == j) ? 1.0 : 0.0;
+    float tc3 = (3u * 4u + sub == j) ? 1.0 : 0.0;
+    float tc4 = (4u * 4u + sub == j) ? 1.0 : 0.0;
+    float tc5 = (5u * 4u + sub == j) ? 1.0 : 0.0;
+    float tc6 = (6u * 4u + sub == j) ? 1.0 : 0.0;
+    float tc7 = (7u * 4u + sub == j) ? 1.0 : 0.0;
+
+    for (uint i = 1u; i < 32u; ++i) {
+      float sum = 0.0;
+      if (i > j) {
+        uint k0 =  0u + sub; if (k0 >= j && k0 < i) sum = fma(s_MT[i][k0], tc0, sum);
+        uint k1 =  4u + sub; if (k1 >= j && k1 < i) sum = fma(s_MT[i][k1], tc1, sum);
+        uint k2 =  8u + sub; if (k2 >= j && k2 < i) sum = fma(s_MT[i][k2], tc2, sum);
+        uint k3 = 12u + sub; if (k3 >= j && k3 < i) sum = fma(s_MT[i][k3], tc3, sum);
+        uint k4 = 16u + sub; if (k4 >= j && k4 < i) sum = fma(s_MT[i][k4], tc4, sum);
+        uint k5 = 20u + sub; if (k5 >= j && k5 < i) sum = fma(s_MT[i][k5], tc5, sum);
+        uint k6 = 24u + sub; if (k6 >= j && k6 < i) sum = fma(s_MT[i][k6], tc6, sum);
+        uint k7 = 28u + sub; if (k7 >= j && k7 < i) sum = fma(s_MT[i][k7], tc7, sum);
+      }
+      sum = q4_add(sum, subgroupShuffleXor(sum, 1u));
+      sum = q4_add(sum, subgroupShuffleXor(sum, 2u));
+      if (i > j && (i & 3u) == sub) {
+        float val = -sum;
+        uint im = i >> 2u;
+        if (im == 0u) tc0 = val;
+        else if (im == 1u) tc1 = val;
+        else if (im == 2u) tc2 = val;
+        else if (im == 3u) tc3 = val;
+        else if (im == 4u) tc4 = val;
+        else if (im == 5u) tc5 = val;
+        else if (im == 6u) tc6 = val;
+        else tc7 = val;
+      }
+    }
+    barrier();
+    s_MT[ 0u + sub][j] = tc0;
+    s_MT[ 4u + sub][j] = tc1;
+    s_MT[ 8u + sub][j] = tc2;
+    s_MT[12u + sub][j] = tc3;
+    s_MT[16u + sub][j] = tc4;
+    s_MT[20u + sub][j] = tc5;
+    s_MT[24u + sub][j] = tc6;
+    s_MT[28u + sub][j] = tc7;
+  }
+  barrier();
+
+  // 3. A = tril_incl(exp(gam_i - gam_j) * Q K^T) -> wy_a[h, 32, 32]
+  uint a_base = h * 1024u;
+  for (uint r = sg; r < 32u; r += 4u) {
+    float qr0 = 0.0, qr1 = 0.0, qr2 = 0.0, qr3 = 0.0;
+    if (r < pc.c_len) {
+      uint qb = ((pc.t0 + r) * 16u + kh) * 128u + lane * 4u;
+      qr0 = q[qb + 0u]; qr1 = q[qb + 1u]; qr2 = q[qb + 2u]; qr3 = q[qb + 3u];
+    }
+    float gr = s_gam[r];
+    for (uint c = 0u; c < 32u; ++c) {
+      if (r >= c) {
+        float dp = fma(qr0, s_K[c][lane * 4u + 0u],
+                   fma(qr1, s_K[c][lane * 4u + 1u],
+                   fma(qr2, s_K[c][lane * 4u + 2u],
+                       qr3 * s_K[c][lane * 4u + 3u])));
+        dp = q4_subgroup_sum(dp);
+        if (lane == 0u) {
+          wy_a[a_base + r * 32u + c] = q4_mul(exp(q4_sub(gr, s_gam[c])), dp);
+        }
+      } else if (lane == 0u) {
+        wy_a[a_base + r * 32u + c] = 0.0;
+      }
+    }
+  }
+  barrier();
+
+  // 4. Scale K in-place by beta_i * exp(gam_i), compute W = T @ K_scaled -> wy_w[h, 32, 128]
+  for (uint r = 0u; r < 32u; ++r) {
+    float sc = q4_mul(s_beta[r], exp(s_gam[r]));
+    s_K[r][tid] = q4_mul(s_K[r][tid], sc);
+  }
+  barrier();
+
+  uint wu_base = h * 4096u;
+  for (uint r = 0u; r < 32u; ++r) {
+    float acc = 0.0;
+    for (uint kk = 0u; kk <= r; ++kk) {
+      acc = fma(s_MT[r][kk], s_K[kk][tid], acc);
+    }
+    wy_w[wu_base + r * 128u + tid] = acc;
+  }
+  barrier();
+
+  // 5. Load beta_i * V into s_K[32][128], compute U = T @ (beta * V) -> wy_u[h, 32, 128]
+  for (uint r = 0u; r < 32u; ++r) {
+    float vv = (r < pc.c_len) ? v[((pc.t0 + r) * 32u + h) * 128u + tid] : 0.0;
+    s_K[r][tid] = q4_mul(s_beta[r], vv);
+  }
+  barrier();
+
+  for (uint r = 0u; r < 32u; ++r) {
+    float acc = 0.0;
+    for (uint kk = 0u; kk <= r; ++kk) {
+      acc = fma(s_MT[r][kk], s_K[kk][tid], acc);
+    }
+    wy_u[wu_base + r * 128u + tid] = acc;
+  }
+}

@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Fallback per-32-element Q8_32 activation quantizer for HC when caller does not supply pre-quantized Hn_qx.
+// Grid: (K / 1024 rounded up, T, 1), Local: 256 (32 blocks of 32 floats per WG). Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InX    { vec4  X[];    };
+layout(std430, binding = 1) writeonly buffer OutQx  { int   Qx[];   };
+layout(std430, binding = 2) writeonly buffer OutXsc { float Xsc[];  };
+
+layout(push_constant) uniform Push {
+  uint K;  // multiple of 32
+} pc;
+
+void main() {
+  uint t = gl_WorkGroupID.y;
+  uint n_v4 = pc.K >> 2u;
+  uint n_blk = pc.K >> 5u;
+  uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  if (i >= n_v4) return;
+
+  uint base4 = t * n_v4;
+  vec4 v = X[base4 + i];
+  float am = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+  am = max(am, subgroupShuffleXor(am, 4u));
+  am = max(am, subgroupShuffleXor(am, 2u));
+  am = max(am, subgroupShuffleXor(am, 1u));
+  float sc = am * (1.0 / 127.0);
+  float inv = (sc > 0.0) ? (1.0 / sc) : 0.0;
+  uint q0 = uint(clamp(q4_rne_i32(v.x * inv), -127, 127)) & 0xFFu;
+  uint q1 = uint(clamp(q4_rne_i32(v.y * inv), -127, 127)) & 0xFFu;
+  uint q2 = uint(clamp(q4_rne_i32(v.z * inv), -127, 127)) & 0xFFu;
+  uint q3 = uint(clamp(q4_rne_i32(v.w * inv), -127, 127)) & 0xFFu;
+  Qx[base4 + i] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+  if ((gl_SubgroupInvocationID & 7u) == 0u) {
+    Xsc[t * n_blk + (i >> 3u)] = sc;
+  }
+}

@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// `DT_LNORD_ROW` embedding decode (K=4/6/8) + inv-H512 + 4-stream HC broadcast.
+// Exact match to `q4_lnord_dense.cu::k_lnord_embed_broadcast`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer RowWords { uint row_words[]; };
+layout(std430, binding = 1) readonly buffer ScF16    { uint sc_f16[]; };
+layout(std430, binding = 2) readonly buffer LutF16   { uint lut_f16[]; };
+layout(std430, binding = 3) readonly buffer SgIn     { uint sg_in[]; };
+layout(std430, binding = 4) readonly buffer TokenIds { int ids[]; };
+layout(std430, binding = 5) writeonly buffer OutH    { float H_out[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint H_dim;
+  uint V;
+  uint K;  // 4, 6, or 8
+} pc;
+
+shared float s_buf[512];  // 2048 B SMEM
+
+void main() {
+  uint g = gl_WorkGroupID.x;  // 0 .. H_dim/512 - 1
+  uint t = gl_WorkGroupID.y;
+  uint lane = gl_LocalInvocationID.x;  // 0..31
+  if (t >= pc.T) return;
+
+  int raw_id = ids[t];
+  uint id = (uint(raw_id) < pc.V) ? uint(raw_id) : 0u;
+  uint sw = sc_f16[id >> 1u];
+  float row_sc = f16_to_f32(((id & 1u) != 0u) ? (sw >> 16u) : (sw & 0xFFFFu));
+
+  // Lanes 0 and 1 decode the two 256-weight sequences (ks = 2*g, 2*g + 1) in parallel.
+  if (lane < 2u) {
+    uint K = pc.K;
+    uint wps = 4u * K;
+    uint seqs_per_row = pc.H_dim >> 8u;
+    uint ks = 2u * g + lane;
+    uint seq_base = (id * seqs_per_row + ks) * wps;
+    uint st = 0u;
+    uint kmask = (1u << K) - 1u;
+    for (uint j = 0u; j < 128u; ++j) {
+      uint bit = j * K;
+      uint wi = bit >> 5u;
+      uint sh = bit & 31u;
+      uint sym = row_words[seq_base + wi] >> sh;
+      if (sh + K > 32u) sym |= row_words[seq_base + wi + 1u] << (32u - sh);
+      sym &= kmask;
+      st = ((st >> K) | (sym << (12u - K))) & 0xFFFu;
+      uint pair_h = lut_f16[st];
+      s_buf[lane * 256u + 2u * j + 0u] = f16_to_f32(pair_h & 0xFFFFu) * row_sc;
+      s_buf[lane * 256u + 2u * j + 1u] = f16_to_f32(pair_h >> 16u) * row_sc;
+    }
+  }
+  barrier();
+
+  float v[16];
+  for (int i = 0; i < 16; ++i) {
+    v[i] = s_buf[lane + uint(i) * 32u];
+  }
+  wfwht512(v, lane);
+
+  uint base = t * (4u * pc.H_dim);
+  for (int i = 0; i < 16; ++i) {
+    uint c = g * 512u + lane + uint(i) * 32u;
+    uint sgw = sg_in[c >> 2u];
+    float sg = float(bitfieldExtract(int(sgw), int((c & 3u) * 8u), 8));
+    float val = q4_mul(q4_mul(v[i], Q4_LNORD_K512), sg);
+    H_out[base + 0u * pc.H_dim + c] = val;
+    H_out[base + 1u * pc.H_dim + c] = val;
+    H_out[base + 2u * pc.H_dim + c] = val;
+    H_out[base + 3u * pc.H_dim + c] = val;
+  }
+}

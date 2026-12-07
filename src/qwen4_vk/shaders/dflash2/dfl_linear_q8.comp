@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Self-contained DFlash2 Q8_32 linear projection `Y[M, N] = X_q8[M, K] @ W_q8[N, K]^T` (`M <= 8`).
+// Uses `dotPacked4x8EXT` (`q4_dp4a_32`), 4 rows/WG, 0 B SMEM, scalar register accumulators.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer WqBuf { uvec4 Wq[]; };
+layout(std430, binding = 1) readonly buffer WsBuf { uint  Ws[]; };
+layout(std430, binding = 2) readonly buffer QxBuf { uvec4 qx[]; };
+layout(std430, binding = 3) readonly buffer XsBuf { float xs[]; };
+layout(std430, binding = 4) writeonly buffer YBuf { float Y[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint N;
+  uint K;
+  uint _pad;
+} pc;
+
+void main() {
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint row = gl_WorkGroupID.x * 4u + warp;
+  if (row >= pc.N || pc.M == 0u) return;
+
+  uint nblks = pc.K >> 5u;
+  uint row_u4 = row * (pc.K >> 4u);
+  uint row_sc = row * nblks;
+  uint x_stride_u4 = pc.K >> 4u;
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+  for (uint blk = lane; blk < nblks; blk += 32u) {
+    uvec4 w0 = Wq[row_u4 + 2u * blk + 0u];
+    uvec4 w1 = Wq[row_u4 + 2u * blk + 1u];
+    uint sidx = row_sc + blk;
+    uint sword = Ws[sidx >> 1u];
+    float wsc = f16_to_f32(((sidx & 1u) == 0u) ? (sword & 0xFFFFu) : (sword >> 16u));
+
+    if (pc.M > 0u) {
+      uvec4 x0 = qx[0u * x_stride_u4 + 2u * blk + 0u];
+      uvec4 x1 = qx[0u * x_stride_u4 + 2u * blk + 1u];
+      a0 = fma(float(q4_dp4a_32(w0, w1, x0, x1)), wsc * xs[0u * nblks + blk], a0);
+    }
+    if (pc.M > 1u) {
+      uvec4 x0 = qx[1u * x_stride_u4 + 2u * blk + 0u];
+      uvec4 x1 = qx[1u * x_stride_u4 + 2u * blk + 1u];
+      a1 = fma(float(q4_dp4a_32(w0, w1, x0, x1)), wsc * xs[1u * nblks + blk], a1);
+    }
+    if (pc.M > 2u) {
+      uvec4 x0 = qx[2u * x_stride_u4 + 2u * blk + 0u];
+      uvec4 x1 = qx[2u * x_stride_u4 + 2u * blk + 1u];
+      a2 = fma(float(q4_dp4a_32(w0, w1, x0, x1)), wsc * xs[2u * nblks + blk], a2);
+    }
+    if (pc.M > 3u) {
+      uvec4 x0 = qx[3u * x_stride_u4 + 2u * blk + 0u];
+      uvec4 x1 = qx[3u * x_stride_u4 + 2u * blk + 1u];
+      a3 = fma(float(q4_dp4a_32(w0, w1, x0, x1)), wsc * xs[3u * nblks + blk], a3);
+    }
+    if (pc.M > 4u) {
+      uvec4 x0 = qx[4u * x_stride_u4 + 2u * blk + 0u];
+      uvec4 x1 = qx[4u * x_stride_u4 + 2u * blk + 1u];
+      a4 = fma(float(q4_dp4a_32(w0, w1, x0, x1)), wsc * xs[4u * nblks + blk], a4);
+    }
+    if (pc.M > 5u) {
+      uvec4 x0 = qx[5u * x_stride_u4 + 2u * blk + 0u];
+      uvec4 x1 = qx[5u * x_stride_u4 + 2u * blk + 1u];
+      a5 = fma(float(q4_dp4a_32(w0, w1, x0, x1)), wsc * xs[5u * nblks + blk], a5);
+    }
+    if (pc.M > 6u) {
+      uvec4 x0 = qx[6u * x_stride_u4 + 2u * blk + 0u];
+      uvec4 x1 = qx[6u * x_stride_u4 + 2u * blk + 1u];
+      a6 = fma(float(q4_dp4a_32(w0, w1, x0, x1)), wsc * xs[6u * nblks + blk], a6);
+    }
+    if (pc.M > 7u) {
+      uvec4 x0 = qx[7u * x_stride_u4 + 2u * blk + 0u];
+      uvec4 x1 = qx[7u * x_stride_u4 + 2u * blk + 1u];
+      a7 = fma(float(q4_dp4a_32(w0, w1, x0, x1)), wsc * xs[7u * nblks + blk], a7);
+    }
+  }
+
+  if (pc.M > 0u) { float s = subgroupAdd(a0); if (lane == 0u) Y[0u * pc.N + row] = s; }
+  if (pc.M > 1u) { float s = subgroupAdd(a1); if (lane == 0u) Y[1u * pc.N + row] = s; }
+  if (pc.M > 2u) { float s = subgroupAdd(a2); if (lane == 0u) Y[2u * pc.N + row] = s; }
+  if (pc.M > 3u) { float s = subgroupAdd(a3); if (lane == 0u) Y[3u * pc.N + row] = s; }
+  if (pc.M > 4u) { float s = subgroupAdd(a4); if (lane == 0u) Y[4u * pc.N + row] = s; }
+  if (pc.M > 5u) { float s = subgroupAdd(a5); if (lane == 0u) Y[5u * pc.N + row] = s; }
+  if (pc.M > 6u) { float s = subgroupAdd(a6); if (lane == 0u) Y[6u * pc.N + row] = s; }
+  if (pc.M > 7u) { float s = subgroupAdd(a7); if (lane == 0u) Y[7u * pc.N + row] = s; }
+}

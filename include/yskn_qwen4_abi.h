@@ -302,8 +302,8 @@ YSKN_Q4_API int32_t         yskn_q4_set_loop_omega(yskn_q4_engine* e,
 
 /* ---- Stackable directional steering (subblock attn_out / ffn_out) ---------------------------------------------- */
 
-/* Parse and append one directional steering spec (`FILE[:scale=S,attn=A,ffn=F,norm=0|1]`).
-   Supports `steer_v1` `.safetensors` and raw `.f32` `[num_layers, hidden_size]`. */
+/* Parse and append one directional steering spec (`FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=AL,tau_shift=TS]`).
+   Supports `steer_v1` / `steer_v2` `.safetensors` and raw `.f32` `[num_layers, hidden_size]`. */
 YSKN_Q4_API int32_t yskn_q4_add_steer(yskn_q4_engine* e, const char* steer_spec);
 
 /* Remove all active steering specs and release any steering GPU VRAM. */
@@ -311,6 +311,24 @@ YSKN_Q4_API int32_t yskn_q4_clear_steer(yskn_q4_engine* e);
 
 /* Return number of steering specs currently loaded on the engine (0 when unsteered). */
 YSKN_Q4_API int32_t yskn_q4_steer_count(const yskn_q4_engine* e);
+
+/* Query and reset steer_v2 CAST trigger counters (fired evaluations, total token-layer evaluations). */
+YSKN_Q4_API int32_t yskn_q4_steer_stats(const yskn_q4_engine* e,
+                                        uint64_t* out_cast_fired,
+                                        uint64_t* out_cast_total);
+YSKN_Q4_API int32_t yskn_q4_steer_reset_stats(yskn_q4_engine* e);
+
+/* Unit-test harness applying stacked steer_v1 / steer_v2 specs to a host [T, D] FP32 tensor. */
+YSKN_Q4_API int32_t yskn_q4_steer_test_apply(const char* const* specs,
+                                             int32_t n_specs,
+                                             int32_t layer,
+                                             int32_t site,
+                                             int32_t T,
+                                             int32_t D,
+                                             int32_t L,
+                                             float* host_y_inout,
+                                             uint64_t* out_fired,
+                                             uint64_t* out_total);
 
 /* =========================================================================
  * Optional Process-Wide Output Token Suppression (`--suppress-tokens`)

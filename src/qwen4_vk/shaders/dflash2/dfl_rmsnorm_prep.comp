@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 fused RMSNorm(2048, RAW BF16 weight) + BF16/Q8_32 activation prep (for `commit_kv` `hidden_norm`).
+// Static SMEM: s_w[8] = 32 B. Matches `src/qwen4/q4_dflash2.cu::k_dfl_rmsnorm2048_prep`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XBuf    { float x_in[]; };
+layout(std430, binding = 1) readonly buffer WBuf    { uint  w_bf16[]; };
+layout(std430, binding = 2) writeonly buffer YBuf   { float y_out[]; };
+layout(std430, binding = 3) writeonly buffer XbfBuf { uint  x_bf16[]; };
+layout(std430, binding = 4) writeonly buffer QxBuf  { uint  qx_u32[]; };
+layout(std430, binding = 5) writeonly buffer XsBuf  { float xs_f32[]; };
+
+layout(push_constant) uniform Push {
+  uint  mc;
+  uint  prep_flags;  // bit 0 = BF16, bit 1 = Q8_32
+  float eps;
+  uint  _pad;
+} pc;
+
+shared float s_w[8];
+
+void main() {
+  uint m = gl_WorkGroupID.x;
+  if (m >= pc.mc) return;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  float vx[8];
+  float sq = 0.0;
+  for (uint b = 0u; b < 8u; ++b) {
+    uint c = (warp * 8u + b) * 32u + lane;
+    float v = x_in[m * 2048u + c];
+    vx[b] = v;
+    sq = fma(v, v, sq);
+  }
+  sq = subgroupAdd(sq);
+  if (lane == 0u) s_w[warp] = sq;
+  barrier();
+  float tot = 0.0;
+  for (uint k = 0u; k < 8u; ++k) tot += s_w[k];
+  float r = inversesqrt(tot * (1.0 / 2048.0) + pc.eps);
+
+  for (uint b = 0u; b < 8u; ++b) {
+    uint blk = warp * 8u + b;
+    uint c = blk * 32u + lane;
+    uint ww = w_bf16[c >> 1u];
+    float wv = bf16_to_f32(((c & 1u) == 0u) ? (ww & 0xFFFFu) : (ww >> 16u));
+    float y = vx[b] * r * wv;
+    y_out[m * 2048u + c] = y;
+
+    if ((pc.prep_flags & 1u) != 0u) {
+      uint bf = f32_to_bf16(y);
+      uint bp = subgroupShuffleXor(bf, 1u);
+      if ((lane & 1u) == 0u) {
+        x_bf16[m * 1024u + (c >> 1u)] = bf | (bp << 16u);
+      }
+    }
+    if ((pc.prep_flags & 2u) != 0u) {
+      float amax = subgroupMax(abs(y));
+      float sc = amax * (1.0 / 127.0);
+      float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+      int q = clamp(q4_rne_i32(y * inv), -127, 127);
+      uint qb = uint(q) & 0xFFu;
+      uint bl = lane & ~3u;
+      uint q0 = subgroupShuffle(qb, bl + 0u);
+      uint q1 = subgroupShuffle(qb, bl + 1u);
+      uint q2 = subgroupShuffle(qb, bl + 2u);
+      uint q3 = subgroupShuffle(qb, bl + 3u);
+      if ((lane & 3u) == 0u) {
+        qx_u32[m * 512u + (c >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+      }
+      if (lane == 0u) {
+        xs_f32[m * 64u + blk] = sc;
+      }
+    }
+  }
+}

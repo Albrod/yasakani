@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// In-place GDN conv_state [8192, 3] commit for one layer (`n_commit` in 1..8) from saved `qkvz8 [8, 8192]`.
+// Matches `k_gdn_conv_commit_all30` (q4_gdn.cu:924-943) bit-for-bit.
+// Grid: (32, 1, 1), Local: 256 (8192 channels). Static SMEM: 0 B.
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InQkvz8    { float qkvz8[]; };
+layout(std430, binding = 1)           buffer InOutState { float state[]; };
+
+layout(push_constant) uniform Push {
+  int n_commit;
+} pc;
+
+void main() {
+  if (pc.n_commit <= 0) return;
+  uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  if (c >= 8192u) return;
+
+  uint sb = c * 3u;
+  float o0 = state[sb + 0u];
+  float o1 = state[sb + 1u];
+  float o2 = state[sb + 2u];
+
+  int r0 = pc.n_commit - 3;
+  int r1 = pc.n_commit - 2;
+  int r2 = pc.n_commit - 1;
+
+  float n0 = (r0 >= 0) ? qkvz8[uint(r0) * 8192u + c] : ((3 + r0 == 0) ? o0 : ((3 + r0 == 1) ? o1 : o2));
+  float n1 = (r1 >= 0) ? qkvz8[uint(r1) * 8192u + c] : ((3 + r1 == 0) ? o0 : ((3 + r1 == 1) ? o1 : o2));
+  float n2 = (r2 >= 0) ? qkvz8[uint(r2) * 8192u + c] : ((3 + r2 == 0) ? o0 : ((3 + r2 == 1) ? o1 : o2));
+
+  state[sb + 0u] = n0;
+  state[sb + 1u] = n1;
+  state[sb + 2u] = n2;
+}

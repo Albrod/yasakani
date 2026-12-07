@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Fused In-Subgroup (Optional Inv-H512 on gate/up) + SwiGLU + W2 Input H512 + INT8 Quant (0 SMEM).
+// Exact match to `q4_moe_lnord.cu::k_q4_moe_lnord_swiglu_rot` (I = 512).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer GuRot    { float gu_rot[]; };    // [n_pairs, 1024]
+layout(std430, binding = 1) readonly buffer SgOutG   { uint sg_out_g[]; };   // [128] packed 4x i8
+layout(std430, binding = 2) readonly buffer SgOutU   { uint sg_out_u[]; };   // [128] packed 4x i8
+layout(std430, binding = 3) readonly buffer SgInW2   { uint sg_in_w2[]; };   // [128] packed 4x i8
+layout(std430, binding = 4) writeonly buffer QxAct   { uint qx_act[]; };     // [n_pairs, 128] packed 4x i8
+layout(std430, binding = 5) writeonly buffer AlAct   { float alpha_act[]; }; // [n_pairs]
+
+layout(push_constant) uniform Push {
+  uint n_pairs;
+  uint has_sg_out_g;
+  uint has_sg_out_u;
+} pc;
+
+void main() {
+  uint pair = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
+  uint lane = gl_LocalInvocationID.x & 31u;
+  if (pair >= pc.n_pairs) return;
+
+  uint gp = pair * 1024u;
+  uint up = gp + 512u;
+  float g[16];
+  float u[16];
+  for (int i = 0; i < 16; ++i) {
+    uint c = lane + uint(i) * 32u;
+    g[i] = gu_rot[gp + c];
+    u[i] = gu_rot[up + c];
+  }
+
+  if (pc.has_sg_out_g != 0u) {
+    wfwht512(g, lane);
+    for (int i = 0; i < 16; ++i) {
+      uint c = lane + uint(i) * 32u;
+      float sg = float(bitfieldExtract(int(sg_out_g[c >> 2u]), int((c & 3u) * 8u), 8));
+      g[i] = q4_mul(q4_mul(g[i], Q4_LNORD_K512), sg);
+    }
+  }
+  if (pc.has_sg_out_u != 0u) {
+    wfwht512(u, lane);
+    for (int i = 0; i < 16; ++i) {
+      uint c = lane + uint(i) * 32u;
+      float sg = float(bitfieldExtract(int(sg_out_u[c >> 2u]), int((c & 3u) * 8u), 8));
+      u[i] = q4_mul(q4_mul(u[i], Q4_LNORD_K512), sg);
+    }
+  }
+
+  float a[16];
+  for (int i = 0; i < 16; ++i) {
+    uint c = lane + uint(i) * 32u;
+    float sv = q4_div_rne(g[i], q4_add(1.0, exp(-g[i])));
+    float act = q4_mul(sv, u[i]);
+    float sg = float(bitfieldExtract(int(sg_in_w2[c >> 2u]), int((c & 3u) * 8u), 8));
+    a[i] = q4_mul(act, sg);
+  }
+
+  wfwht512(a, lane);
+
+  uint mx = 0u;
+  for (int i = 0; i < 16; ++i) {
+    a[i] = f16_round(q4_mul(a[i], Q4_LNORD_K512));
+    mx = max(mx, floatBitsToUint(abs(a[i])));
+  }
+  mx = subgroupMax(mx);
+
+  float al = q4_div_rne(uintBitsToFloat(mx), 127.0);
+  if (lane == 0u) {
+    alpha_act[pair] = al;
+  }
+
+  uint q_base = pair * 128u;
+  for (int i = 0; i < 16; ++i) {
+    float r = (al > 0.0) ? q4_div_rne(a[i], al) : 0.0;
+    int qi = clamp(q4_rne_i32(r), -127, 127);
+    uint q0 = uint(qi) & 0xFFu;
+    uint q1 = subgroupShuffleXor(q0, 1u);
+    uint q2 = subgroupShuffleXor(q0, 2u);
+    uint q3 = subgroupShuffleXor(q0, 3u);
+    if ((lane & 3u) == 0u) {
+      qx_act[q_base + uint(i) * 8u + (lane >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+    }
+  }
+}

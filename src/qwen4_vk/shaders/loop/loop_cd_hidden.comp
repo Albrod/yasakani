@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// `LoopCD-Hidden` extrapolation: `h += omega * (h - m_ref)` with optional per-stream ([4, 2048])
+// or global ([8192]) RMS-matching, optional `<think>` row mask, and optional outlier protection
+// (`|h| > outlier_thresh * rms(h)` excluded from extrapolation and RMS match).
+// Static SMEM: 3 * s_red[8] = 96 B (<= 32,768 B Honeykrisp limit).
+// Exact match to `src/qwen4/q4_loop.cu::k_q4_loop_cd_hidden_{per_stream,global}`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer HInoutBuf        { vec4 h_inout[]; };
+layout(std430, binding = 1) readonly buffer MRefBuf { vec4 m_ref[]; };
+layout(std430, binding = 2) readonly buffer MaskBuf { int  row_mask[]; };
+
+layout(push_constant) uniform Push {
+  float omega;
+  float outlier_thresh;
+  float eps;
+  uint  rms_match;
+  uint  per_stream;    // 1 = per-stream [4, 2048] (grid 4 x M), 0 = global [8192] (grid M x 1)
+  uint  use_row_mask;  // 1 = skip rows where row_mask[t] == 0
+} pc;
+
+shared float s_red0[8];
+shared float s_red1[8];
+shared float s_red2[8];
+
+void run_per_stream() {
+  uint s = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (pc.use_row_mask != 0u && row_mask[t] == 0) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint base4 = (t * 4u + s) * 512u;
+
+  vec4 mv0 = h_inout[base4 + tid];
+  vec4 mv1 = h_inout[base4 + tid + 256u];
+  vec4 rv0 = m_ref[base4 + tid];
+  vec4 rv1 = m_ref[base4 + tid + 256u];
+
+  if (pc.outlier_thresh <= 0.0) {
+    vec4 cv0 = fma(vec4(pc.omega), mv0 - rv0, mv0);
+    vec4 cv1 = fma(vec4(pc.omega), mv1 - rv1, mv1);
+    float scale = 1.0;
+    if (pc.rms_match != 0u) {
+      float ss_m = subgroupAdd(dot(mv0, mv0) + dot(mv1, mv1));
+      float ss_c = subgroupAdd(dot(cv0, cv0) + dot(cv1, cv1));
+      if (lane == 0u) {
+        s_red0[warp] = ss_m;
+        s_red1[warp] = ss_c;
+      }
+      barrier();
+      float tot_m = 0.0;
+      float tot_c = 0.0;
+      for (uint w = 0u; w < 8u; ++w) {
+        tot_m += s_red0[w];
+        tot_c += s_red1[w];
+      }
+      scale = sqrt(tot_m * (1.0 / 2048.0) + pc.eps) * inversesqrt(tot_c * (1.0 / 2048.0) + pc.eps);
+    }
+    h_inout[base4 + tid] = cv0 * scale;
+    h_inout[base4 + tid + 256u] = cv1 * scale;
+    return;
+  }
+
+  float ss_all = subgroupAdd(dot(mv0, mv0) + dot(mv1, mv1));
+  if (lane == 0u) s_red0[warp] = ss_all;
+  barrier();
+  float tot_all = 0.0;
+  for (uint w = 0u; w < 8u; ++w) tot_all += s_red0[w];
+  float lim = pc.outlier_thresh * sqrt(tot_all * (1.0 / 2048.0) + pc.eps);
+  barrier();
+
+  bvec4 k0 = lessThanEqual(abs(mv0), vec4(lim));
+  bvec4 k1 = lessThanEqual(abs(mv1), vec4(lim));
+  vec4 f0 = vec4(k0);
+  vec4 f1 = vec4(k1);
+  vec4 ex0 = fma(vec4(pc.omega), mv0 - rv0, mv0);
+  vec4 ex1 = fma(vec4(pc.omega), mv1 - rv1, mv1);
+  vec4 cv0 = mix(mv0, ex0, k0);
+  vec4 cv1 = mix(mv1, ex1, k1);
+
+  float scale = 1.0;
+  if (pc.rms_match != 0u) {
+    vec4 km0 = mix(vec4(0.0), mv0, k0);
+    vec4 km1 = mix(vec4(0.0), mv1, k1);
+    vec4 kc0 = mix(vec4(0.0), cv0, k0);
+    vec4 kc1 = mix(vec4(0.0), cv1, k1);
+    float ss_m = subgroupAdd(dot(km0, km0) + dot(km1, km1));
+    float ss_c = subgroupAdd(dot(kc0, kc0) + dot(kc1, kc1));
+    float cnt = subgroupAdd(dot(f0, vec4(1.0)) + dot(f1, vec4(1.0)));
+    if (lane == 0u) {
+      s_red0[warp] = ss_m;
+      s_red1[warp] = ss_c;
+      s_red2[warp] = cnt;
+    }
+    barrier();
+    float tm = 0.0, tc = 0.0, tcnt = 0.0;
+    for (uint w = 0u; w < 8u; ++w) {
+      tm += s_red0[w];
+      tc += s_red1[w];
+      tcnt += s_red2[w];
+    }
+    if (tcnt > 0.0) {
+      float inv_c = 1.0 / tcnt;
+      scale = sqrt(tm * inv_c + pc.eps) * inversesqrt(tc * inv_c + pc.eps);
+    }
+  }
+  h_inout[base4 + tid] = mix(mv0, cv0 * scale, k0);
+  h_inout[base4 + tid + 256u] = mix(mv1, cv1 * scale, k1);
+}
+
+void run_global() {
+  uint t = gl_WorkGroupID.x;
+  if (pc.use_row_mask != 0u && row_mask[t] == 0) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint row_base = t * 2048u;
+
+  vec4 mv[8];
+  vec4 cv[8];
+  bvec4 kb[8];
+  float ss_all = 0.0;
+  for (uint i = 0u; i < 8u; ++i) {
+    mv[i] = h_inout[row_base + i * 256u + tid];
+    ss_all += dot(mv[i], mv[i]);
+  }
+
+  float lim = 1e30;
+  if (pc.outlier_thresh > 0.0) {
+    ss_all = subgroupAdd(ss_all);
+    if (lane == 0u) s_red0[warp] = ss_all;
+    barrier();
+    float tot_all = 0.0;
+    for (uint w = 0u; w < 8u; ++w) tot_all += s_red0[w];
+    lim = pc.outlier_thresh * sqrt(tot_all * (1.0 / 8192.0) + pc.eps);
+    barrier();
+  }
+
+  float ss_m = 0.0, ss_c = 0.0, cnt = 0.0;
+  for (uint i = 0u; i < 8u; ++i) {
+    vec4 rv = m_ref[row_base + i * 256u + tid];
+    bvec4 k = (pc.outlier_thresh <= 0.0) ? bvec4(true) : lessThanEqual(abs(mv[i]), vec4(lim));
+    kb[i] = k;
+    vec4 ex = fma(vec4(pc.omega), mv[i] - rv, mv[i]);
+    cv[i] = mix(mv[i], ex, k);
+    if (pc.rms_match != 0u) {
+      vec4 km = mix(vec4(0.0), mv[i], k);
+      vec4 kc = mix(vec4(0.0), cv[i], k);
+      ss_m += dot(km, km);
+      ss_c += dot(kc, kc);
+      cnt += dot(vec4(k), vec4(1.0));
+    }
+  }
+
+  float scale = 1.0;
+  if (pc.rms_match != 0u) {
+    ss_m = subgroupAdd(ss_m);
+    ss_c = subgroupAdd(ss_c);
+    cnt = subgroupAdd(cnt);
+    if (lane == 0u) {
+      s_red0[warp] = ss_m;
+      s_red1[warp] = ss_c;
+      s_red2[warp] = cnt;
+    }
+    barrier();
+    float tm = 0.0, tc = 0.0, tcnt = 0.0;
+    for (uint w = 0u; w < 8u; ++w) {
+      tm += s_red0[w];
+      tc += s_red1[w];
+      tcnt += s_red2[w];
+    }
+    if (tcnt > 0.0) {
+      float inv_c = 1.0 / tcnt;
+      scale = sqrt(tm * inv_c + pc.eps) * inversesqrt(tc * inv_c + pc.eps);
+    }
+  }
+
+  for (uint i = 0u; i < 8u; ++i) {
+    h_inout[row_base + i * 256u + tid] = mix(mv[i], cv[i] * scale, kb[i]);
+  }
+}
+
+void main() {
+  if (pc.per_stream != 0u) {
+    run_per_stream();
+  } else {
+    run_global();
+  }
+}

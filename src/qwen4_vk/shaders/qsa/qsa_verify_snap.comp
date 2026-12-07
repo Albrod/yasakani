@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Snapshot 8 rolling RotG4 ring slots [pos0 .. pos0+7] before speculative verify_m8.
+// Matches `k_qsa_rotg4_snap8` (q4_qsa_rotg4.cu:1080-1089).
+// Grid: (8, 2, 1), Local: 128 (128 u32 = 256 BF16). Static SMEM: 0 B.
+#version 460
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer InRtag    { int  rtag[];       };
+layout(std430, binding = 1) readonly  buffer InKring   { uint kring_u32[];  };
+layout(std430, binding = 2) readonly  buffer InVring   { uint vring_u32[];  };
+layout(std430, binding = 3) writeonly buffer OutSnapT  { int  snap_rtag8[]; };
+layout(std430, binding = 4) writeonly buffer OutSnapK  { uint snap_rk8[];   };
+layout(std430, binding = 5) writeonly buffer OutSnapV  { uint snap_rv8[];   };
+
+layout(push_constant) uniform Push {
+  int pos0;
+} pc;
+
+void main() {
+  uint t = gl_WorkGroupID.x;   // 0..7
+  uint kh = gl_WorkGroupID.y;  // 0..1
+  uint d2 = gl_LocalInvocationID.x;  // 0..127
+
+  uint rslot = uint(pc.pos0 + int(t)) & 511u;
+  if (kh == 0u && d2 == 0u) {
+    snap_rtag8[t] = rtag[rslot];
+  }
+  uint src_idx = (kh * 512u + rslot) * 128u + d2;
+  uint dst_idx = (t * 2u + kh) * 128u + d2;
+  snap_rk8[dst_idx] = kring_u32[src_idx];
+  snap_rv8[dst_idx] = vring_u32[src_idx];
+}

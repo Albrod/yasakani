@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Layer-1 PLE causal dilated depthwise Conv1d (dilation=3, state [8192, 9]) + SiLU + residual add to H.
+// Matches `k_ple_dilated_conv_add` (q4_hc_ple.cu:814-842) bit-for-bit.
+// Grid: (32, 1, 1), Local: 256 (8192 channels). Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0)           buffer InOutH     { float H[];     };
+layout(std430, binding = 1) readonly  buffer InGv       { float gv[];    };
+layout(std430, binding = 2) readonly  buffer InGvn      { float gvn[];   };
+layout(std430, binding = 3) readonly  buffer InCw       { float cw[];    };
+layout(std430, binding = 4)           buffer InOutState { float state[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint write_state;
+} pc;
+
+void main() {
+  uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  if (c >= 8192u) return;
+
+  float w0 = cw[c * 4u + 0u];
+  float w1 = cw[c * 4u + 1u];
+  float w2 = cw[c * 4u + 2u];
+  float w3 = cw[c * 4u + 3u];
+
+  uint sb = c * 9u;
+  float st0 = state[sb + 0u];
+  float st1 = state[sb + 1u];
+  float st2 = state[sb + 2u];
+  float st3 = state[sb + 3u];
+  float st4 = state[sb + 4u];
+  float st5 = state[sb + 5u];
+  float st6 = state[sb + 6u];
+  float st7 = state[sb + 7u];
+  float st8 = state[sb + 8u];
+
+  for (uint t = 0u; t < pc.T; ++t) {
+    uint idx = t * 8192u + c;
+    float x = gvn[idx];
+    float y = w0 * st0 + w1 * st3 + w2 * st6 + w3 * x;
+    float act = q4_silu(y);
+    H[idx] += gv[idx] + act;
+    st0 = st1;
+    st1 = st2;
+    st2 = st3;
+    st3 = st4;
+    st4 = st5;
+    st5 = st6;
+    st6 = st7;
+    st7 = st8;
+    st8 = x;
+  }
+
+  if (pc.write_state != 0u) {
+    state[sb + 0u] = st0;
+    state[sb + 1u] = st1;
+    state[sb + 2u] = st2;
+    state[sb + 3u] = st3;
+    state[sb + 4u] = st4;
+    state[sb + 5u] = st5;
+    state[sb + 6u] = st6;
+    state[sb + 7u] = st7;
+    state[sb + 8u] = st8;
+  }
+}

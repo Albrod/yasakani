@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// 4-stream grouped RMSNorm (`1+w` pre-baked in w_norm_1p, eps=1e-6) with optional Q8_32 pre-quant.
+// Grid: (hc, T, 1), Local: 256 (8 subgroups of 32). Static SMEM: 32 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InH     { vec4  H[];      };
+layout(std430, binding = 1) readonly  buffer InW     { vec4  w1p[];    };
+layout(std430, binding = 2) writeonly buffer OutHn   { vec4  Hn[];     };
+layout(std430, binding = 3) writeonly buffer OutQx   { int   Hn_qx[];  };
+layout(std430, binding = 4) writeonly buffer OutXsc  { float Hn_xsc[]; };
+
+layout(push_constant) uniform Push {
+  uint H_dim;
+  uint hc;
+  float eps;
+  uint do_q8;
+} pc;
+
+shared float s_ss[8];
+
+void main() {
+  uint s = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint slane = lane & 7u;
+
+  uint n_v4 = pc.H_dim >> 2u;
+  uint n_blk = pc.H_dim >> 5u;
+  uint base4 = (t * pc.hc + s) * n_v4;
+  uint wbase4 = s * n_v4;
+
+  float ss = 0.0;
+  for (uint i = tid; i < n_v4; i += 256u) {
+    vec4 hv = H[base4 + i];
+    ss += dot(hv, hv);
+  }
+  ss = q4_subgroup_sum(ss);
+  if (lane == 0u) s_ss[sg] = ss;
+  barrier();
+
+  float tot = (s_ss[0] + s_ss[1]) + (s_ss[2] + s_ss[3]) + (s_ss[4] + s_ss[5]) + (s_ss[6] + s_ss[7]);
+  float r = inversesqrt(tot / float(pc.H_dim) + pc.eps);
+
+  uint base_blk = (t * pc.hc + s) * n_blk;
+  for (uint base_i = 0u; base_i < n_v4; base_i += 256u) {
+    uint i = base_i + tid;
+    if (i < n_v4) {
+      vec4 hv = H[base4 + i];
+      vec4 wv = w1p[wbase4 + i];
+      vec4 hn = hv * r * wv;
+      Hn[base4 + i] = hn;
+
+      if (pc.do_q8 != 0u) {
+        float am = max(max(abs(hn.x), abs(hn.y)), max(abs(hn.z), abs(hn.w)));
+        am = max(am, subgroupShuffleXor(am, 4u));
+        am = max(am, subgroupShuffleXor(am, 2u));
+        am = max(am, subgroupShuffleXor(am, 1u));
+        float sc = am * (1.0 / 127.0);
+        float inv = (sc > 0.0) ? (1.0 / sc) : 0.0;
+        uint q0 = uint(clamp(q4_rne_i32(hn.x * inv), -127, 127)) & 0xFFu;
+        uint q1 = uint(clamp(q4_rne_i32(hn.y * inv), -127, 127)) & 0xFFu;
+        uint q2 = uint(clamp(q4_rne_i32(hn.z * inv), -127, 127)) & 0xFFu;
+        uint q3 = uint(clamp(q4_rne_i32(hn.w * inv), -127, 127)) & 0xFFu;
+        Hn_qx[base4 + i] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+        if (slane == 0u) {
+          Hn_xsc[base_blk + (i >> 3u)] = sc;
+        }
+      }
+    }
+  }
+}

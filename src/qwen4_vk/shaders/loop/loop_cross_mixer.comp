@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Open-Channel Pure-Recurrence Loop Adapter: `HCCrossPassMixer` (3-stage shader).
+//   stage = 0: per-stream GroupedRMSNorm(m_prev) -> u_buf[M, 8192]
+//              Grid: (4, M, 1), local_size_x = 256
+//   stage = 1: Low-Rank Stage A over u_buf[M, 8192] -> ws_mid[M, rank]
+//              Grid: (rank, M, 1), local_size_x = 256
+//   stage = 2: Finalize B_t projection + optional delta_rms_match + gated update -> h_inout[M, 8192]
+//              Grid: (4, M, 1), local_size_x = 256
+// Static SMEM: smid[512] + 2 * s_red[8] = 2,112 B (<= 32,768 B Honeykrisp limit).
+// Exact mathematical match to `src/qwen4/q4_loop.cu::launch_q4_loop_cross_mixer`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer MPrevBuf  { vec4  m_prev[]; };
+layout(std430, binding = 1) readonly buffer NormWBuf  { vec4  norm_w1p[]; };
+layout(std430, binding = 2) readonly buffer MixABuf   { uvec4 mix_a_bf16[]; };
+layout(std430, binding = 3) readonly buffer MixBTBuf  { uvec2 mix_b_t_bf16[]; };
+layout(std430, binding = 4) readonly buffer GEffBuf   { vec4  g_eff[]; };
+layout(std430, binding = 5) readonly buffer OpDkBuf   { vec4  one_plus_dk[]; };
+layout(std430, binding = 6) buffer UBuf               { vec4  u_buf[]; };
+layout(std430, binding = 7) buffer MidBuf             { float ws_mid[]; };
+layout(std430, binding = 8) buffer HInoutBuf          { vec4  h_inout[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint rank;
+  uint delta_rms_match;
+  uint stage;  // 0 = mx_norm, 1 = stageA_1in, 2 = mx_fin
+  float eps;
+} pc;
+
+shared float smid[512];
+shared float s_red0[8];
+shared float s_red1[8];
+
+void run_mx_norm() {
+  uint s = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.M) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint base4 = (t * 4u + s) * 512u;
+  uint wbase4 = s * 512u;
+  vec4 mv0 = m_prev[base4 + tid];
+  vec4 mv1 = m_prev[base4 + tid + 256u];
+  vec4 wv0 = norm_w1p[wbase4 + tid];
+  vec4 wv1 = norm_w1p[wbase4 + tid + 256u];
+
+  float ss = subgroupAdd(dot(mv0, mv0) + dot(mv1, mv1));
+  if (lane == 0u) s_red0[warp] = ss;
+  barrier();
+  float tot = 0.0;
+  for (uint w = 0u; w < 8u; ++w) tot += s_red0[w];
+  float inv = inversesqrt(tot * (1.0 / 2048.0) + pc.eps);
+
+  u_buf[base4 + tid] = mv0 * inv * wv0;
+  u_buf[base4 + tid + 256u] = mv1 * inv * wv1;
+}
+
+void run_stageA_1in() {
+  uint r = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (r >= pc.rank || t >= pc.M) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  // MixA row has 8192 BF16 = 1024 uvec4.
+  uint a_row = r * 1024u;
+  uint x_row = t * 2048u;
+  float acc = 0.0;
+
+  for (uint iter = 0u; iter < 4u; ++iter) {
+    uint i = iter * 256u + tid;
+    uvec4 av = mix_a_bf16[a_row + i];
+    vec4 v0 = u_buf[x_row + 2u * i + 0u];
+    vec4 v1 = u_buf[x_row + 2u * i + 1u];
+    vec2 p0 = unpack_bf16x2(av.x);
+    vec2 p1 = unpack_bf16x2(av.y);
+    vec2 p2 = unpack_bf16x2(av.z);
+    vec2 p3 = unpack_bf16x2(av.w);
+    acc = fma(v0.x, p0.x, acc);
+    acc = fma(v0.y, p0.y, acc);
+    acc = fma(v0.z, p1.x, acc);
+    acc = fma(v0.w, p1.y, acc);
+    acc = fma(v1.x, p2.x, acc);
+    acc = fma(v1.y, p2.y, acc);
+    acc = fma(v1.z, p3.x, acc);
+    acc = fma(v1.w, p3.y, acc);
+  }
+
+  acc = subgroupAdd(acc);
+  if (lane == 0u) s_red0[warp] = acc;
+  barrier();
+  if (tid == 0u) {
+    float tot = 0.0;
+    for (uint w = 0u; w < 8u; ++w) tot += s_red0[w];
+    ws_mid[t * pc.rank + r] = tot;
+  }
+}
+
+void run_mx_fin() {
+  uint s = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.M) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint col4_0 = s * 512u + tid;
+  uint col4_1 = col4_0 + 256u;
+  vec4 dv0 = vec4(0.0);
+  vec4 dv1 = vec4(0.0);
+
+  for (uint r0 = 0u; r0 < pc.rank; r0 += 512u) {
+    uint rcnt = min(512u, pc.rank - r0);
+    for (uint rl = tid; rl < rcnt; rl += 256u) {
+      smid[rl] = ws_mid[t * pc.rank + r0 + rl];
+    }
+    barrier();
+    for (uint rl = 0u; rl < rcnt; ++rl) {
+      float m = smid[rl];
+      uint row_off = (r0 + rl) * 2048u;
+      uvec2 b0 = mix_b_t_bf16[row_off + col4_0];
+      uvec2 b1 = mix_b_t_bf16[row_off + col4_1];
+      dv0 = fma(vec4(m), vec4(unpack_bf16x2(b0.x), unpack_bf16x2(b0.y)), dv0);
+      dv1 = fma(vec4(m), vec4(unpack_bf16x2(b1.x), unpack_bf16x2(b1.y)), dv1);
+    }
+    barrier();
+  }
+
+  uint base4 = (t * 4u + s) * 512u;
+  vec4 xv0 = h_inout[base4 + tid];
+  vec4 xv1 = h_inout[base4 + tid + 256u];
+
+  float d_scale = 1.0;
+  if (pc.delta_rms_match != 0u) {
+    float ss_d = subgroupAdd(dot(dv0, dv0) + dot(dv1, dv1));
+    float ss_x = subgroupAdd(dot(xv0, xv0) + dot(xv1, xv1));
+    if (lane == 0u) {
+      s_red0[warp] = ss_d;
+      s_red1[warp] = ss_x;
+    }
+    barrier();
+    float tot_d = 0.0;
+    float tot_x = 0.0;
+    for (uint w = 0u; w < 8u; ++w) {
+      tot_d += s_red0[w];
+      tot_x += s_red1[w];
+    }
+    d_scale = sqrt(tot_x * (1.0 / 2048.0) + pc.eps) * inversesqrt(tot_d * (1.0 / 2048.0) + pc.eps);
+  }
+
+  uint wbase4 = s * 512u;
+  vec4 gv0 = g_eff[wbase4 + tid];
+  vec4 gv1 = g_eff[wbase4 + tid + 256u];
+  vec4 kv0 = one_plus_dk[wbase4 + tid];
+  vec4 kv1 = one_plus_dk[wbase4 + tid + 256u];
+
+  h_inout[base4 + tid] = fma(gv0, dv0 * d_scale, kv0 * xv0);
+  h_inout[base4 + tid + 256u] = fma(gv1, dv1 * d_scale, kv1 * xv1);
+}
+
+void main() {
+  if (pc.stage == 0u) {
+    run_mx_norm();
+  } else if (pc.stage == 1u) {
+    run_stageA_1in();
+  } else {
+    run_mx_fin();
+  }
+}

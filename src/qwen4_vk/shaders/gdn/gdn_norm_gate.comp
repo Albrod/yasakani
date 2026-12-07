@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// GDN per-128-dim V-head RMSNorm (RAW weight w, NOT 1+w!) * sigmoid(z) -> out4096[T, 4096].
+// Matches `k_gdn_norm_sigmoid_gate_pdl` (q4_gdn.cu:635-671) bit-for-bit.
+// Grid: (32 heads, T, 1), Local: 32 (1 subgroup = 32 lanes x vec4 = 128 dims). Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly  buffer InCore { vec4 core[];    };
+layout(std430, binding = 1) readonly  buffer InQkvz { vec4 qkvz[];    };
+layout(std430, binding = 2) readonly  buffer InRawW { vec4 raw_w[];   };
+layout(std430, binding = 3) writeonly buffer OutY   { vec4 out4096[]; };
+
+layout(push_constant) uniform Push {
+  float eps;
+} pc;
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint lane = gl_LocalInvocationID.x;  // 0..31
+
+  uint base4 = (t * 32u + h) * 32u + lane;
+  uint z4_idx = t * 3072u + 2048u + h * 32u + lane;
+
+  vec4 rw = raw_w[lane];
+  vec4 zv = qkvz[z4_idx];
+  vec4 sg = vec4(
+      rw.x * q4_sigmoid(zv.x),
+      rw.y * q4_sigmoid(zv.y),
+      rw.z * q4_sigmoid(zv.z),
+      rw.w * q4_sigmoid(zv.w));
+
+  vec4 xv = core[base4];
+  float ss = q4_subgroup_sum(dot(xv, xv));
+  float r = inversesqrt(ss * (1.0 / 128.0) + pc.eps);
+  out4096[base4] = xv * r * sg;
+}
