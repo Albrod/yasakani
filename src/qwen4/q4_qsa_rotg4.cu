@@ -3241,7 +3241,7 @@ void launch_q4_qsa_attn(
   if (!force_split && T >= 16 && q4_runtime_has_sm80(k_qsa_attn_prefill_tc<false>)) {
     if (rotg4.enabled && k_dec_scratch && v_dec_scratch && host_ctx_len > 0) {
 #if defined(YSKN_HIP_RDNA4)
-      if (d_sel_idx) {
+      if (d_sel_idx && q4_rdna4_fp8_enabled()) {
         const uint32_t* umask = nullptr;
         if (used_mask_scratch) {
           const int n_words = (host_ctx_len + 31) >> 5;
@@ -3264,7 +3264,7 @@ void launch_q4_qsa_attn(
       } else {
         k_qsa_rotg4_decode_all_kv<<<dim3(2, (host_ctx_len + 3) / 4), 128, 0, s>>>(
             rotg4, max_ctx, host_ctx_len, k_dec_scratch, v_dec_scratch, nullptr);
-        if (T >= 2) {
+        if (!d_sel_idx && T >= 2) {
           k_qsa_attn_prefill_dense2_hip<<<dim3(2, (T + 1) / 2), 256, 0, s>>>(
               q, gate, k_dec_scratch, v_dec_scratch, d_pos0, T,
               host_ctx_len, /*inv_fwht_out=*/true, out4096, out4096_h);

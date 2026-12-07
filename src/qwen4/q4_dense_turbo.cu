@@ -6332,8 +6332,9 @@ k_dt_head_screen_m1_hip(
 }
 
 __device__ __forceinline__ uint32_t dt_hs_ord(float v) {
-  if (!(v == v)) return 0x007fffffu;
-  const uint32_t u = (v == 0.0f) ? 0u : __float_as_uint(v);
+  const uint32_t raw = __float_as_uint(v);
+  if ((raw & 0x7f800000u) == 0x7f800000u && (raw & 0x007fffffu) != 0u) return 0x007fffffu;
+  const uint32_t u = ((raw & 0x7fffffffu) == 0u) ? 0u : raw;
   return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 

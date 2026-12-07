@@ -4,6 +4,7 @@
 #include "engine_qwen4.hpp"
 #include "q4_h2d_stage.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@ inline void ck(cudaError_t e, const char* what) {
 }
 
 #if defined(YSKN_HIP_RDNA4)
+std::atomic<int> g_q4_live_engines_rdna4{0};
 constexpr size_t kQ4GdnChunk64S1Smem =
     sizeof(uint32_t) * (64u * 36u + 128u * 36u);  // 27,648 B (27.0 KiB; matches Q4_GDN_S1_SMEM_HIP, 2 CTAs/WGP)
 #else
@@ -1019,6 +1021,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
               hybrid_.enabled() ? "ON" : "OFF", hybrid_.min_ngram(), hybrid_.min_cand(), hybrid_.min_hist(),
               loop_s.c_str(), num_sms_);
   std::fflush(stdout);
+#if defined(YSKN_HIP_RDNA4)
+  g_q4_live_engines_rdna4.fetch_add(1, std::memory_order_relaxed);
+#endif
 }
 
 EngineQwen4::~EngineQwen4() {
@@ -1045,6 +1050,10 @@ EngineQwen4::~EngineQwen4() {
   if (h_ple_pinned_) cudaFreeHost(h_ple_pinned_);
   ple_mmap_.close();
 #if defined(YSKN_HIP_RDNA4)
+  if (st_) cudaStreamSynchronize(st_);
+  if (st_ple_) cudaStreamSynchronize(st_ple_);
+  const bool free_fp8_scratch = (g_q4_live_engines_rdna4.fetch_sub(1, std::memory_order_acq_rel) <= 1);
+  q4_fp8_cache_release_ptrs(gpu_allocs_.data(), gpu_allocs_.size(), free_fp8_scratch);
   if (d_qsa_predec_k_) cudaFree(d_qsa_predec_k_);
   if (d_qsa_predec_v_) cudaFree(d_qsa_predec_v_);
   if (d_qsa_predec_mask_) cudaFree(d_qsa_predec_mask_);
@@ -2098,7 +2107,7 @@ void EngineQwen4::run_decoder_layer(
       launch_q4_gdn_m1_fused_q8_hip(
           d_qkvz_, d_ab_, lw.gdn_conv1d, gdn_conv_st, lw.gdn_A_log, lw.gdn_dt_bias, gdn_S,
           lw.gdn_norm, dt_ws_.d_qx_tmp, dt_ws_.d_xsc_tmp,
-          dt_ws_.d_bar + 2 * Q4DenseTurboWorkspace::kBarStride, eps_, st_);
+          dt_ws_.d_bar + 8 * Q4DenseTurboWorkspace::kBarStride, eps_, st_);
       run_out_hc_combine(lw.gdn_out, d_gout_, nullptr, attn_hc_desc, 1, use_pdl_lin, /*act_prepped=*/true, lid, false);
     } else
 #endif
@@ -2400,7 +2409,7 @@ void EngineQwen4::run_decoder_layer(
                              pre_grp ? moe_lnord_ws_.d_goff : nullptr,
                              pre_grp ? moe_lnord_ws_.d_gpairs : nullptr
 #if defined(YSKN_HIP_RDNA4)
-                             , (T == 1) ? (dt_ws_.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride) : nullptr
+                             , (T == 1) ? (dt_ws_.d_bar + 9 * Q4DenseTurboWorkspace::kBarStride) : nullptr
 #endif
                              );
   if (pf_prof) g_pf_prof.mark_b(st_);
@@ -2513,7 +2522,7 @@ void EngineQwen4::run_decoder_layer(
         mlp_hc.ev_sh_ready  = overlap_sh_q8 ? ev_ple_done_ : nullptr;
 #if defined(YSKN_HIP_RDNA4)
         if (T == 1 && dt_ws_.d_bar != nullptr) {
-          mlp_hc.arrived_hip = dt_ws_.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride + 8;
+          mlp_hc.arrived_hip = dt_ws_.d_bar + 9 * Q4DenseTurboWorkspace::kBarStride + 8;
         }
         if (fuse_hip_m1_sh_q8) {
           mlp_hc.sh_gu_wq         = static_cast<const int8_t*>(lw.sh_gu.data);
@@ -2747,6 +2756,9 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
     throw std::runtime_error("EngineQwen4::forward_tokens T=" + std::to_string(T) +
                              " exceeds loop_.max_tokens=" + std::to_string(loop_.max_tokens));
   }
+#if !defined(YSKN_HIP_RDNA4)
+  (void)lm_argmax_only;
+#endif
   const int pmask = q4_get_pdl_mask();
   const bool use_pdl_hc = (T <= 8) && ((pmask & 1) != 0);
   const bool use_pdl_lin = (T == 1) && ((pmask & 8) != 0);
@@ -4902,7 +4914,7 @@ void EngineQwen4::profile_verify_m8(int iters) {
                                pre_grp ? moe_lnord_ws_.d_goff : nullptr,
                                pre_grp ? moe_lnord_ws_.d_gpairs : nullptr
 #if defined(YSKN_HIP_RDNA4)
-                               , (T == 1) ? (dt_ws_.d_bar + 3 * Q4DenseTurboWorkspace::kBarStride) : nullptr
+                               , (T == 1) ? (dt_ws_.d_bar + 9 * Q4DenseTurboWorkspace::kBarStride) : nullptr
 #endif
                                );
     if (p_gdn) mark_b();

@@ -195,6 +195,7 @@ them yourself and pass `--loop-adapter PATH` (or place them in `<model-dir>/loop
   `src/q35_loop.hpp`, `src/q35_loop.cu` and `python/yasakani/loop_adapter.py` computes the published gated-workspace looped forward pass
   and LoopCD-Hidden extrapolation against YASAKANI's quantized Qwen3.8-27B layers; it was written for YASAKANI.
 * Qwen team. The Qwen3.8 model family (see above).
+* Jay Leaton (`jayleaton/qwen4-35b-a3b-tensorfold`, Apache License 2.0). The RDNA 4 (`gfx12`) DPP / `permlane` XOR shuffle helpers (`src/hip/compat/cuda_runtime.h`), 2-bit LM head screening with exact Q8 rescoring (`src/qwen4/q4_dense_turbo.*`), and longest-match hybrid prompt-copy cursor (`src/qwen4/engine_qwen4.*`) adapt ideas from the Apache-2.0 TensorFold patches (contributed via PR #72).
 * Thinking Machines Lab. Inkling-2 Mini (<https://huggingface.co/thinkingmachines/Inkling-2-Mini>, Apache License 2.0; its model card
   also names a Model Acceptable Use Policy, <https://thinkingmachines.ai/model-acceptable-use-policy/>). The engine in `src/inkling2/`,
   the Linux engine (`src/engine_ink2.*`, `src/engine_ink2_tree_draft.cpp`, `src/engine_ink2_tree_select.cpp`, `src/ink2_kernels.*`,

@@ -1649,11 +1649,6 @@ k_q4_gdn_wy_stage2(
       }
     }
     __syncthreads();
-    if (tid < Q4_GDN_C) {
-      const float g_e = s_gam[Q4_GDN_C - 1];
-      s_eg[tid] = expf(s_gam[tid]);
-      s_dk[tid] = expf(__fsub_rn(g_e, s_gam[tid]));
-    }
 
     // 2. Delta = U - W @ S -> sD[64][40]
     float acc[2][2][4];

@@ -74,7 +74,7 @@ struct Q4HcCombineNormDesc {
 
 // Fixed CUDA-Graph-safe workspace (allocate ONCE at startup; zero host sync during replay!)
 struct Q4DenseTurboWorkspace {
-  static constexpr int kBarSlots = 8;
+  static constexpr int kBarSlots = 10;
   static constexpr int kBarStride = 32;  // 128B cache-line padded per barrier
 
   uint32_t* d_bar           = nullptr;  // [kBarSlots * kBarStride] (cnt, gen) pairs

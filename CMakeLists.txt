@@ -242,6 +242,7 @@ if(YSKN_WITH_QWEN4)
     target_include_directories(q4_core PUBLIC "${ROCM_ROOT}/include")
     target_compile_definitions(q4_core PUBLIC __HIP_PLATFORM_AMD__=1 YSKN_HIP=1)
     set(_YSKN_Q4_RDNA4_INCLUDE "")
+    set(_YSKN_Q4_RDNA4_FAST "")
     if(_YSKN_HIP_ALL_GFX12)
       # RDNA 4 (gfx1200/gfx1201): the sm_80 tensor-core kernels run on gfx12 WMMA (src/hip/qwen4/q4_hip.h,
       # src/hip/rdna4/rdna4_helpers.cuh) instead of the portable dp4a/FMA fallbacks.

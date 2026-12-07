@@ -75,6 +75,7 @@
 #include <cuda_fp8.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -1713,53 +1714,61 @@ __global__ void __launch_bounds__(128, 4) k_moe_router_bf16_tc_m8_pdl(
   }
   if constexpr (UsePDL) lb_pdl_wait();
 
-  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-  const float* x_tok = (gi < T) ? (x + size_t(gi) * 2048 + k_warp) : nullptr;
-
   #pragma unroll
-  for (int c = 0; c < CHUNKS32; ++c) {
-    // 4-SHFL butterfly 4x4 transpose (4x fewer SHFLs than pick4!)
-    const uint4 tw0 = lb_transpose4x4_u4(w0[c], tig);
-    const uint4 tw1 = lb_transpose4x4_u4(w1[c], tig);
-    const float2* x_c2 = x_tok ? reinterpret_cast<const float2*>(x_tok + c * 32) : nullptr;
+  for (int t0 = 0; t0 < R_MAX; t0 += 8) {
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const int t_gi = t0 + gi;
+    const float* x_tok = (t_gi < T) ? (x + size_t(t_gi) * 2048 + k_warp) : nullptr;
 
-    // Sub-step s = 0 (cols 0..15) — direct float2 B-fragment loads: ZERO x-SHFLs!
-    {
-      const float2 xv0 = x_c2 ? lb_ldca_f2(x_c2 + tig)     : make_float2(0.0f, 0.0f);
-      const float2 xv1 = x_c2 ? lb_ldca_f2(x_c2 + 4 + tig) : make_float2(0.0f, 0.0f);
-      uint32_t b0_hi, b0_lo, b1_hi, b1_lo;
-      q4_f32x2_to_bf16x2_hilo(xv0.x, xv0.y, b0_hi, b0_lo);
-      q4_f32x2_to_bf16x2_hilo(xv1.x, xv1.y, b1_hi, b1_lo);
-      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.x, tw1.x, tw0.y, tw1.y, b0_hi, b1_hi);
-      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.x, tw1.x, tw0.y, tw1.y, b0_lo, b1_lo);
+    #pragma unroll
+    for (int c = 0; c < CHUNKS32; ++c) {
+      // 4-SHFL butterfly 4x4 transpose (4x fewer SHFLs than pick4!)
+      const uint4 tw0 = lb_transpose4x4_u4(w0[c], tig);
+      const uint4 tw1 = lb_transpose4x4_u4(w1[c], tig);
+      const float2* x_c2 = x_tok ? reinterpret_cast<const float2*>(x_tok + c * 32) : nullptr;
+
+      // Sub-step s = 0 (cols 0..15) — direct float2 B-fragment loads: ZERO x-SHFLs!
+      {
+        const float2 xv0 = x_c2 ? lb_ldca_f2(x_c2 + tig)     : make_float2(0.0f, 0.0f);
+        const float2 xv1 = x_c2 ? lb_ldca_f2(x_c2 + 4 + tig) : make_float2(0.0f, 0.0f);
+        uint32_t b0_hi, b0_lo, b1_hi, b1_lo;
+        q4_f32x2_to_bf16x2_hilo(xv0.x, xv0.y, b0_hi, b0_lo);
+        q4_f32x2_to_bf16x2_hilo(xv1.x, xv1.y, b1_hi, b1_lo);
+        q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.x, tw1.x, tw0.y, tw1.y, b0_hi, b1_hi);
+        q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.x, tw1.x, tw0.y, tw1.y, b0_lo, b1_lo);
+      }
+      // Sub-step s = 1 (cols 16..31)
+      {
+        const float2 xv0 = x_c2 ? lb_ldca_f2(x_c2 + 8 + tig)  : make_float2(0.0f, 0.0f);
+        const float2 xv1 = x_c2 ? lb_ldca_f2(x_c2 + 12 + tig) : make_float2(0.0f, 0.0f);
+        uint32_t b0_hi, b0_lo, b1_hi, b1_lo;
+        q4_f32x2_to_bf16x2_hilo(xv0.x, xv0.y, b0_hi, b0_lo);
+        q4_f32x2_to_bf16x2_hilo(xv1.x, xv1.y, b1_hi, b1_lo);
+        q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.z, tw1.z, tw0.w, tw1.w, b0_hi, b1_hi);
+        q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.z, tw1.z, tw0.w, tw1.w, b0_lo, b1_lo);
+      }
     }
-    // Sub-step s = 1 (cols 16..31)
-    {
-      const float2 xv0 = x_c2 ? lb_ldca_f2(x_c2 + 8 + tig)  : make_float2(0.0f, 0.0f);
-      const float2 xv1 = x_c2 ? lb_ldca_f2(x_c2 + 12 + tig) : make_float2(0.0f, 0.0f);
-      uint32_t b0_hi, b0_lo, b1_hi, b1_lo;
-      q4_f32x2_to_bf16x2_hilo(xv0.x, xv0.y, b0_hi, b0_lo);
-      q4_f32x2_to_bf16x2_hilo(xv1.x, xv1.y, b1_hi, b1_lo);
-      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.z, tw1.z, tw0.w, tw1.w, b0_hi, b1_hi);
-      q4_mma_m16n8k16_bf16(d0, d1, d2, d3, tw0.z, tw1.z, tw0.w, tw1.w, b0_lo, b1_lo);
+
+    // Wake Stage 2 route+group early onto one of the 26 free SMs to zero s_mask[256] during final epilogue!
+    if constexpr (UsePDL) {
+      if (t0 + 8 >= R_MAX) lb_pdl_trigger();
     }
-  }
 
-  // Wake Stage 2 route+group early onto one of the 26 free SMs to zero s_mask[256] during epilogue!
-  if constexpr (UsePDL) lb_pdl_trigger();
+    const int c0 = 2 * tig, c1 = c0 + 1;
+    s_red[warp][c0 * 16 + gi]     = d0;
+    s_red[warp][c1 * 16 + gi]     = d1;
+    s_red[warp][c0 * 16 + gi + 8] = d2;
+    s_red[warp][c1 * 16 + gi + 8] = d3;
+    __syncthreads();
 
-  const int c0 = 2 * tig, c1 = c0 + 1;
-  s_red[warp][c0 * 16 + gi]     = d0;
-  s_red[warp][c1 * 16 + gi]     = d1;
-  s_red[warp][c0 * 16 + gi + 8] = d2;
-  s_red[warp][c1 * 16 + gi + 8] = d3;
-  __syncthreads();
-
-  const int tok  = tid >> 4;  // 0..7
-  const int rloc = tid & 15;  // 0..15
-  if (tok < T) {
-    rlog_part[(size_t(ks) * T + tok) * 256 + r_base + rloc] =
-        s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+    const int tok   = tid >> 4;  // 0..7
+    const int rloc  = tid & 15;  // 0..15
+    const int t_out = t0 + tok;
+    if (t_out < T) {
+      rlog_part[(size_t(ks) * T + t_out) * 256 + r_base + rloc] =
+          s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+    }
+    if (t0 + 8 < R_MAX) __syncthreads();
   }
 #endif
 }
@@ -5150,6 +5159,7 @@ static size_t   g_fp8_xsc_cap = 0;
 
 static bool q4_get_or_build_fp8_weight(const Q4Weight& w, cudaStream_t s,
                                        const uint8_t*& w_fp8_out, const float*& w_sc_out) {
+  if (!q4_rdna4_fp8_enabled()) return false;
   std::lock_guard<std::mutex> lk(g_fp8_cache_mu);
   auto it = g_fp8_w_cache.find(w.data);
   if (it != g_fp8_w_cache.end() && it->second.scale_ptr == w.scale &&
@@ -5185,6 +5195,7 @@ static bool q4_get_or_build_fp8_weight(const Q4Weight& w, cudaStream_t s,
 }
 
 static bool q4_ensure_fp8_x_scratch(int T, int K, uint8_t*& x_fp8_out, float*& x_sc_out) {
+  if (!q4_rdna4_fp8_enabled()) return false;
   std::lock_guard<std::mutex> lk(g_fp8_cache_mu);
   const size_t need_x  = size_t(T) * K;
   const size_t need_sc = size_t(T) * sizeof(float);
@@ -8371,6 +8382,41 @@ void launch_q4_linear_q8_prepped(const Q4Weight& w, const int32_t* qx, const flo
 }
 
 #if defined(YSKN_HIP_RDNA4)
+bool q4_rdna4_fp8_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("YSKN_Q4_RDNA4_FP8");
+    if (!env || !env[0]) return true;
+    return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+             std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+             std::strcmp(env, "OFF") == 0 || std::strcmp(env, "no") == 0 ||
+             std::strcmp(env, "NO") == 0);
+  }();
+  return enabled;
+}
+
+void q4_fp8_cache_release_ptrs(const void* const* ptrs, size_t count, bool free_scratch) {
+  std::lock_guard<std::mutex> lk(g_fp8_cache_mu);
+  if (free_scratch) {
+    for (auto& kv : g_fp8_w_cache) {
+      if (kv.second.w_fp8) cudaFree(kv.second.w_fp8);
+      if (kv.second.w_sc)  cudaFree(kv.second.w_sc);
+    }
+    g_fp8_w_cache.clear();
+    if (g_fp8_x_buf)   { cudaFree(g_fp8_x_buf);   g_fp8_x_buf = nullptr;   g_fp8_x_cap = 0; }
+    if (g_fp8_xsc_buf) { cudaFree(g_fp8_xsc_buf); g_fp8_xsc_buf = nullptr; g_fp8_xsc_cap = 0; }
+    return;
+  }
+  if (!ptrs || count == 0) return;
+  for (size_t i = 0; i < count; ++i) {
+    auto it = g_fp8_w_cache.find(ptrs[i]);
+    if (it != g_fp8_w_cache.end()) {
+      if (it->second.w_fp8) cudaFree(it->second.w_fp8);
+      if (it->second.w_sc)  cudaFree(it->second.w_sc);
+      g_fp8_w_cache.erase(it);
+    }
+  }
+}
+
 bool q4_fp8_weight_ensure_ready(const Q4Weight& w, cudaStream_t s) {
   if (w.dtype != 2 || w.rows < 1024 || w.rows > 16384 || (w.cols & 127) != 0) return false;
   const uint8_t* w_fp8 = nullptr;

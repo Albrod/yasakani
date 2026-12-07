@@ -62,6 +62,8 @@ void launch_q4_hc_pre_prefill(const Q4Weight& down, const Q4Weight* inj_opt, con
                               const float* inj_part4_opt = nullptr, bool use_hn_h = false,
                               bool hn_fp8_in = false);
 #if defined(YSKN_HIP_RDNA4)
+bool q4_rdna4_fp8_enabled();
+void q4_fp8_cache_release_ptrs(const void* const* ptrs, size_t count, bool free_scratch);
 bool q4_hc_fp8_ensure_ready(const Q4Weight& down, const Q4Weight& up, cudaStream_t s);
 bool q4_fp8_weight_ensure_ready(const Q4Weight& w, cudaStream_t s);
 bool launch_q4_linear_fp8_f32_hip(const Q4Weight& w, const float* x,
