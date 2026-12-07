@@ -445,5 +445,173 @@ class SteerNativeCliAndServerTests(unittest.TestCase):
         self.assertNotIn("steer", server.model_json(st))
 
 
+class SteerV2CastAndCudaTests(unittest.TestCase):
+    def _find_built_dll(self) -> Optional[Path]:
+        env_dll = os.environ.get("YSKN_QWEN4_DLL")
+        if env_dll and Path(env_dll).is_file():
+            return Path(env_dll)
+        cand = Path(__file__).resolve().parents[2] / "build" / "bin" / qnat.QWEN4_LIBRARY_NAME
+        return cand if cand.is_file() else None
+
+    def _cuda_apply(self, dll_path: Path, specs: list[str], layer: int, site: int, y: np.ndarray, L: int):
+        import ctypes as C
+
+        dll = C.CDLL(str(dll_path))
+        fn = dll.yskn_q4_steer_test_apply
+        fn.argtypes = [
+            C.POINTER(C.c_char_p),
+            C.c_int32,
+            C.c_int32,
+            C.c_int32,
+            C.c_int32,
+            C.c_int32,
+            C.c_int32,
+            C.POINTER(C.c_float),
+            C.POINTER(C.c_uint64),
+            C.POINTER(C.c_uint64),
+        ]
+        fn.restype = C.c_int32
+        arr_specs = (C.c_char_p * len(specs))(*[s.encode("utf-8") for s in specs])
+        buf = np.ascontiguousarray(y, dtype=np.float32).copy()
+        fired = C.c_uint64(0)
+        total = C.c_uint64(0)
+        rc = int(
+            fn(
+                arr_specs,
+                len(specs),
+                layer,
+                site,
+                int(buf.shape[0]),
+                int(buf.shape[1]),
+                L,
+                buf.ctypes.data_as(C.POINTER(C.c_float)),
+                C.byref(fired),
+                C.byref(total),
+            )
+        )
+        self.assertEqual(rc, 0)
+        return buf, int(fired.value), int(total.value)
+
+    def test_parse_cast_options_and_validation(self):
+        sp = ysteer.parse_steer_spec("/tmp/cast.steer.safetensors:scale=0.5,alpha=0.25,tau_shift=-0.02,norm=1")
+        self.assertTrue(sp.has_alpha)
+        self.assertAlmostEqual(sp.alpha, 0.25)
+        self.assertTrue(sp.has_tau_shift)
+        self.assertAlmostEqual(sp.tau_shift, -0.02)
+        self.assertTrue(sp.preserve_norm)
+
+        with self.assertRaises(YasakaniError):
+            ysteer.parse_steer_spec("/tmp/cast.steer.safetensors:bogus=1")
+
+        L, D = 2, 16
+        g = np.zeros((L, 1, D), dtype=np.float32)
+        add = np.zeros((L, 1, D), dtype=np.float32)
+        tau = np.zeros((L, 1), dtype=np.float32)
+        bad_cap = np.array([[0.1], [-0.01]], dtype=np.float32)
+        with tempfile.TemporaryDirectory() as td:
+            p_neg_cap = _write_steer_v1_safetensors(
+                Path(td) / "bad_cap.steer.safetensors",
+                meta={"format": "steer_v2", "hidden_size": str(D), "num_layers": str(L), "preserve_norm": "0", "site": "subblock"},
+                tensors={"attn_gate": ("F32", g), "attn_add": ("F32", add), "attn_tau": ("F32", tau), "attn_cap": ("F32", bad_cap)},
+            )
+            with self.assertRaises(YasakaniError):
+                ysteer.load_steer_data(str(p_neg_cap), hidden_size=D, num_layers=L)
+
+            p_no_gate = _write_steer_v1_safetensors(
+                Path(td) / "no_gate.steer.safetensors",
+                meta={"format": "steer_v2", "hidden_size": str(D), "num_layers": str(L), "preserve_norm": "0", "site": "subblock"},
+                tensors={"attn_cap": ("F32", np.ones((L, 1), dtype=np.float32))},
+            )
+            with self.assertRaises(YasakaniError):
+                ysteer.load_steer_data(str(p_no_gate), hidden_size=D, num_layers=L)
+
+    def test_steer_v2_numpy_and_cuda_parity(self):
+        dll_path = self._find_built_dll()
+        rng = np.random.default_rng(123)
+        for D in (2048, 4608):  # tests both smem (<=4096) and large (>4096) CUDA kernels
+            L = 2
+            g = np.zeros((L, 1, D), dtype=np.float32)
+            g[1, 0, 0] = 3.0  # non-unit on disk; loader must unit-normalize
+            add = np.zeros((L, 1, D), dtype=np.float32)
+            add[1, 0, 1] = 2.5
+            tau = np.array([[0.9], [0.5]], dtype=np.float32)
+            cap = np.array([[0.2], [0.2]], dtype=np.float32)
+            alpha = np.array([[0.0], [1.5]], dtype=np.float32)
+
+            er_q = np.zeros((L, 1, D), dtype=np.float32)
+            er_q[1, 0, 2] = 1.0
+            er_sc = np.array([[0.0], [0.5]], dtype=np.float32)
+
+            with tempfile.TemporaryDirectory() as td:
+                p_cast = _write_steer_v1_safetensors(
+                    Path(td) / "cast_only.steer.safetensors",
+                    meta={"format": "steer_v2", "hidden_size": str(D), "num_layers": str(L), "preserve_norm": "0", "site": "subblock"},
+                    tensors={
+                        "attn_gate": ("F32", g),
+                        "attn_add": ("F32", add),
+                        "attn_tau": ("F32", tau),
+                        "attn_cap": ("F32", cap),
+                        "attn_alpha": ("F32", alpha),
+                    },
+                )
+                p_hyb = _write_steer_v1_safetensors(
+                    Path(td) / "cast_hyb.steer.safetensors",
+                    meta={"format": "steer_v2", "hidden_size": str(D), "num_layers": str(L), "preserve_norm": "1", "site": "subblock"},
+                    tensors={
+                        "ffn_in": ("F32", er_q),
+                        "ffn_scale": ("F32", er_sc),
+                        "ffn_gate": ("F32", g),
+                        "ffn_add": ("F32", add),
+                        "ffn_tau": ("F32", tau),
+                        "ffn_cap": ("F32", cap),
+                        "ffn_alpha": ("F32", alpha),
+                    },
+                )
+                # 4 tokens: cos=0.2 (< tau, no-op), cos=0.5 (== tau, no-op), cos=0.6 (linear), cos=0.9 (clamped)
+                y = np.zeros((4, D), dtype=np.float32)
+                y[0, 0], y[0, 3] = 0.2, np.sqrt(1.0 - 0.04)
+                y[1, 0], y[1, 3] = 0.5, np.sqrt(1.0 - 0.25)
+                y[2, 0], y[2, 3] = 0.6, np.sqrt(1.0 - 0.36)
+                y[3, 0], y[3, 3] = 0.9, np.sqrt(1.0 - 0.81)
+                y *= 10.0
+
+                loaded = [ysteer.load_steer_data(str(p_cast), hidden_size=D, num_layers=L)]
+                ref = ysteer.apply_steer_numpy(y, loaded, layer=1, site="attn")
+                np.testing.assert_array_equal(ref[:2], y[:2])
+                self.assertAlmostEqual(float(ref[2, 1]), 1.5 * 0.1 * 2.5, places=5)
+                self.assertAlmostEqual(float(ref[3, 1]), 1.5 * 0.2 * 2.5, places=5)
+
+                if dll_path is not None:
+                    got, fired, total = self._cuda_apply(dll_path, [str(p_cast)], layer=1, site=0, y=y, L=L)
+                    self.assertEqual((fired, total), (2, 4))
+                    np.testing.assert_array_equal(got[:2], y[:2])
+                    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+
+                    # Hybrid (K=1 + M=1 + norm=1)
+                    y_hyb = rng.normal(size=(5, D)).astype(np.float32)
+                    loaded_hyb = [ysteer.load_steer_data(f"{p_hyb}:alpha=0.5", hidden_size=D, num_layers=L)]
+                    ref_hyb = ysteer.apply_steer_numpy(y_hyb, loaded_hyb, layer=1, site="ffn")
+                    got_hyb, _, tot_hyb = self._cuda_apply(dll_path, [f"{p_hyb}:alpha=0.5"], layer=1, site=1, y=y_hyb, L=L)
+                    self.assertEqual(tot_hyb, 5)
+                    np.testing.assert_allclose(got_hyb, ref_hyb, rtol=1e-5, atol=1e-5)
+
+                    # Stacked [erasure steer_v1, cast steer_v2]
+                    p_v1 = _write_steer_v1_safetensors(
+                        Path(td) / "v1.steer.safetensors",
+                        meta={"format": "steer_v1", "hidden_size": str(D), "num_layers": str(L), "preserve_norm": "1", "site": "subblock"},
+                        tensors={"attn_in": ("F32", er_q), "attn_scale": ("F32", er_sc)},
+                    )
+                    specs = [str(p_v1), f"{p_cast}:tau_shift=-0.15,norm=1"]
+                    ref_stk = ysteer.apply_steer_numpy(
+                        y,
+                        [ysteer.load_steer_data(s, hidden_size=D, num_layers=L) for s in specs],
+                        layer=1,
+                        site="attn",
+                    )
+                    got_stk, fired_stk, total_stk = self._cuda_apply(dll_path, specs, layer=1, site=0, y=y, L=L)
+                    self.assertEqual((fired_stk, total_stk), (3, 4))
+                    np.testing.assert_allclose(got_stk, ref_stk, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()

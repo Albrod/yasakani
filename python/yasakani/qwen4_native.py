@@ -350,6 +350,11 @@ STEER_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_steer_count": ([P], I32),
 }
 
+STEER_STATS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_steer_stats": ([P, C.POINTER(U64), C.POINTER(U64)], I32),
+    "yskn_q4_steer_reset_stats": ([P], I32),
+}
+
 # Additive process-wide token suppression C ABI extension (bound optionally so legacy DLLs keep supports_suppress=False).
 SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
@@ -615,6 +620,7 @@ class Qwen4NativeLib:
             OPTIONAL_SIGNATURES,
             LOOP_SIGNATURES,
             STEER_SIGNATURES,
+            STEER_STATS_SIGNATURES,
             SUPPRESS_SIGNATURES,
             VERIFY_SIGNATURES,
         ):
@@ -1304,6 +1310,23 @@ class Qwen4Engine:
             if not self._handle or "yskn_q4_steer_count" not in self._f:
                 return 0
             return max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+
+    def steer_stats(self) -> Tuple[int, int]:
+        with self._lock:
+            if not self._handle or "yskn_q4_steer_stats" not in self._f:
+                return (0, 0)
+            fired = U64(0)
+            total = U64(0)
+            rc = int(self._f["yskn_q4_steer_stats"](self._handle, C.byref(fired), C.byref(total)))
+            self._check(rc, "yskn_q4_steer_stats")
+            return (int(fired.value), int(total.value))
+
+    def steer_reset_stats(self) -> None:
+        with self._lock:
+            if not self._handle or "yskn_q4_steer_reset_stats" not in self._f:
+                return
+            rc = int(self._f["yskn_q4_steer_reset_stats"](self._handle))
+            self._check(rc, "yskn_q4_steer_reset_stats")
 
     def clear_steer(self) -> None:
         with self._lock:

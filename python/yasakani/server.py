@@ -841,6 +841,15 @@ def make_handler(state: ApiState):
                         body["loop_passes"] = cfg.loop_passes
                         body["loop_omega"] = cfg.loop_omega
                         body["loop_think_only"] = cfg.loop_think_only
+                    eng = getattr(state.runner, "engine", None)
+                    if eng is not None and hasattr(eng, "steer_stats"):
+                        if "reset_cast=1" in self.path:
+                            eng.steer_reset_stats()
+                        cf, ct = eng.steer_stats()
+                        sc_cnt = getattr(eng, "steer_count", lambda: 0)()
+                        if sc_cnt > 0 or ct > 0:
+                            body["cast_fired"] = cf
+                            body["cast_total"] = ct
                     sched = state.sched
                     q4cache = getattr(getattr(state.runner, "engine", None), "conv_cache", None) if sched is None else None
                     if q4cache is not None:                        # Qwen4 --conv-cache-mib (one request at a time)

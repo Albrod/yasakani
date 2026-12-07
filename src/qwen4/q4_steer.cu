@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 the YASAKANI authors
-// Universal stackable subblock directional steering for Qwen4-35B-A3B (`steer_v1` safetensors & raw `.f32`).
+// Universal stackable subblock directional steering for Qwen4-35B-A3B (`steer_v1`, `steer_v2` CAST & raw `.f32`).
 #include "q4_steer.hpp"
 #include "q4_format.hpp"
 
@@ -276,6 +276,92 @@ bool load_steer_v1_subblock(
   return true;
 }
 
+bool load_steer_v2_cast_subblock(
+    const nlohmann::json& hdr, const MmapFile& mf, size_t data_base,
+    const std::string& prefix, int L, int D, float alpha_mult, float tau_shift,
+    bool& out_present, int& out_M,
+    std::vector<float>& out_gate, std::vector<float>& out_add,
+    std::vector<float>& out_tau, std::vector<float>& out_cap, std::vector<float>& out_alpha) {
+  const std::string k_g = prefix + "_gate";
+  const std::string k_a = prefix + "_add";
+  const std::string k_t = prefix + "_tau";
+  const std::string k_c = prefix + "_cap";
+  const std::string k_al = prefix + "_alpha";
+  const bool has_g = hdr.contains(k_g);
+  const bool has_a = hdr.contains(k_a);
+  const bool has_t = hdr.contains(k_t);
+  if (!has_g && !has_a && !has_t) {
+    if (hdr.contains(k_c) || hdr.contains(k_al)) {
+      throw std::runtime_error("Invalid steer_v2: '" + prefix + "_cap'/'_alpha' present without '_gate'");
+    }
+    out_present = false;
+    out_M = 0;
+    return false;
+  }
+  if (!has_g || !has_a || !has_t) {
+    throw std::runtime_error("Invalid steer_v2: '" + prefix + "_gate', '_add', and '_tau' must all be present");
+  }
+
+  auto norm_mat = [L, D](const std::vector<int64_t>& shape, const std::string& name) -> int {
+    if (shape.size() == 3 && shape[0] == L && shape[2] == D && shape[1] > 0) return static_cast<int>(shape[1]);
+    if (shape.size() == 2 && shape[0] == L && shape[1] == D) return 1;
+    throw std::runtime_error("Invalid steer_v2 tensor shape for '" + name + "'");
+  };
+  auto load_scalar_lm = [&](const std::string& name, int M, float default_val, float mult, float shift) -> std::vector<float> {
+    std::vector<float> res(static_cast<size_t>(L) * static_cast<size_t>(M), default_val * mult + shift);
+    if (!hdr.contains(name)) return res;
+    StLoadedTensor t = read_safetensor_f32(hdr, mf, data_base, name);
+    if (t.shape.size() == 1 && t.shape[0] == L) {
+      for (int l = 0; l < L; ++l) {
+        const float v = t.data[static_cast<size_t>(l)] * mult + shift;
+        if (!std::isfinite(v)) throw std::runtime_error("Non-finite float in steer_v2 scalar '" + name + "'");
+        for (int m = 0; m < M; ++m) res[static_cast<size_t>(l) * M + m] = v;
+      }
+    } else if (t.shape.size() == 2 && t.shape[0] == L && t.shape[1] == M) {
+      for (size_t i = 0; i < t.data.size(); ++i) {
+        res[i] = t.data[i] * mult + shift;
+        if (!std::isfinite(res[i])) throw std::runtime_error("Non-finite float in steer_v2 scalar '" + name + "'");
+      }
+    } else {
+      throw std::runtime_error("Invalid steer_v2 scalar shape for '" + name + "'");
+    }
+    return res;
+  };
+
+  StLoadedTensor tg = read_safetensor_f32(hdr, mf, data_base, k_g);
+  const int M = norm_mat(tg.shape, k_g);
+  StLoadedTensor ta = read_safetensor_f32(hdr, mf, data_base, k_a);
+  const int Ma = norm_mat(ta.shape, k_a);
+  if (Ma != M || ta.data.size() != tg.data.size()) {
+    throw std::runtime_error("Invalid steer_v2 shape mismatch between '" + k_g + "' and '" + k_a + "'");
+  }
+
+  // Unit-normalize nonzero gate vectors in FP64 at load time so dot / ||y||_2 is exact cosine similarity.
+  for (int l = 0; l < L; ++l) {
+    for (int m = 0; m < M; ++m) {
+      float* gptr = tg.data.data() + (static_cast<size_t>(l) * M + m) * static_cast<size_t>(D);
+      double ss = 0.0;
+      for (int d = 0; d < D; ++d) ss += double(gptr[d]) * double(gptr[d]);
+      if (ss > 1e-16) {
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss));
+        for (int d = 0; d < D; ++d) gptr[d] *= inv;
+      }
+    }
+  }
+
+  out_present = true;
+  out_M = M;
+  out_gate = std::move(tg.data);
+  out_add = std::move(ta.data);
+  out_tau = load_scalar_lm(k_t, M, 0.0f, 1.0f, tau_shift);
+  out_cap = load_scalar_lm(k_c, M, 1.0f, 1.0f, 0.0f);
+  out_alpha = load_scalar_lm(k_al, M, 1.0f, alpha_mult, 0.0f);
+  for (float c : out_cap) {
+    if (c < 0.0f) throw std::runtime_error("Invalid negative steer_v2 cap in '" + k_c + "'");
+  }
+  return true;
+}
+
 bool looks_like_safetensors(const MmapFile& mf) {
   if (mf.size < 10) return false;
   uint64_t hdr_len = 0;
@@ -356,7 +442,7 @@ __global__ void k_q4_steer_subblock_smem(
   for (int oi = 0; oi < n_ops; ++oi) {
     const Q4SteerLayerOp op = ops[oi];
     float norm_before = 0.0f;
-    if (op.preserve_norm) {
+    if (op.preserve_norm || op.M > 0) {
       float ss = 0.0f;
       for (int d = tid; d < D; d += 256) {
         const float v = s_y[d];
@@ -383,6 +469,34 @@ __global__ void k_q4_steer_subblock_smem(
           s_out[d] = fmaf(-wk, pk[d], s_out[d]);
         }
         __syncthreads();
+      }
+    }
+
+    for (int m = 0; m < op.M; ++m) {
+      const float al = op.d_alpha[m];
+      const float cap = op.d_cap[m];
+      if (al == 0.0f || cap <= 0.0f) continue;
+      const float* gm = op.d_gate + static_cast<size_t>(m) * static_cast<size_t>(D);
+      const float* vm = op.d_add + static_cast<size_t>(m) * static_cast<size_t>(D);
+      float gdot = 0.0f;
+      for (int d = tid; d < D; d += 256) {
+        gdot = fmaf(gm[d], s_y[d], gdot);
+      }
+      const float gsum = steer_block_sum(gdot, s_red, warp, lane);
+      const float cos_val = (norm_before > 1e-8f) ? steer_div_rn(gsum, norm_before) : 0.0f;
+      if (tid == 0 && op.d_total_cnt) atomicAdd(op.d_total_cnt, 1ULL);
+      const float excess = cos_val - op.d_tau[m];
+      if (excess > 0.0f) {
+        const float clamped = fminf(excess, cap);
+        const float coeff = al * clamped;
+        if (coeff != 0.0f) {
+          any_edit = true;
+          if (tid == 0 && op.d_fired_cnt) atomicAdd(op.d_fired_cnt, 1ULL);
+          for (int d = tid; d < D; d += 256) {
+            s_out[d] = fmaf(coeff, vm[d], s_out[d]);
+          }
+          __syncthreads();
+        }
       }
     }
 
@@ -440,7 +554,7 @@ __global__ void k_q4_steer_subblock_large(
     __syncthreads();
 
     float norm_before = 0.0f;
-    if (op.preserve_norm) {
+    if (op.preserve_norm || op.M > 0) {
       float ss = 0.0f;
       for (int d = tid; d < D; d += 256) {
         const float v = y_tok[d];
@@ -467,6 +581,34 @@ __global__ void k_q4_steer_subblock_large(
           out_tok[d] = fmaf(-wk, pk[d], out_tok[d]);
         }
         __syncthreads();
+      }
+    }
+
+    for (int m = 0; m < op.M; ++m) {
+      const float al = op.d_alpha[m];
+      const float cap = op.d_cap[m];
+      if (al == 0.0f || cap <= 0.0f) continue;
+      const float* gm = op.d_gate + static_cast<size_t>(m) * static_cast<size_t>(D);
+      const float* vm = op.d_add + static_cast<size_t>(m) * static_cast<size_t>(D);
+      float gdot = 0.0f;
+      for (int d = tid; d < D; d += 256) {
+        gdot = fmaf(gm[d], y_tok[d], gdot);
+      }
+      const float gsum = steer_block_sum(gdot, s_red, warp, lane);
+      const float cos_val = (norm_before > 1e-8f) ? steer_div_rn(gsum, norm_before) : 0.0f;
+      if (tid == 0 && op.d_total_cnt) atomicAdd(op.d_total_cnt, 1ULL);
+      const float excess = cos_val - op.d_tau[m];
+      if (excess > 0.0f) {
+        const float clamped = fminf(excess, cap);
+        const float coeff = al * clamped;
+        if (coeff != 0.0f) {
+          any_edit = true;
+          if (tid == 0 && op.d_fired_cnt) atomicAdd(op.d_fired_cnt, 1ULL);
+          for (int d = tid; d < D; d += 256) {
+            out_tok[d] = fmaf(coeff, vm[d], out_tok[d]);
+          }
+          __syncthreads();
+        }
       }
     }
 
@@ -544,8 +686,15 @@ Q4SteerSpec parse_q4_steer_spec(const std::string& raw) {
         } else if (k == "norm") {
           spec.has_norm = true;
           spec.preserve_norm = parse_bool_flag(v, "norm");
+        } else if (k == "alpha") {
+          spec.has_alpha = true;
+          spec.alpha = parse_finite_float(v, "alpha");
+        } else if (k == "tau_shift") {
+          spec.has_tau_shift = true;
+          spec.tau_shift = parse_finite_float(v, "tau_shift");
         } else {
-          throw std::runtime_error("Invalid --steer option key '" + k + "' (expected scale, attn, ffn, or norm)");
+          throw std::runtime_error(
+              "Invalid --steer option key '" + k + "' (expected scale, attn, ffn, norm, alpha, or tau_shift)");
         }
         if (comma == std::string::npos) break;
         start = comma + 1;
@@ -593,6 +742,10 @@ void Q4SteerEngine::clear() noexcept {
     d_large_scratch_ = nullptr;
   }
   d_large_scratch_floats_ = 0;
+  if (d_stats_) {
+    cudaFree(d_stats_);
+    d_stats_ = nullptr;
+  }
   attn_off_.clear();
   attn_cnt_.clear();
   ffn_off_.clear();
@@ -625,6 +778,14 @@ void Q4SteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int n
   int ffn_K = 0;
   std::vector<float> ffn_in, ffn_out, ffn_scales;
 
+  bool attn_cast_present = false;
+  int attn_M = 0;
+  std::vector<float> attn_gate, attn_add, attn_tau, attn_cap, attn_alpha;
+
+  bool ffn_cast_present = false;
+  int ffn_M = 0;
+  std::vector<float> ffn_gate, ffn_add, ffn_tau, ffn_cap, ffn_alpha;
+
   bool shared_raw_f32 = false;
   std::vector<float> raw_vecs;
 
@@ -650,36 +811,48 @@ void Q4SteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int n
       throw std::runtime_error("Missing __metadata__ in steer_v1 safetensors: " + spec.path);
     }
     const auto& meta = hdr.at("__metadata__");
-    if (!meta.contains("format") || !meta.at("format").is_string() ||
-        meta.at("format").get<std::string>() != "steer_v1") {
-      throw std::runtime_error("Unsupported steer metadata format (expected 'steer_v1') in: " + spec.path);
+    if (!meta.contains("format") || !meta.at("format").is_string()) {
+      throw std::runtime_error("Unsupported steer metadata format in: " + spec.path);
+    }
+    const std::string fmt_str = meta.at("format").get<std::string>();
+    if (fmt_str != "steer_v1" && fmt_str != "steer_v2") {
+      throw std::runtime_error(
+          "Unsupported steer metadata format '" + fmt_str + "' (expected 'steer_v1' or 'steer_v2') in: " + spec.path);
     }
     const int file_H = parse_meta_int(meta, "hidden_size");
     const int file_L = parse_meta_int(meta, "num_layers");
     if (file_H != D || file_L != L) {
-      throw std::runtime_error("Invalid steer_v1 dimensions (file L=" + std::to_string(file_L) +
+      throw std::runtime_error("Invalid steer dimensions (file L=" + std::to_string(file_L) +
                                ", D=" + std::to_string(file_H) + "; model L=" + std::to_string(L) +
                                ", D=" + std::to_string(D) + ")");
     }
     if (meta.contains("site")) {
       if (!meta.at("site").is_string() || meta.at("site").get<std::string>() != "subblock") {
-        throw std::runtime_error("Unsupported steer_v1 site (expected 'subblock') in: " + spec.path);
+        throw std::runtime_error("Unsupported steer site (expected 'subblock') in: " + spec.path);
       }
     }
     const bool meta_norm = parse_meta_bool(meta, "preserve_norm", false);
     const bool eff_norm = spec.has_norm ? spec.preserve_norm : meta_norm;
     const float attn_mult = spec.scale * (spec.has_attn ? spec.attn : 1.0f);
     const float ffn_mult = spec.scale * (spec.has_ffn ? spec.ffn : 1.0f);
+    const float alpha_extra = spec.has_alpha ? spec.alpha : 1.0f;
+    const float tau_shift = spec.has_tau_shift ? spec.tau_shift : 0.0f;
     const size_t data_base = 8 + static_cast<size_t>(hdr_len);
 
     load_steer_v1_subblock(hdr, mf, data_base, "attn", L, D, attn_mult, eff_norm,
                            attn_present, attn_K, attn_sym, attn_in, attn_out, attn_scales);
     load_steer_v1_subblock(hdr, mf, data_base, "ffn", L, D, ffn_mult, eff_norm,
                            ffn_present, ffn_K, ffn_sym, ffn_in, ffn_out, ffn_scales);
+    if (fmt_str == "steer_v2") {
+      load_steer_v2_cast_subblock(hdr, mf, data_base, "attn", L, D, attn_mult * alpha_extra, tau_shift,
+                                  attn_cast_present, attn_M, attn_gate, attn_add, attn_tau, attn_cap, attn_alpha);
+      load_steer_v2_cast_subblock(hdr, mf, data_base, "ffn", L, D, ffn_mult * alpha_extra, tau_shift,
+                                  ffn_cast_present, ffn_M, ffn_gate, ffn_add, ffn_tau, ffn_cap, ffn_alpha);
+    }
     attn_norm = eff_norm;
     ffn_norm = eff_norm;
-    if (!attn_present && !ffn_present) {
-      throw std::runtime_error("Invalid steer_v1 file (neither 'attn_in' nor 'ffn_in' present): " + spec.path);
+    if (!attn_present && !ffn_present && !attn_cast_present && !ffn_cast_present) {
+      throw std::runtime_error("Invalid steer file (no erasure or CAST tensors present): " + spec.path);
     }
   } else {
     const size_t want_bytes = static_cast<size_t>(L) * static_cast<size_t>(D) * sizeof(float);
@@ -848,6 +1021,65 @@ void Q4SteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int n
     const auto act_ffn  = active_layers_for(ffn_present, ffn_K, ffn_sym, ffn_in, ffn_out, ffn_scales);
     upload_subblock(act_attn, attn_K, attn_sym, attn_norm, attn_in, attn_out, attn_scales, entry->attn_slices, nullptr);
     upload_subblock(act_ffn, ffn_K, ffn_sym, ffn_norm, ffn_in, ffn_out, ffn_scales, entry->ffn_slices, nullptr);
+
+    auto upload_cast_subblock = [&](bool present, int M, bool norm,
+                                    const std::vector<float>& gate, const std::vector<float>& add,
+                                    const std::vector<float>& tau, const std::vector<float>& cap,
+                                    const std::vector<float>& alpha,
+                                    std::vector<LayerSlice>& dst_slices) {
+      if (!present || M <= 0) return;
+      std::vector<uint8_t> act(static_cast<size_t>(L), 0u);
+      int n_active = 0;
+      for (int l = 0; l < L; ++l) {
+        for (int m = 0; m < M; ++m) {
+          const size_t idx = static_cast<size_t>(l) * M + m;
+          if (alpha[idx] != 0.0f && cap[idx] > 0.0f &&
+              vec_is_nonzero(gate.data() + idx * D, D) && vec_is_nonzero(add.data() + idx * D, D)) {
+            act[static_cast<size_t>(l)] = 1u;
+            ++n_active;
+            break;
+          }
+        }
+      }
+      if (n_active == 0) return;
+      const size_t vec_stride = static_cast<size_t>(M) * static_cast<size_t>(D);
+      std::vector<float> pg, pa, pt, pc, pal;
+      pg.reserve(size_t(n_active) * vec_stride);
+      pa.reserve(size_t(n_active) * vec_stride);
+      pt.reserve(size_t(n_active) * M);
+      pc.reserve(size_t(n_active) * M);
+      pal.reserve(size_t(n_active) * M);
+      for (int l = 0; l < L; ++l) {
+        if (!act[static_cast<size_t>(l)]) continue;
+        const size_t voff = static_cast<size_t>(l) * vec_stride;
+        const size_t soff = static_cast<size_t>(l) * M;
+        pg.insert(pg.end(), gate.begin() + voff, gate.begin() + voff + vec_stride);
+        pa.insert(pa.end(), add.begin() + voff, add.begin() + voff + vec_stride);
+        pt.insert(pt.end(), tau.begin() + soff, tau.begin() + soff + M);
+        pc.insert(pc.end(), cap.begin() + soff, cap.begin() + soff + M);
+        pal.insert(pal.end(), alpha.begin() + soff, alpha.begin() + soff + M);
+      }
+      const float* d_g = gpu_upload(pg.data(), pg.size(), "steer_cast_gate");
+      const float* d_a = gpu_upload(pa.data(), pa.size(), "steer_cast_add");
+      const float* d_t = gpu_upload(pt.data(), pt.size(), "steer_cast_tau");
+      const float* d_c = gpu_upload(pc.data(), pc.size(), "steer_cast_cap");
+      const float* d_al = gpu_upload(pal.data(), pal.size(), "steer_cast_alpha");
+      size_t cursor = 0;
+      for (int l = 0; l < L; ++l) {
+        if (!act[static_cast<size_t>(l)]) continue;
+        LayerSlice& sl = dst_slices[static_cast<size_t>(l)];
+        sl.d_gate = d_g + cursor * vec_stride;
+        sl.d_add = d_a + cursor * vec_stride;
+        sl.d_tau = d_t + cursor * M;
+        sl.d_cap = d_c + cursor * M;
+        sl.d_alpha = d_al + cursor * M;
+        sl.M = M;
+        sl.preserve_norm = norm ? 1 : 0;
+        ++cursor;
+      }
+    };
+    upload_cast_subblock(attn_cast_present, attn_M, attn_norm, attn_gate, attn_add, attn_tau, attn_cap, attn_alpha, entry->attn_slices);
+    upload_cast_subblock(ffn_cast_present, ffn_M, ffn_norm, ffn_gate, ffn_add, ffn_tau, ffn_cap, ffn_alpha, entry->ffn_slices);
   }
 
   hidden_size_ = D;
@@ -885,20 +1117,38 @@ void Q4SteerEngine::rebuild_device_table(cudaStream_t stream) {
   std::vector<int> next_ffn_cnt(static_cast<size_t>(L), 0);
   std::vector<Q4SteerLayerOp> host_ops;
 
+  bool any_cast = false;
+  for (const auto& e : entries_) {
+    for (const auto& sl : e->attn_slices) if (sl.M > 0) any_cast = true;
+    for (const auto& sl : e->ffn_slices) if (sl.M > 0) any_cast = true;
+  }
+  if (any_cast && !d_stats_) {
+    steer_cuda_chk(cudaMalloc(&d_stats_, 2 * sizeof(unsigned long long)), "steer stats");
+    steer_cuda_chk(cudaMemsetAsync(d_stats_, 0, 2 * sizeof(unsigned long long), stream), "steer stats zero");
+  }
+  unsigned long long* d_f = d_stats_ ? d_stats_ : nullptr;
+  unsigned long long* d_t = d_stats_ ? (d_stats_ + 1) : nullptr;
+
   for (int l = 0; l < L; ++l) {
     next_attn_off[static_cast<size_t>(l)] = static_cast<int>(host_ops.size());
     for (const auto& e : entries_) {
       const LayerSlice& sl = e->attn_slices[static_cast<size_t>(l)];
-      if (sl.K > 0) {
-        host_ops.push_back(Q4SteerLayerOp{sl.d_in, sl.d_out, sl.d_scale, sl.K, sl.preserve_norm});
+      if (sl.K > 0 || sl.M > 0) {
+        host_ops.push_back(Q4SteerLayerOp{
+            sl.d_in, sl.d_out, sl.d_scale, sl.K, sl.preserve_norm,
+            sl.d_gate, sl.d_add, sl.d_tau, sl.d_cap, sl.d_alpha, sl.M,
+            sl.M > 0 ? d_f : nullptr, sl.M > 0 ? d_t : nullptr});
         next_attn_cnt[static_cast<size_t>(l)]++;
       }
     }
     next_ffn_off[static_cast<size_t>(l)] = static_cast<int>(host_ops.size());
     for (const auto& e : entries_) {
       const LayerSlice& sl = e->ffn_slices[static_cast<size_t>(l)];
-      if (sl.K > 0) {
-        host_ops.push_back(Q4SteerLayerOp{sl.d_in, sl.d_out, sl.d_scale, sl.K, sl.preserve_norm});
+      if (sl.K > 0 || sl.M > 0) {
+        host_ops.push_back(Q4SteerLayerOp{
+            sl.d_in, sl.d_out, sl.d_scale, sl.K, sl.preserve_norm,
+            sl.d_gate, sl.d_add, sl.d_tau, sl.d_cap, sl.d_alpha, sl.M,
+            sl.M > 0 ? d_f : nullptr, sl.M > 0 ? d_t : nullptr});
         next_ffn_cnt[static_cast<size_t>(l)]++;
       }
     }
@@ -961,6 +1211,23 @@ void Q4SteerEngine::apply_attn(int layer, float* d_y, int T, cudaStream_t stream
 
 void Q4SteerEngine::apply_ffn(int layer, float* d_y, int T, cudaStream_t stream) const {
   apply_site(ffn_off_, ffn_cnt_, layer, d_y, T, stream);
+}
+
+void Q4SteerEngine::stats(uint64_t* out_fired, uint64_t* out_total, cudaStream_t stream) const {
+  unsigned long long vals[2] = {0ULL, 0ULL};
+  if (d_stats_) {
+    steer_cuda_chk(cudaMemcpyAsync(vals, d_stats_, sizeof(vals), cudaMemcpyDeviceToHost, stream), "steer stats d2h");
+    steer_cuda_chk(cudaStreamSynchronize(stream), "steer stats sync");
+  }
+  if (out_fired) *out_fired = static_cast<uint64_t>(vals[0]);
+  if (out_total) *out_total = static_cast<uint64_t>(vals[1]);
+}
+
+void Q4SteerEngine::reset_stats(cudaStream_t stream) {
+  if (d_stats_) {
+    steer_cuda_chk(cudaMemsetAsync(d_stats_, 0, 2 * sizeof(unsigned long long), stream), "steer stats reset");
+    steer_cuda_chk(cudaStreamSynchronize(stream), "steer stats reset sync");
+  }
 }
 
 }  // namespace yskn_q4
