@@ -44,7 +44,7 @@ from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
 
-from . import anthropic, grammar, responses, steer
+from . import anthropic, clairic, grammar, responses, steer, systemone
 from ._native import YasakaniError
 from .api_common import SamplingAndLimits, SingleToolGate, make_tool_call_id, parse_sampling_and_limits
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
@@ -888,7 +888,15 @@ def make_handler(state: ApiState):
             if self._unauthorized():
                 return
             path = self.path.split("?", 1)[0]
-            if path not in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"):
+            if path not in (
+                "/v1/chat/completions",
+                "/v1/messages",
+                "/v1/messages/count_tokens",
+                "/v1/responses",
+                "/v1/systemone",
+                "/v1/clairic",
+                "/v1/extract",
+            ):
                 return self._error(404, "not found", "not_found", close=not self._drain())
             runner = state.runner
             if runner is None:
@@ -905,6 +913,8 @@ def make_handler(state: ApiState):
                 return self._error(err_code, err_msg or "invalid request body", "invalid_request_error", close=True)
             if path == "/v1/messages/count_tokens":
                 return self._handle_count_tokens(runner, raw_body)
+            if path in ("/v1/systemone", "/v1/clairic", "/v1/extract"):
+                return self._handle_systemone_or_clairic(runner, path, raw_body)
             state.metrics.on_request_start()
             errored = True
             try:
@@ -959,6 +969,78 @@ def make_handler(state: ApiState):
             except Exception as ex:                              # noqa: BLE001
                 return self._error(500, str(ex)[:500] or type(ex).__name__, "server_error")
             self._json(200, {"input_tokens": tokens})
+
+        def _handle_systemone_or_clairic(self, runner: ChatRunner, path: str, raw_body: bytes) -> None:
+            req_headers = (
+                {systemone.REQUEST_ID_HEADER: systemone.make_request_id()}
+                if path == "/v1/systemone"
+                else None
+            )
+            state.metrics.on_request_start()
+            errored = True
+            try:
+                if state.sched is not None:
+                    self._error(
+                        501,
+                        "System One / Clairic routes require single-stream serving (omit --parallel)",
+                        "not_implemented_error",
+                        err_code="parallel_not_supported",
+                        headers=req_headers,
+                    )
+                    return
+                try:
+                    body = json.loads(raw_body or b"{}")
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    self._json(
+                        422,
+                        {"detail": [systemone.field_error([], "the request body is not valid JSON", "json_invalid")]},
+                        headers=req_headers,
+                    )
+                    return
+                if not isinstance(body, dict):
+                    self._json(
+                        422,
+                        {"detail": [systemone.field_error([], "the request body must be a JSON object", "type_error")]},
+                        headers=req_headers,
+                    )
+                    return
+                try:
+                    with state.gen_lock:
+                        if path == "/v1/systemone":
+                            result = systemone.run_systemone(runner, body, model_id=cfg.model_id)
+                        else:
+                            result = clairic.run_clairic(runner, body, model_id=cfg.model_id)
+                except systemone.SystemOneValidationError as ex:
+                    self._json(422, {"detail": ex.details}, headers=req_headers)
+                    return
+                except systemone.SystemOneAPIError as ex:
+                    self._error(ex.status, ex.message, ex.error_type, err_code=ex.code, headers=req_headers)
+                    return
+                except RequestError as ex:
+                    code = getattr(ex, "status_code", 400)
+                    kind = "not_found_error" if code == 404 else "invalid_request_error"
+                    self._error(code, str(ex), kind, err_code=getattr(ex, "code", None), headers=req_headers)
+                    return
+                except Exception as ex:                              # noqa: BLE001
+                    _rst = getattr(getattr(runner, "engine", None), "reset", None)
+                    if callable(_rst):
+                        try:
+                            _rst()
+                        except Exception:
+                            pass
+                    self._error(500, str(ex)[:500] or type(ex).__name__, "server_error", headers=req_headers)
+                    return
+                usage = result.get("usage") or {}
+                state.metrics.record_usage(
+                    Usage(
+                        prompt_tokens=int(usage.get("input_tokens") or 0),
+                        completion_tokens=int(usage.get("output_tokens") or 0),
+                    )
+                )
+                self._json(200, result, headers=req_headers)
+                errored = False
+            finally:
+                state.metrics.on_request_end(errored=errored)
 
         def _chat(self, runner: ChatRunner, body: dict, params: ChatParams, resp_ctx=None, anthropic_opts=None) -> bool:
             if state.sched is not None:

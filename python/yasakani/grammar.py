@@ -225,6 +225,8 @@ class SchemaGrammar:
         if stype == "boolean":
             return self._add_node(("union", (self._add_node(("lit", "true")), self._add_node(("lit", "false")))))
         if stype == "string":
+            if not g4 and isinstance(schema.get("x-verbatim-in"), str) and schema["x-verbatim-in"]:
+                return self._add_node(("substr", schema["x-verbatim-in"]))
             return self._add_node(("g4_str",) if g4 else ("str",))
         if stype == "integer":
             return self._add_node(("num", True))
@@ -309,6 +311,8 @@ class SchemaGrammar:
             return [(("CHAR", nd[1]), cont)]
         if kind == "str":
             return [(("STR_OPEN", False), cont)]
+        if kind == "substr":
+            return [(("SUBSTR_OPEN", node_id), cont)]
         if kind == "g4_str":
             return [(("LIT", _G4_QUOTE, 0), (("G4_STR_ENTER", False),) + cont)]
         if kind == "num":
@@ -547,6 +551,79 @@ class SchemaGrammar:
             if len(nhx) == 4:
                 return [(("STR_BODY", cap, (buf + chr(int(nhx, 16))) if cap else None), cont)]
             return [(("STR_HEX", cap, buf, nhx), cont)]
+        if ft == "SUBSTR_OPEN":
+            if ch != '"':
+                return []
+            return [(("SUBSTR_BODY", frame[1], ""), cont)]
+        if ft == "SUBSTR_BODY":
+            _, node_id, buf = frame
+            hay = self._nodes_list[node_id][1]
+            if ch == '"':
+                if not buf:
+                    return []
+                return self._finish_cont(cont, buf, visited)
+            if ch == "\\":
+                return [(("SUBSTR_ESC", node_id, buf), cont)]
+            if ord(ch) < 0x20:
+                return []
+            nbuf = buf + ch
+            if nbuf in hay:
+                return [(("SUBSTR_BODY", node_id, nbuf), cont)]
+            return []
+        if ft == "SUBSTR_ESC":
+            _, node_id, buf = frame
+            hay = self._nodes_list[node_id][1]
+            if ch in _ESC_SIMPLE:
+                nbuf = buf + _ESC_MAP[ch]
+                if nbuf in hay:
+                    return [(("SUBSTR_BODY", node_id, nbuf), cont)]
+                return []
+            if ch == "u":
+                return [(("SUBSTR_HEX", node_id, buf, "", 0), cont)]
+            return []
+        if ft == "SUBSTR_HEX":
+            _, node_id, buf, hx, hi_sur = frame
+            if ch not in _HEX_CHARS:
+                return []
+            nhx = hx + ch
+            if len(nhx) < 4:
+                return [(("SUBSTR_HEX", node_id, buf, nhx, hi_sur), cont)]
+            code = int(nhx, 16)
+            hay = self._nodes_list[node_id][1]
+            if hi_sur == 0:
+                if 0xD800 <= code <= 0xDBFF:
+                    # UTF-16 high surrogate: verify at least one astral char with this high surrogate follows buf.
+                    start = 0
+                    found = False
+                    while True:
+                        idx = hay.find(buf, start) if buf else start
+                        if idx < 0 or idx + len(buf) >= len(hay):
+                            break
+                        nxt_cp = ord(hay[idx + len(buf)])
+                        if nxt_cp >= 0x10000 and (0xD800 + ((nxt_cp - 0x10000) >> 10)) == code:
+                            found = True
+                            break
+                        start = idx + 1
+                    return [(("SUBSTR_SUR_BS", node_id, buf, code), cont)] if found else []
+                if 0xDC00 <= code <= 0xDFFF:
+                    return []
+                nbuf = buf + chr(code)
+                return [(("SUBSTR_BODY", node_id, nbuf), cont)] if nbuf in hay else []
+            if not (0xDC00 <= code <= 0xDFFF):
+                return []
+            cp = 0x10000 + ((hi_sur - 0xD800) << 10) + (code - 0xDC00)
+            nbuf = buf + chr(cp)
+            return [(("SUBSTR_BODY", node_id, nbuf), cont)] if nbuf in hay else []
+        if ft == "SUBSTR_SUR_BS":
+            _, node_id, buf, hi_sur = frame
+            if ch != "\\":
+                return []
+            return [(("SUBSTR_SUR_U", node_id, buf, hi_sur), cont)]
+        if ft == "SUBSTR_SUR_U":
+            _, node_id, buf, hi_sur = frame
+            if ch != "u":
+                return []
+            return [(("SUBSTR_HEX", node_id, buf, "", hi_sur), cont)]
         if ft == "G4_STR_BODY":
             _, cap, buf, pend = frame
             if ord(ch) < 0x20 and ch not in "\t\r\n":
@@ -691,6 +768,26 @@ class SchemaGrammar:
         if ft == "STR_HEX":
             chars.update(_HEX_CHARS)
             return False, False
+        if ft == "SUBSTR_OPEN":
+            chars.add('"')
+            return False, False
+        if ft == "SUBSTR_BODY":
+            if frame[2]:
+                chars.add('"')
+            return False, False
+        if ft == "SUBSTR_ESC":
+            chars.update(_ESC_SIMPLE)
+            chars.add("u")
+            return False, False
+        if ft == "SUBSTR_HEX":
+            chars.update(_HEX_CHARS)
+            return False, False
+        if ft == "SUBSTR_SUR_BS":
+            chars.add("\\")
+            return False, False
+        if ft == "SUBSTR_SUR_U":
+            chars.add("u")
+            return False, False
         if ft == "G4_STR_BODY":
             chars.add("<")
             chars.update(_g4_pend_next_chars(frame[3]))
@@ -767,6 +864,18 @@ class SchemaGrammar:
             else:
                 pure = False
         return any_g4, frozenset(conflicts), (pure and any_g4)
+
+    def state_substr_info(self, state: GrammarState) -> Tuple[Tuple[str, str], ...]:
+        """Return deduplicated ``(haystack, buf)`` pairs for active ``SUBSTR_BODY`` threads."""
+        out: List[Tuple[str, str]] = []
+        seen: Set[Tuple[int, str]] = set()
+        for frame, _ in state:
+            if frame[0] == "SUBSTR_BODY":
+                key = (frame[1], frame[2])
+                if key not in seen:
+                    seen.add(key)
+                    out.append((self._nodes_list[frame[1]][1], frame[2]))
+        return tuple(out)
 
 
 class JsonGrammar(SchemaGrammar):
@@ -962,16 +1071,21 @@ class TokenMaskCache:
         self.texts, self.vocab_size = _extract_vocab_texts(tokenizer, vocab_size=vocab_size)
         special = frozenset(int(i) for i in special_ids)
         self.by_first_char: Dict[str, List[Tuple[int, str]]] = {}
+        self.text_to_ids: Dict[str, List[int]] = {}
         safe_str: List[int] = []
         str_special: List[Tuple[int, str]] = []
         str_special_by_suffix: Dict[str, List[int]] = {}
         safe_g4: List[int] = []
         g4_angle: List[Tuple[int, str]] = []
         g4_angle_by_suffix: Dict[str, List[int]] = {}
+        max_tok_len = 1
         for tid, s in enumerate(self.texts):
             if tid in special or not s or "\ufffd" in s:
                 continue
             self.by_first_char.setdefault(s[0], []).append((tid, s))
+            self.text_to_ids.setdefault(s, []).append(tid)
+            if len(s) > max_tok_len:
+                max_tok_len = len(s)
             idx = _find_first_quote_or_bs(s)
             if idx < 0:
                 if all(ord(c) >= 0x20 for c in s):
@@ -995,6 +1109,7 @@ class TokenMaskCache:
         self.safe_g4_str_ids = np.asarray(safe_g4, dtype=np.int32)
         self.g4_str_angle = g4_angle
         self.g4_str_angle_by_suffix = [(suf, np.asarray(ids, dtype=np.int32)) for suf, ids in g4_angle_by_suffix.items()]
+        self._max_tok_len = min(24, max_tok_len)
         self._cache_lock = threading.Lock()
         self._state_cache: "weakref.WeakKeyDictionary[object, Dict[Tuple[GrammarState, Tuple[int, ...], bool], np.ndarray]]" = weakref.WeakKeyDictionary()
         self._cache_limit = 4096
@@ -1021,14 +1136,70 @@ class TokenMaskCache:
                         return cached
 
         specific, any_safe_str, any_cap = grammar.state_first_chars(state)
+        specific_mut: Optional[Set[str]] = None
         g4_info_fn = getattr(grammar, "state_g4_str_info", None)
         if g4_info_fn is not None:
             any_g4_str, g4_conflict_chars, pure_uncaptured_g4 = g4_info_fn(state)
         else:
             any_g4_str, g4_conflict_chars, pure_uncaptured_g4 = False, frozenset(), False
+        substr_info_fn = getattr(grammar, "state_substr_info", None)
+        substr_pairs = substr_info_fn(state) if substr_info_fn is not None else ()
         parts: List[np.ndarray] = []
         picked: List[int] = []
         seen_tids: Set[int] = set()
+
+        if substr_pairs:
+            t2i = self.text_to_ids
+            max_k = self._max_tok_len
+            close_tails = ('"', '",', '"}', '"]' , '"\n', '", ', '"} ', '"\r\n')
+            need_bs = False
+            for hay, buf in substr_pairs:
+                blen = len(buf)
+                hlen = len(hay)
+                if blen == 0:
+                    afters = range(hlen)
+                else:
+                    occs: List[int] = []
+                    pos = 0
+                    while True:
+                        idx = hay.find(buf, pos)
+                        if idx < 0:
+                            break
+                        occs.append(idx + blen)
+                        pos = idx + 1
+                    afters = occs
+                for after in afters:
+                    if after >= hlen:
+                        continue
+                    c0 = hay[after]
+                    if ord(c0) >= 0x10000 or c0 in '"\\\n\r\t\b\f' or ord(c0) < 0x20:
+                        need_bs = True
+                    lim = min(max_k, hlen - after)
+                    for k in range(1, lim + 1):
+                        sub = hay[after : after + k]
+                        cands = (sub,)
+                        if any(ch in '"\\\n\r\t\b\f' or ord(ch) < 0x20 for ch in sub):
+                            cands = (json.dumps(sub, ensure_ascii=False)[1:-1],)
+                        for tok_txt in cands:
+                            tids = t2i.get(tok_txt)
+                            if tids:
+                                for tid in tids:
+                                    if tid not in seen_tids and grammar.advance(state, tok_txt) is not None:
+                                        picked.append(tid)
+                                        seen_tids.add(tid)
+                            for tail in close_tails:
+                                merged = tok_txt + tail
+                                mtids = t2i.get(merged)
+                                if mtids:
+                                    for tid in mtids:
+                                        if tid not in seen_tids and grammar.advance(state, merged) is not None:
+                                            picked.append(tid)
+                                            seen_tids.add(tid)
+            if need_bs:
+                if specific_mut is None:
+                    specific_mut = set(specific)
+                specific_mut.add("\\")
+        iter_specific = specific_mut if specific_mut is not None else specific
 
         if any_safe_str:
             if self.safe_str_char_ids.size:
@@ -1064,7 +1235,7 @@ class TokenMaskCache:
                         picked.append(tid)
                         seen_tids.add(tid)
 
-        for ch in specific:
+        for ch in iter_specific:
             if any_safe_str and ch in ('"', "\\"):
                 # Tokens starting with '"' or '\\' are already covered by str_special / str_special_by_suffix
                 # unless another non-string branch also accepts them with control chars, which str_special includes too
