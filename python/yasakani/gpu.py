@@ -745,17 +745,19 @@ def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subproces
                 if gpus:
                     return gpus
                 break
-    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless ROCm/Vulkan discovery is configured.
-    if ("YASAKANI_NVIDIA_SMI" in env and not exe
-            and "YASAKANI_ROCM_SMI" not in env
-            and "YASAKANI_AMD_SMI" not in env
-            and "YASAKANI_ROCM_SYSFS" not in env
-            and "YASAKANI_VULKANINFO" not in env):
-        return None
-    rocm = query_rocm(env, run=run, timeout=timeout)
-    if rocm:
-        return rocm
-    return query_vulkan(env, run=run, timeout=timeout)
+    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless a specific ROCm/Vulkan backend is enabled.
+    def _opt_enabled(key: str) -> bool:
+        val = (env.get(key) or "").strip()
+        return bool(val) and val.lower() != "none"
+
+    nv_disabled = "YASAKANI_NVIDIA_SMI" in env and not exe
+    if not nv_disabled or _opt_enabled("YASAKANI_ROCM_SMI") or _opt_enabled("YASAKANI_AMD_SMI") or _opt_enabled("YASAKANI_ROCM_SYSFS"):
+        rocm = query_rocm(env, run=run, timeout=timeout)
+        if rocm:
+            return rocm
+    if not nv_disabled or _opt_enabled("YASAKANI_VULKANINFO") or _opt_enabled("HK_SYSMEM"):
+        return query_vulkan(env, run=run, timeout=timeout)
+    return None
 
 
 @dataclass
