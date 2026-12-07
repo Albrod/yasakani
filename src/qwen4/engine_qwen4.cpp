@@ -282,13 +282,16 @@ float* EngineQwen4::upload_f16_as_tau(const Yqk4Container& c, const std::string&
   const size_t count = e.bytes / sizeof(uint16_t);
   uint16_t* tmp = nullptr;
   ck(cudaMalloc(&tmp, std::max<size_t>(e.bytes, 256)), "tmp f16 sc");
+  struct TmpFree {  // also on the error path below, which a failed load now survives
+    uint16_t*& p;
+    ~TmpFree() { if (p) cudaFree(p); }
+  } tmp_free{tmp};
   // Copy on the same stream as the kernel that reads it: a cudaMemcpy from pageable (mmapped) memory may return
   // before the DMA completes, and st_ is non-blocking, so it is not ordered after the legacy-stream copy.
   ck(q4_h2d_staged(tmp, c.ptr(sc_name), e.bytes, st_), sc_name.c_str());
   float* d_tau = static_cast<float*>(alloc_gpu(count * sizeof(float)));
   launch_q4_f16_to_tau(tmp, gamma_K, d_tau, count, st_);
   ck(cudaStreamSynchronize(st_), "f16_to_tau sync");
-  cudaFree(tmp);
   return d_tau;
 }
 
@@ -392,6 +395,9 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
                          int max_ctx, bool use_rotg4, const std::string& dflash2_path,
                          int ple_mode_req)
     : max_ctx_(max_ctx), use_rotg4_(use_rotg4) {
+  // A constructor that throws does not run the destructor: free what was reserved so far, so that the caller can load again
+  // in the same process on the memory it had before (for example with a shorter context).
+  try {
   {  // a saved conversation state only serves this load (q4_state_blob.hpp)
     std::random_device rd;
     instance_id_ = (uint64_t(rd()) << 32) ^ uint64_t(rd()) ^
@@ -1023,10 +1029,26 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   std::fflush(stdout);
 #if defined(YSKN_HIP_RDNA4)
   g_q4_live_engines_rdna4.fetch_add(1, std::memory_order_relaxed);
+  counted_live_rdna4_ = true;  // release_all() only gives back what was counted (a failed load never was)
 #endif
+  } catch (...) {
+    // Clean up and rethrow; this does not make the failure recoverable.  The synchronize keeps already queued work
+    // from touching memory that is about to be freed; a sticky CUDA error stays in the context either way.
+    (void)cudaDeviceSynchronize();
+    (void)cudaGetLastError();
+    try {
+      release_all();
+    } catch (...) {
+      // Keep the original exception.
+    }
+    throw;
+  }
 }
 
-EngineQwen4::~EngineQwen4() {
+EngineQwen4::~EngineQwen4() { release_all(); }
+
+// Everything the constructor or a later call may have reserved; safe on a half-built engine and safe to call twice.
+void EngineQwen4::release_all() {
   if (hybrid_.debug_log() && hybrid_.stats().total_rounds > 0) {
     hybrid_.print_stats(stderr);
   }
@@ -1043,31 +1065,39 @@ EngineQwen4::~EngineQwen4() {
   moe_lnord_ws_.free_all();
   q4_gdn_chunk_destroy(gdn_wy_);
   gdn_wy_ = nullptr;
-  if (h_spec_logits_) cudaFreeHost(h_spec_logits_);
-  if (h_ver_pin_) cudaFreeHost(h_ver_pin_);
-  if (h_ple_stage_f32_) cudaFreeHost(h_ple_stage_f32_);
-  if (h_ple_stage_h_) cudaFreeHost(h_ple_stage_h_);
-  if (h_ple_pinned_) cudaFreeHost(h_ple_pinned_);
+  if (h_spec_logits_) { cudaFreeHost(h_spec_logits_); h_spec_logits_ = nullptr; }
+  if (h_ver_pin_) { cudaFreeHost(h_ver_pin_); h_ver_pin_ = nullptr; }
+  if (h_ple_stage_f32_) { cudaFreeHost(h_ple_stage_f32_); h_ple_stage_f32_ = nullptr; }
+  if (h_ple_stage_h_) { cudaFreeHost(h_ple_stage_h_); h_ple_stage_h_ = nullptr; }
+  if (h_ple_pinned_) { cudaFreeHost(h_ple_pinned_); h_ple_pinned_ = nullptr; }
   ple_mmap_.close();
 #if defined(YSKN_HIP_RDNA4)
   if (st_) cudaStreamSynchronize(st_);
   if (st_ple_) cudaStreamSynchronize(st_ple_);
-  const bool free_fp8_scratch = (g_q4_live_engines_rdna4.fetch_sub(1, std::memory_order_acq_rel) <= 1);
-  q4_fp8_cache_release_ptrs(gpu_allocs_.data(), gpu_allocs_.size(), free_fp8_scratch);
-  if (d_qsa_predec_k_) cudaFree(d_qsa_predec_k_);
-  if (d_qsa_predec_v_) cudaFree(d_qsa_predec_v_);
-  if (d_qsa_predec_mask_) cudaFree(d_qsa_predec_mask_);
+  if (counted_live_rdna4_) {
+    counted_live_rdna4_ = false;
+    const bool free_fp8_scratch = (g_q4_live_engines_rdna4.fetch_sub(1, std::memory_order_acq_rel) <= 1);
+    q4_fp8_cache_release_ptrs(gpu_allocs_.data(), gpu_allocs_.size(), free_fp8_scratch);
+  } else {
+    // Failed load: drop the FP8 copies of our own weights, keep the shared scratch other live engines may use.
+    q4_fp8_cache_release_ptrs(gpu_allocs_.data(), gpu_allocs_.size(), false);
+  }
+  if (d_qsa_predec_k_) { cudaFree(d_qsa_predec_k_); d_qsa_predec_k_ = nullptr; }
+  if (d_qsa_predec_v_) { cudaFree(d_qsa_predec_v_); d_qsa_predec_v_ = nullptr; }
+  if (d_qsa_predec_mask_) { cudaFree(d_qsa_predec_mask_); d_qsa_predec_mask_ = nullptr; }
 #endif
   for (void* p : gpu_allocs_) cudaFree(p);
+  gpu_allocs_.clear();
+  vram_alloc_ = 0;
 #if defined(YSKN_HIP_RDNA4)
-  if (ev_pf_chunk_[0]) cudaEventDestroy(ev_pf_chunk_[0]);
-  if (ev_pf_chunk_[1]) cudaEventDestroy(ev_pf_chunk_[1]);
+  if (ev_pf_chunk_[0]) { cudaEventDestroy(ev_pf_chunk_[0]); ev_pf_chunk_[0] = nullptr; }
+  if (ev_pf_chunk_[1]) { cudaEventDestroy(ev_pf_chunk_[1]); ev_pf_chunk_[1] = nullptr; }
 #endif
-  if (ev_ple_stage_done_) cudaEventDestroy(ev_ple_stage_done_);
-  if (ev_ple_start_) cudaEventDestroy(ev_ple_start_);
-  if (ev_ple_done_) cudaEventDestroy(ev_ple_done_);
-  if (st_ple_) cudaStreamDestroy(st_ple_);
-  if (st_) cudaStreamDestroy(st_);
+  if (ev_ple_stage_done_) { cudaEventDestroy(ev_ple_stage_done_); ev_ple_stage_done_ = nullptr; }
+  if (ev_ple_start_) { cudaEventDestroy(ev_ple_start_); ev_ple_start_ = nullptr; }
+  if (ev_ple_done_) { cudaEventDestroy(ev_ple_done_); ev_ple_done_ = nullptr; }
+  if (st_ple_) { cudaStreamDestroy(st_ple_); st_ple_ = nullptr; }
+  if (st_) { cudaStreamDestroy(st_); st_ = nullptr; }
 }
 
 void EngineQwen4::set_loop_omega(float omega) {

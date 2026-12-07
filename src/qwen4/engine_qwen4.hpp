@@ -1715,6 +1715,9 @@ class EngineQwen4 {
   }
 
  private:
+  // Frees everything the constructor or a later call reserved (idempotent); used by the destructor and by a
+  // constructor that throws.  Not part of the API: the engine is unusable afterwards.
+  void release_all();
   void* alloc_gpu(size_t bytes);
   float* upload_f32(const Yqk4Container& c, const std::string& name);
   const int8_t* get_lnord_sign(int n, int offset);
@@ -1804,6 +1807,7 @@ class EngineQwen4 {
   cudaEvent_t ev_ple_done_ = nullptr;
 #if defined(YSKN_HIP_RDNA4)
   cudaEvent_t ev_pf_chunk_[2] = {nullptr, nullptr};
+  bool counted_live_rdna4_ = false;  // set once the constructor finished and counted this engine
 #endif
   std::vector<void*> gpu_allocs_;
 
