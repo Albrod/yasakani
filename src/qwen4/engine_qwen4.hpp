@@ -253,6 +253,216 @@ class PromptNgramLookup {
     return false;
   }
 
+  // Longest-match-first with minimum contiguous match length `min_match` (TensorFold patch 0010 enter_match=8, Apache-2.0).
+  // Uses the existing 5-gram hash table and extends backward up to 32 tokens to reject coincidental short/indentation hits
+  // and pick the true longest match when identical short n-grams repeat across a file.
+  bool find_match_longest(int32_t frontier_tok, int min_match, int min_cand, int max_draft,
+                          int32_t* out_cands, int& out_n_cand, int& out_match_len,
+                          uint64_t& out_pattern_key, int& out_match_pos,
+                          int limit_pos = -1, int prefer_near = -1) const noexcept {
+    out_n_cand = 0;
+    out_match_len = 0;
+    out_pattern_key = 0;
+    out_match_pos = -1;
+    const int L = static_cast<int>(tokens_.size());
+    const int lim = (limit_pos > 0 && limit_pos < L) ? limit_pos : L;
+    const int need_n = std::max(kMaxN, min_match);
+    if (L < need_n - 1 || max_draft <= 0 || min_cand <= 0 || !out_cands) return false;
+
+    int32_t q5[kMaxN];
+    for (int i = 0; i < kMaxN - 1; ++i) {
+      q5[i] = tokens_[static_cast<size_t>(L - (kMaxN - 1) + i)];
+    }
+    q5[kMaxN - 1] = frontier_tok;
+
+    const int t = kMaxN - kMinN;
+    const uint64_t h64 = hash_ngram(q5, kMaxN);
+    const uint32_t b = static_cast<uint32_t>(h64) & mask_;
+
+    int best_p = -1;
+    int best_mlen = need_n - 1;
+    bool best_near = false;
+    int steps = 0;
+    for (int p = head_[t][b]; p >= need_n - 1 && steps < kMaxProbe;
+         p = prev_[t][static_cast<size_t>(p)], ++steps) {
+      if (p >= lim) continue;
+      const int avail = (lim - 1) - p;
+      if (avail < min_cand) continue;
+      const int32_t* cand_pat = tokens_.data() + (p - kMaxN + 1);
+      bool eq = true;
+      for (int k = 0; k < kMaxN; ++k) {
+        if (cand_pat[k] != q5[k]) {
+          eq = false;
+          break;
+        }
+      }
+      if (!eq) continue;
+      int mlen = kMaxN;
+      const int max_ext = std::min(32, std::min(p + 1, L + 1));
+      while (mlen < max_ext &&
+             tokens_[static_cast<size_t>(p - mlen)] == tokens_[static_cast<size_t>(L - mlen)]) {
+        ++mlen;
+      }
+      if (mlen < need_n) continue;
+      const bool is_near = (prefer_near >= 0 && p >= prefer_near - 4 && p <= prefer_near + 64);
+      if (mlen > best_mlen || (mlen == best_mlen && is_near && !best_near)) {
+        best_mlen = mlen;
+        best_p = p;
+        best_near = is_near;
+        if (mlen >= 24 && (prefer_near < 0 || is_near)) break;
+      }
+    }
+    if (best_p < 0) return false;
+    const int avail = (lim - 1) - best_p;
+    const int n_cand = std::min(max_draft, avail);
+    for (int k = 0; k < n_cand; ++k) {
+      out_cands[k] = tokens_[static_cast<size_t>(best_p + 1 + k)];
+    }
+    out_n_cand = n_cand;
+    out_match_len = best_mlen;
+    out_pattern_key = h64 ^ (static_cast<uint64_t>(std::min(best_mlen, 63)) << 56);
+    out_match_pos = best_p;
+    return true;
+  }
+
+  // Hybrid copy-tail & local cursor-resume matching adapted from TensorFold patch 0010 (Apache-2.0).
+  // Query suffix is the tail of `[tokens_, suffix[0..suf_len-1]]`, requiring >= `min_match` (default 8) contiguous tokens.
+  bool find_match_tail(const int32_t* suffix, int suf_len, int min_cand, int max_cand,
+                       int32_t* out_cands, int& out_n_cand, int& out_match_pos,
+                       int min_match = 8, int limit_pos = -1) const noexcept {
+    out_n_cand = 0;
+    out_match_pos = -1;
+    const int L = static_cast<int>(tokens_.size());
+    const int lim = (limit_pos > 0 && limit_pos < L) ? limit_pos : L;
+    const int need_n = std::max(kMaxN, min_match);
+    if (!suffix || suf_len <= 0 || L + suf_len < need_n || max_cand <= 0 || min_cand <= 0 || !out_cands) {
+      return false;
+    }
+    auto joined_at = [&](int vpos) -> int32_t {
+      return (vpos < L) ? tokens_[static_cast<size_t>(vpos)] : suffix[vpos - L];
+    };
+    const int tot = L + suf_len;
+    int32_t q5[kMaxN];
+    for (int i = 0; i < kMaxN; ++i) q5[i] = joined_at(tot - kMaxN + i);
+
+    const int t = kMaxN - kMinN;
+    const uint64_t h64 = hash_ngram(q5, kMaxN);
+    const uint32_t b = static_cast<uint32_t>(h64) & mask_;
+
+    int best_p = -1;
+    int best_mlen = need_n - 1;
+    int steps = 0;
+    for (int p = head_[t][b]; p >= need_n - 1 && steps < kMaxProbe;
+         p = prev_[t][static_cast<size_t>(p)], ++steps) {
+      if (p >= lim) continue;
+      const int avail = (lim - 1) - p;
+      if (avail < min_cand) continue;
+      const int32_t* cand_pat = tokens_.data() + (p - kMaxN + 1);
+      bool eq = true;
+      for (int k = 0; k < kMaxN; ++k) {
+        if (cand_pat[k] != q5[k]) {
+          eq = false;
+          break;
+        }
+      }
+      if (!eq) continue;
+      int mlen = kMaxN;
+      const int max_ext = std::min(32, std::min(p + 1, tot));
+      while (mlen < max_ext &&
+             tokens_[static_cast<size_t>(p - mlen)] == joined_at(tot - 1 - mlen)) {
+        ++mlen;
+      }
+      if (mlen > best_mlen) {
+        best_mlen = mlen;
+        best_p = p;
+        if (mlen >= 24) break;
+      }
+    }
+    if (best_p < 0) return false;
+    const int avail = (lim - 1) - best_p;
+    const int n_cand = std::min(max_cand, avail);
+    for (int k = 0; k < n_cand; ++k) {
+      out_cands[k] = tokens_[static_cast<size_t>(best_p + 1 + k)];
+    }
+    out_n_cand = n_cand;
+    out_match_pos = best_p;
+    return true;
+  }
+
+  // Local cursor prefix resume: when a copy streak just broke at a 1-token edit (e.g. rename),
+  // check if `dfl[0..match_len-1]` already re-enters the source within `[broke_src .. broke_src + max_reach]`.
+  // If so, return a full agreed whole-copy continuation starting at `q` (`match_pos = q - 1`).
+  bool try_resume_prefix(int broke_src, int limit_pos, const int32_t* dfl, int n_dfl,
+                         int min_cand, int max_cand, int32_t* out_cands, int& out_n_cand,
+                         int& out_match_pos, int match_len = 3, int max_reach = 24) const noexcept {
+    out_n_cand = 0;
+    out_match_pos = -1;
+    const int L = static_cast<int>(tokens_.size());
+    const int lim = std::min(L, limit_pos);
+    if (!dfl || n_dfl < match_len || broke_src < 0 || lim <= broke_src + min_cand ||
+        max_cand < min_cand || min_cand < match_len || !out_cands) {
+      return false;
+    }
+    const int q_beg = std::max(1, broke_src);
+    const int q_end = std::min(broke_src + max_reach, lim - min_cand);
+    for (int q = q_beg; q <= q_end; ++q) {
+      bool eq = true;
+      for (int k = 0; k < match_len; ++k) {
+        if (tokens_[static_cast<size_t>(q + k)] != dfl[k]) {
+          eq = false;
+          break;
+        }
+      }
+      if (!eq) continue;
+      const int avail = lim - q;
+      const int n_cand = std::min(max_cand, avail);
+      for (int k = 0; k < n_cand; ++k) {
+        out_cands[k] = tokens_[static_cast<size_t>(q + k)];
+      }
+      out_n_cand = n_cand;
+      out_match_pos = q - 1;
+      return true;
+    }
+    return false;
+  }
+
+  // Local cursor resume: scan `[broke_src .. min(broke_src + max_reach, limit_pos - 1)]` for an exact
+  // `match_len`-token match (default 3) against the end of `[tokens_, suffix[0..suf_len-1]]` (O(reach), 0 extra hash tables).
+  bool try_resume(int broke_src, int limit_pos, const int32_t* suffix, int suf_len,
+                  int min_cand, int max_cand, int32_t* out_cands, int& out_n_cand,
+                  int& out_match_pos, int match_len = 3, int max_reach = 48) const noexcept {
+    out_n_cand = 0;
+    out_match_pos = -1;
+    const int L = static_cast<int>(tokens_.size());
+    const int lim = std::min(L, limit_pos);
+    if (!suffix || suf_len < match_len || broke_src < 0 || lim <= broke_src + min_cand ||
+        max_cand <= 0 || min_cand <= 0 || !out_cands) {
+      return false;
+    }
+    const int32_t* pat = suffix + (suf_len - match_len);
+    const int p_beg = std::max(match_len - 1, broke_src);
+    const int p_end = std::min(broke_src + max_reach, lim - 1 - min_cand);
+    for (int p = p_beg; p <= p_end; ++p) {
+      bool eq = true;
+      for (int k = 0; k < match_len; ++k) {
+        if (tokens_[static_cast<size_t>(p - match_len + 1 + k)] != pat[k]) {
+          eq = false;
+          break;
+        }
+      }
+      if (!eq) continue;
+      const int avail = (lim - 1) - p;
+      const int n_cand = std::min(max_cand, avail);
+      for (int k = 0; k < n_cand; ++k) {
+        out_cands[k] = tokens_[static_cast<size_t>(p + 1 + k)];
+      }
+      out_n_cand = n_cand;
+      out_match_pos = p;
+      return true;
+    }
+    return false;
+  }
+
  private:
   void ensure_capacity_for(size_t target_tokens) {
     uint32_t cur_cap = static_cast<uint32_t>(head_[kNumTables - 1].size());
@@ -315,7 +525,11 @@ class HybridSpecController {
       const int v = std::atoi(mn);
       if (v >= PromptNgramLookup::kMinN && v <= PromptNgramLookup::kMaxN) min_ngram_ = v;
     }
+#if defined(YSKN_HIP_RDNA4)
+    min_hist_ = 300;
+#else
     min_hist_ = 384;
+#endif
     if (const char* mh = std::getenv("YSKN_Q4_LOOKUP_MIN_HIST")) {
       const int v = std::atoi(mh);
       if (v >= 0) min_hist_ = v;
@@ -427,6 +641,7 @@ class HybridSpecController {
     guards_ = gd;
     global_cooldown_ = i32[7];
     consec_global_zero_ = i32[8];
+    clear_copy_cursor();
     return true;
   }
 
@@ -546,6 +761,179 @@ class HybridSpecController {
     stats_.dflash_acc_ema = 0.75 * stats_.dflash_acc_ema + 0.25 * static_cast<double>(a);
   }
 
+#if defined(YSKN_HIP_RDNA4)
+  // TensorFold patch 0010 hybrid copy/DFlash2 helpers (Apache-2.0):
+  //   1) Active verbatim streak -> bypass DFlash2 with up to 15 copied drafts (M=16).
+  //   2) DFlash2-first -> copy_agree=1 upgrades to up to 15 whole-copy drafts only when copy[0] == dflash[0].
+  //   3) Otherwise try_resume(3, reach=48) or 5-gram copy_tail appends 3..8 copied tokens onto dflash[0..6] -> M=16.
+  bool in_copy_streak() const noexcept { return copy_streak_; }
+  int copy_cursor_src() const noexcept { return copy_cursor_src_; }
+
+  bool try_streak_copy(int32_t frontier_tok, int min_cand, int max_draft,
+                       int32_t* out_cands, HybridProposal& prop) {
+    prop = HybridProposal{};
+    if (!enabled_ || !copy_streak_ || max_draft < min_cand || lookup_.size() < min_hist_) return false;
+    const auto& toks = lookup_.tokens();
+    const int lim = std::min(static_cast<int>(toks.size()), copy_cursor_dest_);
+    if (copy_cursor_src_ >= 0 && copy_cursor_src_ < lim && toks[static_cast<size_t>(copy_cursor_src_)] == frontier_tok) {
+      const int avail = (lim - 1) - copy_cursor_src_;
+      if (avail >= min_cand) {
+        const int n_cand = std::min(max_draft, avail);
+        for (int k = 0; k < n_cand; ++k) {
+          out_cands[k] = toks[static_cast<size_t>(copy_cursor_src_ + 1 + k)];
+        }
+        stats_.total_rounds++;
+        stats_.lookup_queries++;
+        stats_.lookup_hits++;
+        stats_.lookup_n5_hits++;
+        prop.used_lookup = true;
+        prop.n_cand = n_cand;
+        prop.match_n = 5;
+        prop.match_pos = copy_cursor_src_;
+        prop.pattern_key = 0;
+        return true;
+      }
+    }
+    // Bonus token diverged (e.g. hit an edit): leave copy_cursor_src_ intact so DFlash2 + try_resume_prefix bridges it
+    copy_streak_ = false;
+    return false;
+  }
+
+  bool peek_whole_copy(int32_t frontier_tok, int min_cand, int max_draft,
+                       int32_t* out_cands, HybridProposal& prop) const noexcept {
+    prop = HybridProposal{};
+    if (!enabled_ || max_draft < min_cand || lookup_.size() < min_hist_) return false;
+    int n_cand = 0, match_len = 0, match_pos = -1;
+    uint64_t pkey = 0;
+    const int lim = (copy_cursor_src_ >= 0 && copy_cursor_dest_ > 0) ? copy_cursor_dest_ : -1;
+    if (!lookup_.find_match_longest(frontier_tok, /*min_match=*/8, min_cand, max_draft, out_cands,
+                                    n_cand, match_len, pkey, match_pos, lim, copy_cursor_src_)) {
+      return false;
+    }
+    prop.used_lookup = true;
+    prop.n_cand = n_cand;
+    prop.match_n = 5;
+    prop.match_pos = match_pos;
+    prop.pattern_key = pkey;
+    return true;
+  }
+
+  bool try_resume_whole_copy(const int32_t* dflash_toks, int n_dfl, int min_cand, int max_draft,
+                             int32_t* out_cands, HybridProposal& prop) noexcept {
+    prop = HybridProposal{};
+    if (!enabled_ || copy_cursor_src_ < 0 || !dflash_toks || n_dfl < 3 || max_draft < min_cand) return false;
+    int n_cand = 0, match_pos = -1;
+    if (!lookup_.try_resume_prefix(copy_cursor_src_, copy_cursor_dest_, dflash_toks, n_dfl,
+                                   min_cand, max_draft, out_cands, n_cand, match_pos, 3, 24)) {
+      return false;
+    }
+    prop.used_lookup = true;
+    prop.n_cand = n_cand;
+    prop.match_n = 5;
+    prop.match_pos = match_pos;
+    prop.pattern_key = 0;
+    record_whole_copy_hit(prop);
+    return true;
+  }
+
+  void record_whole_copy_hit(const HybridProposal& prop) noexcept {
+    stats_.total_rounds++;
+    stats_.lookup_queries++;
+    stats_.lookup_hits++;
+    if (prop.match_n == 5) stats_.lookup_n5_hits++;
+  }
+
+  bool try_whole_copy_agree(int32_t frontier_tok, int32_t dflash0, int min_cand, int max_draft,
+                            int32_t* out_cands, HybridProposal& prop) {
+    if (!peek_whole_copy(frontier_tok, min_cand, max_draft, out_cands, prop)) return false;
+    if (out_cands[0] != dflash0) { prop = HybridProposal{}; return false; }
+    record_whole_copy_hit(prop);
+    return true;
+  }
+
+  bool try_copy_tail_or_resume(int32_t frontier_tok, const int32_t* dflash_toks, int n_dfl,
+                               int min_tail, int max_tail, int32_t* out_tail,
+                               int& out_n_tail, int& out_match_pos, bool& out_resumed) {
+    out_n_tail = 0;
+    out_match_pos = -1;
+    out_resumed = false;
+    if (!enabled_ || !dflash_toks || n_dfl <= 0 || max_tail < min_tail || lookup_.size() < min_hist_) {
+      return false;
+    }
+    int32_t suf[8];
+    suf[0] = frontier_tok;
+    const int use_dfl = std::min(7, n_dfl);
+    for (int i = 0; i < use_dfl; ++i) suf[1 + i] = dflash_toks[i];
+    if (copy_cursor_src_ >= 0 &&
+        lookup_.try_resume(copy_cursor_src_, copy_cursor_dest_, suf, 1 + use_dfl,
+                           min_tail, max_tail, out_tail, out_n_tail, out_match_pos, 3, 48)) {
+      out_resumed = true;
+      return true;
+    }
+    return lookup_.find_match_tail(suf, 1 + use_dfl, min_tail, max_tail,
+                                   out_tail, out_n_tail, out_match_pos, /*min_match=*/8,
+                                   (copy_cursor_src_ >= 0 && copy_cursor_dest_ > 0) ? copy_cursor_dest_ : -1);
+  }
+
+  // mode: 0=plain_dflash, 1=whole_copy (streak or agree), 2=copy_tail_or_resume (prefix=7 dflash)
+  void observe_hybrid_round(int mode, int match_pos, bool was_resumed,
+                            int n_dfl_prefix, int n_drafted, int n_accepted, bool hit_stop) {
+    const int L_before = lookup_.size();
+    if (mode == 1) {
+      stats_.lookup_drafted_toks += static_cast<uint64_t>(std::max(0, n_drafted));
+      stats_.lookup_accepted_toks += static_cast<uint64_t>(std::max(0, n_accepted));
+      stats_.accept_ema = 0.75 * stats_.accept_ema + 0.25 * static_cast<double>(std::max(0, n_accepted));
+      if (copy_cursor_src_ < 0 || match_pos < copy_cursor_src_ - 4 || match_pos > copy_cursor_src_ + 64) {
+        copy_cursor_dest_ = L_before;
+      }
+      if (n_accepted == n_drafted && !hit_stop && n_drafted >= 6) {
+        copy_cursor_src_ = match_pos + n_accepted + 1;
+        copy_streak_ = true;
+        cursor_misses_ = 0;
+      } else if (n_accepted > 0) {
+        copy_cursor_src_ = match_pos + n_accepted + 1;
+        copy_streak_ = false;
+        cursor_misses_ = 0;
+      } else {
+        copy_streak_ = false;
+        copy_cursor_src_ = -1;
+        cursor_misses_ = 0;
+      }
+    } else if (mode == 2) {
+      stats_.total_rounds++;
+      observe_dflash_result(n_drafted, n_accepted);
+      if (!was_resumed || copy_cursor_dest_ <= 0) {
+        copy_cursor_dest_ = L_before;
+      }
+      const int n_tail_drafted = std::max(0, n_drafted - n_dfl_prefix);
+      const int n_tail_acc = std::max(0, n_accepted - n_dfl_prefix);
+      if (n_accepted == n_drafted && !hit_stop && n_tail_drafted >= 2) {
+        copy_cursor_src_ = match_pos + n_tail_acc + 1;
+        copy_streak_ = true;
+        cursor_misses_ = 0;
+      } else if (n_accepted >= n_dfl_prefix) {
+        copy_cursor_src_ = match_pos + n_tail_acc + 1;
+        copy_streak_ = false;
+        cursor_misses_ = 0;
+      } else {
+        copy_streak_ = false;
+        if (copy_cursor_src_ >= 0 && ++cursor_misses_ >= 3) {
+          copy_cursor_src_ = -1;
+          cursor_misses_ = 0;
+        }
+      }
+    } else {
+      stats_.total_rounds++;
+      observe_dflash_result(n_drafted, n_accepted);
+      copy_streak_ = false;
+      if (copy_cursor_src_ >= 0 && ++cursor_misses_ >= 3) {
+        copy_cursor_src_ = -1;
+        cursor_misses_ = 0;
+      }
+    }
+  }
+#endif
+
   void print_stats(FILE* fp = stdout) const {
     const double hit_pct = (stats_.total_rounds > 0)
                                ? (100.0 * double(stats_.lookup_hits) / double(stats_.total_rounds))
@@ -582,10 +970,18 @@ class HybridSpecController {
     uint8_t consec_zero = 0;
   };
 
+  void clear_copy_cursor() {
+    copy_cursor_src_ = -1;
+    copy_cursor_dest_ = 0;
+    copy_streak_ = false;
+    cursor_misses_ = 0;
+  }
+
   void clear_guards() {
     for (auto& g : guards_) g = PatternGuard{};
     consec_global_zero_ = 0;
     global_cooldown_ = 0;
+    clear_copy_cursor();
   }
 
   PromptNgramLookup lookup_{};
@@ -594,10 +990,18 @@ class HybridSpecController {
   bool enabled_ = true;
   int min_cand_ = 6;
   int min_ngram_ = 5;
+#if defined(YSKN_HIP_RDNA4)
+  int min_hist_ = 64;
+#else
   int min_hist_ = 384;
+#endif
   bool debug_log_ = false;
   int consec_global_zero_ = 0;
   int global_cooldown_ = 0;
+  int copy_cursor_src_ = -1;
+  int copy_cursor_dest_ = 0;
+  bool copy_streak_ = false;
+  int cursor_misses_ = 0;
 };
 
 // ============================================================================
@@ -1285,7 +1689,11 @@ class EngineQwen4 {
   }
   size_t vram_bytes() const {
     return vram_alloc_ + (dflash_ ? dflash_->vram_bytes() : 0u) + vision_vram_bytes() +
-           loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes();
+           loop_.adapter_bytes + loop_.scratch_bytes + steer_.vram_bytes()
+#if defined(YSKN_HIP_RDNA4)
+           + head_screen_.vram_bytes()
+#endif
+           ;
   }
   size_t fixed_state_bytes() const {
     const size_t extra_gdn = (n_gdn_total_ > n_gdn_base_) ? size_t(n_gdn_total_ - n_gdn_base_) : 0u;
@@ -1314,26 +1722,34 @@ class EngineQwen4 {
   Q4Weight upload_linear(const Yqk4Container& c, const std::string& name, bool has_rot_out = false);
 
   void run_linear(const Q4Weight& w, const float* x, const __half* x_h, float* y, int T, bool use_pdl,
-                  bool lnord_pre_rotated = false, bool q8_prepped = false);
+                  bool lnord_pre_rotated = false, bool q8_prepped = false, bool verify_mode = false);
   void run_hc_pre(const Q4Weight& down, const Q4Weight* inj_opt, const Q4Weight& up,
                   const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
                   float* x_out, __half* x_h_out, float* inj_out, int T, bool use_pdl,
-                  bool quant_x_q8 = false);
+                  bool quant_x_q8 = false, const float* inj_part4_opt = nullptr, bool use_hn_h = false,
+                  bool hn_fp8_in = false, bool verify_mode = false);
   void run_out_hc_combine(const Q4Weight& w_out, const float* act_f32, const __half* act_h,
                           const Q4HcCombineNormDesc& hc_desc, int T, bool use_pdl, bool act_prepped = false,
-                          int layer_idx = -1);
+                          int layer_idx = -1, bool verify_mode = false);
   void run_decoder_layer(int lid, const Q4LoopLayerSlot* extra_slot,
                          int T, bool verify_m8, bool sparse_now, int max_groups_cap,
                          bool use_pdl_hc, bool use_pdl_lin, bool pf_prof,
                          bool capture_dflash_tap,
                          const float* next_norm, float* next_Hn,
                          const int32_t* d_mrope_pos3,
-                         std::vector<LayerChecksum>* out_chk);
+                         std::vector<LayerChecksum>* out_chk,
+                         const uint16_t* next_w_inj = nullptr,
+                         bool next_hn_fp8 = false,
+                         bool allow_sh_overlap = true,
+                         bool attn_hc_pre_done = false,
+                         bool* next_attn_hc_done_out = nullptr);
   void forward_tokens(int T, bool need_logits, std::vector<LayerChecksum>* out_chk,
                       int sparse_gcap_override = -1, bool verify_m8 = false,
                       const int32_t* d_mrope_pos3 = nullptr,
                       const uint16_t* d_vis_bf16 = nullptr,
-                      const int32_t* d_vis_pos_idx = nullptr, int n_vis_toks = 0);
+                      const int32_t* d_vis_pos_idx = nullptr, int n_vis_toks = 0,
+                      bool lm_argmax_only = false,
+                      bool allow_sh_overlap = true);
   void ensure_verify_buffers();
   void ensure_spec_sampling_host_buf();
   void apply_suppress_host(float* logits) const noexcept;
@@ -1342,6 +1758,9 @@ class EngineQwen4 {
   void compute_slot_logits_to_host(int slot, float* h_out, bool apply_suppress = true);
   void commit_verify_tokens(const int32_t* ids_batch, int n_commit, int pos0);
   void ensure_commit_graph();
+#if defined(YSKN_HIP_RDNA4)
+  void ensure_commit_graph_m16();
+#endif
   void destroy_graph();
   void stage_ple_mmap_async(const int32_t* ids, int T);
   void materialize_logits();
@@ -1383,6 +1802,9 @@ class EngineQwen4 {
   cudaStream_t st_ple_ = nullptr;
   cudaEvent_t ev_ple_start_ = nullptr;
   cudaEvent_t ev_ple_done_ = nullptr;
+#if defined(YSKN_HIP_RDNA4)
+  cudaEvent_t ev_pf_chunk_[2] = {nullptr, nullptr};
+#endif
   std::vector<void*> gpu_allocs_;
 
   // Shared LNORD global LUTs (idx 0=K4, 1=K6, 2=K8) and cached H512 sign vectors
@@ -1416,12 +1838,18 @@ class EngineQwen4 {
   std::vector<std::vector<Q4LoopLayerSlot>> loop_slots_;  // [E][core_len], empty when !loop_.on
 
 #if defined(YSKN_HIP_RDNA4)
-  static constexpr int kTmax = 1024;
+  static constexpr int kTmax = 2048;
+  static constexpr int kVerMaxT = 16;
 #else
   static constexpr int kTmax = 512;
+  static constexpr int kVerMaxT = 8;
 #endif
   int32_t *d_ids_ = nullptr, *d_pos0_ = nullptr, *d_tok_out_ = nullptr;
   float *d_H_ = nullptr, *d_Hn_ = nullptr, *d_hc_lo_ = nullptr, *d_hc_inj_ = nullptr;
+#if defined(YSKN_HIP_RDNA4)
+  float* d_hc_inj_part4_ = nullptr;
+  float* d_hc_r_inv_ = nullptr;
+#endif
   __half *d_Hn_h_ = nullptr, *d_hc_lo_h_ = nullptr, *d_x_h_ = nullptr;
   __half *d_ple_emb_h_ = nullptr, *d_gout_h_ = nullptr, *d_qsa_out_h_ = nullptr, *d_moe_act_h_ = nullptr;
   __half* d_sh_act_h_ = nullptr;
@@ -1457,6 +1885,9 @@ class EngineQwen4 {
 
   // Turbo Workspaces
   Q4DenseTurboWorkspace dt_ws_{};
+#if defined(YSKN_HIP_RDNA4)
+  Q4HeadScreenTable head_screen_{};
+#endif
   Q4GdnChunkHandle* gdn_wy_ = nullptr;
   Q4MoeTurboWorkspace moe_turbo_ws_{};
   Q4MoeLnordWorkspace moe_lnord_ws_{};
@@ -1512,6 +1943,14 @@ class EngineQwen4 {
   bool vonly_sparse_ = false;
   int vonly_gcap_ = 0;
   int vonly_rope_delta_ = 0;
+
+#if defined(YSKN_HIP_RDNA4)
+  cudaGraphExec_t verify_only_graph_m16_ = nullptr;  // M=16 target Verify only (Hybrid copy streak / agree / copy_tail)
+  bool vonly16_sparse_ = false;
+  int vonly16_gcap_ = 0;
+  int vonly16_rope_delta_ = 0;
+  cudaGraphExec_t commit_graph_m16_ = nullptr;       // M=9..16 commit graph (2-half DFlash2 KV commit)
+#endif
 
   cudaGraphExec_t commit_graph_ = nullptr;  // single device-parameterized parallel (target || dflash_kv) DAG!
 };

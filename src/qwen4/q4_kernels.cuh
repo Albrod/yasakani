@@ -57,7 +57,28 @@ void launch_q4_linear_q8_prepped(const Q4Weight& w, const int32_t* qx, const flo
 void launch_q4_hc_pre_prefill(const Q4Weight& down, const Q4Weight* inj_opt, const Q4Weight& up,
                               const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
                               float* lo_buf, __half* lo_h_buf, float* scratch_f32,
-                              float* x_out, __half* x_h_out, float* inj_out, int T, cudaStream_t s);
+                              float* x_out, __half* x_h_out, float* inj_out, int T, cudaStream_t s,
+                              int32_t* x_qx_out = nullptr, float* x_xsc_out = nullptr,
+                              const float* inj_part4_opt = nullptr, bool use_hn_h = false,
+                              bool hn_fp8_in = false);
+#if defined(YSKN_HIP_RDNA4)
+bool q4_hc_fp8_ensure_ready(const Q4Weight& down, const Q4Weight& up, cudaStream_t s);
+bool q4_fp8_weight_ensure_ready(const Q4Weight& w, cudaStream_t s);
+bool launch_q4_linear_fp8_f32_hip(const Q4Weight& w, const float* x,
+                                  uint8_t* x_fp8_buf, float* x_fp8_sc,
+                                  float* y, int T, cudaStream_t s,
+                                  bool add = false, bool fp8_prepped = false);
+void launch_q4_shared_swiglu_fp8_hip(const float* gu, uint8_t* x_fp8_out, float* x_fp8_sc_out,
+                                     int T, int I, bool contiguous_gu, cudaStream_t s);
+void launch_q4_gdn_norm_gate_fp8_hip(const float* core, const float* qkvz_12288, const float* raw_norm_w,
+                                     uint8_t* x_fp8_out, float* x_fp8_sc_out, int T, float eps, cudaStream_t s);
+void launch_q4_hc_pre_prefill_hdirect_hip(const Q4Weight& down, const Q4Weight& up,
+                                          const float* H_in, const float* w1p, const float* r_inv,
+                                          const int32_t* Hn_fp8_qx, const float* Hn_fp8_xsc,
+                                          const float* inj_part4, float* scratch_f32,
+                                          float* x_out, __half* x_h_out, float* inj_out,
+                                          int T, cudaStream_t s);
+#endif
 // Fast M=2..8 Tensor Core GEMM (NVFP4 FP16-TC m16n8k16, Q8_32 INT8-TC m16n8k32, BF16/MXFP8 BF16-TC m16n8k16)
 void launch_q4_linear_tc_m8(const Q4Weight& w, const float* x, const __half* x_h_opt,
                             const int32_t* qx_opt, const float* xsc_opt,
@@ -105,7 +126,9 @@ void launch_q4_argmax_batch(const float* logits, int V, int T, float* d_tmp_val,
 // Writes Hn (FP32), Hn_h (__half[T,8192]), and pre-quantized Q8_32 (Hn_qx[T,2048] int32 + Hn_xsc[T,256] float)!
 void launch_q4_hc_norm(const float* H, const float* w_norm_1plus,
                        float* Hn, __half* Hn_h, int32_t* Hn_qx, float* Hn_xsc,
-                       int T, int H_dim, int hc, float eps, cudaStream_t s);
+                       int T, int H_dim, int hc, float eps, cudaStream_t s,
+                       const uint16_t* next_w_inj = nullptr, float* inj_part4_out = nullptr,
+                       bool hn_fp8_out = false, float* r_inv_out = nullptr);
 // Fused HC down [256, 8192] (+ /4 + SiLU -> lo_f32 + lo_h) AND optional HC inj [4, 8192] (+ /4 + 2*Sigmoid)
 void launch_q4_hc_down_inj_act(const Q4Weight& down_w, const Q4Weight* inj_bf16_opt,
                                const float* Hn, const __half* Hn_h, const int32_t* Hn_qx, const float* Hn_xsc,
@@ -121,7 +144,10 @@ void launch_q4_hc_combine_norm(float* H, const float* y, const float* inj4,
                                const float* next_norm_1plus,
                                float* Hn_next, __half* Hn_h_next, int32_t* Hn_qx_next, float* Hn_xsc_next,
                                int T, int H_dim, int hc, float eps, cudaStream_t s,
-                               const float* y_part1_opt = nullptr);
+                               const float* y_part1_opt = nullptr,
+                               const uint16_t* next_w_inj = nullptr, float* inj_part4_out = nullptr,
+                               bool hn_fp8_out = false, float* r_inv_out = nullptr,
+                               const float* sh_out_opt = nullptr, const float* sh_g_opt = nullptr);
 void launch_q4_hc_post_down_inj(float* lo, __half* lo_h, float* inj_opt, int T, cudaStream_t s);
 void launch_q4_hc_post_up_mix(const float* gate_8192, const float* Hn,
                               float* x_out, __half* x_h_out, int T, cudaStream_t s);
@@ -162,7 +188,7 @@ void launch_q4_gdn_state(
 void launch_q4_gdn_commit_all(
     const float* q8_pool, const float* k8_pool, const float* v8_pool,
     const float* b8_pool, const float* g8_pool,
-    float* S_pool, const int32_t* d_n_commit, int n_gdn, cudaStream_t s);
+    float* S_pool, const int32_t* d_n_commit, int n_gdn, cudaStream_t s, int ver_max = 8);
 void launch_q4_gdn_conv_commit_all(
     const float* qkvz8_pool, float* conv_pool, const int32_t* d_n_commit, int n_gdn, cudaStream_t s);
 void launch_q4_gdn_prefill_chunk64(
@@ -179,6 +205,13 @@ void launch_q4_gdn_norm_gate_lnord_rot(
 void launch_q4_gdn_norm_gate_q8(
     const float* core, const float* qkvz_12288, const float* raw_norm_w,
     int32_t* qx_out, float* xsc_out, int T, float eps, cudaStream_t s);
+#if defined(YSKN_HIP_RDNA4)
+void launch_q4_gdn_m1_fused_q8_hip(
+    const float* qkvz, const float* ab, const float* conv_w, float* conv_state,
+    const float* A_log, const float* dt_bias, float* S_state,
+    const float* raw_norm_w, int32_t* qx_out, float* xsc_out,
+    uint32_t* qk_arrived, float eps, cudaStream_t s);
+#endif
 
 // ---- Qwen Sparse Attention + Indexer + RotG4-256 (`q4_qsa_rotg4.cu`) ----
 struct Q4QsaVerifyMeta {
@@ -204,12 +237,13 @@ void launch_q4_qsa_prep(
     float* idx_tail_k, int32_t* idx_tail_pos0, int32_t* idx_tail_len,
     cudaStream_t s,
     float* idx_tail_k_snap8 = nullptr, int32_t* idx_tail_meta_snap8 = nullptr,
-    const int32_t* d_mrope_pos3 = nullptr, int rope_delta = 0);
+    const int32_t* d_mrope_pos3 = nullptr, int rope_delta = 0,
+    const float* idx_split_opt = nullptr);
 
 void launch_q4_qsa_rotg4_snap_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_pos0,
-                                  int n_qsa, cudaStream_t s);
+                                  int n_qsa, cudaStream_t s, int ver_max = 8);
 void launch_q4_qsa_restore_all(const Q4QsaVerifyMeta* d_metas, const int32_t* d_pos0,
-                               const int32_t* d_n_commit, int n_qsa, cudaStream_t s);
+                               const int32_t* d_n_commit, int n_qsa, cudaStream_t s, int ver_max = 8);
 
 void launch_q4_qsa_index_select(
     const float* iq, const uint8_t* idx_kp_fp8, const float* idx_kp_sc,
@@ -224,7 +258,8 @@ void launch_q4_qsa_attn(
     float* part_m, float* part_l, float* part_o,
     float* out4096, __half* out4096_h, cudaStream_t s,
     uint16_t* k_dec_scratch = nullptr, uint16_t* v_dec_scratch = nullptr,
-    int host_ctx_len = 0, uint32_t* used_mask_scratch = nullptr);
+    int host_ctx_len = 0, uint32_t* used_mask_scratch = nullptr,
+    bool force_split = false);
 
 void q4_set_pdl_mask(int mask);
 int q4_get_pdl_mask();

@@ -247,11 +247,12 @@ if(YSKN_WITH_QWEN4)
       # src/hip/rdna4/rdna4_helpers.cuh) instead of the portable dp4a/FMA fallbacks.
       target_compile_definitions(q4_core PUBLIC YSKN_HIP_RDNA4=1)
       set(_YSKN_Q4_RDNA4_INCLUDE "-include;${CMAKE_SOURCE_DIR}/src/hip/qwen4/q4_hip.h")
+      set(_YSKN_Q4_RDNA4_FAST "-ffast-math")
       message(STATUS "YSKN_WITH_QWEN4: RDNA 4 WMMA kernels (src/hip/qwen4)")
     endif()
     set_source_files_properties(${YSKN_Q4_GPU_SRCS} PROPERTIES
       LANGUAGE CXX
-      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};${_YSKN_HIP_DEVLIB_FLAGS};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;${_YSKN_Q4_RDNA4_INCLUDE};-O3;-Wno-unused-result;${_HIP_ARCH_FLAGS}"
+      COMPILE_OPTIONS "-x;hip;--rocm-path=${ROCM_ROOT};${_YSKN_HIP_DEVLIB_FLAGS};-include;${CMAKE_SOURCE_DIR}/src/hip/compat/cuda_runtime.h;${_YSKN_Q4_RDNA4_INCLUDE};-O3;${_YSKN_Q4_RDNA4_FAST};-Wno-unused-result;${_HIP_ARCH_FLAGS}"
     )
     if(_YSKN_HIP_ALL_GFX12)
       # The host engine picks its kernels from the compute capability that q4_hip.h reports, so it is compiled the same way.

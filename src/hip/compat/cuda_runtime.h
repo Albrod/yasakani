@@ -311,6 +311,35 @@ __device__ __forceinline__ short __shfl_sync(unsigned /*mask*/, short v, int src
 }
 template <typename T>
 __device__ __forceinline__ T __shfl_xor_sync(unsigned /*mask*/, T v, int laneMask, int width = 32) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__GFX12__)
+  // gfx12 DPP / permlane16 / permlanex16 XOR shuffle (idea from TensorFold patch 0005, Apache-2.0).
+  if constexpr (sizeof(T) == 4) {
+    if (__builtin_constant_p(laneMask) && __builtin_constant_p(width) &&
+        (width == 32 || (width == 16 && laneMask <= 8) || (width == 8 && laneMask <= 4))) {
+      unsigned int u = __builtin_bit_cast(unsigned int, v);
+      if (laneMask == 1) {
+        u = static_cast<unsigned int>(__builtin_amdgcn_mov_dpp(static_cast<int>(u), 0xb1, 0xf, 0xf, true));
+        return __builtin_bit_cast(T, u);
+      }
+      if (laneMask == 2) {
+        u = static_cast<unsigned int>(__builtin_amdgcn_mov_dpp(static_cast<int>(u), 0x4e, 0xf, 0xf, true));
+        return __builtin_bit_cast(T, u);
+      }
+      if (laneMask == 4) {
+        u = __builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, true, false);
+        return __builtin_bit_cast(T, u);
+      }
+      if (laneMask == 8) {
+        u = __builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, true, false);
+        return __builtin_bit_cast(T, u);
+      }
+      if (laneMask == 16) {
+        u = __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, true, false);
+        return __builtin_bit_cast(T, u);
+      }
+    }
+  }
+#endif
   return __shfl_xor(v, laneMask, width);
 }
 __device__ __forceinline__ unsigned short __shfl_xor_sync(unsigned /*mask*/, unsigned short v, int laneMask, int width = 32) {
