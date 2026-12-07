@@ -1314,8 +1314,16 @@ def _make_qwen4_adapter_and_dialect(engine: Any, formatter: Any, vision: Any):
             force_answer_mode: bool = False,
             strip_g4_header: Optional[bool] = None,
         ) -> _Qwen4RunnerStream:
+            from .opencc_filter import should_convert_answer
+
             in_r = False if force_answer_mode else bool(prepared.in_reasoning)
-            return _Qwen4RunnerStream(self.tok, in_r, tools=params.tools, hidden_ids=eos_ids)
+            return _Qwen4RunnerStream(
+                self.tok,
+                in_r,
+                tools=params.tools,
+                hidden_ids=eos_ids,
+                convert_answer=should_convert_answer(params),
+            )
 
     class _Qwen4RunnerAdapter(Qwen4EngineAdapter):
         def __init__(self, eng: Any, *, vision: Any = None) -> None:

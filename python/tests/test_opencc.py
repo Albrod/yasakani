@@ -21,6 +21,7 @@ from yasakani.opencc_filter import (
     open_converter,
     parse_opencc_config,
     resolve_opencc_config,
+    should_convert_answer,
 )
 from yasakani.qwen4_tokenizer import (
     IM_END,
@@ -119,10 +120,13 @@ class OpenCCConfigAndFilterTests(unittest.TestCase):
         self.assertEqual(parse_opencc_config("s2tw"), "s2tw")
         self.assertEqual(parse_opencc_config("s2twp"), "s2twp")
         self.assertEqual(parse_opencc_config("/srv/custom.json"), "/srv/custom.json")
+        self.assertEqual(parse_opencc_config("/srv/OpenCC configs/custom.json"), "/srv/OpenCC configs/custom.json")
         with self.assertRaises(YasakaniError):
             parse_opencc_config("bogus")
         with self.assertRaises(YasakaniError):
             parse_opencc_config("bad config")
+        with self.assertRaises(YasakaniError):
+            parse_opencc_config("/srv/bad\tconfig.json")
 
         with mock.patch.dict(os.environ, {"YASAKANI_OPENCC": "s2tw"}):
             self.assertEqual(resolve_opencc_config(argparse.Namespace(opencc=None)), "s2tw")
@@ -147,6 +151,23 @@ class OpenCCConfigAndFilterTests(unittest.TestCase):
                 f = OpenCCStreamFilter(c)
                 out = "".join(f.feed(text[i : i + size]) for i in range(0, len(text), size)) + f.flush()
                 self.assertEqual(out, expected)
+
+    def test_custom_non_preset_dict_handles_mixed_script_keys(self):
+        class _CustomConv(_FakeGreedyConverter):
+            is_builtin_preset = False
+
+            def __init__(self):
+                super().__init__()
+                self.rules["学会"] = "學會"
+                self.rules["3D打印"] = "3D列印"
+                self._max_len = max(len(k) for k in self.rules)
+
+        conv = _CustomConv()
+        text = "后来学会3D打印。"
+        for size in (1, 2, 4):
+            filt = OpenCCStreamFilter(conv)
+            out = "".join(filt.feed(text[i : i + size]) for i in range(0, len(text), size)) + filt.flush()
+            self.assertEqual(out, "後來學會3D列印。")
 
 
 class StreamIntegrationTests(unittest.TestCase):
@@ -186,6 +207,25 @@ class StreamIntegrationTests(unittest.TestCase):
         st_raw = Qwen4OutputStream(tok, in_reasoning=False, opencc=False)
         raw_ev = st_raw.feed([7, 8, IM_END_ID], final=True)
         self.assertEqual("".join(v for k, v in raw_ev if k == "content"), "后山")
+
+        # tools=None (parse_tools=False): raw <tool_call>...</tool_call> stays verbatim while surrounding prose converts
+        st_no_tools = Qwen4OutputStream(tok, in_reasoning=False, tools=None)
+        ev_nt = st_no_tools.feed([4, 5, 6, 7, 8, TOOL_CALL_OPEN_ID, 9, TOOL_CALL_CLOSE_ID, 10, 11, IM_END_ID], final=True)
+        self.assertEqual(
+            "".join(v for k, v in ev_nt if k == "content"),
+            "皇后，後山<tool_call><function=read>\n<parameter=path>\n后山/碎发.txt\n</parameter>\n</function>\n</tool_call>極好",
+        )
+
+        # convert_answer=False (structured response_format) bypasses answer conversion while preserving reasoning
+        st_struct = Qwen4OutputStream(tok, in_reasoning=True, tools=None, convert_answer=False)
+        ev_st = st_struct.feed([1, 2, THINK_CLOSE_ID, 7, 8, IM_END_ID], final=True)
+        self.assertEqual("".join(v for k, v in ev_st if k == "reasoning"), "之後")
+        self.assertEqual("".join(v for k, v in ev_st if k == "content"), "后山")
+
+        self.assertFalse(should_convert_answer(types.SimpleNamespace(response_format={"type": "json_schema"})))
+        self.assertFalse(should_convert_answer(types.SimpleNamespace(response_format={"type": "json_object"})))
+        self.assertTrue(should_convert_answer(types.SimpleNamespace(response_format={"type": "text"})))
+        self.assertTrue(should_convert_answer(types.SimpleNamespace(response_format=None)))
 
     def test_textio_output_stream_preserves_tool_block_and_gemma4_header(self):
         pieces = {
@@ -264,6 +304,46 @@ class StreamIntegrationTests(unittest.TestCase):
         self.assertEqual("".join(v for k, v in ev if k == "content"), "後來")
         calls = [v for k, v in ev if k == "tool_call"]
         self.assertEqual(calls, [{"name": "read", "arguments": {"p": "后山/碎发"}}])
+
+        # pack mode with tools=False emits call block as content verbatim without OpenCC mutation
+        pack_pieces = {
+            200001: "<|message_model|>",
+            200008: "<|content_thinking|>",
+            200009: "<|content_text|>",
+            200010: "<|end_message|>",
+            200011: "<|content_invoke_tool_json|>",
+            1: "后",
+            2: "来",
+            4: '{"name":"read","args":{"p":"后山/碎发"}}',
+        }
+        pack_tok = _FakePackTok(pack_pieces)
+        pack_fmt = types.SimpleNamespace(
+            tok=pack_tok,
+            opencc=conv,
+            msg_model=200001,
+            think_start=200008,
+            content_text=200009,
+            im_end=200010,
+            model_end_sampling=200006,
+            tool_call_open=200011,
+            decode=pack_tok.decode,
+        )
+        st_pack = Inkling2BlockStream(pack_fmt, mode="pack", hidden_ids=(200006,), tools=False)
+        ev_pk = st_pack.feed([200001, 200009, 1, 2, 200010, 200001, 200011, 4, 200010], final=True)
+        self.assertEqual("".join(v for k, v in ev_pk if k == "content"), '後來{"name":"read","args":{"p":"后山/碎发"}}')
+
+        # OutputStream convert_answer=False keeps reasoning converted and answer untouched
+        out_fmt = types.SimpleNamespace(
+            tok=_FakePackTok({1: "之", 2: "后", 3: "</think>", 4: "后", 5: "山"}),
+            is_gemma4=False,
+            think_start=90,
+            think_end=3,
+            opencc=conv,
+        )
+        st_textio = OutputStream(out_fmt, in_reasoning=True, convert_answer=False)
+        ev_tio = st_textio.feed(np.array([1, 2, 3, 4, 5, IM_END_ID], dtype=np.int32), final=True)
+        self.assertEqual("".join(v for k, v in ev_tio if k == "reasoning"), "之後")
+        self.assertEqual("".join(v for k, v in ev_tio if k == "content"), "后山")
 
 
 class OpenCCCliValidationTests(unittest.TestCase):

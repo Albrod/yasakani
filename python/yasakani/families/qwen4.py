@@ -58,6 +58,7 @@ class _Qwen4OutputStreamAdapter(Qwen4OutputStream):
         tools: Optional[Sequence[dict]] = None,
         hidden_ids: Sequence[int] = EOS_IDS,
         strip_leading_answer_newlines: bool = False,
+        convert_answer: bool = True,
     ) -> None:
         super().__init__(
             tok,
@@ -65,6 +66,7 @@ class _Qwen4OutputStreamAdapter(Qwen4OutputStream):
             tools=tools,
             hidden_ids=hidden_ids,
             strip_leading_answer_newlines=strip_leading_answer_newlines,
+            convert_answer=convert_answer,
         )
         self.think_start_at: Optional[int] = None
 
@@ -461,12 +463,15 @@ class Qwen4Dialect:
         force_answer_mode: bool = False,
         strip_g4_header: Optional[bool] = None,
     ) -> _Qwen4OutputStreamAdapter:
+        from ..opencc_filter import should_convert_answer
+
         in_r = False if force_answer_mode else bool(prepared.in_reasoning)
         return _Qwen4OutputStreamAdapter(
             self.tok,
             in_r,
             tools=params.tools,
             hidden_ids=eos_ids,
+            convert_answer=should_convert_answer(params),
         )
 
     def create_tool_filter(self, params: ChatParams) -> Optional[Any]:

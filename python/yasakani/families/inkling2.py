@@ -200,11 +200,11 @@ class Inkling2BlockStream:
             if mode == "hf" or self.tools:
                 self.opens[self.t_call] = "call"
             else:
-                self.opens[self.t_call] = "content"
+                self.opens[self.t_call] = "raw_call"
 
         norm_start = start or ("content" if in_answer else "head")
         self.mode: str = "head" if norm_start == "free" else norm_start
-        if self.mode not in ("head", "content", "reasoning", "call", "idle"):
+        if self.mode not in ("head", "content", "reasoning", "call", "raw_call", "idle"):
             raise ValueError("unknown Inkling-2 stream start mode %r" % norm_start)
 
         self.dec = StreamDecoder(fmt.tok)
@@ -375,6 +375,10 @@ class Inkling2BlockStream:
         if tok in self.special:
             if self.mode in ("reasoning", "content"):
                 self._emit_text(out, self.mode, self.dec.flush(), final=True)
+            elif self.mode == "raw_call":
+                raw_tail = self.dec.flush()
+                if raw_tail:
+                    out.append(("content", raw_tail))
             elif self.mode == "call":
                 self._emit_call(out, allow_fallback=self.allow_malformed_fallback)
             if tok in self.opens:
@@ -406,6 +410,10 @@ class Inkling2BlockStream:
             piece = self.dec.push((tok,))
             if piece:
                 self._emit_text(out, self.mode, piece)
+        elif self.mode == "raw_call":
+            piece = self.dec.push((tok,))
+            if piece:
+                out.append(("content", piece))
         elif self.mode == "call":
             self.call_ids.append(tok)
         elif self.mode == "head":
@@ -430,6 +438,10 @@ class Inkling2BlockStream:
             self._emit_text(out, "reasoning", self.dec.flush(), final=True)
         elif self.mode in ("content", "idle"):
             self._emit_text(out, "content", self.dec.flush(), final=True)
+        elif self.mode == "raw_call":
+            raw_tail = self.dec.flush()
+            if raw_tail:
+                out.append(("content", raw_tail))
         elif self.mode == "call":
             allow_fb = False if self.stream_mode == "hf" else self.allow_malformed_fallback
             self._emit_call(out, allow_fallback=allow_fb)

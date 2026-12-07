@@ -238,7 +238,7 @@ class OutputStream:
     that completes some text.  Ids before the ``</think>`` id are the reasoning, ids after it the answer; stop ids are never shown."""
 
     def __init__(self, fmt: ChatFormatter, in_reasoning: bool, hidden_ids: Sequence[int] = EOS_IDS,
-                 *, g4_strip_header: Optional[bool] = None, opencc=None):
+                 *, g4_strip_header: Optional[bool] = None, opencc=None, convert_answer: bool = True):
         self.fmt = fmt
         self.in_reasoning = in_reasoning
         self.hidden = frozenset(int(i) for i in hidden_ids)
@@ -249,7 +249,7 @@ class OutputStream:
             from .opencc_filter import OpenCCStreamFilter
 
             self._reason_occ = OpenCCStreamFilter(conv)
-            self._answer_occ = _AnswerOpenCCGate(conv)
+            self._answer_occ = _AnswerOpenCCGate(conv) if convert_answer else None
         else:
             self._reason_occ = None
             self._answer_occ = None

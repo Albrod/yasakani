@@ -1250,6 +1250,7 @@ class Qwen4OutputStream:
         hidden_ids: Sequence[int] = EOS_IDS,
         strip_leading_answer_newlines: bool = False,
         opencc: Any = None,
+        convert_answer: bool = True,
     ):
         self.tok = tok
         self.in_reasoning = bool(in_reasoning)
@@ -1272,12 +1273,13 @@ class Qwen4OutputStream:
             from .opencc_filter import OpenCCStreamFilter
 
             self._reason_occ = OpenCCStreamFilter(conv)
-            self._answer_occ = OpenCCStreamFilter(conv)
+            self._answer_occ = OpenCCStreamFilter(conv) if convert_answer else None
         else:
             self._reason_occ = None
             self._answer_occ = None
 
         self._in_tool = False
+        self._in_raw_tool = False
         self._tool_buf: list[str] = []
         self._pending_ws = ""
         self._lead_answer = self.strip_leading_answer_newlines
@@ -1385,6 +1387,24 @@ class Qwen4OutputStream:
                 self._tool_buf.clear()
                 self._tool_dec = Qwen4StreamDecoder(self.tok)
                 return events
+        else:
+            if self._in_raw_tool:
+                if t == self.tool_close:
+                    raw_tail = self._tool_dec.flush() + TOOL_CALL_C
+                    events.append(("content", raw_tail))
+                    self._in_raw_tool = False
+                    return events
+                piece = self._tool_dec.push_id(t)
+                if piece:
+                    events.append(("content", piece))
+                return events
+            if t == self.tool_open:
+                ans_tail = self._answer_dec.flush()
+                self._emit_answer_text(ans_tail, events, final=True)
+                self._in_raw_tool = True
+                self._tool_dec = Qwen4StreamDecoder(self.tok)
+                events.append(("content", TOOL_CALL_O))
+                return events
 
         piece = self._answer_dec.push_id(t)
         if piece:
@@ -1408,6 +1428,11 @@ class Qwen4OutputStream:
             self._emit_reason_text(tail, events, final=True)
         elif self._in_tool:
             self._finish_tool_block(events, closed=False)
+        elif self._in_raw_tool:
+            raw_tail = self._tool_dec.flush()
+            if raw_tail:
+                events.append(("content", raw_tail))
+            self._in_raw_tool = False
         else:
             tail = self._answer_dec.flush()
             self._emit_answer_text(tail, events, final=True)

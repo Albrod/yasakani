@@ -67,7 +67,7 @@ def parse_opencc_config(value: Optional[str]) -> Optional[str]:
     lower = raw.lower()
     if lower in _NEUTRAL_VALUES:
         return None
-    if any(not ch.isprintable() or ch.isspace() for ch in raw):
+    if any(not ch.isprintable() or ch in "\r\n\t\v\f" for ch in raw):
         raise YasakaniError(
             "--opencc (or YASAKANI_OPENCC) must be 'none', an OpenCC config name (such as s2tw), or a .json path"
         )
@@ -192,11 +192,18 @@ def _resolve_config_spec(spec: str) -> str:
     return filename
 
 
+def should_convert_answer(params) -> bool:
+    """Return False for schema-constrained JSON responses so keys/enums stay intact."""
+    rf = getattr(params, "response_format", None)
+    return not (isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema"))
+
+
 class OpenCCConverter:
     """Thread-safe wrapper around ``libopencc`` (or Python ``opencc`` fallback)."""
 
     def __init__(self, config: str) -> None:
         self.config = config
+        self.is_builtin_preset = config in OPENCC_PRESETS
         self._lock = threading.Lock()
         self._lib = None
         self._handle = None
@@ -299,7 +306,13 @@ class OpenCCStreamFilter:
 
     def __init__(self, converter) -> None:
         self.converter = converter
+        self._builtin_preset = bool(getattr(converter, "is_builtin_preset", True))
         self._buf = ""
+
+    def _is_safe_boundary_char(self, ch: str) -> bool:
+        if self._builtin_preset:
+            return not _is_key_char(ch)
+        return ch.isspace() or ch in "。！？；\r\n"
 
     def feed(self, text: str) -> str:
         if not text:
@@ -309,16 +322,18 @@ class OpenCCStreamFilter:
 
         boundary = 0
         for index in range(len(buf) - 1, -1, -1):
-            if not _is_key_char(buf[index]):
+            if self._is_safe_boundary_char(buf[index]):
                 boundary = index + 1
                 break
         if boundary:
             piece = buf[:boundary]
-            out_parts.append(piece if piece.isascii() else self.converter.convert(piece))
+            out_parts.append(
+                piece if (self._builtin_preset and piece.isascii()) else self.converter.convert(piece)
+            )
             buf = buf[boundary:]
 
         while len(buf) >= _MAX_BUFFERED_CHARS:
-            if buf.isascii():
+            if self._builtin_preset and buf.isascii():
                 out_parts.append(buf[:-1])
                 buf = buf[-1:]
                 break
@@ -345,7 +360,7 @@ class OpenCCStreamFilter:
             return ""
         buf = self._buf
         self._buf = ""
-        if buf.isascii():
+        if self._builtin_preset and buf.isascii():
             return buf
         return self.converter.convert(buf)
 

@@ -45,8 +45,15 @@ class _TextOutputStreamAdapter:
         *,
         hidden_ids: Sequence[int] = EOS_IDS,
         g4_strip_header: Optional[bool] = None,
+        convert_answer: bool = True,
     ) -> None:
-        self._inner = OutputStream(fmt, in_reasoning, hidden_ids=hidden_ids, g4_strip_header=g4_strip_header)
+        self._inner = OutputStream(
+            fmt,
+            in_reasoning,
+            hidden_ids=hidden_ids,
+            g4_strip_header=g4_strip_header,
+            convert_answer=convert_answer,
+        )
         self._ids: List[int] = []
         self._flushed: bool = False
         self.reasoning_tokens: int = 0
@@ -384,12 +391,15 @@ class Qwen38Dialect:
         force_answer_mode: bool = False,
         strip_g4_header: Optional[bool] = None,
     ) -> _TextOutputStreamAdapter:
+        from ..opencc_filter import should_convert_answer
+
         in_r = False if force_answer_mode else bool(prepared.in_reasoning)
         return _TextOutputStreamAdapter(
             self.fmt,
             in_r,
             hidden_ids=eos_ids,
             g4_strip_header=strip_g4_header,
+            convert_answer=should_convert_answer(params),
         )
 
     def create_tool_filter(self, params: ChatParams) -> Optional[ToolCallFilter]:

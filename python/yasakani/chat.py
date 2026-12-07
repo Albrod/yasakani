@@ -262,15 +262,38 @@ def _make_chat_adapter_and_dialect(engine: Engine, fmt: ChatFormatter):
     from .families.qwen38 import LibYsknEngineAdapter, Qwen38Dialect, _TextOutputStreamAdapter
 
     class _ChatOutputStreamAdapter(_TextOutputStreamAdapter):
-        def __init__(self, fmt_, in_reasoning: bool, *, hidden_ids=EOS_IDS, g4_strip_header=None) -> None:
+        def __init__(
+            self,
+            fmt_,
+            in_reasoning: bool,
+            *,
+            hidden_ids=EOS_IDS,
+            g4_strip_header=None,
+            convert_answer: bool = True,
+        ) -> None:
             cls = OutputStream if OutputStream is not _ORIG_OUTPUT_STREAM else _textio.OutputStream
             if cls is _ORIG_OUTPUT_STREAM:
-                super().__init__(fmt_, in_reasoning, hidden_ids=hidden_ids, g4_strip_header=g4_strip_header)
+                super().__init__(
+                    fmt_,
+                    in_reasoning,
+                    hidden_ids=hidden_ids,
+                    g4_strip_header=g4_strip_header,
+                    convert_answer=convert_answer,
+                )
                 return
             try:
-                self._inner = cls(fmt_, in_reasoning, hidden_ids=hidden_ids, g4_strip_header=g4_strip_header)
+                self._inner = cls(
+                    fmt_,
+                    in_reasoning,
+                    hidden_ids=hidden_ids,
+                    g4_strip_header=g4_strip_header,
+                    convert_answer=convert_answer,
+                )
             except TypeError:
-                self._inner = cls(fmt_, in_reasoning, hidden_ids=hidden_ids)
+                try:
+                    self._inner = cls(fmt_, in_reasoning, hidden_ids=hidden_ids, g4_strip_header=g4_strip_header)
+                except TypeError:
+                    self._inner = cls(fmt_, in_reasoning, hidden_ids=hidden_ids)
             self._ids = []
             self._flushed = False
             self.reasoning_tokens = 0
@@ -289,8 +312,16 @@ def _make_chat_adapter_and_dialect(engine: Engine, fmt: ChatFormatter):
         def create_output_stream(
             self, prepared: PreparedTurn, params: ChatParams, *, eos_ids, force_answer_mode: bool = False, strip_g4_header=None
         ):
+            from .opencc_filter import should_convert_answer
+
             in_r = False if force_answer_mode else bool(prepared.in_reasoning)
-            return _ChatOutputStreamAdapter(self.fmt, in_r, hidden_ids=eos_ids, g4_strip_header=strip_g4_header)
+            return _ChatOutputStreamAdapter(
+                self.fmt,
+                in_r,
+                hidden_ids=eos_ids,
+                g4_strip_header=strip_g4_header,
+                convert_answer=should_convert_answer(params),
+            )
 
     class _ChatGemma4Dialect(Gemma4Dialect):
         def prepare_turn(self, params: ChatParams, *, vision=None, max_ctx: int = 0) -> PreparedTurn:
@@ -330,8 +361,16 @@ def _make_chat_adapter_and_dialect(engine: Engine, fmt: ChatFormatter):
         def create_output_stream(
             self, prepared: PreparedTurn, params: ChatParams, *, eos_ids, force_answer_mode: bool = False, strip_g4_header=None
         ):
+            from .opencc_filter import should_convert_answer
+
             in_r = False if force_answer_mode else bool(prepared.in_reasoning)
-            return _ChatOutputStreamAdapter(self.fmt, in_r, hidden_ids=eos_ids, g4_strip_header=strip_g4_header)
+            return _ChatOutputStreamAdapter(
+                self.fmt,
+                in_r,
+                hidden_ids=eos_ids,
+                g4_strip_header=strip_g4_header,
+                convert_answer=should_convert_answer(params),
+            )
 
     adapter = _ChatEngineAdapter(engine)
     pack_eos = getattr(getattr(engine, "pack", None), "eos_ids", None)
