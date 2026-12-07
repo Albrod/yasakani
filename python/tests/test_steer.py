@@ -15,6 +15,7 @@ import types
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
 from unittest import mock
 
 import numpy as np
@@ -447,50 +448,144 @@ class SteerNativeCliAndServerTests(unittest.TestCase):
 
 class SteerV2CastAndCudaTests(unittest.TestCase):
     def _find_built_dll(self) -> Optional[Path]:
-        env_dll = os.environ.get("YSKN_QWEN4_DLL")
+        if os.environ.get("YASAKANI_TEST_CUDA_STEER") != "1":
+            return None
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if cvd is not None and not cvd.strip():
+            return None
+        env_dll = os.environ.get("YSKN_QWEN4_DLL") or os.environ.get("YASAKANI_QWEN4_DLL")
         if env_dll and Path(env_dll).is_file():
             return Path(env_dll)
-        cand = Path(__file__).resolve().parents[2] / "build" / "bin" / qnat.QWEN4_LIBRARY_NAME
-        return cand if cand.is_file() else None
+        root = Path(__file__).resolve().parents[2]
+        for cand in (
+            root / "build" / "bin" / qnat.QWEN4_LIBRARY_NAME,
+            root / "build" / "bin" / "Release" / qnat.QWEN4_LIBRARY_NAME,
+            root / "build" / "Release" / qnat.QWEN4_LIBRARY_NAME,
+            root / "build_qwen4" / "bin" / qnat.QWEN4_LIBRARY_NAME,
+        ):
+            if cand.is_file():
+                return cand
+        return None
+
+    @contextmanager
+    def _open_steer_dll(self, dll_path: Path):
+        import ctypes as C
+
+        dll_dir_handles = []
+        if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+            candidate_dirs = [dll_path.resolve().parent]
+            cuda_path = os.environ.get("CUDA_PATH")
+            if cuda_path:
+                candidate_dirs.extend([Path(cuda_path) / "bin", Path(cuda_path) / "bin" / "x64"])
+            for p_entry in os.environ.get("PATH", "").split(os.pathsep):
+                if p_entry and "cuda" in p_entry.lower():
+                    candidate_dirs.append(Path(p_entry))
+            seen = set()
+            for d in candidate_dirs:
+                try:
+                    rd = d.resolve()
+                    key = os.path.normcase(str(rd))
+                    if rd.is_dir() and key not in seen:
+                        seen.add(key)
+                        dll_dir_handles.append(os.add_dll_directory(str(rd)))
+                except OSError:
+                    pass
+        try:
+            try:
+                dll = qnat.Qwen4NativeLib(dll_path).dll
+            except qnat.Qwen4Error:
+                dll = C.CDLL(str(dll_path))
+            yield dll
+        finally:
+            for h in dll_dir_handles:
+                h.close()
 
     def _cuda_apply(self, dll_path: Path, specs: list[str], layer: int, site: int, y: np.ndarray, L: int):
         import ctypes as C
 
-        dll = C.CDLL(str(dll_path))
-        fn = dll.yskn_q4_steer_test_apply
-        fn.argtypes = [
-            C.POINTER(C.c_char_p),
-            C.c_int32,
-            C.c_int32,
-            C.c_int32,
-            C.c_int32,
-            C.c_int32,
-            C.c_int32,
-            C.POINTER(C.c_float),
-            C.POINTER(C.c_uint64),
-            C.POINTER(C.c_uint64),
-        ]
-        fn.restype = C.c_int32
-        arr_specs = (C.c_char_p * len(specs))(*[s.encode("utf-8") for s in specs])
-        buf = np.ascontiguousarray(y, dtype=np.float32).copy()
-        fired = C.c_uint64(0)
-        total = C.c_uint64(0)
-        rc = int(
-            fn(
-                arr_specs,
-                len(specs),
-                layer,
-                site,
-                int(buf.shape[0]),
-                int(buf.shape[1]),
-                L,
-                buf.ctypes.data_as(C.POINTER(C.c_float)),
-                C.byref(fired),
-                C.byref(total),
+        with self._open_steer_dll(dll_path) as dll:
+            fn = dll.yskn_q4_steer_test_apply
+            fn.argtypes = [
+                C.POINTER(C.c_char_p),
+                C.c_int32,
+                C.c_int32,
+                C.c_int32,
+                C.c_int32,
+                C.c_int32,
+                C.c_int32,
+                C.POINTER(C.c_float),
+                C.POINTER(C.c_uint64),
+                C.POINTER(C.c_uint64),
+            ]
+            fn.restype = C.c_int32
+            arr_specs = (C.c_char_p * len(specs))(*[s.encode("utf-8") for s in specs])
+            buf = np.ascontiguousarray(y, dtype=np.float32).copy()
+            fired = C.c_uint64(0)
+            total = C.c_uint64(0)
+            rc = int(
+                fn(
+                    arr_specs,
+                    len(specs),
+                    layer,
+                    site,
+                    int(buf.shape[0]),
+                    int(buf.shape[1]),
+                    L,
+                    buf.ctypes.data_as(C.POINTER(C.c_float)),
+                    C.byref(fired),
+                    C.byref(total),
+                )
             )
+            if rc != 0:
+                err = ""
+                last_err_fn = getattr(dll, "yskn_q4_last_error", None)
+                if last_err_fn is not None:
+                    last_err_fn.argtypes = []
+                    last_err_fn.restype = C.c_char_p
+                    raw = last_err_fn()
+                    if raw:
+                        err = raw.decode("utf-8", "replace")
+                raise RuntimeError(f"yskn_q4_steer_test_apply rc={rc}: {err}")
+            return buf, int(fired.value), int(total.value)
+
+    def test_cuda_dll_opt_in_gating_and_error_raises_runtime_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_dll = Path(td) / qnat.QWEN4_LIBRARY_NAME
+            fake_dll.write_bytes(b"")
+            with mock.patch.dict(os.environ, {"YSKN_QWEN4_DLL": str(fake_dll)}, clear=False):
+                os.environ.pop("YASAKANI_TEST_CUDA_STEER", None)
+                self.assertIsNone(self._find_built_dll())
+            with mock.patch.dict(
+                os.environ,
+                {"YASAKANI_TEST_CUDA_STEER": "1", "CUDA_VISIBLE_DEVICES": "", "YSKN_QWEN4_DLL": str(fake_dll)},
+                clear=False,
+            ):
+                self.assertIsNone(self._find_built_dll())
+            with mock.patch.dict(
+                os.environ,
+                {"YASAKANI_TEST_CUDA_STEER": "1", "CUDA_VISIBLE_DEVICES": "0", "YSKN_QWEN4_DLL": str(fake_dll)},
+                clear=False,
+            ):
+                self.assertEqual(self._find_built_dll(), fake_dll)
+
+        def _fail_apply(*_args):
+            return -1
+
+        def _last_err():
+            return b"alpha overflow"
+
+        fake_dll_obj = types.SimpleNamespace(
+            yskn_q4_steer_test_apply=_fail_apply,
+            yskn_q4_last_error=_last_err,
         )
-        self.assertEqual(rc, 0)
-        return buf, int(fired.value), int(total.value)
+
+        @contextmanager
+        def _fake_open(_path):
+            yield fake_dll_obj
+
+        with mock.patch.object(self, "_open_steer_dll", side_effect=_fake_open):
+            with self.assertRaisesRegex(RuntimeError, r"yskn_q4_steer_test_apply rc=-1: alpha overflow"):
+                self._cuda_apply(Path("fake.dll"), ["a.steer.safetensors"], layer=0, site=0, y=np.zeros((1, 4), np.float32), L=1)
 
     def test_parse_cast_options_and_validation(self):
         dll_path = self._find_built_dll()

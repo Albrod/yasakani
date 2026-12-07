@@ -4,8 +4,8 @@
 // Gate G1 Unit & Real-Asset Verification for Module 3 (`vk-dflash-loop-steer`):
 //   1. `Q4VkSteerEngine` (`steer_subblock.comp`):
 //        - Spec parser + synthetic `steer_v1` safetensors & raw `.f32` (single + stacked ops, norm=0 & norm=1)
-//        - Real asset `/home/au/models/Qwen4-35B-A3B-Steering/dongfangshuo-qwen4-abliterated.steer.safetensors`
-//          (27 active layers L08..L34, preserve_norm=1, GPU dispatch vs CPU FP64 oracle relL2 < 1e-4)
+//        - Optional real steer asset from YASAKANI_TEST_STEER_FILE (steer_v1 / steer_v2 CAST,
+//          GPU dispatch vs CPU FP64 oracle relL2 < 1e-4)
 //   2. `Q4VkLoopEngine` (all 4 GLSL shaders + `q4_loop_parse_host`):
 //        - Synthetic CanonicalV1 & SidecarMlx safetensors+JSON parse + `set_omega`
 //        - `loop_workspace_entry` (rms_match & mul_ref_rms, delta_rms_match on/off) vs CPU FP64
@@ -16,7 +16,7 @@
 //        - Sliding-window GQA (`dfl_attn_part` + `dfl_attn_comb`, wrap-around past W=2048) vs CPU FP64
 //        - LM head Top-16 (`Q8_32` & `BF16`, with/without `suppress_bits`) + `dfl_top16_merge` + `dfl_sel_walk` vs CPU FP64
 //        - Synthetic full-pipeline `YQD2` (`commit_kv` + 5-layer `draft_block` + `suppress_bits` + bitwise `save_kv`/`restore_kv`)
-//        - Real asset `/home/au/models/qwen4-35b-a3b-yskn-v2/q4_dflash2_q8.yskn` (401 MiB `YQD2` load + `commit_kv` + `draft_block` + suppress + KV snapshot)
+//        - Optional real YQD2 asset from YASAKANI_TEST_MODEL_DIR (`q4_dflash2_q8.yskn` load + `commit_kv` + `draft_block` + suppress + KV snapshot)
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -193,7 +193,7 @@ void steer_cpu_fp64(std::vector<double>& y, int T, int D, const std::vector<Stee
 void test_steer_synthetic_and_real(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
                                    yskn_vk::rt::Transfer& xfer, yskn_vk::rt::CommandBatch& cb,
                                    const fs::path& tmp_dir) {
-  std::printf("[TEST 1/3] Steer (parser + synthetic stacked norm=0/1 + real dongfangshuo)...\n");
+  std::printf("[TEST 1/3] Steer (parser + synthetic stacked norm=0/1 + optional real asset)...\n");
 
   // 1a. Spec parser checks
   {
@@ -330,90 +330,155 @@ void test_steer_synthetic_and_real(yskn_vk::rt::Context& ctx, yskn_vk::rt::Pipel
     require(err < 1e-4, "steer stacked ffn relL2 < 1e-4");
   }
 
-  // 1c. Real asset smoke & FP64 oracle: dongfangshuo-qwen4-abliterated.steer.safetensors
-  const std::string real_steer = "/home/au/models/Qwen4-35B-A3B-Steering/dongfangshuo-qwen4-abliterated.steer.safetensors";
-  if (!fs::exists(real_steer)) {
-    std::printf("  SKIP real dongfangshuo steer asset (not present)\n");
-  } else {
-    steer.clear();
-    require(steer.count() == 0 && !steer.has_any() && steer.vram_bytes() == 0, "steer clear");
-
-    steer.add_spec(real_steer, 2048, 40);
-    require(steer.count() == 1 && steer.has_any(), "dongfangshuo loaded");
-    int active_attn = 0, active_ffn = 0;
-    for (int l = 0; l < 40; ++l) {
-      if (steer.has_attn(l)) active_attn++;
-      if (steer.has_ffn(l)) active_ffn++;
-      const bool expect_act = (l >= 8 && l <= 34);
-      require(steer.has_attn(l) == expect_act && steer.has_ffn(l) == expect_act,
-              "dongfangshuo active layer pattern L08..L34 mismatch at L" + std::to_string(l));
+  // 1c. Optional real steer_v1 asset smoke & FP64 oracle via YASAKANI_TEST_STEER_FILE
+  std::string real_steer;
+  if (const char* steer_env = std::getenv("YASAKANI_TEST_STEER_FILE"); steer_env && steer_env[0]) {
+    std::error_code ec;
+    const fs::path p(steer_env);
+    if (fs::is_regular_file(p, ec)) {
+      real_steer = p.string();
+    } else if (fs::is_directory(p, ec)) {
+      const fs::path cand = p / "dongfangshuo-qwen4-abliterated.steer.safetensors";
+      if (fs::is_regular_file(cand, ec)) real_steer = cand.string();
     }
-    require(active_attn == 27 && active_ffn == 27, "dongfangshuo 27 active layers");
-
+  }
+  bool ran_real_v1 = false;
+  if (!real_steer.empty() && fs::is_regular_file(real_steer) && fs::path(real_steer).extension() == ".safetensors") {
     yskn_q4::MmapFile mf;
     mf.open(real_steer);
     uint64_t hlen = 0;
-    std::memcpy(&hlen, mf.base, 8);
-    const auto hdr = nlohmann::json::parse(mf.base + 8, mf.base + 8 + hlen);
-    const size_t dbase = 8 + static_cast<size_t>(hlen);
-    auto read_f32_slice = [&](const std::string& name, size_t elem_off, size_t count) {
-      const uint64_t off0 = hdr.at(name).at("data_offsets").at(0).get<uint64_t>();
-      std::vector<double> out(count);
-      const float* p = reinterpret_cast<const float*>(mf.base + dbase + off0) + elem_off;
-      for (size_t i = 0; i < count; ++i) out[i] = static_cast<double>(p[i]);
-      return out;
-    };
+    if (mf.size >= 8) std::memcpy(&hlen, mf.base, 8);
+    if (mf.size >= 8 && hlen <= mf.size - 8) {
+      const auto hdr = nlohmann::json::parse(mf.base + 8, mf.base + 8 + hlen);
+      const bool has_meta = hdr.contains("__metadata__") && hdr["__metadata__"].is_object();
+      const std::string fmt = has_meta ? hdr["__metadata__"].value("format", "") : "";
+      if (fmt == "steer_v1" && hdr.contains("attn_in") && hdr.contains("ffn_in")) {
+        ran_real_v1 = true;
+        steer.clear();
+        require(steer.count() == 0 && !steer.has_any() && steer.vram_bytes() == 0, "steer clear");
 
-    for (int l : {8, 20, 34}) {
-      xfer.upload(y_sl, h_y0.data(), y_sl.size);
-      cb.begin();
-      steer.apply_attn(cb, l, y_sl, T);
-      cb.barrier_compute_to_transfer();
-      cb.submit_and_wait();
-      std::vector<float> got_a(T * D);
-      xfer.download(y_sl, got_a.data(), y_sl.size);
+        const int real_L = std::stoi(hdr["__metadata__"].value("num_layers", "40"));
+        const int real_D = std::stoi(hdr["__metadata__"].value("hidden_size", "2048"));
+        const bool real_norm = hdr["__metadata__"].value("preserve_norm", "0") == "1";
+        require(real_D == D, "real steer_v1 hidden_size matches D=2048");
 
-      SteerOpCpu op_a;
-      op_a.K = 6;
-      op_a.preserve_norm = true;
-      op_a.in_vecs = read_f32_slice("attn_in", static_cast<size_t>(l) * 6u * D, 6u * D);
-      op_a.out_vecs = read_f32_slice("attn_out", static_cast<size_t>(l) * 6u * D, 6u * D);
-      op_a.scales = read_f32_slice("attn_scale", static_cast<size_t>(l) * 6u, 6u);
-      std::vector<double> ref_a(h_y0.begin(), h_y0.end());
-      steer_cpu_fp64(ref_a, T, D, {op_a});
-      const double err_a = rel_l2(got_a, ref_a);
+        steer.add_spec(real_steer, real_D, real_L);
+        require(steer.count() == 1 && steer.has_any(), "real steer_v1 loaded");
 
-      xfer.upload(y_sl, h_y0.data(), y_sl.size);
-      cb.begin();
-      steer.apply_ffn(cb, l, y_sl, T);
-      cb.barrier_compute_to_transfer();
-      cb.submit_and_wait();
-      std::vector<float> got_f(T * D);
-      xfer.download(y_sl, got_f.data(), y_sl.size);
+        const size_t dbase = 8 + static_cast<size_t>(hlen);
+        auto read_f32_slice = [&](const std::string& name, size_t elem_off, size_t count) {
+          const uint64_t off0 = hdr.at(name).at("data_offsets").at(0).get<uint64_t>();
+          std::vector<double> out(count);
+          const float* p = reinterpret_cast<const float*>(mf.base + dbase + off0) + elem_off;
+          for (size_t i = 0; i < count; ++i) out[i] = static_cast<double>(p[i]);
+          return out;
+        };
 
-      SteerOpCpu op_f;
-      op_f.K = 6;
-      op_f.preserve_norm = true;
-      op_f.in_vecs = read_f32_slice("ffn_in", static_cast<size_t>(l) * 6u * D, 6u * D);
-      op_f.out_vecs = read_f32_slice("ffn_out", static_cast<size_t>(l) * 6u * D, 6u * D);
-      op_f.scales = read_f32_slice("ffn_scale", static_cast<size_t>(l) * 6u, 6u);
-      std::vector<double> ref_f(h_y0.begin(), h_y0.end());
-      steer_cpu_fp64(ref_f, T, D, {op_f});
-      const double err_f = rel_l2(got_f, ref_f);
+        const auto& a_shape = hdr.at("attn_in").at("shape");
+        const int aK = (a_shape.size() == 3) ? a_shape.at(1).get<int>() : 1;
+        const auto& f_shape = hdr.at("ffn_in").at("shape");
+        const int fK = (f_shape.size() == 3) ? f_shape.at(1).get<int>() : 1;
 
-      std::printf("  dongfangshuo L%02d attn relL2=%.3e, ffn relL2=%.3e\n", l, err_a, err_f);
-      require(err_a < 1e-4 && err_f < 1e-4, "dongfangshuo relL2 < 1e-4");
+        std::vector<int> probe_layers;
+        for (int l : {8, 20, 34}) {
+          if (l < real_L && steer.has_attn(l) && steer.has_ffn(l)) probe_layers.push_back(l);
+        }
+        if (probe_layers.empty()) {
+          for (int l = 0; l < real_L && probe_layers.size() < 3; ++l) {
+            if (steer.has_attn(l) && steer.has_ffn(l)) probe_layers.push_back(l);
+          }
+        }
+        require(!probe_layers.empty(), "real steer_v1 has at least one active layer");
+
+        for (int l : probe_layers) {
+          xfer.upload(y_sl, h_y0.data(), y_sl.size);
+          cb.begin();
+          steer.apply_attn(cb, l, y_sl, T);
+          cb.barrier_compute_to_transfer();
+          cb.submit_and_wait();
+          std::vector<float> got_a(T * D);
+          xfer.download(y_sl, got_a.data(), y_sl.size);
+
+          SteerOpCpu op_a;
+          op_a.K = aK;
+          op_a.preserve_norm = real_norm;
+          op_a.in_vecs = read_f32_slice("attn_in", static_cast<size_t>(l) * static_cast<size_t>(aK) * D,
+                                        static_cast<size_t>(aK) * D);
+          op_a.out_vecs = hdr.contains("attn_out")
+                              ? read_f32_slice("attn_out", static_cast<size_t>(l) * static_cast<size_t>(aK) * D,
+                                               static_cast<size_t>(aK) * D)
+                              : op_a.in_vecs;
+          if (hdr.contains("attn_scale")) {
+            const auto& sc_sh = hdr.at("attn_scale").at("shape");
+            if (sc_sh.size() == 2) {
+              op_a.scales = read_f32_slice("attn_scale", static_cast<size_t>(l) * static_cast<size_t>(aK),
+                                           static_cast<size_t>(aK));
+            } else {
+              op_a.scales.assign(static_cast<size_t>(aK), read_f32_slice("attn_scale", static_cast<size_t>(l), 1)[0]);
+            }
+          } else {
+            op_a.scales.assign(static_cast<size_t>(aK), 1.0);
+          }
+          std::vector<double> ref_a(h_y0.begin(), h_y0.end());
+          steer_cpu_fp64(ref_a, T, D, {op_a});
+          const double err_a = rel_l2(got_a, ref_a);
+
+          xfer.upload(y_sl, h_y0.data(), y_sl.size);
+          cb.begin();
+          steer.apply_ffn(cb, l, y_sl, T);
+          cb.barrier_compute_to_transfer();
+          cb.submit_and_wait();
+          std::vector<float> got_f(T * D);
+          xfer.download(y_sl, got_f.data(), y_sl.size);
+
+          SteerOpCpu op_f;
+          op_f.K = fK;
+          op_f.preserve_norm = real_norm;
+          op_f.in_vecs = read_f32_slice("ffn_in", static_cast<size_t>(l) * static_cast<size_t>(fK) * D,
+                                        static_cast<size_t>(fK) * D);
+          op_f.out_vecs = hdr.contains("ffn_out")
+                              ? read_f32_slice("ffn_out", static_cast<size_t>(l) * static_cast<size_t>(fK) * D,
+                                               static_cast<size_t>(fK) * D)
+                              : op_f.in_vecs;
+          if (hdr.contains("ffn_scale")) {
+            const auto& sc_sh = hdr.at("ffn_scale").at("shape");
+            if (sc_sh.size() == 2) {
+              op_f.scales = read_f32_slice("ffn_scale", static_cast<size_t>(l) * static_cast<size_t>(fK),
+                                           static_cast<size_t>(fK));
+            } else {
+              op_f.scales.assign(static_cast<size_t>(fK), read_f32_slice("ffn_scale", static_cast<size_t>(l), 1)[0]);
+            }
+          } else {
+            op_f.scales.assign(static_cast<size_t>(fK), 1.0);
+          }
+          std::vector<double> ref_f(h_y0.begin(), h_y0.end());
+          steer_cpu_fp64(ref_f, T, D, {op_f});
+          const double err_f = rel_l2(got_f, ref_f);
+
+          std::printf("  real steer_v1 L%02d attn relL2=%.3e, ffn relL2=%.3e\n", l, err_a, err_f);
+          require(err_a < 1e-4 && err_f < 1e-4, "real steer_v1 relL2 < 1e-4");
+        }
+
+        for (int l = 0; l < real_L; ++l) {
+          if (!steer.has_attn(l) && !steer.has_ffn(l)) {
+            xfer.upload(y_sl, h_y0.data(), y_sl.size);
+            cb.begin();
+            steer.apply_attn(cb, l, y_sl, T);
+            steer.apply_ffn(cb, l, y_sl, T);
+            cb.barrier_compute_to_transfer();
+            cb.submit_and_wait();
+            std::vector<float> got_inactive(T * D);
+            xfer.download(y_sl, got_inactive.data(), y_sl.size);
+            require(std::memcmp(got_inactive.data(), h_y0.data(), h_y0.size() * 4) == 0,
+                    "inactive layer untouched");
+            break;
+          }
+        }
+      }
     }
-
-    xfer.upload(y_sl, h_y0.data(), y_sl.size);
-    cb.begin();
-    steer.apply_attn(cb, 0, y_sl, T);
-    steer.apply_ffn(cb, 0, y_sl, T);
-    cb.barrier_compute_to_transfer();
-    cb.submit_and_wait();
-    std::vector<float> got_l0(T * D);
-    xfer.download(y_sl, got_l0.data(), y_sl.size);
-    require(std::memcmp(got_l0.data(), h_y0.data(), h_y0.size() * 4) == 0, "inactive L00 untouched");
+  }
+  if (!ran_real_v1) {
+    std::printf("  SKIP real steer_v1 asset (YASAKANI_TEST_STEER_FILE unset or not a steer_v1 safetensors file)\n");
   }
 
   // 1d. steer_v2 CAST: spec options + synthetic CAST-only + optional tau + small/zero gate + hybrid + stacked
@@ -533,75 +598,105 @@ void test_steer_synthetic_and_real(yskn_vk::rt::Context& ctx, yskn_vk::rt::Pipel
     require(err_h < 1e-4, "CAST hybrid relL2 < 1e-4");
   }
 
-  // 1e. Real steer_v2 CAST asset oracle if present: arete-cast-only-L16_39.steer.safetensors
-  const std::string real_cast = "/home/au/models/Qwen4-35B-A3B-Steering/arete-cast-only-L16_39.steer.safetensors";
-  if (!fs::exists(real_cast)) {
-    std::printf("  SKIP real arete-cast-only steer asset (not present)\n");
-  } else {
-    steer.clear();
-    steer.add_spec(real_cast + ":alpha=0.50,norm=0", 2048, 40);
-    const std::vector<int> exp_attn{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 31, 32, 33, 36, 38};
-    const std::vector<int> exp_ffn{16, 17, 19, 20, 21, 24, 25, 27, 31, 32};
-    int cast_attn = 0, cast_ffn = 0;
-    for (int l = 0; l < 40; ++l) {
-      if (steer.has_attn(l)) ++cast_attn;
-      if (steer.has_ffn(l)) ++cast_ffn;
-      const bool ea = std::find(exp_attn.begin(), exp_attn.end(), l) != exp_attn.end();
-      const bool ef = std::find(exp_ffn.begin(), exp_ffn.end(), l) != exp_ffn.end();
-      require(steer.has_attn(l) == ea && steer.has_ffn(l) == ef,
-              "arete-cast-only active layer mismatch at L" + std::to_string(l));
+  // 1e. Optional real steer_v2 CAST asset oracle via YASAKANI_TEST_STEER_FILE
+  std::string real_cast;
+  if (const char* steer_env = std::getenv("YASAKANI_TEST_STEER_FILE"); steer_env && steer_env[0]) {
+    std::error_code ec;
+    const fs::path p(steer_env);
+    if (fs::is_regular_file(p, ec)) {
+      real_cast = p.string();
+    } else if (fs::is_directory(p, ec)) {
+      const fs::path cand = p / "arete-cast-only-L16_39.steer.safetensors";
+      if (fs::is_regular_file(cand, ec)) real_cast = cand.string();
     }
-    require(cast_attn == 18 && cast_ffn == 10, "arete-cast-only 18 attn + 10 ffn active layers");
+  }
+  bool ran_real_cast = false;
+  if (!real_cast.empty() && fs::is_regular_file(real_cast) && fs::path(real_cast).extension() == ".safetensors") {
     yskn_q4::MmapFile cmf;
     cmf.open(real_cast);
     uint64_t chlen = 0;
-    std::memcpy(&chlen, cmf.base, 8);
-    const auto chdr = nlohmann::json::parse(cmf.base + 8, cmf.base + 8 + chlen);
-    const size_t cbase = 8 + static_cast<size_t>(chlen);
-    auto read_cf32 = [&](const std::string& name, size_t off, size_t cnt) {
-      const uint64_t off0 = chdr.at(name).at("data_offsets").at(0).get<uint64_t>();
-      std::vector<double> out(cnt);
-      const float* p = reinterpret_cast<const float*>(cmf.base + cbase + off0) + off;
-      for (size_t i = 0; i < cnt; ++i) out[i] = static_cast<double>(p[i]);
-      return out;
-    };
-    // Probe L20 attn with tokens aligned along +gate and -gate so CAST definitely fires on half
-    auto raw_g = read_cf32("attn_gate", static_cast<size_t>(20) * D, D);
-    double gnorm = 0.0;
-    for (double x : raw_g) gnorm += x * x;
-    gnorm = std::sqrt(gnorm);
-    for (double& x : raw_g) x /= gnorm;
-    std::vector<float> y_rc(T * D, 0.0f);
-    for (int t = 0; t < T; ++t) {
-      const double sgn = (t % 2 == 0) ? 1.0 : -1.0;
-      for (int d = 0; d < D; ++d) y_rc[t * D + d] = static_cast<float>(sgn * raw_g[d] * 10.0 + h_y0[t * D + d] * 0.05);
+    if (cmf.size >= 8) std::memcpy(&chlen, cmf.base, 8);
+    if (cmf.size >= 8 && chlen <= cmf.size - 8) {
+      const auto chdr = nlohmann::json::parse(cmf.base + 8, cmf.base + 8 + chlen);
+      const bool has_cmeta = chdr.contains("__metadata__") && chdr["__metadata__"].is_object();
+      const std::string cfmt = has_cmeta ? chdr["__metadata__"].value("format", "") : "";
+      if (cfmt == "steer_v2" && chdr.contains("attn_gate") && chdr.contains("attn_add")) {
+        ran_real_cast = true;
+        const int cast_L = std::stoi(chdr["__metadata__"].value("num_layers", "40"));
+        const int cast_D = std::stoi(chdr["__metadata__"].value("hidden_size", "2048"));
+        require(cast_D == D, "real steer_v2 hidden_size matches D=2048");
+
+        steer.clear();
+        steer.add_spec(real_cast + ":alpha=0.50,norm=0", cast_D, cast_L);
+        int probe_l = -1;
+        if (20 < cast_L && steer.has_attn(20)) {
+          probe_l = 20;
+        } else {
+          for (int l = 0; l < cast_L; ++l) {
+            if (steer.has_attn(l)) { probe_l = l; break; }
+          }
+        }
+        require(probe_l >= 0, "real steer_v2 CAST asset has at least one active attn layer");
+
+        const size_t cbase = 8 + static_cast<size_t>(chlen);
+        auto read_cf32 = [&](const std::string& name, size_t off, size_t cnt) {
+          const uint64_t off0 = chdr.at(name).at("data_offsets").at(0).get<uint64_t>();
+          std::vector<double> out(cnt);
+          const float* p = reinterpret_cast<const float*>(cmf.base + cbase + off0) + off;
+          for (size_t i = 0; i < cnt; ++i) out[i] = static_cast<double>(p[i]);
+          return out;
+        };
+        const auto& g_sh = chdr.at("attn_gate").at("shape");
+        const int cM = (g_sh.size() == 3) ? g_sh.at(1).get<int>() : 1;
+        auto raw_g = read_cf32("attn_gate", static_cast<size_t>(probe_l) * static_cast<size_t>(cM) * D, D);
+        double gnorm = 0.0;
+        for (double x : raw_g) gnorm += x * x;
+        gnorm = std::sqrt(gnorm);
+        if (gnorm > 0.0) {
+          for (double& x : raw_g) x /= gnorm;
+        }
+        std::vector<float> y_rc(T * D, 0.0f);
+        for (int t = 0; t < T; ++t) {
+          const double sgn = (t % 2 == 0) ? 1.0 : -1.0;
+          for (int d = 0; d < D; ++d) y_rc[t * D + d] = static_cast<float>(sgn * raw_g[d] * 10.0 + h_y0[t * D + d] * 0.05);
+        }
+        steer.reset_cast_stats();
+        xfer.upload(y_sl, y_rc.data(), y_sl.size);
+        cb.begin();
+        steer.apply_attn(cb, probe_l, y_sl, T);
+        cb.barrier_compute_to_transfer();
+        cb.submit_and_wait();
+        std::vector<float> got_rc(T * D);
+        xfer.download(y_sl, got_rc.data(), y_sl.size);
+        uint64_t rf = 0, rt = 0;
+        steer.get_cast_stats(&rf, &rt);
+        if (cM == 1 && !chdr.contains("attn_in")) {
+          SteerOpCpu rop;
+          rop.M = 1;
+          rop.gate_vecs = raw_g;
+          rop.add_vecs = read_cf32("attn_add", static_cast<size_t>(probe_l) * D, D);
+          rop.tau = chdr.contains("attn_tau") ? read_cf32("attn_tau", static_cast<size_t>(probe_l), 1) : std::vector<double>{0.0};
+          rop.cap = chdr.contains("attn_cap") ? read_cf32("attn_cap", static_cast<size_t>(probe_l), 1) : std::vector<double>{1.0};
+          rop.alpha = chdr.contains("attn_alpha") ? read_cf32("attn_alpha", static_cast<size_t>(probe_l), 1) : std::vector<double>{1.0};
+          rop.alpha[0] *= 0.5;
+          std::vector<double> ref_rc(y_rc.begin(), y_rc.end());
+          uint64_t ref_rf = 0, ref_rt = 0;
+          steer_cpu_fp64(ref_rc, T, D, {rop}, &ref_rf, &ref_rt);
+          const double err_rc = rel_l2(got_rc, ref_rc);
+          std::printf("  real steer_v2 L%02d attn relL2=%.3e (fired=%llu/%llu)\n",
+                      probe_l, err_rc, static_cast<unsigned long long>(rf), static_cast<unsigned long long>(rt));
+          require(rf == ref_rf && rt == ref_rt && rf > 0, "real steer_v2 stats mismatch");
+          require(err_rc < 1e-4, "real steer_v2 relL2 < 1e-4");
+        } else {
+          std::printf("  real steer_v2 L%02d attn smoke OK (fired=%llu/%llu)\n",
+                      probe_l, static_cast<unsigned long long>(rf), static_cast<unsigned long long>(rt));
+          require(rt > 0, "real steer_v2 stats recorded");
+        }
+      }
     }
-    steer.reset_cast_stats();
-    xfer.upload(y_sl, y_rc.data(), y_sl.size);
-    cb.begin();
-    steer.apply_attn(cb, 20, y_sl, T);
-    cb.barrier_compute_to_transfer();
-    cb.submit_and_wait();
-    std::vector<float> got_rc(T * D);
-    xfer.download(y_sl, got_rc.data(), y_sl.size);
-    uint64_t rf = 0, rt = 0;
-    steer.get_cast_stats(&rf, &rt);
-    SteerOpCpu rop;
-    rop.M = 1;
-    rop.gate_vecs = raw_g;
-    rop.add_vecs = read_cf32("attn_add", static_cast<size_t>(20) * D, D);
-    rop.tau = read_cf32("attn_tau", 20, 1);
-    rop.cap = read_cf32("attn_cap", 20, 1);
-    rop.alpha = read_cf32("attn_alpha", 20, 1);
-    rop.alpha[0] *= 0.5;
-    std::vector<double> ref_rc(y_rc.begin(), y_rc.end());
-    uint64_t ref_rf = 0, ref_rt = 0;
-    steer_cpu_fp64(ref_rc, T, D, {rop}, &ref_rf, &ref_rt);
-    const double err_rc = rel_l2(got_rc, ref_rc);
-    std::printf("  arete-cast-only L20 attn relL2=%.3e (fired=%llu/%llu)\n",
-                err_rc, static_cast<unsigned long long>(rf), static_cast<unsigned long long>(rt));
-    require(rf == ref_rf && rt == ref_rt && rf > 0, "arete-cast-only stats mismatch");
-    require(err_rc < 1e-4, "arete-cast-only relL2 < 1e-4");
+  }
+  if (!ran_real_cast) {
+    std::printf("  SKIP real steer_v2 CAST asset (YASAKANI_TEST_STEER_FILE unset or not a steer_v2 safetensors file)\n");
   }
 
   std::printf("  PASS Steer (steer_v1 + steer_v2 CAST + hybrid)\n");
@@ -2139,14 +2234,32 @@ void test_dflash2_shaders_and_real(yskn_vk::rt::Context& ctx, yskn_vk::rt::Pipel
                 out_sup[0], out_sup[1], out_sup[2], out_sup[3], out_sup[4], out_sup[5], out_sup[6]);
   }
 
-  // 3c. Real 401 MiB YQD2 smoke test (if local asset exists)
+  // 3c. Optional real YQD2 smoke test from YASAKANI_TEST_MODEL_DIR
   {
-    std::string real_yqd2 = "/home/au/models/qwen4-35b-a3b-yskn-v2/q4_dflash2_q8.yskn";
-    if (!fs::exists(real_yqd2)) {
-      real_yqd2 = "/home/au/models/qwen4-35b-a3b-yskn-v2-p4/q4_dflash2_q8.yskn";
+    std::string real_yqd2;
+    if (const char* model_dir_env = std::getenv("YASAKANI_TEST_MODEL_DIR"); model_dir_env && model_dir_env[0]) {
+      std::error_code ec;
+      const fs::path base(model_dir_env);
+      const fs::path cand = base / "q4_dflash2_q8.yskn";
+      if (fs::is_regular_file(cand, ec)) {
+        real_yqd2 = cand.string();
+      } else if (fs::is_directory(base, ec)) {
+        for (const auto& entry : fs::directory_iterator(base, ec)) {
+          if (!entry.is_regular_file(ec)) continue;
+          char magic[4] = {};
+          if (std::FILE* f = std::fopen(entry.path().string().c_str(), "rb")) {
+            const size_t n = std::fread(magic, 1, 4, f);
+            std::fclose(f);
+            if (n == 4 && std::memcmp(magic, "YQD2", 4) == 0) {
+              real_yqd2 = entry.path().string();
+              break;
+            }
+          }
+        }
+      }
     }
-    if (!fs::exists(real_yqd2)) {
-      std::printf("  SKIP real 401 MiB YQD2 (not present)\n");
+    if (real_yqd2.empty() || !fs::exists(real_yqd2)) {
+      std::printf("  SKIP real YQD2 asset (YASAKANI_TEST_MODEL_DIR unset or q4_dflash2_q8.yskn not present)\n");
     } else {
     const auto meta = q4_vk_dflash2_read_meta(real_yqd2);
     require(meta.layers == 5 && meta.hidden == 2048 && meta.intermediate == 6144 &&

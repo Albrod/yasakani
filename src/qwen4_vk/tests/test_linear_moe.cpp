@@ -1058,6 +1058,10 @@ void test_moe_and_shared(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps
 // ---- Test 6: Real 18 GiB Qwen4 YQK4 Load & Layer-0 End-to-End Dispatch Smoke Test ----
 void test_real_model_load(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& ps,
                           yskn_vk::rt::Transfer& xfer, const std::string& model_path) {
+  if (model_path.empty()) {
+    std::printf("  [SKIP] real model test skipped (YASAKANI_TEST_MODEL_DIR unset and --model not passed)\n");
+    return;
+  }
   if (!std::filesystem::exists(model_path)) {
     std::printf("  [SKIP] real model file not found at %s\n", model_path.c_str());
     return;
@@ -1368,10 +1372,40 @@ void test_real_model_load(yskn_vk::rt::Context& ctx, yskn_vk::rt::PipelineSet& p
 
 int main(int argc, char** argv) {
   bool skip_real = false;
-  std::string model_path = "/home/au/models/qwen4-35b-a3b-yskn-v2/qwen4-35b-a3b-max-quality-32gb-v2.yskn";
+  std::string model_path;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--skip-real-model") == 0) skip_real = true;
     else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
+  }
+  if (!skip_real && model_path.empty()) {
+    if (const char* env = std::getenv("YASAKANI_TEST_MODEL_DIR"); env && env[0]) {
+      namespace fs = std::filesystem;
+      std::error_code ec;
+      const fs::path p(env);
+      if (fs::is_regular_file(p, ec)) {
+        model_path = p.string();
+      } else if (fs::is_directory(p, ec)) {
+        const fs::path preferred = p / "qwen4-35b-a3b-max-quality-32gb-v2.yskn";
+        if (fs::is_regular_file(preferred, ec)) {
+          model_path = preferred.string();
+        } else {
+          for (const auto& entry : fs::directory_iterator(p, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const auto ext = entry.path().extension().string();
+            if (ext != ".yskn" && ext != ".yq4") continue;
+            char magic[4] = {};
+            if (std::FILE* f = std::fopen(entry.path().string().c_str(), "rb")) {
+              const size_t n = std::fread(magic, 1, 4, f);
+              std::fclose(f);
+              if (n == 4 && std::memcmp(magic, "YQK4", 4) == 0) {
+                model_path = entry.path().string();
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   try {

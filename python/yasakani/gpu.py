@@ -619,7 +619,7 @@ def _parse_hk_sysmem_mib(environ: Optional[Mapping[str, str]] = None) -> Optiona
 
 
 def parse_vulkaninfo(text: str, environ: Optional[Mapping[str, str]] = None) -> List[GpuInfo]:
-    """Parse ``vulkaninfo`` text into Vulkan :class:`GpuInfo` entries (skipping CPU llvmpipe when hardware exists)."""
+    """Parse ``vulkaninfo`` text into Vulkan :class:`GpuInfo` entries (excluding software CPU rasterizers like llvmpipe)."""
     hk_mib = _parse_hk_sysmem_mib(environ)
     blocks = re.split(r"(?m)^\s*GPU(\d+):\s*$", text or "")
     entries: List[Tuple[int, str]] = []
@@ -663,16 +663,22 @@ def parse_vulkaninfo(text: str, environ: Optional[Mapping[str, str]] = None) -> 
             continue
         name = m_name.group(1).strip()
         m_type = re.search(r"^\s*deviceType\s*=\s*(\S+)", blk, re.MULTILINE)
-        is_cpu = bool(m_type and "CPU" in m_type.group(1).upper())
         m_drv = re.search(r"^\s*driverName\s*=\s*(.+?)\s*$", blk, re.MULTILINE)
         m_info = re.search(r"^\s*driverInfo\s*=\s*(.+?)\s*$", blk, re.MULTILINE)
         drv_name = m_drv.group(1).strip() if m_drv else "Vulkan"
         drv_info = m_info.group(1).strip() if m_info else ""
         drv_full = ("Vulkan %s (%s)" % (drv_name, drv_info)) if drv_info else ("Vulkan %s" % drv_name)
+        low_name = name.lower()
+        low_drv = drv_name.lower()
+        is_cpu = bool(m_type and "CPU" in m_type.group(1).upper()) or any(
+            sw in low_name or sw in low_drv
+            for sw in ("llvmpipe", "lavapipe", "swiftshader", "softpipe")
+        )
+        is_cpu_by_idx[idx] = is_cpu_by_idx.get(idx, False) or is_cpu
 
         heaps = heap_sizes_by_gpu.get(idx, [])
         total_mib = int(max(heaps) // MIB) if heaps else None
-        if hk_mib is not None and ("honeykrisp" in drv_name.lower() or "apple" in name.lower()):
+        if hk_mib is not None and ("honeykrisp" in low_drv or "apple" in low_name):
             if total_mib is None or hk_mib > total_mib:
                 total_mib = hk_mib
         prev = by_idx.get(idx)
@@ -688,10 +694,8 @@ def parse_vulkaninfo(text: str, environ: Optional[Mapping[str, str]] = None) -> 
                 rocm_arch=None,
                 vulkan_driver=drv_name,
             )
-            is_cpu_by_idx[idx] = is_cpu
 
-    hw = [g for i, g in sorted(by_idx.items()) if not is_cpu_by_idx.get(i, False)]
-    return hw if hw else [g for _, g in sorted(by_idx.items())]
+    return [g for i, g in sorted(by_idx.items()) if not is_cpu_by_idx.get(i, False)]
 
 
 def query_vulkan(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run,

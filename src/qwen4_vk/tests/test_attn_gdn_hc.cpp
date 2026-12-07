@@ -4,7 +4,7 @@
 // Module 2 (`vk-attn-gdn-hc`) G1 Unit Test Suite:
 //   1. 4-Stream HC (all 5 ops: norm, down_inj_act Q8+BF16, up_mix_mean Q8+BF16, combine_norm, stream_mean)
 //   2. Layer-1 PLE gate + dilated Conv1d + verify_m8 commit
-//   3. Host-UMA PLE8 synthetic + real `/home/au/models/qwen4-35b-a3b-yskn-v2/qwen4.ple4` (0 B Vulkan VA!)
+//   3. Host-UMA PLE8 synthetic + optional real qwen4.ple4 from YASAKANI_TEST_MODEL_DIR (0 B Vulkan VA!)
 //   4. 30L GDN (conv_l2_ab, state_recur, wy_chunk32 vs state_recur at T=1,8,16,24,32,45,64, norm_gate, commit_layer)
 //   5. 10L QSA (3D interleaved mRoPE, RotG4-256 bit-exact encode/decode, BF16 KV, FP8 indexer + top-512 at pos>2048,
 //               Split-K GQA-8 dense & sparse, verify_snap & verify_restore)
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <stdexcept>
@@ -716,10 +717,31 @@ void test_host_uma_ple(yskn_vk::rt::Context& ctx) {
     require(std::memcmp(e1.data(), e2.data(), 2048 * 4) == 0, "PLE8 eos c1 reset failed");
   }
 
-  // 3b. Real /home/au/models/qwen4-35b-a3b-yskn-v2/qwen4.ple4
-  const std::string ple4_path = "/home/au/models/qwen4-35b-a3b-yskn-v2/qwen4.ple4";
+  // 3b. Optional real qwen4.ple4 from YASAKANI_TEST_MODEL_DIR
+  const char* model_dir_env = std::getenv("YASAKANI_TEST_MODEL_DIR");
+  if (!model_dir_env || !model_dir_env[0]) {
+    std::printf("  PASS Test 3: synthetic PLE8 OK; SKIP real qwen4.ple4 (YASAKANI_TEST_MODEL_DIR unset)\n");
+    return;
+  }
+  std::filesystem::path ple4_fs = std::filesystem::path(model_dir_env) / "qwen4.ple4";
+  {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(ple4_fs, ec) && std::filesystem::is_directory(model_dir_env, ec)) {
+      for (const auto& entry : std::filesystem::directory_iterator(model_dir_env, ec)) {
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".ple4") {
+          ple4_fs = entry.path();
+          break;
+        }
+      }
+    }
+  }
+  const std::string ple4_path = ple4_fs.string();
   std::ifstream probe(ple4_path, std::ios::binary);
-  require(probe.good(), "real qwen4.ple4 missing at " + ple4_path);
+  if (!probe.good()) {
+    std::printf("  PASS Test 3: synthetic PLE8 OK; SKIP real qwen4.ple4 (not found in YASAKANI_TEST_MODEL_DIR=%s)\n",
+                model_dir_env);
+    return;
+  }
   probe.close();
 
   const uint64_t va_before = ctx.allocated_device_bytes();
