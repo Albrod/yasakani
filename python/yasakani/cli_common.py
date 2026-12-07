@@ -202,6 +202,8 @@ SUPPORTED_OPTIONS: Dict[str, OptionSpec] = {
     "copy_min": _opt("--copy-min", "copy_min", _F_INK2, ENGINE_COMMANDS, "converted Inkling-2 copy decoding option only"),
     "dflash_dir": _opt("--dflash-dir", "dflash_dir", _F_INK2_HF, ENGINE_COMMANDS, "HF Inkling-2 Mini external DFlash2 option only", family_errors=_DFLASH_DIR_ERRORS),
     # Qwen4 specific options
+    "host_expert_layers": _opt("--host-expert-layers", "host_expert_layers", _F_Q4, ENGINE_COMMANDS,
+                               "Qwen4 LNORD expert host RAM option only", default="off", neutral_values=(None, "off")),
     "ple_mode": _opt("--ple-mode", "ple_mode", _F_Q4, _C_Q4, "Qwen4 Layer-1 PLE host RAM tier option only"),
     "kv_mode": _opt("--kv-mode", "kv_mode", _F_Q4, _C_Q4, "Qwen4 QSA KV cache representation option only"),
     "dflash2": _opt("--dflash2", "dflash2", _F_Q4, _C_Q4, "Qwen4 DFlash2 sidecar option only"),

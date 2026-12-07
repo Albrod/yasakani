@@ -327,6 +327,14 @@ def plan(info: dict, args, det=None):
     df_key = _resolve("_qwen4_drafter_key", drafter_key)(info["draft"])
     cur_draft_policy = _resolve("_qwen4_draft_policy", draft_policy)(args)
     df_name = info["draft"].name if info.get("draft") is not None else df_key
+    host_request = getattr(args, "host_expert_layers", "off")
+    cuda_gap = None
+    if host_request == "auto" and "YSKN_Q4_HOST_EXPERT_LAYERS" not in os.environ and g is not None and vram_free is not None:
+        # The gap between nvidia-smi's and CUDA's free VRAM differs per card and desktop (414 MiB on the RTX 3060 where the
+        # 400 MiB default was set, 613 MiB on an RTX 3080 Ti); measure it instead of assuming it.
+        cuda_free = qplan.cuda_free_mib(g)
+        if cuda_free is not None:
+            cuda_gap = max(0, int(vram_free) - int(cuda_free))
     cur_plan = qplan.plan_qwen4_auto_draft(
         cli_draft=cur_draft_policy,
         draft_name=df_name,
@@ -343,6 +351,10 @@ def plan(info: dict, args, det=None):
         available_ple_files=avail_ple,
         gpu=g,
         loop_passes=loop_passes,
+        weights_path=weights,
+        host_expert_layers=host_request,
+        _host_expert_ctx_cap=info["max_ctx"],
+        host_expert_cuda_gap_mib=cuda_gap,
     )
     if req_ctx is None and info["max_ctx"] > 0 and cur_plan.max_ctx > info["max_ctx"]:
         old_c_mib = qplan.cache_vram_mib(cur_plan.max_ctx, kv_mode=cur_plan.kv_mode, loop_passes=cur_plan.loop_passes)
@@ -357,8 +369,16 @@ def plan(info: dict, args, det=None):
     return cur_plan, cur_ple_mode, cur_kv_mode, det
 
 
+def _is_vram_load_oom(ex: Exception) -> bool:
+    """True for a device-memory shortage while the engine loads; a failed pinned host allocation
+    (``cudaHostAlloc``) also says "out of memory", and more expert layers in host RAM would make that worse."""
+    msg = str(ex).lower()
+    return "out of memory" in msg and "cudahostalloc" not in msg
+
+
 def open_stack(args, *, warm: bool = True):
-    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4NativeLib
+    from . import qwen4_gpu_plan as qplan
+    from .qwen4_native import DRAFT_NONE, Qwen4Engine, Qwen4Error, Qwen4NativeLib
     from .qwen4_runner import Qwen4Runner, qwen4_loop_env_scope
     from .qwen4_tokenizer import Qwen4ChatFormatter
 
@@ -479,25 +499,82 @@ def open_stack(args, *, warm: bool = True):
         if opencc_conv is not None:
             opencc_conv.close()
         raise YasakaniError("this Qwen4 engine library does not support --suppress-tokens (yskn_q4_set_suppress)")
+    engine_env = dict(loop_env)
+    host_key = "YSKN_Q4_HOST_EXPERT_LAYERS"
+    retry_host = getattr(args, "host_expert_layers", "off") == "auto" and host_key not in os.environ
+    if host_key not in os.environ:
+        host_value = cur_plan.to_env().get(host_key)
+        if host_value is not None:
+            engine_env[host_key] = host_value
+    host_n = cur_plan.host_expert_layers
+    host_mib = cur_plan.host_expert_mib
+    tried_host_layers = []
+    layer_bytes = None
     try:
-        with qwen4_loop_env_scope(loop_env, clear_when_off=(loop_passes <= 1)):
-            eng = Qwen4Engine(
-                info["weights"],
-                ple_path,
-                max_ctx=cur_plan.max_ctx,
-                device=device,
-                kv_mode=cur_plan.kv_mode,
-                ple_mode=cur_plan.ple_mode,
-                draft_path=active_draft,
-                draft_mode=cur_plan.draft_mode_code,
-                use_graph=True,
-                dll=q4_dll,
-            )
+        while True:
+            tried_host_layers.append(host_n)
+            try:
+                with qwen4_loop_env_scope(engine_env, clear_when_off=(loop_passes <= 1)):
+                    eng = Qwen4Engine(
+                        info["weights"],
+                        ple_path,
+                        max_ctx=cur_plan.max_ctx,
+                        device=device,
+                        kv_mode=cur_plan.kv_mode,
+                        ple_mode=cur_plan.ple_mode,
+                        draft_path=active_draft,
+                        draft_mode=cur_plan.draft_mode_code,
+                        use_graph=True,
+                        dll=q4_dll,
+                    )
+                break
+            except Qwen4Error as ex:
+                if (not retry_host or not _is_vram_load_oom(ex)
+                        or len(tried_host_layers) > qplan.HOST_EXPERT_RETRIES or host_n >= 40):
+                    if retry_host:
+                        tried = ", ".join(str(n) for n in tried_host_layers)
+                        try:
+                            ex.args = (f"{ex} (tried host expert layers: {tried})",) + ex.args[1:]
+                        except (AttributeError, TypeError):
+                            pass  # Preserve the last error even if its message is read-only.
+                    raise
+                if layer_bytes is None:
+                    layer_bytes = qplan._host_expert_layer_bytes(info["weights"])
+                next_n = host_n
+                extra_bytes = 0
+                while next_n < 40 and extra_bytes < qplan.RETRY_STEP_MIB * qplan.MIB:
+                    next_n += 1
+                    extra_bytes += layer_bytes[40 - next_n]
+                next_mib = sum(layer_bytes[40 - next_n:]) / qplan.MIB
+                pinned_mib = next_mib + (cur_plan.ple.ple_host_gib * 1024 if cur_plan.ple.pinned else 0.0)
+                ram = qplan.detect_host_ram()
+                available_mib = ram.available_mib if ram is not None else None
+                required_mib = pinned_mib + 2048
+                if available_mib is None:
+                    raise YasakaniError(
+                        f"cannot retry host expert layers: needs {required_mib:.1f} MiB of host RAM "
+                        "including 2048 MiB headroom; available RAM and shortfall unknown"
+                    ) from ex
+                if required_mib > available_mib:
+                    raise YasakaniError(
+                        f"cannot retry host expert layers: needs {required_mib:.1f} MiB of host RAM "
+                        f"including 2048 MiB headroom, {available_mib:.1f} available; "
+                        f"short by {required_mib - available_mib:.1f} MiB"
+                    ) from ex
+                h.say(
+                    f"note: load ran out of VRAM with {host_n} host expert layers; retrying with {next_n} "
+                    f"({next_mib:.1f} MiB of expert codes in host RAM)"
+                )
+                host_n, host_mib = next_n, next_mib
+                engine_env[host_key] = str(host_n)
     except BaseException:
         if opencc_conv is not None:
             opencc_conv.close()
         raise
     attach_close_cleanup(eng, opencc_conv)
+    if len(tried_host_layers) > 1:
+        cur_plan.host_expert_layers = host_n
+        cur_plan.host_expert_mib = host_mib
     if loop_passes > 1 and not getattr(eng, "supports_loop", False):
         try:
             eng.close()

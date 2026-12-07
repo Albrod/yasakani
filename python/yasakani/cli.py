@@ -227,11 +227,16 @@ def _add_engine_args(sp: argparse.ArgumentParser) -> None:
                         "not change.  auto: used when a long match exists and it pays; off.  Default: $YASAKANI_INK2_COPY or off")
     g.add_argument("--copy-min", type=int, default=None, metavar="N",
                    help="shortest match (ids) that copy decoding uses, 4 to 64 (default: $YASAKANI_INK2_COPY_MIN or 8)")
-    _add_qwen4_args(sp)
+    _add_qwen4_args(sp, host_experts=True)
 
 
-def _add_qwen4_args(sp: argparse.ArgumentParser) -> None:
+def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) -> None:
     g = sp.add_argument_group("Qwen4-35B-A3B (model folders with architecture qwen4_moe; other models do not use these)")
+    if host_experts:
+        g.add_argument("--host-expert-layers", default="off", metavar="{auto,off,N}",
+                       help="place the last N LNORD expert-code layers in pinned host RAM (0..40); "
+                            "auto: cover the planned VRAM deficit, off: disabled (default). "
+                            "YSKN_Q4_HOST_EXPERT_LAYERS takes precedence")
     g.add_argument("--ple-mode", choices=("auto", "fp8_pinned", "q4_pinned", "mmap", "vram"), default=None,
                    help="Layer-1 20.5B PLE N-gram table Host RAM / VRAM tier: auto (default: fp8_pinned on >=32 GB RAM, "
                         "q4_pinned on 16-32 GB, else mmap), fp8_pinned (19.07 GiB), q4_pinned (9.83 GiB), mmap, or vram.  "
