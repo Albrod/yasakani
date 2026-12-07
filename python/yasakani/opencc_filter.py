@@ -223,10 +223,21 @@ class OpenCCConverter:
             )
             raise OpenCCError("OpenCC requested (%r) but libopencc was not found (%s)" % (config, hint)) from None
 
-        try:
-            self._py_converter = opencc_mod.OpenCC(resolved)
-        except Exception as error:
-            raise OpenCCError("cannot open OpenCC config %r: %s" % (config, error)) from error
+        py_targets = (
+            [resolved]
+            if (os.path.isabs(resolved) or Path(resolved).is_file())
+            else [resolved.removesuffix(".json"), resolved]
+        )
+        last_error: Optional[Exception] = None
+        for target in py_targets:
+            try:
+                self._py_converter = opencc_mod.OpenCC(target)
+                last_error = None
+                break
+            except Exception as error:
+                last_error = error
+        if last_error is not None:
+            raise OpenCCError("cannot open OpenCC config %r: %s" % (config, last_error)) from last_error
 
     def convert(self, text: str) -> str:
         if not text:
