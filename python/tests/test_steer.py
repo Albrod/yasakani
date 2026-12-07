@@ -493,6 +493,7 @@ class SteerV2CastAndCudaTests(unittest.TestCase):
         return buf, int(fired.value), int(total.value)
 
     def test_parse_cast_options_and_validation(self):
+        dll_path = self._find_built_dll()
         sp = ysteer.parse_steer_spec("/tmp/cast.steer.safetensors:scale=0.5,alpha=0.25,tau_shift=-0.02,norm=1")
         self.assertTrue(sp.has_alpha)
         self.assertAlmostEqual(sp.alpha, 0.25)
@@ -524,6 +525,46 @@ class SteerV2CastAndCudaTests(unittest.TestCase):
             )
             with self.assertRaises(YasakaniError):
                 ysteer.load_steer_data(str(p_no_gate), hidden_size=D, num_layers=L)
+
+            # Omitting _tau must default to 0.0 (plus tau_shift) instead of failing validation.
+            tiny_g = np.zeros((L, 1, D), dtype=np.float32)
+            tiny_g[1, 0, 0] = 1e-9  # below 1e-8: must still unit-normalize to +1.0 along dim 0
+            tiny_add = np.zeros((L, 1, D), dtype=np.float32)
+            tiny_add[1, 0, 1] = 2.0
+            p_no_tau = _write_steer_v1_safetensors(
+                Path(td) / "no_tau.steer.safetensors",
+                meta={"format": "steer_v2", "hidden_size": str(D), "num_layers": str(L), "preserve_norm": "0", "site": "subblock"},
+                tensors={"attn_gate": ("F32", tiny_g), "attn_add": ("F32", tiny_add)},
+            )
+            loaded_nt = ysteer.load_steer_data(f"{p_no_tau}:tau_shift=-0.25", hidden_size=D, num_layers=L)
+            cast_nt = loaded_nt["attn"]["cast"]
+            self.assertAlmostEqual(float(cast_nt["tau"][1, 0]), -0.25, places=6)
+            self.assertAlmostEqual(float(cast_nt["gate"][1, 0, 0]), 1.0, places=5)
+
+            if dll_path is not None:
+                # Zero gate with negative effective tau should fire (cos=0 > -0.25 -> excess=0.25).
+                zg = np.zeros((L, 1, D), dtype=np.float32)
+                p_zg = _write_steer_v1_safetensors(
+                    Path(td) / "zero_gate.steer.safetensors",
+                    meta={"format": "steer_v2", "hidden_size": str(D), "num_layers": str(L), "preserve_norm": "0", "site": "subblock"},
+                    tensors={"attn_gate": ("F32", zg), "attn_add": ("F32", tiny_add)},
+                )
+                y_zg = np.zeros((1, D), dtype=np.float32)
+                y_zg[0, 2] = 1.0
+                got_zg, fired_zg, total_zg = self._cuda_apply(dll_path, [f"{p_zg}:tau_shift=-0.25"], layer=1, site=0, y=y_zg, L=L)
+                self.assertEqual((fired_zg, total_zg), (1, 1))
+                self.assertAlmostEqual(float(got_zg[0, 1]), 0.5, places=5)
+
+                # Very small nonzero gate (1e-9) must normalize in FP64 on C++/CUDA as well.
+                y_tg = np.zeros((1, D), dtype=np.float32)
+                y_tg[0, 0] = 1.0
+                got_tg, fired_tg, _ = self._cuda_apply(dll_path, [str(p_no_tau)], layer=1, site=0, y=y_tg, L=L)
+                self.assertEqual(fired_tg, 1)
+                self.assertAlmostEqual(float(got_tg[0, 1]), 2.0, places=5)
+
+                # Overflow in defaulted alpha scalar (no *_alpha tensor, scale*alpha overflows) must fail closed.
+                with self.assertRaises(RuntimeError):
+                    self._cuda_apply(dll_path, [f"{p_no_tau}:scale=1e20,alpha=1e20"], layer=1, site=0, y=y_tg, L=L)
 
     def test_steer_v2_numpy_and_cuda_parity(self):
         dll_path = self._find_built_dll()

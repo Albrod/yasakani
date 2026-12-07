@@ -866,5 +866,89 @@ class DeterministicSeedAndToolCallIdTests(unittest.TestCase):
             with self.assertRaisesRegex(YasakaniError, "YASAKANI_SEED"):
                 cli._serve_default_seed(args_none)
 
+    def test_health_reset_cast_auth_exact_query_and_nonblocking_snapshot(self):
+        class _BlockingCastEngine:
+            def __init__(self):
+                self._lock = threading.Lock()
+                self.resets = 0
+                self.blocking_calls = 0
+
+            def steer_count(self):
+                self.blocking_calls += 1
+                return 1
+
+            def steer_stats(self):
+                self.blocking_calls += 1
+                return (3, 10)
+
+            def steer_stats_snapshot(self):
+                if not self._lock.acquire(blocking=False):
+                    return (1, 3, 10)
+                try:
+                    return (1, 3, 10)
+                finally:
+                    self._lock.release()
+
+            def steer_reset_stats(self):
+                self.resets += 1
+
+        class _FakeRunner:
+            def __init__(self, eng):
+                self.engine = eng
+                self.vision = None
+
+        eng = _BlockingCastEngine()
+        cfg = ServerConfig(port=0, api_key="topsecret")
+        state = ApiState(cfg)
+        state.version = "0.6.9"
+        state.runner = _FakeRunner(eng)
+        httpd = bind(state)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True)
+        th.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close(), th.join(timeout=3)))
+
+        def _get(path, hdrs=None):
+            import http.client
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", path, headers=hdrs or {})
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            return resp.status, data
+
+        # Unauthenticated /health still reads non-blocking cached stats even when inference lock is held.
+        with eng._lock:
+            code, raw = _get("/health")
+        self.assertEqual(code, 200)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual((body["cast_fired"], body["cast_total"]), (3, 10))
+        self.assertEqual(eng.blocking_calls, 0)
+
+        # Substring lookalikes must NOT reset counters (nor trigger auth).
+        for path in ("/health?reset_cast=10", "/health?not_reset_cast=1"):
+            code, _ = _get(path)
+            self.assertEqual(code, 200)
+        self.assertEqual(eng.resets, 0)
+
+        # Exact ?reset_cast=1 enforces cross-site checks and API key auth before resetting.
+        code, _ = _get("/health?reset_cast=1")
+        self.assertEqual(code, 401)
+        self.assertEqual(eng.resets, 0)
+
+        code, _ = _get(
+            "/health?reset_cast=1",
+            hdrs={"Authorization": "Bearer topsecret", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(code, 403)
+        self.assertEqual(eng.resets, 0)
+
+        code, _ = _get(
+            "/health?reset_cast=1",
+            hdrs={"Authorization": "Bearer topsecret"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(eng.resets, 1)
+
 if __name__ == "__main__":
     unittest.main()

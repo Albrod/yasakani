@@ -290,16 +290,16 @@ bool load_steer_v2_cast_subblock(
   const bool has_g = hdr.contains(k_g);
   const bool has_a = hdr.contains(k_a);
   const bool has_t = hdr.contains(k_t);
-  if (!has_g && !has_a && !has_t) {
-    if (hdr.contains(k_c) || hdr.contains(k_al)) {
-      throw std::runtime_error("Invalid steer_v2: '" + prefix + "_cap'/'_alpha' present without '_gate'");
+  if (!has_g && !has_a) {
+    if (has_t || hdr.contains(k_c) || hdr.contains(k_al)) {
+      throw std::runtime_error("Invalid steer_v2: '" + prefix + "' scalars present without '_gate'");
     }
     out_present = false;
     out_M = 0;
     return false;
   }
-  if (!has_g || !has_a || !has_t) {
-    throw std::runtime_error("Invalid steer_v2: '" + prefix + "_gate', '_add', and '_tau' must all be present");
+  if (!has_g || !has_a) {
+    throw std::runtime_error("Invalid steer_v2: both '" + prefix + "_gate' and '_add' must be present");
   }
 
   auto norm_mat = [L, D](const std::vector<int64_t>& shape, const std::string& name) -> int {
@@ -308,8 +308,12 @@ bool load_steer_v2_cast_subblock(
     throw std::runtime_error("Invalid steer_v2 tensor shape for '" + name + "'");
   };
   auto load_scalar_lm = [&](const std::string& name, int M, float default_val, float mult, float shift) -> std::vector<float> {
-    std::vector<float> res(static_cast<size_t>(L) * static_cast<size_t>(M), default_val * mult + shift);
-    if (!hdr.contains(name)) return res;
+    const float def_v = default_val * mult + shift;
+    if (!hdr.contains(name)) {
+      if (!std::isfinite(def_v)) throw std::runtime_error("Non-finite float in steer_v2 scalar '" + name + "'");
+      return std::vector<float>(static_cast<size_t>(L) * static_cast<size_t>(M), def_v);
+    }
+    std::vector<float> res(static_cast<size_t>(L) * static_cast<size_t>(M), def_v);
     StLoadedTensor t = read_safetensor_f32(hdr, mf, data_base, name);
     if (t.shape.size() == 1 && t.shape[0] == L) {
       for (int l = 0; l < L; ++l) {
@@ -342,9 +346,9 @@ bool load_steer_v2_cast_subblock(
       float* gptr = tg.data.data() + (static_cast<size_t>(l) * M + m) * static_cast<size_t>(D);
       double ss = 0.0;
       for (int d = 0; d < D; ++d) ss += double(gptr[d]) * double(gptr[d]);
-      if (ss > 1e-16) {
-        const float inv = static_cast<float>(1.0 / std::sqrt(ss));
-        for (int d = 0; d < D; ++d) gptr[d] *= inv;
+      const double norm = std::sqrt(ss);
+      if (norm > 0.0) {
+        for (int d = 0; d < D; ++d) gptr[d] = static_cast<float>(double(gptr[d]) / norm);
       }
     }
   }
@@ -1034,7 +1038,8 @@ void Q4SteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int n
         for (int m = 0; m < M; ++m) {
           const size_t idx = static_cast<size_t>(l) * M + m;
           if (alpha[idx] != 0.0f && cap[idx] > 0.0f &&
-              vec_is_nonzero(gate.data() + idx * D, D) && vec_is_nonzero(add.data() + idx * D, D)) {
+              vec_is_nonzero(add.data() + idx * D, D) &&
+              (vec_is_nonzero(gate.data() + idx * D, D) || tau[idx] < 0.0f)) {
             act[static_cast<size_t>(l)] = 1u;
             ++n_active;
             break;

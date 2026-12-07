@@ -336,12 +336,12 @@ def _load_steer_v2_cast_subblock(
     k_c = f"{prefix}_cap"
     k_al = f"{prefix}_alpha"
     has_g, has_a, has_t = k_g in hdr, k_a in hdr, k_t in hdr
-    if not has_g and not has_a and not has_t:
-        if k_c in hdr or k_al in hdr:
-            raise YasakaniError(f"Invalid steer_v2: {prefix}_cap/_alpha present without {k_g}")
+    if not has_g and not has_a:
+        if has_t or k_c in hdr or k_al in hdr:
+            raise YasakaniError(f"Invalid steer_v2: {prefix} scalars present without {k_g}")
         return None
-    if not (has_g and has_a and has_t):
-        raise YasakaniError(f"Invalid steer_v2: {prefix}_gate, _add, and _tau must all be present")
+    if not (has_g and has_a):
+        raise YasakaniError(f"Invalid steer_v2: both {k_g} and {k_a} must be present")
 
     def norm_mat(arr: np.ndarray, name: str) -> np.ndarray:
         if arr.ndim == 2 and arr.shape == (num_layers, hidden_size):
@@ -372,11 +372,12 @@ def _load_steer_v2_cast_subblock(
     if add.shape != gate.shape:
         raise YasakaniError(f"Invalid steer_v2 shape mismatch between {k_g} and {k_a}")
     m_rank = int(gate.shape[1])
-    gnorm = np.linalg.norm(gate.astype(np.float64), axis=-1, keepdims=True)
+    gate64 = gate.astype(np.float64)
+    gnorm = np.linalg.norm(gate64, axis=-1, keepdims=True)
     gate = np.where(
-        gnorm > 1e-8,
-        gate.astype(np.float64) / np.maximum(gnorm, 1e-8),
-        gate.astype(np.float64),
+        gnorm > 0.0,
+        gate64 / np.where(gnorm > 0.0, gnorm, 1.0),
+        0.0,
     ).astype(np.float32)
     tau = load_lm(k_t, m_rank, 0.0, 1.0, tau_shift)
     cap = load_lm(k_c, m_rank, 1.0, 1.0, 0.0)

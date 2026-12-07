@@ -38,6 +38,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Dict, Optional, Sequence
@@ -842,11 +843,21 @@ def make_handler(state: ApiState):
                         body["loop_omega"] = cfg.loop_omega
                         body["loop_think_only"] = cfg.loop_think_only
                     eng = getattr(state.runner, "engine", None)
-                    if eng is not None and hasattr(eng, "steer_stats"):
-                        if "reset_cast=1" in self.path:
+                    if eng is not None and (hasattr(eng, "steer_stats_snapshot") or hasattr(eng, "steer_stats")):
+                        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+                        qs = urllib.parse.parse_qs(query, keep_blank_values=True) if query else {}
+                        if qs.get("reset_cast") == ["1"]:
+                            why_mut = self._refused(True)
+                            if why_mut:
+                                return self._error(403, "forbidden: " + why_mut, "forbidden")
+                            if self._unauthorized():
+                                return
                             eng.steer_reset_stats()
-                        cf, ct = eng.steer_stats()
-                        sc_cnt = getattr(eng, "steer_count", lambda: 0)()
+                        if hasattr(eng, "steer_stats_snapshot"):
+                            sc_cnt, cf, ct = eng.steer_stats_snapshot()
+                        else:
+                            cf, ct = eng.steer_stats()
+                            sc_cnt = getattr(eng, "steer_count", lambda: 0)()
                         if sc_cnt > 0 or ct > 0:
                             body["cast_fired"] = cf
                             body["cast_total"] = ct
