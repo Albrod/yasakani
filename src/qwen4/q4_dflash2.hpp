@@ -14,6 +14,10 @@
 
 namespace yskn_q4 {
 
+#if defined(YSKN_HIP_RDNA4)
+struct Q4HeadScreenTable;
+#endif
+
 // Unified linear / table weight descriptor matching `EngineQwen4`'s `Q4Weight` layout
 // (dtype: 0=F32, 1=BF16, 2=Q8_32).
 struct DFlashWeight {
@@ -103,6 +107,10 @@ class Q4DFlash2 {
   // reading start position from device scalar `d_cpos` (single CUDA-Graph fork/join capture safe for all n=1..8!).
   // Caller updates logical position via `set_kv_pos(pos0 + n_accept)`.
   void record_commit_kv_dyn(const int32_t* d_n_commit, const int32_t* d_cpos, cudaStream_t s);
+#if defined(YSKN_HIP_RDNA4)
+  // Same as record_commit_kv_dyn but supports *d_n_commit up to 16 (two 8-row halves for M=16 verify).
+  void record_commit_kv_dyn16(const int32_t* d_n_commit, const int32_t* d_cpos, cudaStream_t s);
+#endif
   void set_kv_pos(int new_pos) { kv_pos_ = new_pos; }
 
   // Async 1-thread GPU write of int32 scalars (zero H2D staging overhead).
@@ -113,6 +121,13 @@ class Q4DFlash2 {
   };
   static void set_verify_ids8_pos_async(int32_t* d_ids8, const int32_t ids8[8],
                                         int32_t* d_pos, int32_t pos, cudaStream_t s);
+#if defined(YSKN_HIP_RDNA4)
+  struct Int16Pack {
+    int32_t v[16];
+  };
+  static void set_verify_ids16_pos_async(int32_t* d_ids16, const int32_t ids16[16],
+                                         int32_t* d_pos, int32_t pos, cudaStream_t s);
+#endif
 
   // Draft 7 parallel tokens from anchor `prev_tok` at position `pos` using shared target `d_lm_head`.
   // Copies the 7 drafted token IDs back to host `out_toks[7]` (synchronizes stream).
@@ -130,6 +145,9 @@ class Q4DFlash2 {
 
   // Destroy cached CUDA graphs (automatically called on destruction or if lm_head pointer changes).
   void destroy_graphs();
+#if defined(YSKN_HIP_RDNA4)
+  void set_head_screen(const Q4HeadScreenTable* hs) { head_screen_ = hs; }
+#endif
 
   // Accessors & diagnostic buffers (for parity verification)
   const DFlash2Config& config() const { return cfg_; }
@@ -196,6 +214,12 @@ class Q4DFlash2 {
   std::array<uint16_t*, kLayers> rv_{};
 
   // Fixed GPU buffers (CUDA Graph safe)
+#if defined(YSKN_HIP_RDNA4)
+  const Q4HeadScreenTable* head_screen_ = nullptr;
+  int32_t* d_n0_ = nullptr;        // [1] split commit16 low chunk count (min(8, n))
+  int32_t* d_n1_ = nullptr;        // [1] split commit16 high chunk count (max(0, n-8))
+  int32_t* d_cpos1_ = nullptr;     // [1] split commit16 high chunk pos (*d_cpos + 8)
+#endif
   float* d_tap_buf_ = nullptr;     // [max_cap_t_, 5 * 2048]
   float* d_yfc_ = nullptr;         // [max_cap_t_, 2048]
   float* d_ctx_h_ = nullptr;       // [max_cap_t_, 2048]

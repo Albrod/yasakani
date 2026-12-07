@@ -507,6 +507,28 @@ __global__ void k_set_ids8_pos(int32_t* __restrict__ d_ids8, Q4DFlash2::Int8Pack
   else if (i == 8) *d_pos = pos;
 }
 
+#if defined(YSKN_HIP_RDNA4)
+__global__ void k_set_ids16_pos(int32_t* __restrict__ d_ids16, Q4DFlash2::Int16Pack pack,
+                                int32_t* __restrict__ d_pos, int32_t pos) {
+  const int i = threadIdx.x;
+  if (i < 16) d_ids16[i] = pack.v[i];
+  else if (i == 16) *d_pos = pos;
+}
+
+__global__ void k_dfl_split_commit16(const int32_t* __restrict__ d_n_commit,
+                                     const int32_t* __restrict__ d_cpos,
+                                     int32_t* __restrict__ d_n0,
+                                     int32_t* __restrict__ d_n1,
+                                     int32_t* __restrict__ d_cpos1) {
+  if (threadIdx.x == 0) {
+    const int32_t n = max(0, min(16, *d_n_commit));
+    *d_n0 = min(8, n);
+    *d_n1 = max(0, n - 8);
+    *d_cpos1 = *d_cpos + 8;
+  }
+}
+#endif
+
 __global__ void __launch_bounds__(256) k_dfl_capture_tap4(
     const float* h4, float* __restrict__ tap_buf, int slot, int row_off, int T) {
   const int t = blockIdx.y;
@@ -2981,6 +3003,11 @@ void Q4DFlash2::init(const std::string& yskn_path, const DFlashWeight& embed_tok
   d_ctx_h_ = static_cast<float*>(alloc_gpu(static_cast<size_t>(max_cap_t_) * kH * sizeof(float)));
   d_kv_ctx_ = static_cast<float*>(alloc_gpu(std::max<size_t>(max_cap_t_, 20) * DFL_KV * sizeof(float)));
   d_cpos_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
+#if defined(YSKN_HIP_RDNA4)
+  d_n0_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
+  d_n1_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
+  d_cpos1_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
+#endif
 
   d_prev_tok_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
   d_pos_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
@@ -3083,6 +3110,15 @@ void Q4DFlash2::set_verify_ids8_pos_async(int32_t* d_ids8, const int32_t ids8[8]
   k_set_ids8_pos<<<1, 9, 0, s>>>(d_ids8, pack, d_pos, pos);
 }
 
+#if defined(YSKN_HIP_RDNA4)
+void Q4DFlash2::set_verify_ids16_pos_async(int32_t* d_ids16, const int32_t ids16[16],
+                                           int32_t* d_pos, int32_t pos, cudaStream_t s) {
+  Int16Pack pack{};
+  for (int i = 0; i < 16; ++i) pack.v[i] = ids16[i];
+  k_set_ids16_pos<<<1, 17, 0, s>>>(d_ids16, pack, d_pos, pos);
+}
+#endif
+
 void Q4DFlash2::run_commit_chunk(int row_off, int m, const int32_t* d_cpos, cudaStream_t s) {
   const float* tap_in = d_tap_buf_ + static_cast<size_t>(row_off) * (5 * kH);
   const bool is_bf16 = (fc_.dtype == DT_BF16);
@@ -3158,6 +3194,50 @@ void Q4DFlash2::record_commit_kv_dyn(const int32_t* d_n_commit, const int32_t* d
     }
   }
 }
+
+#if defined(YSKN_HIP_RDNA4)
+void Q4DFlash2::record_commit_kv_dyn16(const int32_t* d_n_commit, const int32_t* d_cpos, cudaStream_t s) {
+  const bool is_bf16 = (fc_.dtype == DT_BF16);
+  const float* d_rope_inv = dfl_get_rope_inv(this);
+  auto record_half = [&](const float* tap_in, const int32_t* d_mc, const int32_t* d_pos_ptr) {
+    if (is_bf16) {
+      k_dfl_f32_to_bf16_pad8_dyn<<<dim3((5 * kH / 4 + 255) / 256, 8), 256, 0, s>>>(tap_in, d_x_bf16_, d_mc, 5 * kH);
+    } else {
+      k_dfl_quant_x_q8_dyn<<<dim3(((5 * kH) / 32 + 3) / 4, 8), 128, 0, s>>>(tap_in, d_qx_, d_xs_, 5 * kH, d_mc);
+    }
+    launch_dfl_linear_prepped(fc_, 8, d_mc, d_x_bf16_, d_qx_, d_xs_, d_yfc_, s);
+
+    k_dfl_rmsnorm2048_prep<<<8, 256, 0, s>>>(
+        d_yfc_, hidden_norm_, cfg_.eps, 8, d_mc, d_ctx_h_,
+        is_bf16 ? d_x_bf16_ : nullptr, is_bf16 ? nullptr : d_qx_, is_bf16 ? nullptr : d_xs_);
+
+    if (!is_bf16) {
+      DflCtxKvArgs kv_args;
+      DflCtxKArgs k_args;
+      for (int l = 0; l < kLayers; ++l) {
+        kv_args.wq[l] = static_cast<const int8_t*>(layers_[l].kv_slice.data);
+        kv_args.ws[l] = static_cast<const __half*>(layers_[l].kv_slice.scale);
+        kv_args.rv[l] = rv_[l];
+        k_args.kn[l] = layers_[l].k_norm;
+        k_args.rk[l] = rk_[l];
+      }
+      k_dfl_ctx_kv_all5_q8_dyn<<<dim3(DFL_KV / 2, kLayers), 64, 0, s>>>(
+          kv_args, d_qx_, d_xs_, d_pos_ptr, 8, d_mc, d_kv_ctx_);
+      k_dfl_ctx_k_norm_rope_all5<<<dim3(8, kNKV, kLayers), kHD, 0, s>>>(
+          d_kv_ctx_, k_args, d_rope_inv, d_pos_ptr, 8, d_mc, cfg_.eps);
+    } else {
+      for (int l = 0; l < kLayers; ++l) {
+        launch_dfl_linear_prepped(layers_[l].kv_slice, 8, d_mc, d_x_bf16_, d_qx_, d_xs_, d_kv_ctx_, s);
+        k_dfl_ctx_kv_ring<<<dim3(8, 2 * kNKV), kHD, 0, s>>>(
+            d_kv_ctx_, layers_[l].k_norm, d_rope_inv, d_pos_ptr, d_mc, cfg_.eps, rk_[l], rv_[l]);
+      }
+    }
+  };
+  k_dfl_split_commit16<<<1, 1, 0, s>>>(d_n_commit, d_cpos, d_n0_, d_n1_, d_cpos1_);
+  record_half(d_tap_buf_, d_n0_, d_cpos);
+  record_half(d_tap_buf_ + static_cast<size_t>(8) * (5 * kH), d_n1_, d_cpos1_);
+}
+#endif
 
 void Q4DFlash2::commit_kv(int n_accept, int pos0, bool use_graph) {
   if (n_accept <= 0) return;
@@ -3392,11 +3472,24 @@ void Q4DFlash2::run_head_select_body(const DFlashWeight& lm_head, const int32_t*
                                      int32_t* d_out_toks) {
   // Both d_x_bf16_[0..7] and d_qx_/d_xs_[0..6] are ALREADY prepped by Layer 4's fused epilogue!
   const bool pdl_head = dfl_pdl_enabled(32);
+  bool screen_merged = false;
   if (lm_head.dtype == DT_BF16) {
     k_dfl_lmhead_top16_mma_bf16<<<kLmHeadGroups, 256, 0, st_>>>(
         static_cast<const uint16_t*>(lm_head.data), d_x_bf16_, lm_head.rows,
         cfg_.output_multiplier, d_part_val_, d_part_id_);
   } else if (lm_head.dtype == DT_Q8_32) {
+#if defined(YSKN_HIP_RDNA4)
+    if (head_screen_ && head_screen_->ready() && lm_head.rows == head_screen_->V && lm_head.cols == 2048) {
+      Q4Q8WeightView wv{static_cast<const int8_t*>(lm_head.data),
+                        static_cast<const __half*>(lm_head.scale),
+                        lm_head.rows, lm_head.cols};
+      cuda_chk(q4_dfl_lm_head_top16_q8_screen_hip(
+                   *head_screen_, wv, d_hf_, d_qx_, d_xs_, cfg_.output_multiplier,
+                   d_part_val_, d_part_id_, d_top_vals_, d_top_ids_, st_),
+               "dfl_lmhead_q8_screen");
+      screen_merged = true;
+    } else
+#endif
     if (pdl_head) {
       dfl_launch_pdl<32>(dim3(kLmHeadGroups), dim3(128), 0, st_, k_dfl_lmhead_top16_q8_smem<true>,
                         static_cast<const int8_t*>(lm_head.data), static_cast<const __half*>(lm_head.scale),
@@ -3426,11 +3519,13 @@ void Q4DFlash2::run_head_select_body(const DFlashWeight& lm_head, const int32_t*
   } else {
     throw std::runtime_error("Q4DFlash2: unsupported lm_head dtype");
   }
-  if (pdl_head && (lm_head.dtype == DT_Q8_32 || lm_head.dtype == DT_LNORD_K8)) {
-    dfl_launch_pdl<32>(dim3(kNumDraft), dim3(256), 0, st_, k_dfl_top16_merge<true>,
-                      d_part_val_, d_part_id_, d_top_vals_, d_top_ids_);
-  } else {
-    k_dfl_top16_merge<false><<<kNumDraft, 256, 0, st_>>>(d_part_val_, d_part_id_, d_top_vals_, d_top_ids_);
+  if (!screen_merged) {
+    if (pdl_head && (lm_head.dtype == DT_Q8_32 || lm_head.dtype == DT_LNORD_K8)) {
+      dfl_launch_pdl<32>(dim3(kNumDraft), dim3(256), 0, st_, k_dfl_top16_merge<true>,
+                        d_part_val_, d_part_id_, d_top_vals_, d_top_ids_);
+    } else {
+      k_dfl_top16_merge<false><<<kNumDraft, 256, 0, st_>>>(d_part_val_, d_part_id_, d_top_vals_, d_top_ids_);
+    }
   }
 
   // sel.hp ([256, 2048] BF16) uses d_x_bf16_ ALREADY ready from Layer 4's fused epilogue!
@@ -3477,7 +3572,11 @@ void Q4DFlash2::draft_block_async(const int32_t* d_prev_tok, const int32_t* d_po
   if (ptrs_changed) {
     if (draft_graph_) { cudaGraphExecDestroy(draft_graph_); draft_graph_ = nullptr; }
     cudaGraph_t g = nullptr;
+#if defined(YSKN_HIP_RDNA4)
+    cuda_chk(cudaStreamBeginCapture(st_, cudaStreamCaptureModeRelaxed), "draft BeginCapture");
+#else
     cuda_chk(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal), "draft BeginCapture");
+#endif
     run_backbone_body(d_prev_tok, d_pos);
     run_head_select_body(d_lm_head, d_prev_tok, d_out_toks_7);
     cuda_chk(cudaStreamEndCapture(st_, &g), "draft EndCapture");

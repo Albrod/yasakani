@@ -274,7 +274,11 @@ YSKN_Q4_API int32_t yskn_q4_info_get(const yskn_q4_engine* e, yskn_q4_info* out_
   out_info->kv_mode = e->eng->kv_is_rotg4() ? YSKN_Q4_KV_ROTG4 : YSKN_Q4_KV_BF16;
   out_info->ple_mode = e->eng->ple_mode();
   out_info->draft_mode = e->eng->has_dflash2() ? YSKN_Q4_DRAFT_DFLASH2 : YSKN_Q4_DRAFT_NONE;
+#if defined(YSKN_HIP_RDNA4)
+  out_info->draft_block_size = e->eng->has_dflash2() ? 15 : 0;
+#else
   out_info->draft_block_size = e->eng->has_dflash2() ? 8 : 0;
+#endif
   out_info->vram_bytes = static_cast<uint64_t>(e->eng->vram_bytes());
   out_info->host_ple_bytes = static_cast<uint64_t>(e->eng->host_ple_bytes());
   out_info->fixed_state_bytes = static_cast<uint64_t>(e->eng->fixed_state_bytes());

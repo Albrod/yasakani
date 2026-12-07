@@ -225,6 +225,18 @@ template <bool F16> __device__ __forceinline__ void wmma_16(wmma_v8f& acc, uint4
   else acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ua.bf, ub.bf, acc);
 }
 
+// ---------------------------------------------------------------- RDNA4 WMMA 16x16x16 fp8(E4M3FN) -> f32 (wave32, 2x FP16 rate)
+// Same operand & result lane layout as iu8 WMMA: lane l holds row(A)/col(B) l & 15, k = 8*(l>>4) + 0..7; D holds col l & 15, rows 8*(l>>4) + 0..7.
+__device__ __forceinline__ void wmma_fp8(wmma_v8f& acc, wmma_v2i a, wmma_v2i b) {
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc);
+}
+__device__ __forceinline__ uint32_t cvt_pk4_fp8_f32(float f0, float f1, float f2, float f3) {
+  int pk = 0;
+  pk = __builtin_amdgcn_cvt_pk_fp8_f32(f0, f1, pk, false);
+  pk = __builtin_amdgcn_cvt_pk_fp8_f32(f2, f3, pk, true);
+  return static_cast<uint32_t>(pk);
+}
+
 // ---------------------------------------------------------------- LNORD stream in WMMA lane order -> mma.sync fragment
 // The HIP build lays the LNORD weight stream out per WMMA lane (lnord.cu): lane (r = lane & 15, h = lane >> 4) decodes row r,
 // n0 = k 8h + 0..3, n1 = k 8h + 4..7, n2 = k 16 + 8h + 0..3, n3 = k 16 + 8h + 4..7.  This rebuilds the m16n8k32 A fragment

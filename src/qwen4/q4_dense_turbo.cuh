@@ -59,14 +59,17 @@ struct Q4LnordDenseWeightView {
 };
 
 struct Q4HcCombineNormDesc {
-  float*       H           = nullptr;  // [T, 4, 2048] updated in-place: H += inj * y
-  const float* inj4        = nullptr;  // [T, 4]
-  const float* next_w1p    = nullptr;  // [4, 2048] (nullptr -> skip next hc_norm)
-  float*       Hn_next     = nullptr;  // [T, 4, 2048]
-  __half*      Hn_h_next   = nullptr;  // [T, 4, 2048] (optional)
-  int32_t*     Hn_qx_next  = nullptr;  // [T, 4, 512] packed 4x int8 (optional, for Q8_32)
-  float*       Hn_xsc_next = nullptr;  // [T, 4, 64]  per-32 scale (optional, for Q8_32)
-  float        eps         = 1e-6f;
+  float*          H             = nullptr;  // [T, 4, 2048] updated in-place: H += inj * y
+  const float*    inj4          = nullptr;  // [T, 4]
+  const float*    next_w1p      = nullptr;  // [4, 2048] (nullptr -> skip next hc_norm)
+  float*          Hn_next       = nullptr;  // [T, 4, 2048]
+  __half*         Hn_h_next     = nullptr;  // [T, 4, 2048] (optional)
+  int32_t*        Hn_qx_next    = nullptr;  // [T, 4, 512] packed 4x int8 (optional, for Q8_32)
+  float*          Hn_xsc_next   = nullptr;  // [T, 4, 64]  per-32 scale (optional, for Q8_32)
+  float           eps           = 1e-6f;
+  const uint16_t* next_w_inj    = nullptr;  // [4, 8192] BF16 (optional fused HC_inj on RDNA4 prefill)
+  float*          inj_part4_out = nullptr;  // [4, T, 4] FP32 per-stream HC_inj partials
+  bool            hn_fp8_out    = false;    // write pre-permuted per-stream FP8 into Hn_qx_next / Hn_xsc_next
 };
 
 // Fixed CUDA-Graph-safe workspace (allocate ONCE at startup; zero host sync during replay!)
@@ -222,6 +225,60 @@ cudaError_t q4_lm_head_argmax_q8(
     const Q4Q8WeightView& w, const float* x_f32,
     int32_t* out_token, float* out_logit_opt, float* logits_opt,
     bool use_pdl, cudaStream_t stream);
+
+#if defined(YSKN_HIP_RDNA4)
+// 2-bit Lloyd-Max LM Head screening table for RDNA 4 (idea: TensorFold head_screen.hpp, Apache-2.0).
+// Streams 128.8 MiB (2.125 bpw) to select top-kHot 128-row vocab blocks, then runs 0-ULP exact Q8_32 rescore.
+struct Q4HeadScreenTable {
+  static constexpr int kHot       = 64;    // M=1: 64 blocks = 8,192 vocab rows (3.3% of V=248320, 2 CTAs/WGP)
+  static constexpr int kHotM8     = 32;    // M>=2 & DFlash2: 32 blocks = 4,096 vocab rows (1.65% of V, MALL-resident)
+  static constexpr int kMaxBlocks = 2048;  // supports V up to 262,144
+
+  uint4*   d_codes  = nullptr;  // [(K/64) * N_pad] packed 2-bit codes for fdot2
+  __half*  d_scales = nullptr;  // [(K/128) * N_pad] per-128-K-group FP16 scales
+  __half*  d_xh     = nullptr;  // [max_M * K] normalized FP16 activations
+  float*   d_gsum   = nullptr;  // [max_M * (K/128)] per-group FP32 sums of d_xh
+  float*   d_bmax   = nullptr;  // [max_M * nb] per-128-row block max screened scores
+  int32_t* d_list   = nullptr;  // [max_M * kHot] top-kHot block indices per row
+  int V     = 0;
+  int K     = 0;
+  int nb    = 0;
+  int N_pad = 0;
+  int max_M = 0;
+
+  bool ready() const {
+    return d_codes != nullptr && d_scales != nullptr && K == 2048 && nb > 0 && nb <= kMaxBlocks;
+  }
+  size_t vram_bytes() const {
+    if (!ready()) return 0;
+    return static_cast<size_t>(K / 64) * static_cast<size_t>(N_pad) * sizeof(uint4) +
+           static_cast<size_t>(K / 128) * static_cast<size_t>(N_pad) * sizeof(__half) +
+           static_cast<size_t>(max_M) * (static_cast<size_t>(K) * sizeof(__half) +
+                                         static_cast<size_t>(K / 128) * sizeof(float) +
+                                         static_cast<size_t>(nb) * sizeof(float) +
+                                         static_cast<size_t>(kHot) * sizeof(int32_t));
+  }
+  cudaError_t build_from_q8(const Q4Q8WeightView& w, int max_rows = 16, cudaStream_t stream = nullptr);
+  void free_all();
+};
+
+cudaError_t q4_lm_head_argmax_q8_screen_m1_hip(
+    Q4DenseTurboWorkspace& ws, const Q4HeadScreenTable& hs,
+    const Q4Q8WeightView& w, const float* x_f32,
+    int32_t* out_token, float* out_logit_opt, cudaStream_t stream);
+
+cudaError_t q4_lm_head_argmax_q8_screen_mN_hip(
+    Q4DenseTurboWorkspace& ws, const Q4HeadScreenTable& hs,
+    const Q4Q8WeightView& w, const float* x_f32,
+    float* cta_val, int32_t* cta_idx, int32_t* out_tokens,
+    int T, cudaStream_t stream);
+
+cudaError_t q4_dfl_lm_head_top16_q8_screen_hip(
+    const Q4HeadScreenTable& hs, const Q4Q8WeightView& w,
+    const float* hf_f32, const int8_t* qx, const float* xs, float mul,
+    float* part_val, int32_t* part_id,
+    float* top_val, int32_t* top_id, cudaStream_t stream);
+#endif
 
 cudaError_t q4_lm_head_argmax_lnord_k8(
     Q4DenseTurboWorkspace& ws,

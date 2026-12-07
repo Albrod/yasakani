@@ -320,6 +320,281 @@ __global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4_q8(
   if (slane == 0) dst_xsc[warp * 4 + sub] = sc;
 }
 
+#if defined(YSKN_HIP_RDNA4)
+// Fused Grouped RMSNorm + Q8_32/FP8 Pre-Quant + HC_inj [4, 8192] per-stream dot product (eliminates 32 MB Hn re-read)
+template <bool WriteHnF32, bool OutFp8 = false, bool WriteHnH = true>
+__global__ void __launch_bounds__(512, 2) k_hc_grouped_norm_q8_inj_hip(
+    const float* __restrict__ H, const float* __restrict__ w1p,
+    const uint16_t* __restrict__ next_w_inj,
+    float* __restrict__ Hn, __half* __restrict__ Hn_h,
+    int32_t* __restrict__ Hn_qx, float* __restrict__ Hn_xsc,
+    float* __restrict__ inj_part4_out, float eps,
+    float* __restrict__ r_inv_out = nullptr) {
+  __shared__ float s_ss[16];
+  __shared__ float s_inj[4][16];
+  __shared__ float s_am[16];
+  const int s     = blockIdx.x;
+  const int t     = blockIdx.y;
+  const int T     = gridDim.y;
+  const int tid   = threadIdx.x;  // 0..511
+  const int warp  = tid >> 5;
+  const int lane  = tid & 31;
+  const int sub   = lane >> 3;
+  const int slane = lane & 7;
+  const size_t base4 = (size_t(t) * 4 + s) * 512;
+  const size_t winj_s_off = size_t(s) * 2048;
+
+  const float4 wv = __ldg(reinterpret_cast<const float4*>(w1p + winj_s_off) + tid);
+  const float4 hv = q4_ldca_f4(reinterpret_cast<const float4*>(H) + base4 + tid);
+  const uint2 wi0 = __ldg(reinterpret_cast<const uint2*>(next_w_inj + 0 * 8192 + winj_s_off) + tid);
+  const uint2 wi1 = __ldg(reinterpret_cast<const uint2*>(next_w_inj + 1 * 8192 + winj_s_off) + tid);
+  const uint2 wi2 = __ldg(reinterpret_cast<const uint2*>(next_w_inj + 2 * 8192 + winj_s_off) + tid);
+  const uint2 wi3 = __ldg(reinterpret_cast<const uint2*>(next_w_inj + 3 * 8192 + winj_s_off) + tid);
+
+  float ss = hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+  const float hw_x = hv.x * wv.x;
+  const float hw_y = hv.y * wv.y;
+  const float hw_z = hv.z * wv.z;
+  const float hw_w = hv.w * wv.w;
+  auto dot_bf16_4 = [&](uint2 w2) -> float {
+    float d = __uint_as_float(w2.x << 16) * hw_x;
+    d = fmaf(__uint_as_float(w2.x & 0xFFFF0000u), hw_y, d);
+    d = fmaf(__uint_as_float(w2.y << 16), hw_z, d);
+    d = fmaf(__uint_as_float(w2.y & 0xFFFF0000u), hw_w, d);
+    return d;
+  };
+  float d0 = q4_warp_sum(dot_bf16_4(wi0));
+  float d1 = q4_warp_sum(dot_bf16_4(wi1));
+  float d2 = q4_warp_sum(dot_bf16_4(wi2));
+  float d3 = q4_warp_sum(dot_bf16_4(wi3));
+  ss = q4_warp_sum(ss);
+  float am_w = 0.0f;
+  if constexpr (OutFp8) {
+    am_w = q4_warp_max(fmaxf(fmaxf(fabsf(hw_x), fabsf(hw_y)), fmaxf(fabsf(hw_z), fabsf(hw_w))));
+  }
+  if (lane == 0) {
+    s_ss[warp] = ss;
+    s_inj[0][warp] = d0;
+    s_inj[1][warp] = d1;
+    s_inj[2][warp] = d2;
+    s_inj[3][warp] = d3;
+    if constexpr (OutFp8) s_am[warp] = am_w;
+  }
+  __syncthreads();
+
+  float tot = 0.0f;
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) tot += s_ss[k];
+  const float r = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+  if (r_inv_out && tid == 0) {
+    r_inv_out[size_t(t) * 4 + s] = r;
+  }
+
+  if (tid < 4) {
+    float itot = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) itot += s_inj[tid][k];
+    inj_part4_out[(size_t(s) * T + t) * 4 + tid] = itot * r;
+  }
+
+  float4 hn{};
+  if constexpr (WriteHnF32 || WriteHnH || !OutFp8) {
+    hn = make_float4(hw_x * r, hw_y * r, hw_z * r, hw_w * r);
+  }
+  if constexpr (WriteHnF32) {
+    reinterpret_cast<float4*>(Hn)[base4 + tid] = hn;
+  }
+  if constexpr (WriteHnH) {
+    if (Hn_h) {
+      const __half2 h0 = __float22half2_rn(make_float2(hn.x, hn.y));
+      const __half2 h1 = __float22half2_rn(make_float2(hn.z, hn.w));
+      uint2 pk;
+      memcpy(&pk.x, &h0, 4);
+      memcpy(&pk.y, &h1, 4);
+      reinterpret_cast<uint2*>(Hn_h)[base4 + tid] = pk;
+    }
+  }
+
+  int32_t* dst_qx = Hn_qx + (size_t(t) * 4 + s) * 512;
+  if constexpr (OutFp8) {
+    float am_tot = s_am[0];
+    #pragma unroll
+    for (int k = 1; k < 16; ++k) am_tot = fmaxf(am_tot, s_am[k]);
+    const float fp8_sc = (am_tot * r) * (1.0f / 432.0f);
+    const float inv_hw = (am_tot > 1e-30f) ? (432.0f / am_tot) : 0.0f;
+    const uint32_t pk = yskn_hip::cvt_pk4_fp8_f32(
+        hw_x * inv_hw, hw_y * inv_hw, hw_z * inv_hw, hw_w * inv_hw);
+    const int dst_tid = (tid & ~6) | ((tid & 2) << 1) | ((tid & 4) >> 1);
+    dst_qx[dst_tid] = static_cast<int32_t>(pk);
+    if (tid == 0) Hn_xsc[size_t(t) * 4 + s] = (fp8_sc > 1e-30f) ? fp8_sc : 0.0f;
+  } else {
+    float am = fmaxf(fmaxf(fabsf(hn.x), fabsf(hn.y)), fmaxf(fabsf(hn.z), fabsf(hn.w)));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    const float sc  = am * (1.0f / 127.0f);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const uint32_t q0 = uint32_t(max(-127, min(127, __float2int_rn(hn.x * inv)))) & 0xFFu;
+    const uint32_t q1 = uint32_t(max(-127, min(127, __float2int_rn(hn.y * inv)))) & 0xFFu;
+    const uint32_t q2 = uint32_t(max(-127, min(127, __float2int_rn(hn.z * inv)))) & 0xFFu;
+    const uint32_t q3 = uint32_t(max(-127, min(127, __float2int_rn(hn.w * inv)))) & 0xFFu;
+    float* dst_xsc = Hn_xsc + (size_t(t) * 4 + s) * 64;
+    dst_qx[tid] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    if (slane == 0) dst_xsc[warp * 4 + sub] = sc;
+  }
+}
+
+// Fused Combine + Grouped RMSNorm + Q8_32/FP8 Quant + HC_inj [4, 8192] per-stream dot + Optional FP16/Zero-Hn_h + Fused ShGate
+template <bool HasPart1, bool WriteHnF32, bool OutFp8 = false, bool WriteHnH = true, bool HasShGate = false>
+__global__ void __launch_bounds__(512, 2) k_hc_combine_norm_f4_q8_inj_hip(
+    float* __restrict__ H, const float* __restrict__ y, const float* __restrict__ y_part1,
+    const float* __restrict__ inj4, const float* __restrict__ next_w1p,
+    const uint16_t* __restrict__ next_w_inj,
+    float* __restrict__ Hn_next, __half* __restrict__ Hn_h_next,
+    int32_t* __restrict__ Hn_qx_next, float* __restrict__ Hn_xsc_next,
+    float* __restrict__ inj_part4_out, float eps,
+    float* __restrict__ r_inv_out = nullptr,
+    const float* __restrict__ sh_out = nullptr,
+    const float* __restrict__ sh_g = nullptr) {
+  __shared__ float s_ss[16];
+  __shared__ float s_inj[4][16];
+  __shared__ float s_am[16];
+  const int s     = blockIdx.x;
+  const int t     = blockIdx.y;
+  const int T     = gridDim.y;
+  const int tid   = threadIdx.x;  // 0..511
+  const int warp  = tid >> 5;
+  const int lane  = tid & 31;
+  const int sub   = lane >> 3;
+  const int slane = lane & 7;
+  const size_t base4 = (size_t(t) * 4 + s) * 512;
+  const size_t winj_s_off = size_t(s) * 2048;
+
+  float4* h4 = reinterpret_cast<float4*>(H) + base4;
+  float4 hv = h4[tid];
+  const float alpha = inj4[size_t(t) * 4 + s];
+  const float4 wv = __ldg(reinterpret_cast<const float4*>(next_w1p + winj_s_off) + tid);
+  float4 yv = q4_ldca_f4(reinterpret_cast<const float4*>(y + size_t(t) * 2048) + tid);
+  if constexpr (HasPart1) {
+    const float4 yv1 = q4_ldca_f4(reinterpret_cast<const float4*>(y_part1 + size_t(t) * 2048) + tid);
+    yv.x += yv1.x;
+    yv.y += yv1.y;
+    yv.z += yv1.z;
+    yv.w += yv1.w;
+  }
+  if constexpr (HasShGate) {
+    const float sg = sh_g[t];
+    const float4 sv = q4_ldca_f4(reinterpret_cast<const float4*>(sh_out + size_t(t) * 2048) + tid);
+    yv.x += sg * sv.x;
+    yv.y += sg * sv.y;
+    yv.z += sg * sv.z;
+    yv.w += sg * sv.w;
+  }
+  const uint2 wi0 = __ldg(reinterpret_cast<const uint2*>(next_w_inj + 0 * 8192 + winj_s_off) + tid);
+  const uint2 wi1 = __ldg(reinterpret_cast<const uint2*>(next_w_inj + 1 * 8192 + winj_s_off) + tid);
+  const uint2 wi2 = __ldg(reinterpret_cast<const uint2*>(next_w_inj + 2 * 8192 + winj_s_off) + tid);
+  const uint2 wi3 = __ldg(reinterpret_cast<const uint2*>(next_w_inj + 3 * 8192 + winj_s_off) + tid);
+
+  hv.x = fmaf(alpha, yv.x, hv.x);
+  hv.y = fmaf(alpha, yv.y, hv.y);
+  hv.z = fmaf(alpha, yv.z, hv.z);
+  hv.w = fmaf(alpha, yv.w, hv.w);
+  h4[tid] = hv;
+
+  float ss = hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+  const float hw_x = hv.x * wv.x;
+  const float hw_y = hv.y * wv.y;
+  const float hw_z = hv.z * wv.z;
+  const float hw_w = hv.w * wv.w;
+  auto dot_bf16_4 = [&](uint2 w2) -> float {
+    float d = __uint_as_float(w2.x << 16) * hw_x;
+    d = fmaf(__uint_as_float(w2.x & 0xFFFF0000u), hw_y, d);
+    d = fmaf(__uint_as_float(w2.y << 16), hw_z, d);
+    d = fmaf(__uint_as_float(w2.y & 0xFFFF0000u), hw_w, d);
+    return d;
+  };
+  float d0 = q4_warp_sum(dot_bf16_4(wi0));
+  float d1 = q4_warp_sum(dot_bf16_4(wi1));
+  float d2 = q4_warp_sum(dot_bf16_4(wi2));
+  float d3 = q4_warp_sum(dot_bf16_4(wi3));
+  ss = q4_warp_sum(ss);
+  float am_w = 0.0f;
+  if constexpr (OutFp8) {
+    am_w = q4_warp_max(fmaxf(fmaxf(fabsf(hw_x), fabsf(hw_y)), fmaxf(fabsf(hw_z), fabsf(hw_w))));
+  }
+  if (lane == 0) {
+    s_ss[warp] = ss;
+    s_inj[0][warp] = d0;
+    s_inj[1][warp] = d1;
+    s_inj[2][warp] = d2;
+    s_inj[3][warp] = d3;
+    if constexpr (OutFp8) s_am[warp] = am_w;
+  }
+  __syncthreads();
+
+  float tot = 0.0f;
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) tot += s_ss[k];
+  const float r = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+  if (r_inv_out && tid == 0) {
+    r_inv_out[size_t(t) * 4 + s] = r;
+  }
+
+  if (tid < 4) {
+    float itot = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) itot += s_inj[tid][k];
+    inj_part4_out[(size_t(s) * T + t) * 4 + tid] = itot * r;
+  }
+
+  float4 hn{};
+  if constexpr (WriteHnF32 || WriteHnH || !OutFp8) {
+    hn = make_float4(hw_x * r, hw_y * r, hw_z * r, hw_w * r);
+  }
+  if constexpr (WriteHnF32) {
+    reinterpret_cast<float4*>(Hn_next)[base4 + tid] = hn;
+  }
+  if constexpr (WriteHnH) {
+    if (Hn_h_next) {
+      const __half2 h0 = __float22half2_rn(make_float2(hn.x, hn.y));
+      const __half2 h1 = __float22half2_rn(make_float2(hn.z, hn.w));
+      uint2 pk;
+      memcpy(&pk.x, &h0, 4);
+      memcpy(&pk.y, &h1, 4);
+      reinterpret_cast<uint2*>(Hn_h_next)[base4 + tid] = pk;
+    }
+  }
+
+  int32_t* dst_qx = Hn_qx_next + (size_t(t) * 4 + s) * 512;
+  if constexpr (OutFp8) {
+    float am_tot = s_am[0];
+    #pragma unroll
+    for (int k = 1; k < 16; ++k) am_tot = fmaxf(am_tot, s_am[k]);
+    const float fp8_sc = (am_tot * r) * (1.0f / 432.0f);
+    const float inv_hw = (am_tot > 1e-30f) ? (432.0f / am_tot) : 0.0f;
+    const uint32_t pk = yskn_hip::cvt_pk4_fp8_f32(
+        hw_x * inv_hw, hw_y * inv_hw, hw_z * inv_hw, hw_w * inv_hw);
+    const int dst_tid = (tid & ~6) | ((tid & 2) << 1) | ((tid & 4) >> 1);
+    dst_qx[dst_tid] = static_cast<int32_t>(pk);
+    if (tid == 0) Hn_xsc_next[size_t(t) * 4 + s] = (fp8_sc > 1e-30f) ? fp8_sc : 0.0f;
+  } else {
+    float am = fmaxf(fmaxf(fabsf(hn.x), fabsf(hn.y)), fmaxf(fabsf(hn.z), fabsf(hn.w)));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    const float sc  = am * (1.0f / 127.0f);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const uint32_t q0 = uint32_t(max(-127, min(127, __float2int_rn(hn.x * inv)))) & 0xFFu;
+    const uint32_t q1 = uint32_t(max(-127, min(127, __float2int_rn(hn.y * inv)))) & 0xFFu;
+    const uint32_t q2 = uint32_t(max(-127, min(127, __float2int_rn(hn.z * inv)))) & 0xFFu;
+    const uint32_t q3 = uint32_t(max(-127, min(127, __float2int_rn(hn.w * inv)))) & 0xFFu;
+    float* dst_xsc  = Hn_xsc_next + (size_t(t) * 4 + s) * 64;
+    dst_qx[tid] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    if (slane == 0) dst_xsc[warp * 4 + sub] = sc;
+  }
+}
+#endif
+
 // ---- ZERO-SMEM 260-CTA FUSED HC Down [256, 8192] (+ /4 + SiLU) + HC Inj [4, 8192] (+ /4 + 2*Sigmoid) ----
 template <bool UsePDL>
 __device__ __forceinline__ void hc_inj_cta_bf16_128(
@@ -1016,7 +1291,34 @@ __global__ void k_ple_dilated_conv_add(
 
 void launch_q4_hc_norm(const float* H, const float* w_norm_1plus,
                        float* Hn, __half* Hn_h, int32_t* Hn_qx, float* Hn_xsc,
-                       int T, int H_dim, int hc, float eps, cudaStream_t s) {
+                       int T, int H_dim, int hc, float eps, cudaStream_t s,
+                       const uint16_t* next_w_inj, float* inj_part4_out,
+                       bool hn_fp8_out, float* r_inv_out) {
+#if defined(YSKN_HIP_RDNA4)
+  if (Hn_qx != nullptr && next_w_inj != nullptr && inj_part4_out != nullptr && hc == 4 && H_dim == 2048) {
+    if (hn_fp8_out) {
+      if (Hn != nullptr) {
+        k_hc_grouped_norm_q8_inj_hip<true, true, true><<<dim3(4, T), 512, 0, s>>>(
+            H, w_norm_1plus, next_w_inj, Hn, Hn_h, Hn_qx, Hn_xsc, inj_part4_out, eps, r_inv_out);
+      } else if (Hn_h != nullptr) {
+        k_hc_grouped_norm_q8_inj_hip<false, true, true><<<dim3(4, T), 512, 0, s>>>(
+            H, w_norm_1plus, next_w_inj, nullptr, Hn_h, Hn_qx, Hn_xsc, inj_part4_out, eps, r_inv_out);
+      } else {
+        k_hc_grouped_norm_q8_inj_hip<false, true, false><<<dim3(4, T), 512, 0, s>>>(
+            H, w_norm_1plus, next_w_inj, nullptr, nullptr, Hn_qx, Hn_xsc, inj_part4_out, eps, r_inv_out);
+      }
+    } else if (Hn != nullptr) {
+      k_hc_grouped_norm_q8_inj_hip<true, false, true><<<dim3(4, T), 512, 0, s>>>(
+          H, w_norm_1plus, next_w_inj, Hn, Hn_h, Hn_qx, Hn_xsc, inj_part4_out, eps, r_inv_out);
+    } else {
+      k_hc_grouped_norm_q8_inj_hip<false, false, true><<<dim3(4, T), 512, 0, s>>>(
+          H, w_norm_1plus, next_w_inj, nullptr, Hn_h, Hn_qx, Hn_xsc, inj_part4_out, eps, r_inv_out);
+    }
+    return;
+  }
+#else
+  (void)next_w_inj; (void)inj_part4_out; (void)hn_fp8_out; (void)r_inv_out;
+#endif
   const bool pdl1 = (T <= 8 && q4_pdl_enabled(1));
   if (Hn_qx == nullptr) {
     if (pdl1) {
@@ -1131,9 +1433,62 @@ void launch_q4_hc_combine_norm(float* H, const float* y, const float* inj4,
                                const float* next_norm_1plus,
                                float* Hn_next, __half* Hn_h_next, int32_t* Hn_qx_next, float* Hn_xsc_next,
                                int T, int H_dim, int hc, float eps, cudaStream_t s,
-                               const float* y_part1_opt) {
+                               const float* y_part1_opt,
+                               const uint16_t* next_w_inj, float* inj_part4_out,
+                               bool hn_fp8_out, float* r_inv_out,
+                               const float* sh_out_opt, const float* sh_g_opt) {
   const bool pdl1 = (T <= 8 && q4_pdl_enabled(1));
   const bool has_p1 = (y_part1_opt != nullptr);
+#if defined(YSKN_HIP_RDNA4)
+  if (next_norm_1plus != nullptr && (Hn_next != nullptr || Hn_h_next != nullptr || r_inv_out != nullptr) &&
+      Hn_qx_next != nullptr && next_w_inj != nullptr && inj_part4_out != nullptr && hc == 4 && H_dim == 2048) {
+    if (hn_fp8_out && !has_p1) {
+      const bool has_sh = (sh_out_opt != nullptr && sh_g_opt != nullptr);
+      if (Hn_next != nullptr) {
+        k_hc_combine_norm_f4_q8_inj_hip<false, true, true, true, false><<<dim3(4, T), 512, 0, s>>>(
+            H, y, nullptr, inj4, next_norm_1plus, next_w_inj,
+            Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, inj_part4_out, eps, r_inv_out);
+      } else if (Hn_h_next != nullptr) {
+        k_hc_combine_norm_f4_q8_inj_hip<false, false, true, true, false><<<dim3(4, T), 512, 0, s>>>(
+            H, y, nullptr, inj4, next_norm_1plus, next_w_inj,
+            nullptr, Hn_h_next, Hn_qx_next, Hn_xsc_next, inj_part4_out, eps, r_inv_out);
+      } else if (has_sh) {
+        k_hc_combine_norm_f4_q8_inj_hip<false, false, true, false, true><<<dim3(4, T), 512, 0, s>>>(
+            H, y, nullptr, inj4, next_norm_1plus, next_w_inj,
+            nullptr, nullptr, Hn_qx_next, Hn_xsc_next, inj_part4_out, eps, r_inv_out, sh_out_opt, sh_g_opt);
+      } else {
+        k_hc_combine_norm_f4_q8_inj_hip<false, false, true, false, false><<<dim3(4, T), 512, 0, s>>>(
+            H, y, nullptr, inj4, next_norm_1plus, next_w_inj,
+            nullptr, nullptr, Hn_qx_next, Hn_xsc_next, inj_part4_out, eps, r_inv_out);
+      }
+      return;
+    }
+    if (has_p1) {
+      if (Hn_next != nullptr) {
+        k_hc_combine_norm_f4_q8_inj_hip<true, true, false><<<dim3(4, T), 512, 0, s>>>(
+            H, y, y_part1_opt, inj4, next_norm_1plus, next_w_inj,
+            Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, inj_part4_out, eps, r_inv_out);
+      } else {
+        k_hc_combine_norm_f4_q8_inj_hip<true, false, false><<<dim3(4, T), 512, 0, s>>>(
+            H, y, y_part1_opt, inj4, next_norm_1plus, next_w_inj,
+            nullptr, Hn_h_next, Hn_qx_next, Hn_xsc_next, inj_part4_out, eps, r_inv_out);
+      }
+    } else {
+      if (Hn_next != nullptr) {
+        k_hc_combine_norm_f4_q8_inj_hip<false, true, false><<<dim3(4, T), 512, 0, s>>>(
+            H, y, nullptr, inj4, next_norm_1plus, next_w_inj,
+            Hn_next, Hn_h_next, Hn_qx_next, Hn_xsc_next, inj_part4_out, eps, r_inv_out);
+      } else {
+        k_hc_combine_norm_f4_q8_inj_hip<false, false, false><<<dim3(4, T), 512, 0, s>>>(
+            H, y, nullptr, inj4, next_norm_1plus, next_w_inj,
+            nullptr, Hn_h_next, Hn_qx_next, Hn_xsc_next, inj_part4_out, eps, r_inv_out);
+      }
+    }
+    return;
+  }
+#else
+  (void)next_w_inj; (void)inj_part4_out; (void)hn_fp8_out; (void)r_inv_out; (void)sh_out_opt; (void)sh_g_opt;
+#endif
   if (Hn_qx_next == nullptr || Hn_next == nullptr) {
     if (has_p1) {
       if (pdl1) q4_launch_pdl<1>(dim3(hc, T), dim3(512), 0, s, k_hc_combine_norm_f4<true, true>,
