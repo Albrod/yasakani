@@ -125,8 +125,16 @@ def open_stack(args, warm: bool = True, images: bool = False, image_option: bool
     loaded.  ``image_option``: the command takes --image (chat)."""
     refuse_unsupported(args, image_option)
     args.ink2_images = images
-    vmode, vcap, vreq = vision_options(args)                                    # wrong image options fail before the long load
-    pack = ink.Ink2Pack.load(args.model_dir_path)
+    from .opencc_filter import attach_close_cleanup, open_converter, resolve_opencc_config
+    opencc_cfg = resolve_opencc_config(args) if getattr(args, "cmd", None) in ("serve", "chat") else None
+    opencc_conv = open_converter(opencc_cfg) if opencc_cfg else None
+    try:
+        vmode, vcap, vreq = vision_options(args)                                    # wrong image options fail before the long load
+        pack = ink.Ink2Pack.load(args.model_dir_path)
+    except BaseException:
+        if opencc_conv is not None:
+            opencc_conv.close()
+        raise
     if image_option and getattr(args, "image", None) and (vmode == "off" or not pack.has_vision):   # known before the long load
         from . import inkling2_vision as V
         raise YasakaniError("--image needs image input, which is off: %s" % (ink.VISION_OFF if vmode == "off" else V.NO_TOWER))
@@ -154,7 +162,17 @@ def open_stack(args, warm: bool = True, images: bool = False, image_option: bool
                                            copy_min=getattr(args, "copy_min", None), fast=fast, compute_cap=cap,
                                            vision=vmode, vision_max_image_tokens=vcap, vision_max_request_tokens=vreq)
     except YasakaniError as ex:
+        if opencc_conv is not None:
+            opencc_conv.close()
         raise YasakaniError("%s  (a smaller --max-ctx needs less GPU memory)" % ex) if "memory" in str(ex).lower() else ex
+    except BaseException:
+        if opencc_conv is not None:
+            opencc_conv.close()
+        raise
+    if opencc_conv is not None:
+        fmt.opencc = opencc_conv
+        attach_close_cleanup(eng, opencc_conv)
+        _say("output OpenCC: %s" % opencc_cfg)
     dm = eng.device_memory()
     mem = "engine allocations %s" % _gb(eng.memory_used())
     if dm:

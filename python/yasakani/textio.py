@@ -88,6 +88,7 @@ class ChatFormatter:
             if self.im_start != IM_START or self.im_end != EOS_IDS[0]:
                 raise YasakaniError("this tokenizer does not match the engine (<|im_start|>=%s, <|im_end|>=%s)" % (self.im_start, self.im_end))
         self.digit_ids = np.array([self.token_id(str(i)) for i in range(10)], np.int32)
+        self.opencc = None
 
     def token_id(self, token: str) -> int:
         i = self.tok.token_to_id(token)
@@ -153,17 +154,105 @@ class StreamDecoder:
         return new[len(old):]
 
 
+class _AnswerOpenCCGate:
+    """Apply OpenCC to answer prose while keeping tool-call tag blocks verbatim."""
+
+    def __init__(self, converter) -> None:
+        from .opencc_filter import OpenCCStreamFilter
+
+        self._occ = OpenCCStreamFilter(converter)
+        self._tag_buf = ""
+        self._in_call = False
+        self._close_tag = ""
+
+    def _hold_partial_suffix(self, text: str, markers: Tuple[str, ...]) -> Tuple[str, str]:
+        longest = max(len(m) for m in markers)
+        for length in range(min(len(text), longest - 1), 0, -1):
+            tail = text[-length:]
+            if any(length < len(m) and m.startswith(tail) for m in markers):
+                return text[:-length], tail
+        return text, ""
+
+    def feed(self, text: str) -> str:
+        buf = self._tag_buf + text
+        self._tag_buf = ""
+        if not buf:
+            return ""
+        open_tags = (TOOL_OPEN, GEMMA4_TOOL_OPEN, _GEMMA4_LEGACY_OPEN)
+        close_pairs = {
+            TOOL_OPEN: TOOL_CLOSE,
+            GEMMA4_TOOL_OPEN: GEMMA4_TOOL_CLOSE,
+            _GEMMA4_LEGACY_OPEN: _GEMMA4_LEGACY_CLOSE,
+        }
+        out: List[str] = []
+        while buf:
+            if self._in_call:
+                close_pos = buf.find(self._close_tag)
+                if close_pos >= 0:
+                    end = close_pos + len(self._close_tag)
+                    out.append(buf[:end])
+                    buf = buf[end:]
+                    self._in_call = False
+                    self._close_tag = ""
+                    continue
+                head, hold = self._hold_partial_suffix(buf, (self._close_tag,))
+                self._tag_buf = hold
+                if head:
+                    out.append(head)
+                break
+            best_pos = -1
+            best_tag = ""
+            for ot in open_tags:
+                pos = buf.find(ot)
+                if pos >= 0 and (best_pos < 0 or pos < best_pos):
+                    best_pos = pos
+                    best_tag = ot
+            if best_pos >= 0:
+                if best_pos:
+                    out.append(self._occ.feed(buf[:best_pos]))
+                out.append(self._occ.flush())
+                out.append(best_tag)
+                buf = buf[best_pos + len(best_tag):]
+                self._in_call = True
+                self._close_tag = close_pairs[best_tag]
+                continue
+            head, hold = self._hold_partial_suffix(buf, open_tags)
+            self._tag_buf = hold
+            if head:
+                out.append(self._occ.feed(head))
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        tail = self._tag_buf
+        self._tag_buf = ""
+        if self._in_call:
+            self._in_call = False
+            self._close_tag = ""
+            return tail
+        return (self._occ.feed(tail) if tail else "") + self._occ.flush()
+
+
 class OutputStream:
     """Turns the growing id array of one generation into ``("reasoning", text)`` / ``("content", text)`` pieces, one piece per id
     that completes some text.  Ids before the ``</think>`` id are the reasoning, ids after it the answer; stop ids are never shown."""
 
     def __init__(self, fmt: ChatFormatter, in_reasoning: bool, hidden_ids: Sequence[int] = EOS_IDS,
-                 *, g4_strip_header: Optional[bool] = None):
+                 *, g4_strip_header: Optional[bool] = None, opencc=None):
         self.fmt = fmt
         self.in_reasoning = in_reasoning
         self.hidden = frozenset(int(i) for i in hidden_ids)
         self.reason = StreamDecoder(fmt.tok)
         self.answer = StreamDecoder(fmt.tok)
+        conv = None if opencc is False else (opencc if opencc is not None else getattr(fmt, "opencc", None))
+        if conv is not None:
+            from .opencc_filter import OpenCCStreamFilter
+
+            self._reason_occ = OpenCCStreamFilter(conv)
+            self._answer_occ = _AnswerOpenCCGate(conv)
+        else:
+            self._reason_occ = None
+            self._answer_occ = None
         self.seen = 0
         self._lead = True                # drop the newlines the model writes after </think>
         if not getattr(fmt, "is_gemma4", False):
@@ -178,7 +267,7 @@ class OutputStream:
         self.think_start_at: Optional[int] = None
         self.think_end_at: Optional[int] = None
 
-    def _reason_text(self, text: str) -> str:
+    def _strip_g4_reason_header(self, text: str) -> str:
         if self._g4_hdr == "strip":
             self._g4_hdr_buf = getattr(self, "_g4_hdr_buf", "") + text
             if len(self._g4_hdr_buf) < len("thought\n") and "thought\n".startswith(self._g4_hdr_buf):
@@ -191,21 +280,35 @@ class OutputStream:
             return out
         return text
 
+    def _reason_text(self, text: str) -> str:
+        text = self._strip_g4_reason_header(text)
+        if self._reason_occ is not None:
+            return self._reason_occ.feed(text) if text else ""
+        return text
+
     def _flush_reason(self) -> str:
-        tail = self._reason_text(self.reason.flush())
+        tail = self._strip_g4_reason_header(self.reason.flush())
         if self._g4_hdr == "strip":
             self._g4_hdr = "done"
             buf = getattr(self, "_g4_hdr_buf", "")
             self._g4_hdr_buf = ""
             if buf and not "thought\n".startswith(buf):
                 tail = buf + tail
+        if self._reason_occ is not None:
+            out = self._reason_occ.feed(tail) if tail else ""
+            return out + self._reason_occ.flush()
         return tail
 
-    def _answer_text(self, text: str) -> str:
+    def _answer_text(self, text: str, *, final: bool = False) -> str:
         if self._lead:
             text = text.lstrip("\n")
             if text:
                 self._lead = False
+        if self._answer_occ is not None:
+            out = self._answer_occ.feed(text) if text else ""
+            if final:
+                out += self._answer_occ.flush()
+            return out
         return text
 
     def feed(self, ids: np.ndarray, final: bool = False) -> List[Tuple[str, str]]:
@@ -236,6 +339,10 @@ class OutputStream:
                 continue
             if is_g4 and not self.in_reasoning and t == self.fmt.think_start:
                 emit_run()
+                if self._answer_occ is not None:
+                    tail = self._answer_occ.flush()
+                    if tail:
+                        events.append(("content", tail))
                 self.in_reasoning = True
                 if self.think_start_at is None:
                     self.think_start_at = base + k
@@ -256,7 +363,7 @@ class OutputStream:
             tail = self._flush_reason() if self.in_reasoning else ""
             if tail:
                 events.append(("reasoning", tail))
-            tail = self._answer_text(self.answer.flush())
+            tail = self._answer_text(self.answer.flush(), final=True)
             if tail:
                 events.append(("content", tail))
         return events
@@ -265,13 +372,14 @@ class OutputStream:
 class Inkling2OutputStream:
     """Incremental parser for Inkling-2 structured message blocks (thin shim over :class:`Inkling2BlockStream`)."""
 
-    def __init__(self, fmt: ChatFormatter, hidden_ids: Sequence[int] = (200006, 199999), tools: bool = True):
+    def __init__(self, fmt: ChatFormatter, hidden_ids: Sequence[int] = (200006, 199999), tools: bool = True,
+                 *, opencc=None):
         from .families.inkling2 import Inkling2BlockStream
 
         self.fmt = fmt
         self.hidden = frozenset(int(i) for i in hidden_ids)
         self.tools = bool(tools)
-        self._stream = Inkling2BlockStream(fmt, mode="hf", hidden_ids=self.hidden, tools=self.tools)
+        self._stream = Inkling2BlockStream(fmt, mode="hf", hidden_ids=self.hidden, tools=self.tools, opencc=opencc)
 
     @property
     def seen(self) -> int:

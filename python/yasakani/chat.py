@@ -43,7 +43,7 @@ def _stop_prefix_tokens(fmt, ids, in_reasoning: bool, eos_ids, stops: Sequence[s
     if not stops or arr.size == 0:
         return int(arr.size)
     sf = StopFilter(stops)
-    st = Inkling2OutputStream(fmt, hidden_ids=eos_ids) if is_ink2 else OutputStream(fmt, in_reasoning, hidden_ids=eos_ids)
+    st = Inkling2OutputStream(fmt, hidden_ids=eos_ids, opencc=False) if is_ink2 else OutputStream(fmt, in_reasoning, hidden_ids=eos_ids, opencc=False)
     for i in range(int(arr.size)):
         for kind, text in st.feed(arr[:i + 1]):
             if kind == "content":

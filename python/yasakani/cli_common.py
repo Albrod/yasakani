@@ -183,6 +183,16 @@ SUPPORTED_OPTIONS: Dict[str, OptionSpec] = {
         cmd_errors={"selfcheck": "selfcheck does not support --suppress-tokens", "bench": "bench does not support --suppress-tokens"},
     ),
     "allow_suppress_special": _opt("--allow-suppress-special", "allow_suppress_special", _F_SUPPRESS, _C_SC, "output token suppression is not supported here", default=False),
+    # Streaming OpenCC output conversion
+    "opencc": _opt(
+        "--opencc", "opencc", ALL_FAMILIES, _C_SC, "streaming OpenCC conversion is only supported for serve and chat",
+        env_var="YASAKANI_OPENCC",
+        neutral_values=(None, "", "none", "off", "0", "false"),
+        cmd_errors={
+            "selfcheck": "selfcheck does not support --opencc",
+            "bench": "bench does not support --opencc",
+        },
+    ),
     # Speculative drafter & Inkling-2 options
     "draft": _opt("--draft", "draft", _F_DRAFT, ENGINE_COMMANDS, "drafter policy control is for Inkling-2 and Qwen4 models only"),
     "no_draft": _opt("--no-draft", "no_draft", _F_DRAFT, ENGINE_COMMANDS, "drafter policy control is for Inkling-2 and Qwen4 models only", default=False),
@@ -311,6 +321,11 @@ def validate_family_options(
                 say_fn("note: ignoring YASAKANI_SUPPRESS_TOKENS: output token suppression is not supported for Inkling-2 models yet")
             else:
                 say_fn("note: ignoring YASAKANI_SUPPRESS_TOKENS for %s (unmasked output is required)" % (eff_cmd or "this command"))
+
+    if eff_cmd in ("selfcheck", "bench"):
+        occ_env = (os.environ.get("YASAKANI_OPENCC") or "").strip()
+        if occ_env and occ_env.lower() not in ("none", "off", "0", "false") and _mark_noted(args, "opencc_env_noted"):
+            say_fn("note: ignoring YASAKANI_OPENCC for %s" % eff_cmd)
 
     if (family != "qwen4" or eff_cmd == "selfcheck") and (os.environ.get("YASAKANI_STEER") or "").strip():
         if _mark_noted(args, "steer_env_noted"):

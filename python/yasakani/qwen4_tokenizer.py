@@ -762,6 +762,7 @@ class Qwen4Tokenizer:
 
         self.all_special_ids_set: set[int] = set(self.special_tokens.values())
         self._single_token_texts: list[str] | None = None
+        self.opencc: Any = None
 
     @classmethod
     def from_dir(cls, folder: str | os.PathLike[str]) -> "Qwen4Tokenizer":
@@ -1248,6 +1249,7 @@ class Qwen4OutputStream:
         tools: Sequence[dict] | None = None,
         hidden_ids: Sequence[int] = EOS_IDS,
         strip_leading_answer_newlines: bool = False,
+        opencc: Any = None,
     ):
         self.tok = tok
         self.in_reasoning = bool(in_reasoning)
@@ -1265,6 +1267,16 @@ class Qwen4OutputStream:
         self._answer_dec = Qwen4StreamDecoder(tok)
         self._tool_dec = Qwen4StreamDecoder(tok)
 
+        conv = None if opencc is False else (opencc if opencc is not None else getattr(tok, "opencc", None))
+        if conv is not None:
+            from .opencc_filter import OpenCCStreamFilter
+
+            self._reason_occ = OpenCCStreamFilter(conv)
+            self._answer_occ = OpenCCStreamFilter(conv)
+        else:
+            self._reason_occ = None
+            self._answer_occ = None
+
         self._in_tool = False
         self._tool_buf: list[str] = []
         self._pending_ws = ""
@@ -1275,16 +1287,19 @@ class Qwen4OutputStream:
         self.think_end_at: int | None = None
         self.tool_calls = 0
 
-    def _emit_answer_text(self, text: str, events: list[tuple[str, Any]]) -> None:
+    def _emit_reason_text(self, text: str, events: list[tuple[str, Any]], *, final: bool = False) -> None:
+        if self._reason_occ is not None:
+            out = self._reason_occ.feed(text) if text else ""
+            if final:
+                out += self._reason_occ.flush()
+            text = out
+        if text:
+            events.append(("reasoning", text))
+
+    def _emit_converted_answer(self, text: str, events: list[tuple[str, Any]]) -> None:
         if not text:
             return
-        if self._lead_answer:
-            text = text.lstrip("\n")
-            if not text:
-                return
-            self._lead_answer = False
         if self.parse_tools:
-            # Hold whitespace-only gaps between content/think_close and <tool_call>
             if not text.strip():
                 self._pending_ws += text
                 return
@@ -1295,6 +1310,20 @@ class Qwen4OutputStream:
                 events.append(("content", text))
         else:
             events.append(("content", text))
+
+    def _emit_answer_text(self, text: str, events: list[tuple[str, Any]], *, final: bool = False) -> None:
+        if text and self._lead_answer:
+            text = text.lstrip("\n")
+            if text:
+                self._lead_answer = False
+            elif not final:
+                return
+        if self._answer_occ is not None:
+            out = self._answer_occ.feed(text) if text else ""
+            if final:
+                out += self._answer_occ.flush()
+            text = out
+        self._emit_converted_answer(text, events)
 
     def _finish_tool_block(self, events: list[tuple[str, Any]], *, closed: bool) -> None:
         tail = self._tool_dec.flush()
@@ -1330,15 +1359,14 @@ class Qwen4OutputStream:
         if self.in_reasoning:
             if t == self.think_close:
                 tail = self._reason_dec.flush()
-                if tail:
-                    events.append(("reasoning", tail))
+                self._emit_reason_text(tail, events, final=True)
                 self.in_reasoning = False
                 self.think_end_at = idx
                 return events
             self.reasoning_tokens += 1
             piece = self._reason_dec.push_id(t)
             if piece:
-                events.append(("reasoning", piece))
+                self._emit_reason_text(piece, events)
             return events
 
         if self.parse_tools:
@@ -1352,8 +1380,7 @@ class Qwen4OutputStream:
                 return events
             if t == self.tool_open:
                 ans_tail = self._answer_dec.flush()
-                if ans_tail:
-                    self._emit_answer_text(ans_tail, events)
+                self._emit_answer_text(ans_tail, events, final=True)
                 self._in_tool = True
                 self._tool_buf.clear()
                 self._tool_dec = Qwen4StreamDecoder(self.tok)
@@ -1378,14 +1405,12 @@ class Qwen4OutputStream:
         events: list[tuple[str, Any]] = []
         if self.in_reasoning:
             tail = self._reason_dec.flush()
-            if tail:
-                events.append(("reasoning", tail))
+            self._emit_reason_text(tail, events, final=True)
         elif self._in_tool:
             self._finish_tool_block(events, closed=False)
         else:
             tail = self._answer_dec.flush()
-            if tail:
-                self._emit_answer_text(tail, events)
+            self._emit_answer_text(tail, events, final=True)
             if self._pending_ws and not self.tool_calls:
                 events.append(("content", self._pending_ws))
             self._pending_ws = ""
@@ -1415,6 +1440,14 @@ class Qwen4ChatFormatter:
             [self.tok.tokenize_segment(str(i), allow_special=False)[0] for i in range(10)],
             dtype=np.int32,
         )
+
+    @property
+    def opencc(self) -> Any:
+        return getattr(self.tok, "opencc", None)
+
+    @opencc.setter
+    def opencc(self, value: Any) -> None:
+        self.tok.opencc = value
 
     @property
     def vocab_size(self) -> int:

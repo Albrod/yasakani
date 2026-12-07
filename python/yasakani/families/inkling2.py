@@ -170,6 +170,7 @@ class Inkling2BlockStream:
         call_name: str = "",
         pin_names: Sequence[str] = (),
         allow_malformed_fallback: Optional[bool] = None,
+        opencc: Any = None,
     ) -> None:
         self.fmt = fmt
         self.stream_mode: Literal["pack", "hf"] = mode
@@ -219,6 +220,15 @@ class Inkling2BlockStream:
         self.pin_names: FrozenSet[str] = frozenset(pin_names)
         self.tool_calls: int = 0
         self._flushed: bool = False
+        conv = None if opencc is False else (opencc if opencc is not None else getattr(fmt, "opencc", None))
+        if conv is not None:
+            from ..opencc_filter import OpenCCStreamFilter
+
+            self._reason_occ: Any = OpenCCStreamFilter(conv)
+            self._content_occ: Any = OpenCCStreamFilter(conv)
+        else:
+            self._reason_occ = None
+            self._content_occ = None
 
     @property
     def n(self) -> int:
@@ -252,6 +262,16 @@ class Inkling2BlockStream:
         if hasattr(self.fmt, "decode"):
             return self.fmt.decode(ids)
         return self.fmt.tok.decode([int(i) for i in ids], skip_special_tokens=False)
+
+    def _emit_text(self, out: List[Tuple[str, Any]], kind: str, text: str, *, final: bool = False) -> None:
+        occ = self._reason_occ if kind == "reasoning" else self._content_occ
+        if occ is not None:
+            converted = occ.feed(text) if text else ""
+            if final:
+                converted += occ.flush()
+            text = converted
+        if text:
+            out.append((kind, text))
 
     def _emit_call(self, out: List[Tuple[str, Any]], *, allow_fallback: bool) -> None:
         raw = self._decode_ids(self.call_ids)
@@ -290,13 +310,10 @@ class Inkling2BlockStream:
                 if self.mode == "call":
                     self._emit_call(out, allow_fallback=self.allow_malformed_fallback)
                 elif self.mode in ("reasoning", "content", "idle"):
-                    tail = self.dec.flush()
-                    if tail:
-                        out.append(("reasoning" if self.mode == "reasoning" else "content", tail))
+                    kind = "reasoning" if self.mode == "reasoning" else "content"
+                    self._emit_text(out, kind, self.dec.flush(), final=True)
                 elif self.mode == "head" and self.head:
-                    txt = self._decode_ids(self.head)
-                    if txt:
-                        out.append(("content", txt))
+                    self._emit_text(out, "content", self._decode_ids(self.head), final=True)
                 self.head = []
                 self.dec = StreamDecoder(self.fmt.tok)
                 self.mode = "head"
@@ -327,20 +344,14 @@ class Inkling2BlockStream:
                 return out
             if tok == self.t_end and self.t_end >= 0:
                 if self.mode == "reasoning":
-                    tail = self.dec.flush()
-                    if tail:
-                        out.append(("reasoning", tail))
+                    self._emit_text(out, "reasoning", self.dec.flush(), final=True)
                     self.think_end_at = self.seen
                 elif self.mode in ("content", "idle"):
-                    tail = self.dec.flush()
-                    if tail:
-                        out.append(("content", tail))
+                    self._emit_text(out, "content", self.dec.flush(), final=True)
                 elif self.mode == "call":
                     self._emit_call(out, allow_fallback=self.allow_malformed_fallback)
                 elif self.mode == "head" and self.head:
-                    txt = self._decode_ids(self.head)
-                    if txt:
-                        out.append(("content", txt))
+                    self._emit_text(out, "content", self._decode_ids(self.head), final=True)
                 self.head = []
                 self.dec = StreamDecoder(self.fmt.tok)
                 self.mode = "idle"
@@ -349,11 +360,11 @@ class Inkling2BlockStream:
                 self.reasoning_tokens += 1
                 piece = self.dec.push((tok,))
                 if piece:
-                    out.append(("reasoning", piece))
+                    self._emit_text(out, "reasoning", piece)
             elif self.mode in ("content", "idle"):
                 piece = self.dec.push((tok,))
                 if piece:
-                    out.append(("content", piece))
+                    self._emit_text(out, "content", piece)
             elif self.mode == "call":
                 self.call_ids.append(tok)
             elif self.mode == "head":
@@ -363,9 +374,7 @@ class Inkling2BlockStream:
         # ---- mode == "pack" (Windows yskn_inkling2.dll exact semantics) ----
         if tok in self.special:
             if self.mode in ("reasoning", "content"):
-                tail = self.dec.flush()
-                if tail:
-                    out.append((self.mode, tail))
+                self._emit_text(out, self.mode, self.dec.flush(), final=True)
             elif self.mode == "call":
                 self._emit_call(out, allow_fallback=self.allow_malformed_fallback)
             if tok in self.opens:
@@ -396,7 +405,7 @@ class Inkling2BlockStream:
         if self.mode in ("reasoning", "content"):
             piece = self.dec.push((tok,))
             if piece:
-                out.append((self.mode, piece))
+                self._emit_text(out, self.mode, piece)
         elif self.mode == "call":
             self.call_ids.append(tok)
         elif self.mode == "head":
@@ -418,13 +427,9 @@ class Inkling2BlockStream:
         self._flushed = True
         out: List[Tuple[str, Any]] = []
         if self.mode == "reasoning":
-            tail = self.dec.flush()
-            if tail:
-                out.append(("reasoning", tail))
+            self._emit_text(out, "reasoning", self.dec.flush(), final=True)
         elif self.mode in ("content", "idle"):
-            tail = self.dec.flush()
-            if tail:
-                out.append(("content", tail))
+            self._emit_text(out, "content", self.dec.flush(), final=True)
         elif self.mode == "call":
             allow_fb = False if self.stream_mode == "hf" else self.allow_malformed_fallback
             self._emit_call(out, allow_fallback=allow_fb)
