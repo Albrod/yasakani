@@ -334,6 +334,43 @@ its own predictions, with no tolerance (the same section).
 
 `YASAKANI_NVIDIA_SMI` names the nvidia-smi to use; `none` turns the GPU check and the context rule off.
 
+### Qwen4-35B-A3B expert layers in host RAM (`--host-expert-layers`, 12 GB cards)
+
+On a 12 GB card with a desktop, the 12 GB tier (`speed-light-12gb-v2.yskn`) can run out of GPU memory while it loads, even at 8K context:
+the engine fails in one of the last layers. `chat`, `serve`, `bench` and `selfcheck` take `--host-expert-layers {auto,off,N}` for
+Qwen4-35B-A3B folders:
+
+* `off` (default): nothing changes.
+* `N` (0 to 40): the routed-expert codes (`w13`/`w2` LNORD) of the last N layers are copied into pinned, mapped host RAM instead of VRAM,
+  and the GPU reads them over PCIe while it computes. The kernels, graphs and arithmetic are the same; only where those bytes live changes.
+  On one RTX 3090 the logits were bit for bit the same with 0, 3 and 40 layers in host RAM (a 37-token prompt, 8 decode steps, a 600-token
+  prompt; two loads each), and the same across 3, 4, 8 and 40 layers on one RTX 3060.
+* `auto`: after the context is chosen, the smallest N whose expert codes cover
+  `needed - (free from nvidia-smi - gap) + 256 MiB`. The gap is how much less free memory CUDA reports than nvidia-smi on that card,
+  measured just before planning in a short child process (CUDA driver API, the GPU matched by UUID), and printed as a note. It is not
+  a constant: 414 to 470 MiB on one RTX 3060 and 613 MiB on one RTX 3080 Ti, both driving a desktop. If it cannot be measured (no NVIDIA
+  driver API, no UUID), 400 MiB is used. The 256 MiB is a margin. If the load still runs out of VRAM (the desktop took some memory in
+  between), it is retried in the same process with more layers, until at least 512 MiB more are in host RAM, up to two times, with a
+  note each time. A load that runs out of VRAM now frees what it had reserved before it reports the error, so the
+  retry starts from the same free memory.
+
+The host RAM is checked before loading: the expert codes plus the pinned PLE table plus 2,048 MiB must be available, or the command stops
+and says how much it needs. In the 12 GB tier a layer takes 192 or 224 MiB of host RAM (the last 4: 896 MiB; all 40: 8,448 MiB), freed when the model is closed.
+`YSKN_Q4_HOST_EXPERT_LAYERS=N` sets N directly and wins over the option (no `auto`, no retry). With layers in host RAM `--draft auto`
+keeps the drafter off on tight cards as before; `--draft on` forces it, with mixed results (faster on code, slower on prose).
+
+Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), `--draft off`, one request at a time, one run each:
+
+| context | N chosen by `auto` | VRAM in use | long prompt | reading 16K | generation |
+|---|---|---|---|---|---|
+| 8K | 4 | 11,591 MiB | — | — | 64.9–71.0 tok/s |
+| 32K | 4 | 11,721 MiB | 30,093 tokens in 24.9 s | 1,301 tok/s | 68.3 tok/s |
+| 128K | 7 | 11,655 MiB | 120,548 tokens in 134.4 s | 1,154 tok/s | 61.5 tok/s |
+
+Without the option the same card ran out of memory at 8K. With all 40 layers in host RAM the engine took 4,244 MiB of VRAM and generated
+at 29.7 tok/s (32K): each layer moved to host RAM costs some speed, so `auto` picks the smallest N that fits. Not tested: Windows, other
+12 GB cards, 8 GB cards, `--loop`, images.
+
 ## The server
 
 ```bat
