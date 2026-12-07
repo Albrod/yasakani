@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+# Systemd user unit template for native Vulkan Qwen4-35B-A3B YASAKANI (`yasakani-v067-sys1`) on Pro.
+# Mirrors DGX `:18088` flags (`max-ctx=131072`, `mask_zh-TW_t1.json`, `dongfangshuo` steer_v1).
+#
+# Install (only AFTER libyskn_qwen4.so passes Gates G0-G5):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/qw4-pro-yskn.service ~/.config/systemd/user/qw4-pro-yskn.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now qw4-pro-yskn.service
+
+[Unit]
+Description=YASAKANI Qwen4-35B-A3B Native Vulkan Server on Pro (:11532)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/au/w/yasakani-qwen4-vk
+# CRITICAL: Mesa Honeykrisp parses HK_SYSMEM via strtoull as RAW INTEGER BYTES (never "60G"!).
+# 64424509440 = 60.00 GiB (safely below Linux agx ~63-64 GiB per-process VA cap).
+Environment="HK_SYSMEM=64424509440"
+Environment="YASAKANI_QWEN4_DLL=/home/au/w/yasakani-qwen4-vk/build_qwen4_vk/bin/libyskn_qwen4.so"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/au/w/yasakani-qwen4-vk/.venv/bin/python -m yasakani serve \
+  /home/au/models/qwen4-35b-a3b-yskn-v2 \
+  --host 127.0.0.1 \
+  --port 11532 \
+  --max-ctx 131072 \
+  --suppress-tokens /home/au/models/qwen4-35b-a3b-yskn-v2/mask_zh-TW_t1.json \
+  --steer /home/au/models/Qwen4-35B-A3B-Steering/dongfangshuo-qwen4-abliterated.steer.safetensors
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

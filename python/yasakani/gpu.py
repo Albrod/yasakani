@@ -122,6 +122,7 @@ class GpuInfo:
     used_mib: Optional[int] = None
     driver: Optional[str] = None
     rocm_arch: Optional[str] = None
+    vulkan_driver: Optional[str] = None
 
     @property
     def free_mib(self) -> Optional[int]:
@@ -140,6 +141,11 @@ class GpuInfo:
         return bool(self.rocm_arch) or (isinstance(self.driver, str) and self.driver.strip().lower().startswith("rocm"))
 
     @property
+    def is_vulkan(self) -> bool:
+        """True when this GPU was discovered via Vulkan (vulkaninfo / HK_SYSMEM)."""
+        return bool(self.vulkan_driver) or (isinstance(self.driver, str) and self.driver.strip().lower().startswith("vulkan"))
+
+    @property
     def is_v100(self) -> bool:
         """True for NVIDIA Tesla V100 (Volta, compute capability 7.0)."""
         return self.compute_cap == (7, 0) or ("v100" in self.name.lower())
@@ -151,6 +157,8 @@ class GpuInfo:
 
     @property
     def backend(self) -> str:
+        if self.is_vulkan:
+            return "vulkan"
         return "rocm" if self.is_rocm else "cuda"
 
     @property
@@ -159,6 +167,8 @@ class GpuInfo:
 
     @property
     def arch_label(self) -> str:
+        if self.is_vulkan:
+            return ("Vulkan %s" % self.vulkan_driver) if self.vulkan_driver else "Vulkan"
         if self.is_rocm:
             return ("ROCm %s" % self.rocm_arch) if self.rocm_arch else "ROCm"
         return "compute capability %s" % self.cc_text
@@ -587,6 +597,134 @@ def query_rocm(environ: Optional[Mapping[str, str]] = None, run: Callable = subp
     return query_rocm_sysfs(environ)
 
 
+def vulkaninfo_path(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The vulkaninfo binary for Vulkan GPU discovery.  ``YASAKANI_VULKANINFO=none`` disables it."""
+    env = os.environ if environ is None else environ
+    if "YASAKANI_VULKANINFO" in env:
+        p = env["YASAKANI_VULKANINFO"].strip()
+        return p if p and p.lower() != "none" else None
+    return shutil.which("vulkaninfo")
+
+
+def _parse_hk_sysmem_mib(environ: Optional[Mapping[str, str]] = None) -> Optional[int]:
+    """Parse Honeykrisp ``HK_SYSMEM`` strictly as raw integer bytes (Mesa uses ``strtoull``)."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("HK_SYSMEM") or "").strip()
+    if not raw or not raw.isdigit():
+        return None
+    val_bytes = int(raw)
+    if val_bytes < 256 * MIB:
+        return None
+    return int(val_bytes // MIB)
+
+
+def parse_vulkaninfo(text: str, environ: Optional[Mapping[str, str]] = None) -> List[GpuInfo]:
+    """Parse ``vulkaninfo`` text into Vulkan :class:`GpuInfo` entries (skipping CPU llvmpipe when hardware exists)."""
+    hk_mib = _parse_hk_sysmem_mib(environ)
+    blocks = re.split(r"(?m)^\s*GPU(\d+):\s*$", text or "")
+    entries: List[Tuple[int, str]] = []
+    if len(blocks) >= 3:
+        for i in range(1, len(blocks) - 1, 2):
+            entries.append((int(blocks[i]), blocks[i + 1]))
+    elif (text or "").strip():
+        entries.append((0, text))
+
+    heap_sizes_by_gpu: Dict[int, List[int]] = {}
+    cur_gpu = 0
+    in_heap = False
+    cur_size: Optional[int] = None
+    for raw_ln in (text or "").splitlines():
+        m_gpu = re.match(r"^\s*GPU(\d+):", raw_ln)
+        if m_gpu:
+            cur_gpu = int(m_gpu.group(1))
+            in_heap = False
+            cur_size = None
+            continue
+        if re.match(r"^\s*memoryHeaps\[\d+\]:", raw_ln):
+            in_heap = True
+            cur_size = None
+            continue
+        if in_heap:
+            m_sz = re.search(r"\bsize\s*=\s*(\d+)", raw_ln)
+            if m_sz:
+                cur_size = int(m_sz.group(1))
+            elif "MEMORY_HEAP_DEVICE_LOCAL_BIT" in raw_ln and cur_size is not None:
+                heap_sizes_by_gpu.setdefault(cur_gpu, []).append(cur_size)
+                cur_size = None
+            elif re.match(r"^\s*memoryTypes:", raw_ln):
+                in_heap = False
+                cur_size = None
+
+    by_idx: Dict[int, GpuInfo] = {}
+    is_cpu_by_idx: Dict[int, bool] = {}
+    for idx, blk in entries:
+        m_name = re.search(r"^\s*deviceName\s*=\s*(.+?)\s*$", blk, re.MULTILINE)
+        if not m_name:
+            continue
+        name = m_name.group(1).strip()
+        m_type = re.search(r"^\s*deviceType\s*=\s*(\S+)", blk, re.MULTILINE)
+        is_cpu = bool(m_type and "CPU" in m_type.group(1).upper())
+        m_drv = re.search(r"^\s*driverName\s*=\s*(.+?)\s*$", blk, re.MULTILINE)
+        m_info = re.search(r"^\s*driverInfo\s*=\s*(.+?)\s*$", blk, re.MULTILINE)
+        drv_name = m_drv.group(1).strip() if m_drv else "Vulkan"
+        drv_info = m_info.group(1).strip() if m_info else ""
+        drv_full = ("Vulkan %s (%s)" % (drv_name, drv_info)) if drv_info else ("Vulkan %s" % drv_name)
+
+        heaps = heap_sizes_by_gpu.get(idx, [])
+        total_mib = int(max(heaps) // MIB) if heaps else None
+        if hk_mib is not None and ("honeykrisp" in drv_name.lower() or "apple" in name.lower()):
+            if total_mib is None or hk_mib > total_mib:
+                total_mib = hk_mib
+        prev = by_idx.get(idx)
+        if prev is None or (prev.total_mib is None and total_mib is not None):
+            by_idx[idx] = GpuInfo(
+                index=idx,
+                name=name,
+                uuid=None,
+                compute_cap=None,
+                total_mib=total_mib,
+                used_mib=None,
+                driver=drv_full,
+                rocm_arch=None,
+                vulkan_driver=drv_name,
+            )
+            is_cpu_by_idx[idx] = is_cpu
+
+    hw = [g for i, g in sorted(by_idx.items()) if not is_cpu_by_idx.get(i, False)]
+    return hw if hw else [g for _, g in sorted(by_idx.items())]
+
+
+def query_vulkan(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run,
+                 timeout: float = 15) -> Optional[List[GpuInfo]]:
+    """Query Vulkan GPU devices via ``vulkaninfo`` (falling back to ``HK_SYSMEM`` raw bytes when set)."""
+    env = os.environ if environ is None else environ
+    exe = vulkaninfo_path(env)
+    if "YASAKANI_VULKANINFO" in env and not exe:
+        return None
+    if exe:
+        run_env = dict(os.environ)
+        run_env.update({k: str(v) for k, v in env.items()})
+        try:
+            r = run([exe], capture_output=True, text=True, timeout=timeout, env=run_env)
+        except TypeError:
+            try:
+                r = run([exe], capture_output=True, text=True, timeout=timeout)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                r = None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            r = None
+        if r is not None and r.returncode == 0:
+            gpus = parse_vulkaninfo(r.stdout or "", environ=env)
+            if gpus:
+                return gpus
+    hk_mib = _parse_hk_sysmem_mib(env)
+    if hk_mib is not None:
+        return [GpuInfo(index=0, name="Vulkan GPU (HK_SYSMEM)", uuid=None, compute_cap=None,
+                        total_mib=hk_mib, used_mib=None, driver="Vulkan Honeykrisp",
+                        rocm_arch=None, vulkan_driver="Honeykrisp")]
+    return None
+
+
 def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subprocess.run, timeout: float = 15) -> Optional[List[GpuInfo]]:
     """Every GPU nvidia-smi (or rocm-smi / amd-smi / DRM sysfs on AMD ROCm systems) lists, or None when none can be asked."""
     env = os.environ if environ is None else environ
@@ -603,13 +741,17 @@ def query(environ: Optional[Mapping[str, str]] = None, run: Callable = subproces
                 if gpus:
                     return gpus
                 break
-    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless ROCm discovery is configured.
+    # Honor explicit YASAKANI_NVIDIA_SMI=none (used by tests to disable GPU discovery) unless ROCm/Vulkan discovery is configured.
     if ("YASAKANI_NVIDIA_SMI" in env and not exe
             and "YASAKANI_ROCM_SMI" not in env
             and "YASAKANI_AMD_SMI" not in env
-            and "YASAKANI_ROCM_SYSFS" not in env):
+            and "YASAKANI_ROCM_SYSFS" not in env
+            and "YASAKANI_VULKANINFO" not in env):
         return None
-    return query_rocm(env, run=run, timeout=timeout)
+    rocm = query_rocm(env, run=run, timeout=timeout)
+    if rocm:
+        return rocm
+    return query_vulkan(env, run=run, timeout=timeout)
 
 
 @dataclass
@@ -670,6 +812,10 @@ def _is_rocm_gpus(gpus: Sequence[GpuInfo]) -> bool:
     return bool(gpus) and all(g.is_rocm for g in gpus)
 
 
+def _is_vulkan_gpus(gpus: Sequence[GpuInfo]) -> bool:
+    return bool(gpus) and all(g.is_vulkan for g in gpus)
+
+
 def _rocm_visible(gpus: Sequence[GpuInfo], env: Mapping[str, str]) -> List[GpuInfo]:
     """Resolve ROCm/HIP visible GPUs honoring ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES, including non-contiguous card indices."""
     vis = list(gpus)
@@ -700,6 +846,8 @@ def numbering(environ: Optional[Mapping[str, str]] = None, gpus: Optional[Sequen
     (nvidia-smi's list) it also says whether the commands that load the model let the engine see only that GPU (0.1.6): not for a GPU
     whose UUID nvidia-smi did not give."""
     env = os.environ if environ is None else environ
+    if gpus and _is_vulkan_gpus(gpus):
+        return "--device N selects the N-th Vulkan GPU above (0-based)"
     if gpus and _is_rocm_gpus(gpus):
         for var in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
             if var in env:
@@ -800,6 +948,8 @@ def visible_only(det: Detected, environ: Optional[Mapping[str, str]] = None) -> 
     if "CUDA_VISIBLE_DEVICES" in env or len(det.gpus) < 2 or not det.numbered:
         return None
     g = det.gpu
+    if g is not None and (g.is_rocm or g.is_vulkan):
+        return None
     return g if has_uuid(g) else None
 
 
@@ -812,6 +962,8 @@ def select(gpus: Sequence[GpuInfo], device: int = 0, environ: Optional[Mapping[s
     gpus = list(gpus)
     if not gpus or device < 0:
         return []
+    if _is_vulkan_gpus(gpus):
+        return [gpus[device]] if 0 <= device < len(gpus) else []
     if _is_rocm_gpus(gpus):
         vis = _rocm_visible(gpus, env)
         return [vis[device]] if 0 <= device < len(vis) else []
@@ -840,7 +992,9 @@ def detect(device: int = 0, environ: Optional[Mapping[str, str]] = None, gpus: O
     if gpus is None:
         gpus = query(environ, run=run) or []
     env = os.environ if environ is None else environ
-    if _is_rocm_gpus(gpus):
+    if _is_vulkan_gpus(gpus):
+        numbered = ("YSKN_VK_DEVICE" not in env)
+    elif _is_rocm_gpus(gpus):
         numbered = ("ROCR_VISIBLE_DEVICES" not in env) and ("HIP_VISIBLE_DEVICES" not in env)
     else:
         numbered = bool(gpus) and "CUDA_VISIBLE_DEVICES" not in env and (len(gpus) == 1 or _pci_order(env))
@@ -849,6 +1003,9 @@ def detect(device: int = 0, environ: Optional[Mapping[str, str]] = None, gpus: O
 
 def describe(g: GpuInfo) -> str:
     """One line on what YASAKANI does on this GPU."""
+    if g.is_vulkan:
+        mem = ("%d MiB Vulkan heap" % g.total_mib) if g.total_mib is not None else "unknown Vulkan heap"
+        return "native Vulkan backend (%s, %s)" % (g.vulkan_driver or "Vulkan", mem)
     if g.tested:
         return "RTX 5090: the card YASAKANI is tested and tuned on"
     if g.arch == "old":
@@ -872,6 +1029,8 @@ def untested_note(det: Detected) -> Optional[str]:
     if not det.untested:
         return None
     g = det.gpu
+    if g and g.is_vulkan:
+        return "note: %s (%s) - using native Vulkan backend." % (g.name, g.arch_label)
     if g:
         what = "%s (%s)" % (g.name, g.arch_label)
     else:

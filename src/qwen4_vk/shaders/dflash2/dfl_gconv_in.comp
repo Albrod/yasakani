@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 grouped dynamic convolution (side 0 prepare) + fused BF16 / Q8_32 activation prep.
+// Grid: (8, 8, 1), local_size_x = 256, 0 B SMEM.
+// Matches `src/qwen4/q4_dflash2.cu::k_dfl_gconv_in_prep`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X1Buf   { float x1[]; };
+layout(std430, binding = 1) readonly buffer DynBuf  { float dyn[]; };
+layout(std430, binding = 2) readonly buffer BaseBuf { uint  base_bf16[]; };
+layout(std430, binding = 3) writeonly buffer XbfBuf { uint  x_bf16[]; };
+layout(std430, binding = 4) writeonly buffer QxBuf  { uint  qx_u32[]; };
+layout(std430, binding = 5) writeonly buffer XsBuf  { float xs_f32[]; };
+
+layout(push_constant) uniform Push {
+  uint prep_flags;  // bit 0 = BF16, bit 1 = Q8_32
+  uint _pad;
+} pc;
+
+float load_base_bf16(uint idx) {
+  uint w = base_bf16[idx >> 1u];
+  return bf16_to_f32(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+}
+
+void main() {
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint blk = gl_WorkGroupID.x * 8u + warp;  // 0..63
+  uint c = blk * 32u + lane;                // 0..2047
+  uint m = gl_WorkGroupID.y;                // 0..7
+  uint g = c >> 4u;                         // 0..127
+  uint dm_base = m * 512u;
+
+  float v = (load_base_bf16(c) + dyn[dm_base + g]) * x1[m * 2048u + c];
+  if (m > 0u) {
+    v += (load_base_bf16(2048u + c) + dyn[dm_base + 128u + g]) * x1[(m - 1u) * 2048u + c];
+  }
+
+  if ((pc.prep_flags & 1u) != 0u) {
+    uint bf = f32_to_bf16(v);
+    uint bp = subgroupShuffleXor(bf, 1u);
+    if ((lane & 1u) == 0u) {
+      x_bf16[m * 1024u + (c >> 1u)] = bf | (bp << 16u);
+    }
+  }
+  if ((pc.prep_flags & 2u) != 0u) {
+    float amax = subgroupMax(abs(v));
+    float sc = amax * (1.0 / 127.0);
+    float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    int q = clamp(q4_rne_i32(v * inv), -127, 127);
+    uint qb = uint(q) & 0xFFu;
+    uint bl = lane & ~3u;
+    uint q0 = subgroupShuffle(qb, bl + 0u);
+    uint q1 = subgroupShuffle(qb, bl + 1u);
+    uint q2 = subgroupShuffle(qb, bl + 2u);
+    uint q3 = subgroupShuffle(qb, bl + 3u);
+    if ((lane & 3u) == 0u) {
+      qx_u32[m * 512u + (c >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+    }
+    if (lane == 0u) {
+      xs_f32[m * 64u + blk] = sc;
+    }
+  }
+}

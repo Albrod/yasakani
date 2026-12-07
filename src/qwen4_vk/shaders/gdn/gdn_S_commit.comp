@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// In-place GDN S_state [32, 128, 128] commit for one layer (`n_commit` in 1..8) from saved `k8, v8, b8, g8`.
+// Exact binary-tree reduction matching `gdn_state_recur.comp` and CUDA `k_gdn_commit_all30` (q4_gdn.cu:824-921).
+// Grid: (32 heads, 4 V-tiles of 32, 1), Local: 256. Static SMEM: 1,664 B.
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InK8    { float k8[]; };
+layout(std430, binding = 1) readonly  buffer InV8    { float v8[]; };
+layout(std430, binding = 2) readonly  buffer InB8    { float b8[]; };
+layout(std430, binding = 3) readonly  buffer InG8    { float g8[]; };
+layout(std430, binding = 4)           buffer InOutS  { float S[];  };
+
+layout(push_constant) uniform Push {
+  uint n_commit;
+} pc;
+
+shared float s_k[128];
+shared float s_v[32];
+shared float s_kv[8][32];
+
+void main() {
+  if (pc.n_commit == 0u) return;
+  uint h = gl_WorkGroupID.x;
+  uint kh = h >> 1u;
+  uint vc0 = gl_WorkGroupID.y * 32u;
+  uint tid = gl_LocalInvocationID.x;
+  uint rg = tid >> 5u;
+  uint col = tid & 31u;
+
+  uint S_h = h * 16384u + vc0 + col;
+  uint k_row0 = rg * 16u;
+
+  float s0  = S[S_h + (k_row0 +  0u) * 128u];
+  float s1  = S[S_h + (k_row0 +  1u) * 128u];
+  float s2  = S[S_h + (k_row0 +  2u) * 128u];
+  float s3  = S[S_h + (k_row0 +  3u) * 128u];
+  float s4  = S[S_h + (k_row0 +  4u) * 128u];
+  float s5  = S[S_h + (k_row0 +  5u) * 128u];
+  float s6  = S[S_h + (k_row0 +  6u) * 128u];
+  float s7  = S[S_h + (k_row0 +  7u) * 128u];
+  float s8  = S[S_h + (k_row0 +  8u) * 128u];
+  float s9  = S[S_h + (k_row0 +  9u) * 128u];
+  float s10 = S[S_h + (k_row0 + 10u) * 128u];
+  float s11 = S[S_h + (k_row0 + 11u) * 128u];
+  float s12 = S[S_h + (k_row0 + 12u) * 128u];
+  float s13 = S[S_h + (k_row0 + 13u) * 128u];
+  float s14 = S[S_h + (k_row0 + 14u) * 128u];
+  float s15 = S[S_h + (k_row0 + 15u) * 128u];
+
+  uint nc = min(8u, pc.n_commit);
+  for (uint t = 0u; t < nc; ++t) {
+    if (tid < 128u) {
+      s_k[tid] = k8[(t * 16u + kh) * 128u + tid];
+    } else if (tid < 160u) {
+      uint vi = tid - 128u;
+      s_v[vi] = v8[(t * 32u + h) * 128u + vc0 + vi];
+    }
+    barrier();
+
+    float dec = exp(g8[t * 32u + h]);
+    float bt = b8[t * 32u + h];
+
+    float k0  = s_k[k_row0 +  0u], k1  = s_k[k_row0 +  1u], k2  = s_k[k_row0 +  2u], k3  = s_k[k_row0 +  3u];
+    float k4  = s_k[k_row0 +  4u], k5  = s_k[k_row0 +  5u], k6  = s_k[k_row0 +  6u], k7  = s_k[k_row0 +  7u];
+    float k8_ = s_k[k_row0 +  8u], k9  = s_k[k_row0 +  9u], k10 = s_k[k_row0 + 10u], k11 = s_k[k_row0 + 11u];
+    float k12 = s_k[k_row0 + 12u], k13 = s_k[k_row0 + 13u], k14 = s_k[k_row0 + 14u], k15 = s_k[k_row0 + 15u];
+
+    float kv_p = 0.0;
+    s0  *= dec; kv_p = fma(s0,  k0,  kv_p);
+    s1  *= dec; kv_p = fma(s1,  k1,  kv_p);
+    s2  *= dec; kv_p = fma(s2,  k2,  kv_p);
+    s3  *= dec; kv_p = fma(s3,  k3,  kv_p);
+    s4  *= dec; kv_p = fma(s4,  k4,  kv_p);
+    s5  *= dec; kv_p = fma(s5,  k5,  kv_p);
+    s6  *= dec; kv_p = fma(s6,  k6,  kv_p);
+    s7  *= dec; kv_p = fma(s7,  k7,  kv_p);
+    s8  *= dec; kv_p = fma(s8,  k8_, kv_p);
+    s9  *= dec; kv_p = fma(s9,  k9,  kv_p);
+    s10 *= dec; kv_p = fma(s10, k10, kv_p);
+    s11 *= dec; kv_p = fma(s11, k11, kv_p);
+    s12 *= dec; kv_p = fma(s12, k12, kv_p);
+    s13 *= dec; kv_p = fma(s13, k13, kv_p);
+    s14 *= dec; kv_p = fma(s14, k14, kv_p);
+    s15 *= dec; kv_p = fma(s15, k15, kv_p);
+    s_kv[rg][col] = kv_p;
+    barrier();
+
+    float kv_mem =
+        ((s_kv[0][col] + s_kv[1][col]) + (s_kv[2][col] + s_kv[3][col])) +
+        ((s_kv[4][col] + s_kv[5][col]) + (s_kv[6][col] + s_kv[7][col]));
+    float delta = (s_v[col] - kv_mem) * bt;
+
+    s0  = fma(k0,  delta, s0);
+    s1  = fma(k1,  delta, s1);
+    s2  = fma(k2,  delta, s2);
+    s3  = fma(k3,  delta, s3);
+    s4  = fma(k4,  delta, s4);
+    s5  = fma(k5,  delta, s5);
+    s6  = fma(k6,  delta, s6);
+    s7  = fma(k7,  delta, s7);
+    s8  = fma(k8_, delta, s8);
+    s9  = fma(k9,  delta, s9);
+    s10 = fma(k10, delta, s10);
+    s11 = fma(k11, delta, s11);
+    s12 = fma(k12, delta, s12);
+    s13 = fma(k13, delta, s13);
+    s14 = fma(k14, delta, s14);
+    s15 = fma(k15, delta, s15);
+    if (t + 1u < nc) barrier();
+  }
+
+  S[S_h + (k_row0 +  0u) * 128u] = s0;
+  S[S_h + (k_row0 +  1u) * 128u] = s1;
+  S[S_h + (k_row0 +  2u) * 128u] = s2;
+  S[S_h + (k_row0 +  3u) * 128u] = s3;
+  S[S_h + (k_row0 +  4u) * 128u] = s4;
+  S[S_h + (k_row0 +  5u) * 128u] = s5;
+  S[S_h + (k_row0 +  6u) * 128u] = s6;
+  S[S_h + (k_row0 +  7u) * 128u] = s7;
+  S[S_h + (k_row0 +  8u) * 128u] = s8;
+  S[S_h + (k_row0 +  9u) * 128u] = s9;
+  S[S_h + (k_row0 + 10u) * 128u] = s10;
+  S[S_h + (k_row0 + 11u) * 128u] = s11;
+  S[S_h + (k_row0 + 12u) * 128u] = s12;
+  S[S_h + (k_row0 + 13u) * 128u] = s13;
+  S[S_h + (k_row0 + 14u) * 128u] = s14;
+  S[S_h + (k_row0 + 15u) * 128u] = s15;
+}

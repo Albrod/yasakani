@@ -302,8 +302,8 @@ YSKN_Q4_API int32_t         yskn_q4_set_loop_omega(yskn_q4_engine* e,
 
 /* ---- Stackable directional steering (subblock attn_out / ffn_out) ---------------------------------------------- */
 
-/* Parse and append one directional steering spec (`FILE[:scale=S,attn=A,ffn=F,norm=0|1]`).
-   Supports `steer_v1` `.safetensors` and raw `.f32` `[num_layers, hidden_size]`. */
+/* Parse and append one directional steering spec (`FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=AL,tau_shift=TS]`).
+   Supports `steer_v1` / `steer_v2` `.safetensors` and raw `.f32` `[num_layers, hidden_size]`. */
 YSKN_Q4_API int32_t yskn_q4_add_steer(yskn_q4_engine* e, const char* steer_spec);
 
 /* Remove all active steering specs and release any steering GPU VRAM. */
@@ -318,7 +318,7 @@ YSKN_Q4_API int32_t yskn_q4_steer_stats(const yskn_q4_engine* e,
                                         uint64_t* out_cast_total);
 YSKN_Q4_API int32_t yskn_q4_steer_reset_stats(yskn_q4_engine* e);
 
-/* Unit-test harness applying stacked steer_v1 / steer_v2 specs to a host [T, D] FP32 tensor on CUDA. */
+/* Unit-test harness applying stacked steer_v1 / steer_v2 specs to a host [T, D] FP32 tensor. */
 YSKN_Q4_API int32_t yskn_q4_steer_test_apply(const char* const* specs,
                                              int32_t n_specs,
                                              int32_t layer,

@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Token embedding lookup + 4-stream HC broadcast (`DT_BF16` and `DT_Q8_32`).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer EmbData  { uint data[]; };
+layout(std430, binding = 1) readonly buffer EmbScale { uint scale[]; };
+layout(std430, binding = 2) readonly buffer TokenIds { int ids[]; };
+layout(std430, binding = 3) writeonly buffer OutH    { float H_out[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint H_dim;
+  uint V;
+  uint dtype;  // 1 = DT_BF16, 2 = DT_Q8_32
+} pc;
+
+void main() {
+  uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T || c >= pc.H_dim) return;
+
+  int raw_id = ids[t];
+  uint id = (uint(raw_id) < pc.V) ? uint(raw_id) : 0u;
+  uint elem = id * pc.H_dim + c;
+
+  float v = 0.0;
+  if (pc.dtype == 1u) {
+    uint w = data[elem >> 1u];
+    uint b16 = ((elem & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
+    v = bf16_to_f32(b16);
+  } else {
+    uint w = data[elem >> 2u];
+    int q8 = bitfieldExtract(int(w), int((elem & 3u) * 8u), 8);
+    uint sc_idx = id * (pc.H_dim >> 5u) + (c >> 5u);
+    uint sw = scale[sc_idx >> 1u];
+    uint s16 = ((sc_idx & 1u) != 0u) ? (sw >> 16u) : (sw & 0xFFFFu);
+    v = float(q8) * f16_to_f32(s16);
+  }
+
+  uint base = t * (4u * pc.H_dim);
+  H_out[base + 0u * pc.H_dim + c] = v;
+  H_out[base + 1u * pc.H_dim + c] = v;
+  H_out[base + 2u * pc.H_dim + c] = v;
+  H_out[base + 3u * pc.H_dim + c] = v;
+}

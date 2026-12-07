@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// QSA Split-K Combine + optional single inverse-FWHT256 (when RotG4 enabled) + * sigmoid(gate) -> out4096[T, 4096].
+// Matches `k_qsa_attn_combine_pdl` (q4_qsa_rotg4.cu:611-647) bit-for-bit.
+// Grid: (16 Q heads, T, 1), Local: 256. Static SMEM: 1,024 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define Q4_USE_WFWHT256
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InPM   { float part_m[];  };
+layout(std430, binding = 1) readonly  buffer InPL   { float part_l[];  };
+layout(std430, binding = 2) readonly  buffer InPO   { float part_o[];  };
+layout(std430, binding = 3) readonly  buffer InGate { float gate[];    };
+layout(std430, binding = 4) writeonly buffer OutY   { float out4096[]; };
+
+layout(push_constant) uniform Push {
+  uint n_splits;
+  uint rotg4_on;
+} pc;
+
+void main() {
+  uint qh = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint idx = (t * 16u + qh) * 256u + d;
+
+  float g = q4_sigmoid(gate[idx]);
+
+  uint base = (t * 16u + qh) * pc.n_splits;
+  float gm = -1e30;
+  for (uint s = 0u; s < pc.n_splits; ++s) {
+    gm = max(gm, part_m[base + s]);
+  }
+
+  float gl = 0.0;
+  float go = 0.0;
+  for (uint s = 0u; s < pc.n_splits; ++s) {
+    float ls = part_l[base + s];
+    if (ls > 0.0) {
+      float w = exp(part_m[base + s] - gm);
+      gl += ls * w;
+      go += part_o[(base + s) * 256u + d] * w;
+    }
+  }
+
+  float ov = (gl > 0.0) ? (go / gl) : 0.0;
+  if (pc.rotg4_on != 0u) {
+    ov = wfwht256(ov, d, true);
+  }
+  out4096[idx] = ov * g;
+}

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Unified LNORD K=4 Trellis GEMV/GEMM (`lno` layout matching `q4_moe_lnord.cu` bit-for-bit).
+// Zero dynamic register array indexing, 8.24 KiB SMEM.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0)  readonly buffer LnoWeights { uvec4 lno[]; };
+layout(std430, binding = 1)  readonly buffer Lut8       { uint lut8[]; };
+layout(std430, binding = 2)  readonly buffer Tau        { float tau[]; };
+layout(std430, binding = 3)  readonly buffer InQx       { uint qx[]; };
+layout(std430, binding = 4)  readonly buffer InAlpha    { float alpha[]; };
+layout(std430, binding = 5)  readonly buffer InEid      { uint eid[]; };
+layout(std430, binding = 6)  readonly buffer InEw       { float ew[]; };
+layout(std430, binding = 7)  readonly buffer InGCount   { int gcount[]; };
+layout(std430, binding = 8)  readonly buffer InGExp     { int gexp[]; };
+layout(std430, binding = 9)  readonly buffer InGOff     { int goff[]; };
+layout(std430, binding = 10) readonly buffer InGPairs   { int gpairs[]; };
+layout(std430, binding = 11) buffer OutY                { float out_y[]; };
+
+layout(push_constant) uniform Push {
+  uint N;
+  uint Kc;
+  uint T;
+  uint K_top;
+  uint mode;
+  uint is_w2;
+  uint add_flag;
+  uint lut_stride;
+} pc;
+
+shared uint s_lut[2048];
+shared uint s_pair[4];
+shared uint s_row[4];
+shared float s_ew[4];
+
+uint lut_pair(uint st) {
+  uint w = s_lut[st >> 1u];
+  return ((st & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
+}
+
+#define LNO_K4_DECODE_STEP(M_IDX, V0_EXPR, V1_EXPR)                                                       \
+  do {                                                                                                    \
+    uint V0 = (V0_EXPR);                                                                                  \
+    uint a0_lo = lut_pair(V0 & 0xFFFu) | (lut_pair((V0 >> 4u) & 0xFFFu) << 16u);                          \
+    uint a0_hi = lut_pair((V0 >> 8u) & 0xFFFu) | (lut_pair((V0 >> 12u) & 0xFFFu) << 16u);                 \
+    uint V1 = (V1_EXPR);                                                                                  \
+    uint a1_lo = lut_pair(V1 & 0xFFFu) | (lut_pair((V1 >> 4u) & 0xFFFu) << 16u);                          \
+    uint a1_hi = lut_pair((V1 >> 8u) & 0xFFFu) | (lut_pair((V1 >> 12u) & 0xFFFu) << 16u);                 \
+                                                                                                          \
+    uint bx0 = qx[xb0 + 2u * (M_IDX) + 0u];                                                               \
+    uint by0 = qx[xb0 + 2u * (M_IDX) + 1u];                                                               \
+    d0_0 += dotPacked4x8EXT(int(a0_lo), int(bx0)) + dotPacked4x8EXT(int(a0_hi), int(by0));                \
+    d1_0 += dotPacked4x8EXT(int(a1_lo), int(bx0)) + dotPacked4x8EXT(int(a1_hi), int(by0));                \
+    if (ng > 1u) {                                                                                        \
+      uint bx1 = qx[xb1 + 2u * (M_IDX) + 0u];                                                             \
+      uint by1 = qx[xb1 + 2u * (M_IDX) + 1u];                                                             \
+      d0_1 += dotPacked4x8EXT(int(a0_lo), int(bx1)) + dotPacked4x8EXT(int(a0_hi), int(by1));              \
+      d1_1 += dotPacked4x8EXT(int(a1_lo), int(bx1)) + dotPacked4x8EXT(int(a1_hi), int(by1));              \
+    }                                                                                                     \
+    if (ng > 2u) {                                                                                        \
+      uint bx2 = qx[xb2 + 2u * (M_IDX) + 0u];                                                             \
+      uint by2 = qx[xb2 + 2u * (M_IDX) + 1u];                                                             \
+      d0_2 += dotPacked4x8EXT(int(a0_lo), int(bx2)) + dotPacked4x8EXT(int(a0_hi), int(by2));              \
+      d1_2 += dotPacked4x8EXT(int(a1_lo), int(bx2)) + dotPacked4x8EXT(int(a1_hi), int(by2));              \
+    }                                                                                                     \
+    if (ng > 3u) {                                                                                        \
+      uint bx3 = qx[xb3 + 2u * (M_IDX) + 0u];                                                             \
+      uint by3 = qx[xb3 + 2u * (M_IDX) + 1u];                                                             \
+      d0_3 += dotPacked4x8EXT(int(a0_lo), int(bx3)) + dotPacked4x8EXT(int(a0_hi), int(by3));              \
+      d1_3 += dotPacked4x8EXT(int(a1_lo), int(bx3)) + dotPacked4x8EXT(int(a1_hi), int(by3));              \
+    }                                                                                                     \
+  } while (false)
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = tid >> 5u;
+  uint lane = tid & 31u;
+  uint gi = lane >> 2u;
+  uint tig = lane & 3u;
+
+  uint e = 0u;
+  uint pb = 0u;
+  uint pe = 0u;
+  if (pc.mode == 0u) {
+    e = 0u;
+    pb = gl_WorkGroupID.y * 4u;
+    pe = min(pb + 4u, pc.T);
+    if (pb >= pe) return;
+  } else if (pc.mode == 1u) {
+    uint slot = gl_WorkGroupID.y;
+    e = eid[slot];
+    pb = slot;
+    pe = slot + 1u;
+  } else {
+    uint ue = gl_WorkGroupID.y;
+    if (int(ue) >= gcount[0]) return;
+    e = uint(gexp[ue]);
+    pb = uint(goff[ue]);
+    pe = uint(goff[ue + 1u]);
+  }
+
+  uint lut_base = e * (pc.lut_stride >> 1u);
+  for (uint i = tid; i < 2048u; i += 128u) {
+    s_lut[i] = lut8[lut_base + i];
+  }
+  barrier();
+
+  uint ntiles = pc.N >> 4u;
+  uint G = pc.Kc >> 9u;
+  uint nblk = 2u * G;
+  uint tile = gl_WorkGroupID.x * 4u + warp;
+  uint kc_words = pc.Kc >> 2u;
+  uint e_lno_stride = ntiles * nblk * 2u * 32u;  // NU = 2 for K=4
+  uint sp_base = e * e_lno_stride + min(tile, ntiles - 1u) * nblk * 2u * 32u + lane;
+  uint src = (lane & ~3u) | ((tig + 3u) & 3u);
+
+  for (uint g0 = pb; g0 < pe; g0 += 4u) {
+    uint ng = min(4u, pe - g0);
+    if (tid < 4u) {
+      if (tid < ng) {
+        if (pc.mode == 0u) {
+          uint pr = g0 + tid;
+          s_pair[tid] = pr;
+          s_row[tid] = pr;
+          s_ew[tid] = 1.0;
+        } else if (pc.mode == 1u) {
+          uint pr = g0 + tid;
+          s_pair[tid] = pr;
+          s_row[tid] = (pc.is_w2 != 0u) ? pr : 0u;
+          s_ew[tid] = (pc.is_w2 != 0u) ? ew[pr] : 1.0;
+        } else {
+          uint pr = uint(gpairs[g0 + tid]);
+          s_pair[tid] = pr;
+          s_row[tid] = (pc.is_w2 != 0u) ? pr : (pr / pc.K_top);
+          s_ew[tid] = (pc.is_w2 != 0u) ? ew[pr] : 1.0;
+        }
+      } else {
+        s_pair[tid] = 0u;
+        s_row[tid] = 0u;
+        s_ew[tid] = 0.0;
+      }
+    }
+    barrier();
+
+    if (tile < ntiles) {
+      float p0_0 = 0.0, p0_1 = 0.0, p0_2 = 0.0, p0_3 = 0.0;
+      float p1_0 = 0.0, p1_1 = 0.0, p1_2 = 0.0, p1_3 = 0.0;
+      int d0_0 = 0, d0_1 = 0, d0_2 = 0, d0_3 = 0;
+      int d1_0 = 0, d1_1 = 0, d1_2 = 0, d1_3 = 0;
+
+      for (uint bi = 0u; bi < nblk; ++bi) {
+        uint grp = bi >> 1u;
+        uint blk = bi & 1u;
+        uint sp = sp_base + bi * (2u * 32u);
+        uvec4 v0 = lno[sp + 0u];
+        uvec4 v1 = lno[sp + 32u];
+
+        uint w0 = v0.x, w1 = v0.y, w2 = v0.z, w3 = v0.w;
+        uint w4 = v1.x, w5 = v1.y, w6 = v1.z, w7 = v1.w;
+
+        uint carry_e = (w3 >> 24u) | ((w7 >> 24u) << 8u);
+        uint nbv = subgroupShuffle(carry_e, src);
+        uint q0 = (tig != 0u) ? (nbv & 0xFFu) : 0u;
+        uint q1 = (tig != 0u) ? (nbv >> 8u) : 0u;
+
+        uint x_off = (grp * 512u + blk * 256u + 64u * tig) >> 2u;
+        uint xb0 = s_row[0] * kc_words + x_off;
+        uint xb1 = (ng > 1u) ? (s_row[1] * kc_words + x_off) : xb0;
+        uint xb2 = (ng > 2u) ? (s_row[2] * kc_words + x_off) : xb0;
+        uint xb3 = (ng > 3u) ? (s_row[3] * kc_words + x_off) : xb0;
+
+        LNO_K4_DECODE_STEP(0u, q0 | (w0 << 8u),                 q1 | (w4 << 8u));
+        LNO_K4_DECODE_STEP(1u, w0 >> 8u,                        w4 >> 8u);
+        LNO_K4_DECODE_STEP(2u, q4_funnelshift_r(w0, w1, 24u),   q4_funnelshift_r(w4, w5, 24u));
+        LNO_K4_DECODE_STEP(3u, w1 >> 8u,                        w5 >> 8u);
+        LNO_K4_DECODE_STEP(4u, q4_funnelshift_r(w1, w2, 24u),   q4_funnelshift_r(w5, w6, 24u));
+        LNO_K4_DECODE_STEP(5u, w2 >> 8u,                        w6 >> 8u);
+        LNO_K4_DECODE_STEP(6u, q4_funnelshift_r(w2, w3, 24u),   q4_funnelshift_r(w6, w7, 24u));
+        LNO_K4_DECODE_STEP(7u, w3 >> 8u,                        w7 >> 8u);
+
+        if (blk == 1u) {
+          d0_0 += subgroupShuffleXor(d0_0, 1u); d0_0 += subgroupShuffleXor(d0_0, 2u);
+          d1_0 += subgroupShuffleXor(d1_0, 1u); d1_0 += subgroupShuffleXor(d1_0, 2u);
+          if (ng > 1u) {
+            d0_1 += subgroupShuffleXor(d0_1, 1u); d0_1 += subgroupShuffleXor(d0_1, 2u);
+            d1_1 += subgroupShuffleXor(d1_1, 1u); d1_1 += subgroupShuffleXor(d1_1, 2u);
+          }
+          if (ng > 2u) {
+            d0_2 += subgroupShuffleXor(d0_2, 1u); d0_2 += subgroupShuffleXor(d0_2, 2u);
+            d1_2 += subgroupShuffleXor(d1_2, 1u); d1_2 += subgroupShuffleXor(d1_2, 2u);
+          }
+          if (ng > 3u) {
+            d0_3 += subgroupShuffleXor(d0_3, 1u); d0_3 += subgroupShuffleXor(d0_3, 2u);
+            d1_3 += subgroupShuffleXor(d1_3, 1u); d1_3 += subgroupShuffleXor(d1_3, 2u);
+          }
+          if (tig == 0u) {
+            float a0 = alpha[s_row[0] * G + grp];
+            p0_0 = q4_add(p0_0, q4_mul(a0, float(d0_0)));
+            p1_0 = q4_add(p1_0, q4_mul(a0, float(d1_0)));
+            if (ng > 1u) {
+              float a1 = alpha[s_row[1] * G + grp];
+              p0_1 = q4_add(p0_1, q4_mul(a1, float(d0_1)));
+              p1_1 = q4_add(p1_1, q4_mul(a1, float(d1_1)));
+            }
+            if (ng > 2u) {
+              float a2 = alpha[s_row[2] * G + grp];
+              p0_2 = q4_add(p0_2, q4_mul(a2, float(d0_2)));
+              p1_2 = q4_add(p1_2, q4_mul(a2, float(d1_2)));
+            }
+            if (ng > 3u) {
+              float a3 = alpha[s_row[3] * G + grp];
+              p0_3 = q4_add(p0_3, q4_mul(a3, float(d0_3)));
+              p1_3 = q4_add(p1_3, q4_mul(a3, float(d1_3)));
+            }
+          }
+          d0_0 = 0; d0_1 = 0; d0_2 = 0; d0_3 = 0;
+          d1_0 = 0; d1_1 = 0; d1_2 = 0; d1_3 = 0;
+        }
+      }
+
+      if (tig == 0u) {
+        uint n0 = tile * 16u + gi;
+        uint n1 = n0 + 8u;
+        float t0 = tau[e * pc.N + n0];
+        float t1 = tau[e * pc.N + n1];
+        bool do_add = (pc.mode == 0u && pc.add_flag != 0u);
+
+        {
+          uint dst = s_pair[0] * pc.N;
+          float o0 = q4_mul(p0_0, q4_mul(t0, s_ew[0]));
+          float o1 = q4_mul(p1_0, q4_mul(t1, s_ew[0]));
+          out_y[dst + n0] = do_add ? (out_y[dst + n0] + o0) : o0;
+          out_y[dst + n1] = do_add ? (out_y[dst + n1] + o1) : o1;
+        }
+        if (ng > 1u) {
+          uint dst = s_pair[1] * pc.N;
+          float o0 = q4_mul(p0_1, q4_mul(t0, s_ew[1]));
+          float o1 = q4_mul(p1_1, q4_mul(t1, s_ew[1]));
+          out_y[dst + n0] = do_add ? (out_y[dst + n0] + o0) : o0;
+          out_y[dst + n1] = do_add ? (out_y[dst + n1] + o1) : o1;
+        }
+        if (ng > 2u) {
+          uint dst = s_pair[2] * pc.N;
+          float o0 = q4_mul(p0_2, q4_mul(t0, s_ew[2]));
+          float o1 = q4_mul(p1_2, q4_mul(t1, s_ew[2]));
+          out_y[dst + n0] = do_add ? (out_y[dst + n0] + o0) : o0;
+          out_y[dst + n1] = do_add ? (out_y[dst + n1] + o1) : o1;
+        }
+        if (ng > 3u) {
+          uint dst = s_pair[3] * pc.N;
+          float o0 = q4_mul(p0_3, q4_mul(t0, s_ew[3]));
+          float o1 = q4_mul(p1_3, q4_mul(t1, s_ew[3]));
+          out_y[dst + n0] = do_add ? (out_y[dst + n0] + o0) : o0;
+          out_y[dst + n1] = do_add ? (out_y[dst + n1] + o1) : o1;
+        }
+      }
+    }
+    barrier();
+  }
+}

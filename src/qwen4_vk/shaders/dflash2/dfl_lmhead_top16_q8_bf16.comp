@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 fused target LM Head (DT_Q8_32 or DT_BF16) + `suppress_bits` bitmask + per-WG warp Top-16
+// across all 7 draft slots (`j = 0..6`).
+// Static SMEM: s_xs[7][64] (1,792 B) + s_lg[7][256] (7,168 B) = 8,960 B (<= 32,768 B Honeykrisp limit).
+// Matches `src/qwen4/q4_dflash2.cu::k_dfl_lmhead_top16_{q8_smem,mma_bf16}` + token suppression.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer WDataBuf   { uvec4 W_data[]; };
+layout(std430, binding = 1) readonly buffer WScaleBuf  { uint  W_scale[]; };
+layout(std430, binding = 2) readonly buffer XDataBuf   { uvec4 X_data[]; };
+layout(std430, binding = 3) readonly buffer XScaleBuf  { float X_scale[]; };
+layout(std430, binding = 4) readonly buffer SupBuf     { uint  suppress_bits[]; };
+layout(std430, binding = 5) writeonly buffer PartVBuf  { float part_val[]; };
+layout(std430, binding = 6) writeonly buffer PartIBuf  { int   part_id[]; };
+
+layout(push_constant) uniform Push {
+  uint  V;
+  uint  n_groups;
+  uint  is_bf16;
+  uint  suppress_active;
+  uint  suppress_words;
+  float mul;
+  uint  _pad;
+} pc;
+
+shared float s_xs[7][64];
+shared float s_lg[7][256];
+
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+bool is_suppressed(uint v) {
+  if (pc.suppress_active == 0u) return false;
+  uint widx = v >> 5u;
+  if (widx >= pc.suppress_words) return false;
+  return (suppress_bits[widx] & (1u << (v & 31u))) != 0u;
+}
+
+float dot_bf16x8(uvec4 w, uvec4 x) {
+  vec4 w0 = vec4(unpack_bf16x2(w.x), unpack_bf16x2(w.y));
+  vec4 w1 = vec4(unpack_bf16x2(w.z), unpack_bf16x2(w.w));
+  vec4 x0 = vec4(unpack_bf16x2(x.x), unpack_bf16x2(x.y));
+  vec4 x1 = vec4(unpack_bf16x2(x.z), unpack_bf16x2(x.w));
+  return dot(w0, x0) + dot(w1, x1);
+}
+
+void extract_top16_all7(uint cnt, uint v0, uint g_cta) {
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  for (uint j = warp; j < 7u; j += 4u) {
+    float v[8];
+    for (uint k = 0u; k < 8u; ++k) {
+      uint r = lane + (k << 5u);
+      v[k] = (r < cnt) ? s_lg[j][r] : NEG_INF;
+    }
+    float lv = v[0];
+    uint best_k = 0u;
+    for (uint k = 1u; k < 8u; ++k) {
+      if (v[k] > lv) { lv = v[k]; best_k = k; }
+    }
+    int li = (lv > NEG_INF) ? int(v0 + lane + (best_k << 5u)) : 0x7fffffff;
+
+    float out_v = NEG_INF;
+    int out_i = 0x7fffffff;
+    for (uint t = 0u; t < 16u; ++t) {
+      float bv = lv;
+      int bi = li;
+      for (uint o = 16u; o > 0u; o >>= 1u) {
+        float ov = subgroupShuffleXor(bv, o);
+        int oi = subgroupShuffleXor(bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      if (lane == t) {
+        out_v = bv;
+        out_i = bi;
+      }
+      if (li == bi && bi != 0x7fffffff) {
+        if (best_k == 0u) v[0] = NEG_INF;
+        else if (best_k == 1u) v[1] = NEG_INF;
+        else if (best_k == 2u) v[2] = NEG_INF;
+        else if (best_k == 3u) v[3] = NEG_INF;
+        else if (best_k == 4u) v[4] = NEG_INF;
+        else if (best_k == 5u) v[5] = NEG_INF;
+        else if (best_k == 6u) v[6] = NEG_INF;
+        else v[7] = NEG_INF;
+        lv = v[0];
+        best_k = 0u;
+        for (uint k = 1u; k < 8u; ++k) {
+          if (v[k] > lv) { lv = v[k]; best_k = k; }
+        }
+        li = (lv > NEG_INF) ? int(v0 + lane + (best_k << 5u)) : 0x7fffffff;
+      }
+    }
+    if (lane < 16u) {
+      uint off = (j * pc.n_groups + g_cta) * 16u + lane;
+      part_val[off] = out_v;
+      part_id[off] = out_i;
+    }
+  }
+}
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  if (g >= pc.n_groups) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint rpc = (pc.V + pc.n_groups - 1u) / pc.n_groups;
+  uint v0 = g * rpc;
+  uint v1 = min(pc.V, v0 + rpc);
+  uint cnt = (v1 > v0) ? (v1 - v0) : 0u;
+
+  if (pc.is_bf16 == 0u) {
+    for (uint i = tid; i < 7u * 64u; i += 128u) {
+      s_xs[i >> 6u][i & 63u] = X_scale[i] * pc.mul;
+    }
+    barrier();
+
+    for (uint r = warp; r < cnt; r += 4u) {
+      uint v = v0 + r;
+      if (is_suppressed(v)) {
+        if (lane == 0u) {
+          for (uint j = 0u; j < 7u; ++j) s_lg[j][r] = NEG_INF;
+        }
+        continue;
+      }
+      uint wp = v * 128u;
+      uvec4 w0 = W_data[wp + 2u * lane + 0u];
+      uvec4 w1 = W_data[wp + 2u * lane + 1u];
+      uvec4 w2 = W_data[wp + 64u + 2u * lane + 0u];
+      uvec4 w3 = W_data[wp + 64u + 2u * lane + 1u];
+      uint sidx0 = v * 64u + lane;
+      uint sidx1 = v * 64u + 32u + lane;
+      uint sw0 = W_scale[sidx0 >> 1u];
+      uint sw1 = W_scale[sidx1 >> 1u];
+      float s0 = f16_to_f32(((sidx0 & 1u) == 0u) ? (sw0 & 0xFFFFu) : (sw0 >> 16u));
+      float s1 = f16_to_f32(((sidx1 & 1u) == 0u) ? (sw1 & 0xFFFFu) : (sw1 >> 16u));
+
+      for (uint j = 0u; j < 7u; ++j) {
+        uint xp = j * 128u;
+        uvec4 x0 = X_data[xp + 2u * lane + 0u];
+        uvec4 x1 = X_data[xp + 2u * lane + 1u];
+        uvec4 x2 = X_data[xp + 64u + 2u * lane + 0u];
+        uvec4 x3 = X_data[xp + 64u + 2u * lane + 1u];
+        float acc = float(q4_dp4a_32(w0, w1, x0, x1)) * (s0 * s_xs[j][lane]);
+        acc = fma(float(q4_dp4a_32(w2, w3, x2, x3)), s1 * s_xs[j][32u + lane], acc);
+        float s = subgroupAdd(acc);
+        if (lane == 0u) s_lg[j][r] = s;
+      }
+    }
+  } else {
+    for (uint r = warp; r < cnt; r += 4u) {
+      uint v = v0 + r;
+      if (is_suppressed(v)) {
+        if (lane == 0u) {
+          for (uint j = 0u; j < 7u; ++j) s_lg[j][r] = NEG_INF;
+        }
+        continue;
+      }
+      uint wp = v * 256u;
+      float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0;
+      for (uint i = lane; i < 256u; i += 32u) {
+        uvec4 wv = W_data[wp + i];
+        a0 += dot_bf16x8(wv, X_data[0u * 256u + i]);
+        a1 += dot_bf16x8(wv, X_data[1u * 256u + i]);
+        a2 += dot_bf16x8(wv, X_data[2u * 256u + i]);
+        a3 += dot_bf16x8(wv, X_data[3u * 256u + i]);
+        a4 += dot_bf16x8(wv, X_data[4u * 256u + i]);
+        a5 += dot_bf16x8(wv, X_data[5u * 256u + i]);
+        a6 += dot_bf16x8(wv, X_data[6u * 256u + i]);
+      }
+      a0 = subgroupAdd(a0) * pc.mul;
+      a1 = subgroupAdd(a1) * pc.mul;
+      a2 = subgroupAdd(a2) * pc.mul;
+      a3 = subgroupAdd(a3) * pc.mul;
+      a4 = subgroupAdd(a4) * pc.mul;
+      a5 = subgroupAdd(a5) * pc.mul;
+      a6 = subgroupAdd(a6) * pc.mul;
+      if (lane == 0u) {
+        s_lg[0][r] = a0; s_lg[1][r] = a1; s_lg[2][r] = a2; s_lg[3][r] = a3;
+        s_lg[4][r] = a4; s_lg[5][r] = a5; s_lg[6][r] = a6;
+      }
+    }
+  }
+  barrier();
+
+  extract_top16_all7(cnt, v0, g);
+}

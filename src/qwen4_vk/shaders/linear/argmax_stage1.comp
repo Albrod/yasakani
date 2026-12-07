@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Stage 1 of 2-stage batched argmax over `logits[T, V]` with inline optional suppression mask.
+// Deterministic tie-breaking: strictly larger value wins; on equality smaller token index wins.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Logits   { float logits[]; };
+layout(std430, binding = 1) readonly buffer Suppress { uint suppress_bits[]; };
+layout(std430, binding = 2) writeonly buffer OutVal  { float bv_out[]; };
+layout(std430, binding = 3) writeonly buffer OutIdx  { int bi_out[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint V;
+  uint n_blocks;
+  uint suppress_active;
+} pc;
+
+shared float sv[8];
+shared int si[8];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint bid = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T || bid >= pc.n_blocks) return;
+
+  uint stride = pc.n_blocks * 256u;
+  uint row_base = t * pc.V;
+
+  float bv = uintBitsToFloat(0xFF800000u);  // -INFINITY
+  int bi = 0x7FFFFFFF;
+
+  for (uint i = bid * 256u + tid; i < pc.V; i += stride) {
+    if (pc.suppress_active != 0u && (((suppress_bits[i >> 5u] >> (i & 31u)) & 1u) != 0u)) {
+      continue;
+    }
+    float v = logits[row_base + i];
+    if (!isnan(v) && (v > bv || (v == bv && int(i) < bi))) {
+      bv = v;
+      bi = int(i);
+    }
+  }
+
+  for (uint o = 16u; o > 0u; o >>= 1u) {
+    float ov = subgroupShuffleXor(bv, o);
+    int oi = subgroupShuffleXor(bi, o);
+    if (ov > bv || (ov == bv && oi < bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+
+  if ((tid & 31u) == 0u) {
+    sv[tid >> 5u] = bv;
+    si[tid >> 5u] = bi;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float fv = sv[0];
+    int fi = si[0];
+    for (int k = 1; k < 8; ++k) {
+      if (sv[k] > fv || (sv[k] == fv && si[k] < fi)) {
+        fv = sv[k];
+        fi = si[k];
+      }
+    }
+    bv_out[t * pc.n_blocks + bid] = fv;
+    bi_out[t * pc.n_blocks + bid] = fi;
+  }
+}

@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// `<think>...</think>` device-side state machine for LoopCD-Hidden (0 B SMEM).
+//   mode = 0: compute row_mask[0..M-1] from toks[0..M-1] & think_state[0]; commit if commit_now != 0
+//   mode = 1: commit think_state[0] = row_mask[n_commit - 1] (when n_commit > 0)
+// Exact match to `src/qwen4/q4_loop.cu::k_q4_loop_think_mask` & `k_q4_loop_think_commit`.
+#version 460
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer ToksBuf { int toks[]; };
+layout(std430, binding = 1) buffer ThinkStateBuf    { int think_state[]; };
+layout(std430, binding = 2) buffer RowMaskBuf       { int row_mask[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint mode;        // 0 = update, 1 = commit
+  uint commit_now;
+  int  start_id;
+  int  end_id;
+  int  n_commit;
+} pc;
+
+void main() {
+  if (gl_LocalInvocationID.x != 0u) return;
+  if (pc.mode == 0u) {
+    int cur = think_state[0];
+    for (uint t = 0u; t < pc.M; ++t) {
+      int tok = toks[t];
+      if (tok == pc.start_id) {
+        cur = 1;
+      } else if (tok == pc.end_id) {
+        cur = 0;  // include_end_token = false
+      }
+      row_mask[t] = cur;
+    }
+    if (pc.commit_now != 0u && pc.M > 0u) {
+      think_state[0] = row_mask[pc.M - 1u];
+    }
+  } else {
+    if (pc.n_commit > 0) {
+      think_state[0] = row_mask[uint(pc.n_commit - 1)];
+    }
+  }
+}

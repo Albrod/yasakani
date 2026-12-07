@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// QSA FP8 Indexer Group Scoring: sum_{h=0..3} ReLU(dot(iq[h], kp_fp8[g]*kp_sc[g])) * 1/sqrt(128).
+// Matches `k_qsa_idx_score_pdl` (q4_qsa_rotg4.cu:340-371) bit-for-bit.
+// Grid: ((G_cap + 7) / 8, T, 1), Local: 256 (8 subgroups of 32 = 8 groups/WG). Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InIq     { vec4  iq[];         };
+layout(std430, binding = 1) readonly  buffer InKpFp8  { uint  kp_fp8_u32[]; };
+layout(std430, binding = 2) readonly  buffer InKpSc   { float kp_sc[];      };
+layout(std430, binding = 3) writeonly buffer OutScore { float scores[];     };
+
+layout(push_constant) uniform Push {
+  int pos0;
+  uint G_cap;
+} pc;
+
+void main() {
+  uint g = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint t = gl_WorkGroupID.y;
+  if (g >= pc.G_cap) return;
+
+  uint q_count = uint(pc.pos0 + int(t) + 1);
+  uint complete_g = q_count >> 2u;
+  if (g >= complete_g) {
+    if (lane == 0u) scores[t * pc.G_cap + g] = -1e30;
+    return;
+  }
+
+  float sc = kp_sc[g];
+  uint kb = kp_fp8_u32[g * 32u + lane];
+  float k0 = e4m3_to_f32(kb & 0xFFu) * sc;
+  float k1 = e4m3_to_f32((kb >> 8u) & 0xFFu) * sc;
+  float k2 = e4m3_to_f32((kb >> 16u) & 0xFFu) * sc;
+  float k3 = e4m3_to_f32((kb >> 24u) & 0xFFu) * sc;
+
+  float total = 0.0;
+  for (uint h = 0u; h < 4u; ++h) {
+    vec4 qv = iq[(t * 4u + h) * 32u + lane];
+    float d = qv.x * k0 + qv.y * k1 + qv.z * k2 + qv.w * k3;
+    d = q4_subgroup_sum(d);
+    if (d > 0.0) total += d;
+  }
+
+  if (lane == 0u) {
+    scores[t * pc.G_cap + g] = total * Q4_INV_SQRT128;
+  }
+}

@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// GDN Depthwise Conv1d (k=4, 8192ch, state [8192, 3]) + SiLU + L2-norm Q/K + beta/g + optional qkvz8 save.
+// Matches `k_gdn_conv_l2_ab_pdl` (q4_gdn.cu:19-147) bit-for-bit.
+// Grid: (65, 1, 1), Local: 32 (1 subgroup). Static SMEM: 0 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0)  readonly  buffer InQkvz      { vec4  qkvz[];       };
+layout(std430, binding = 1)  readonly  buffer InAb        { float ab[];         };
+layout(std430, binding = 2)  readonly  buffer InCw        { vec4  cw[];         };
+layout(std430, binding = 3)            buffer InOutState  { vec4  state[];      };
+layout(std430, binding = 4)  readonly  buffer InAlog      { float A_log[];      };
+layout(std430, binding = 5)  readonly  buffer InDtbias    { float dt_bias[];    };
+layout(std430, binding = 6)  writeonly buffer OutQ        { vec4  q_out[];      };
+layout(std430, binding = 7)  writeonly buffer OutK        { vec4  k_out[];      };
+layout(std430, binding = 8)  writeonly buffer OutV        { vec4  v_out[];      };
+layout(std430, binding = 9)  writeonly buffer OutBeta     { float beta_out[];   };
+layout(std430, binding = 10) writeonly buffer OutG        { float g_out[];      };
+layout(std430, binding = 11) writeonly buffer OutQkvz8    { vec4  qkvz8_save[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint write_state;
+  uint save_qkvz8;
+} pc;
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint lane = gl_LocalInvocationID.x;  // 0..31
+
+  if (blk == 64u) {
+    float a_exp = -exp(A_log[lane]);
+    float dtb = dt_bias[lane];
+    for (uint t = 0u; t < pc.T; ++t) {
+      float a = ab[t * 64u + lane];
+      float b = ab[t * 64u + 32u + lane];
+      beta_out[t * 32u + lane] = q4_sigmoid(b);
+      g_out[t * 32u + lane] = a_exp * q4_softplus(a + dtb);
+    }
+    return;
+  }
+
+  if (blk < 32u) {
+    bool is_q = (blk < 16u);
+    uint head = is_q ? blk : (blk - 16u);
+    float qscale = is_q ? Q4_INV_SQRT128 : 1.0;
+    uint c0 = blk * 128u + lane * 4u;
+    uint c0_v4 = c0 >> 2u;
+
+    vec4 w0 = cw[c0 + 0u];
+    vec4 w1 = cw[c0 + 1u];
+    vec4 w2 = cw[c0 + 2u];
+    vec4 w3 = cw[c0 + 3u];
+
+    uint sp4 = blk * 96u + lane * 3u;
+    vec4 st0 = state[sp4 + 0u];
+    vec4 st1 = state[sp4 + 1u];
+    vec4 st2 = state[sp4 + 2u];
+    float s00 = st0.x, s01 = st0.y, s02 = st0.z;
+    float s10 = st0.w, s11 = st1.x, s12 = st1.y;
+    float s20 = st1.z, s21 = st1.w, s22 = st2.x;
+    float s30 = st2.y, s31 = st2.z, s32 = st2.w;
+
+    for (uint t = 0u; t < pc.T; ++t) {
+      vec4 xv = qkvz[t * 3072u + c0_v4];
+      if (pc.save_qkvz8 != 0u && t < 8u) {
+        qkvz8_save[t * 2048u + c0_v4] = xv;
+      }
+      float y0 = fma(w0.w, xv.x, fma(w0.z, s02, fma(w0.y, s01, w0.x * s00)));
+      float y1 = fma(w1.w, xv.y, fma(w1.z, s12, fma(w1.y, s11, w1.x * s10)));
+      float y2 = fma(w2.w, xv.z, fma(w2.z, s22, fma(w2.y, s21, w2.x * s20)));
+      float y3 = fma(w3.w, xv.w, fma(w3.z, s32, fma(w3.y, s31, w3.x * s30)));
+      s00 = s01; s01 = s02; s02 = xv.x;
+      s10 = s11; s11 = s12; s12 = xv.y;
+      s20 = s21; s21 = s22; s22 = xv.z;
+      s30 = s31; s31 = s32; s32 = xv.w;
+
+      float a0 = q4_silu(y0);
+      float a1 = q4_silu(y1);
+      float a2 = q4_silu(y2);
+      float a3 = q4_silu(y3);
+      float ss = q4_subgroup_sum(fma(a3, a3, fma(a2, a2, fma(a1, a1, a0 * a0))));
+      float inv = inversesqrt(ss + 1e-6) * qscale;
+      vec4 out_v = vec4(a0 * inv, a1 * inv, a2 * inv, a3 * inv);
+      uint dst_v4 = (t * 16u + head) * 32u + lane;
+      if (is_q) q_out[dst_v4] = out_v;
+      else      k_out[dst_v4] = out_v;
+    }
+
+    if (pc.write_state != 0u) {
+      state[sp4 + 0u] = vec4(s00, s01, s02, s10);
+      state[sp4 + 1u] = vec4(s11, s12, s20, s21);
+      state[sp4 + 2u] = vec4(s22, s30, s31, s32);
+    }
+    return;
+  }
+
+  // V (blk 32..63): 4096 channels
+  uint v_ch0 = (blk - 32u) * 128u + lane * 4u;
+  uint c0 = 4096u + v_ch0;
+  uint c0_v4 = c0 >> 2u;
+  uint v_ch0_v4 = v_ch0 >> 2u;
+
+  vec4 w0 = cw[c0 + 0u];
+  vec4 w1 = cw[c0 + 1u];
+  vec4 w2 = cw[c0 + 2u];
+  vec4 w3 = cw[c0 + 3u];
+
+  uint sp4 = blk * 96u + lane * 3u;
+  vec4 st0 = state[sp4 + 0u];
+  vec4 st1 = state[sp4 + 1u];
+  vec4 st2 = state[sp4 + 2u];
+  float s00 = st0.x, s01 = st0.y, s02 = st0.z;
+  float s10 = st0.w, s11 = st1.x, s12 = st1.y;
+  float s20 = st1.z, s21 = st1.w, s22 = st2.x;
+  float s30 = st2.y, s31 = st2.z, s32 = st2.w;
+
+  for (uint t = 0u; t < pc.T; ++t) {
+    vec4 xv = qkvz[t * 3072u + c0_v4];
+    if (pc.save_qkvz8 != 0u && t < 8u) {
+      qkvz8_save[t * 2048u + c0_v4] = xv;
+    }
+    float y0 = fma(w0.w, xv.x, fma(w0.z, s02, fma(w0.y, s01, w0.x * s00)));
+    float y1 = fma(w1.w, xv.y, fma(w1.z, s12, fma(w1.y, s11, w1.x * s10)));
+    float y2 = fma(w2.w, xv.z, fma(w2.z, s22, fma(w2.y, s21, w2.x * s20)));
+    float y3 = fma(w3.w, xv.w, fma(w3.z, s32, fma(w3.y, s31, w3.x * s30)));
+    s00 = s01; s01 = s02; s02 = xv.x;
+    s10 = s11; s11 = s12; s12 = xv.y;
+    s20 = s21; s21 = s22; s22 = xv.z;
+    s30 = s31; s31 = s32; s32 = xv.w;
+
+    v_out[t * 1024u + v_ch0_v4] = vec4(q4_silu(y0), q4_silu(y1), q4_silu(y2), q4_silu(y3));
+  }
+
+  if (pc.write_state != 0u) {
+    state[sp4 + 0u] = vec4(s00, s01, s02, s10);
+    state[sp4 + 1u] = vec4(s11, s12, s20, s21);
+    state[sp4 + 2u] = vec4(s22, s30, s31, s32);
+  }
+}

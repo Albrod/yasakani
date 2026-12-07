@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 H512 input rotation + FP16 round + group-512 INT8 quantizer for LNORD target `lm_head`.
+// Grid: (7, 1, 1), local_size_x = 128 (4 subgroups = 4 blocks of 512 = 2048).
+// Static SMEM: s_q[2048] = 8,192 B (<= 32,768 B Honeykrisp limit).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer HfBuf   { float hf[]; };
+layout(std430, binding = 1) readonly buffer SgBuf   { uint  sg_in[]; };
+layout(std430, binding = 2) writeonly buffer QxBuf  { uint  qx_u32[]; };
+layout(std430, binding = 3) writeonly buffer AlBuf  { float alpha[]; };
+
+layout(push_constant) uniform Push {
+  uint M;
+  uint _pad;
+} pc;
+
+shared int s_q[2048];
+
+void main() {
+  uint m = gl_WorkGroupID.x;
+  if (m >= pc.M) return;
+  uint grp = gl_SubgroupID;             // 0..3
+  uint lane = gl_SubgroupInvocationID;  // 0..31
+
+  float x[16];
+  for (uint i = 0u; i < 16u; ++i) {
+    uint idx = grp * 512u + lane + i * 32u;
+    uint sgw = sg_in[idx >> 2u];
+    int sgn = bitfieldExtract(int(sgw), int((idx & 3u) * 8u), 8);
+    x[i] = q4_mul(hf[m * 2048u + idx], float(sgn));
+  }
+
+  wfwht512(x, lane);
+
+  float amax = 0.0;
+  for (uint i = 0u; i < 16u; ++i) {
+    x[i] = f16_round(q4_mul(x[i], Q4_LNORD_K512));
+    amax = max(amax, abs(x[i]));
+  }
+  amax = subgroupMax(amax);
+  float al = q4_div_rne(amax, 127.0);
+
+  for (uint i = 0u; i < 16u; ++i) {
+    uint idx = grp * 512u + lane + i * 32u;
+    float r = (al > 0.0) ? q4_div_rne(x[i], al) : 0.0;
+    s_q[idx] = clamp(q4_rne_i32(r), -127, 127);
+  }
+  if (lane == 0u) {
+    alpha[m * 4u + grp] = al;
+  }
+  barrier();
+
+  // Pack 2048 int8s into 512 uint32s (128 threads x 4 uints/thread)
+  uint tid = gl_LocalInvocationID.x;
+  for (uint w = tid; w < 512u; w += 128u) {
+    uint base = w * 4u;
+    uint b0 = uint(s_q[base + 0u]) & 0xFFu;
+    uint b1 = uint(s_q[base + 1u]) & 0xFFu;
+    uint b2 = uint(s_q[base + 2u]) & 0xFFu;
+    uint b3 = uint(s_q[base + 3u]) & 0xFFu;
+    qx_u32[m * 512u + w] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+  }
+}

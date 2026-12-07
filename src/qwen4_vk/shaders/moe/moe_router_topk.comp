@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// MoE Router Softmax + Top-K Selection (E <= 256, K_top <= 16) + Shared-Expert Gate `sh_g = sigmoid(dot(x, sh_gate_w))`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer RouterLogits { float rlog[]; };
+layout(std430, binding = 1) readonly buffer InX          { float x[]; };
+layout(std430, binding = 2) readonly buffer ShGateW      { float sh_gate_w[]; };
+layout(std430, binding = 3) writeonly buffer OutEid      { uint eid_out[]; };
+layout(std430, binding = 4) writeonly buffer OutEw       { float ew_out[]; };
+layout(std430, binding = 5) writeonly buffer OutShG      { float sh_g_out[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint E;            // <= 256 (default 256)
+  uint K_top;        // <= 16  (default 8)
+  uint H;            // 2048
+  uint compute_sh_g; // 1 = compute sh_g_out[t], 0 = skip
+} pc;
+
+shared float s_p[256];
+shared float sv[8];
+shared uint si[8];
+shared float s_top_v[16];
+shared uint s_top_i[16];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint t = gl_WorkGroupID.x;
+  if (t >= pc.T) return;
+
+  // 1. Numerically stable FP32 softmax over E experts
+  float lg = (tid < pc.E) ? rlog[t * pc.E + tid] : uintBitsToFloat(0xFF800000u);
+  float smx = subgroupMax(lg);
+  if (lane == 0u) sv[sg] = smx;
+  barrier();
+  float mx = sv[0];
+  for (uint k = 1u; k < 8u; ++k) mx = max(mx, sv[k]);
+
+  float p = (tid < pc.E) ? exp(lg - mx) : 0.0;
+  float ssum = subgroupAdd(p);
+  if (lane == 0u) sv[sg] = ssum;
+  barrier();
+  float tot = 0.0;
+  for (uint k = 0u; k < 8u; ++k) tot += sv[k];
+
+  float inv_tot = (tot > 0.0) ? (1.0 / tot) : 0.0;
+  s_p[tid] = (tid < pc.E) ? (p * inv_tot) : -1.0;
+  barrier();
+
+  // 2. Deterministic Top-K selection (higher prob wins; on tie lower expert id wins)
+  for (uint k = 0u; k < pc.K_top; ++k) {
+    float bv = s_p[tid];
+    uint bi = tid;
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+      float ov = subgroupShuffleXor(bv, o);
+      uint oi = subgroupShuffleXor(bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0u) {
+      sv[sg] = bv;
+      si[sg] = bi;
+    }
+    barrier();
+    if (tid == 0u) {
+      float fv = sv[0];
+      uint fi = si[0];
+      for (uint w = 1u; w < 8u; ++w) {
+        if (sv[w] > fv || (sv[w] == fv && si[w] < fi)) {
+          fv = sv[w];
+          fi = si[w];
+        }
+      }
+      s_top_v[k] = fv;
+      s_top_i[k] = fi;
+      s_p[fi] = -1.0;
+    }
+    barrier();
+  }
+
+  if (tid < pc.K_top) {
+    float wsum = 0.0;
+    for (uint k = 0u; k < pc.K_top; ++k) wsum += s_top_v[k];
+    eid_out[t * pc.K_top + tid] = s_top_i[tid];
+    ew_out[t * pc.K_top + tid] = s_top_v[tid] / max(wsum, 1e-20);
+  }
+
+  // 3. Optional shared-expert scalar gate: sigmoid(dot(x[t], sh_gate_w))
+  if (pc.compute_sh_g != 0u) {
+    float acc = 0.0;
+    uint x_base = t * pc.H;
+    for (uint c = tid; c < pc.H; c += 256u) {
+      acc = fma(x[x_base + c], sh_gate_w[c], acc);
+    }
+    float sdot = subgroupAdd(acc);
+    if (lane == 0u) sv[sg] = sdot;
+    barrier();
+    if (tid == 0u) {
+      float d = 0.0;
+      for (uint w = 0u; w < 8u; ++w) d += sv[w];
+      sh_g_out[t] = q4_sigmoid(d);
+    }
+  }
+}

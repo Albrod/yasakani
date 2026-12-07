@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// BF16 Linear GEMV/GEMM (`Y[T, N] = (add ? Y : 0) + X[T, K] @ W[N, K]^T`).
+// 4 subgroups/WG (4 rows/WG), tiles up to 4 tokens per pass for 4x weight reuse on verify/prefill.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer Weights { uint W[]; };
+layout(std430, binding = 1) readonly buffer InX     { float X[]; };
+layout(std430, binding = 2) buffer OutY             { float Y[]; };
+
+layout(push_constant) uniform Push {
+  uint N;
+  uint K;  // multiple of 2
+  uint T;
+  uint add_flag;
+} pc;
+
+void main() {
+  uint sg = gl_LocalInvocationID.x >> 5u;    // 0..3
+  uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+  uint row = gl_WorkGroupID.x * 4u + sg;
+  uint t0 = gl_WorkGroupID.y * 4u;
+  if (row >= pc.N || t0 >= pc.T) return;
+
+  uint nt = min(4u, pc.T - t0);
+  uint k2 = pc.K >> 1u;
+  uint w_base = row * k2;
+  uint x_base0 = t0 * pc.K;
+  uint x_base1 = (nt > 1u) ? ((t0 + 1u) * pc.K) : x_base0;
+  uint x_base2 = (nt > 2u) ? ((t0 + 2u) * pc.K) : x_base0;
+  uint x_base3 = (nt > 3u) ? ((t0 + 3u) * pc.K) : x_base0;
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+  for (uint i = lane; i < k2; i += 32u) {
+    uint ww = W[w_base + i];
+    float w0 = bf16_to_f32(ww & 0xFFFFu);
+    float w1 = bf16_to_f32(ww >> 16u);
+    uint c = i << 1u;
+
+    acc0 = fma(w0, X[x_base0 + c], fma(w1, X[x_base0 + c + 1u], acc0));
+    if (nt > 1u) acc1 = fma(w0, X[x_base1 + c], fma(w1, X[x_base1 + c + 1u], acc1));
+    if (nt > 2u) acc2 = fma(w0, X[x_base2 + c], fma(w1, X[x_base2 + c + 1u], acc2));
+    if (nt > 3u) acc3 = fma(w0, X[x_base3 + c], fma(w1, X[x_base3 + c + 1u], acc3));
+  }
+
+  acc0 = subgroupAdd(acc0);
+  if (nt > 1u) acc1 = subgroupAdd(acc1);
+  if (nt > 2u) acc2 = subgroupAdd(acc2);
+  if (nt > 3u) acc3 = subgroupAdd(acc3);
+
+  if (lane == 0u) {
+    uint o0 = t0 * pc.N + row;
+    Y[o0] = (pc.add_flag != 0u) ? (Y[o0] + acc0) : acc0;
+    if (nt > 1u) {
+      uint o1 = (t0 + 1u) * pc.N + row;
+      Y[o1] = (pc.add_flag != 0u) ? (Y[o1] + acc1) : acc1;
+    }
+    if (nt > 2u) {
+      uint o2 = (t0 + 2u) * pc.N + row;
+      Y[o2] = (pc.add_flag != 0u) ? (Y[o2] + acc2) : acc2;
+    }
+    if (nt > 3u) {
+      uint o3 = (t0 + 3u) * pc.N + row;
+      Y[o3] = (pc.add_flag != 0u) ? (Y[o3] + acc3) : acc3;
+    }
+  }
+}

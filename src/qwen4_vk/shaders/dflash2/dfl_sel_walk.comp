@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 CandidateSelector (rank = 256, top_k = 16) 7-step greedy walk.
+// Supports `sel.pred` and `sel.succ` in either DT_BF16 or DT_Q8_32.
+// Grid: (1, 1, 1), local_size_x = 512 (16 subgroups = 16 candidates).
+// Static SMEM: s_a[256] + s_sc[16] + s_pred = 1,092 B (<= 32,768 B Honeykrisp limit).
+// Exact match to `src/qwen4/q4_dflash2.cu::k_dfl_sel_walk`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 512) in;
+
+layout(std430, binding = 0) readonly buffer HpBuf       { float hp[]; };
+layout(std430, binding = 1) readonly buffer TopVBuf     { float top_val[]; };
+layout(std430, binding = 2) readonly buffer TopIBuf     { int   top_id[]; };
+layout(std430, binding = 3) readonly buffer PredDataBuf { uint  pred_data[]; };
+layout(std430, binding = 4) readonly buffer PredScBuf   { uint  pred_scale[]; };
+layout(std430, binding = 5) readonly buffer SuccDataBuf { uint  succ_data[]; };
+layout(std430, binding = 6) readonly buffer SuccScBuf   { uint  succ_scale[]; };
+layout(std430, binding = 7) writeonly buffer SelScBuf   { float sel_scores[]; };
+layout(std430, binding = 8) writeonly buffer OutToksBuf { int   out_toks[]; };
+
+layout(push_constant) uniform Push {
+  int  prev_tok;
+  int  V;
+  uint pred_is_q8;
+  uint succ_is_q8;
+} pc;
+
+shared float s_a[256];
+shared float s_sc[16];
+shared int   s_pred;
+
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+float load_pred(int tok, uint r) {
+  if (tok < 0 || tok >= pc.V) return 0.0;
+  uint elem = uint(tok) * 256u + r;
+  if (pc.pred_is_q8 == 0u) {
+    uint w = pred_data[elem >> 1u];
+    return bf16_to_f32(((elem & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+  }
+  uint qw = pred_data[elem >> 2u];
+  int q = bitfieldExtract(int(qw), int((elem & 3u) * 8u), 8);
+  uint sidx = uint(tok) * 8u + (r >> 5u);
+  uint sw = pred_scale[sidx >> 1u];
+  float sc = f16_to_f32(((sidx & 1u) == 0u) ? (sw & 0xFFFFu) : (sw >> 16u));
+  return float(q) * sc;
+}
+
+float load_succ(int tok, uint r) {
+  if (tok < 0 || tok >= pc.V) return 0.0;
+  uint elem = uint(tok) * 256u + r;
+  if (pc.succ_is_q8 == 0u) {
+    uint w = succ_data[elem >> 1u];
+    return bf16_to_f32(((elem & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+  }
+  uint qw = succ_data[elem >> 2u];
+  int q = bitfieldExtract(int(qw), int((elem & 3u) * 8u), 8);
+  uint sidx = uint(tok) * 8u + (r >> 5u);
+  uint sw = succ_scale[sidx >> 1u];
+  float sc = f16_to_f32(((sidx & 1u) == 0u) ? (sw & 0xFFFFu) : (sw >> 16u));
+  return float(q) * sc;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = gl_SubgroupID;             // 0..15
+  uint lane = gl_SubgroupInvocationID;  // 0..31
+
+  if (tid == 0u) s_pred = pc.prev_tok;
+  barrier();
+
+  for (uint j = 0u; j < 7u; ++j) {
+    if (tid < 256u) {
+      s_a[tid] = load_pred(s_pred, tid) * hp[j * 256u + tid];
+    }
+    barrier();
+
+    int cand = top_id[j * 16u + w];
+    float tv = top_val[j * 16u + w];
+    float sm = 0.0;
+    if (cand >= 0 && cand < pc.V && tv > NEG_INF) {
+      for (uint k = 0u; k < 8u; ++k) {
+        uint r = lane + k * 32u;
+        sm += s_a[r] * load_succ(cand, r);
+      }
+      sm = subgroupAdd(sm);
+    }
+    if (lane == 0u) {
+      float sc = (cand >= 0 && cand < pc.V && tv > NEG_INF) ? (tv + sm) : NEG_INF;
+      s_sc[w] = sc;
+      sel_scores[j * 16u + w] = sc;
+    }
+    barrier();
+
+    if (tid == 0u) {
+      uint best = 0u;
+      float bv = s_sc[0];
+      for (uint c = 1u; c < 16u; ++c) {
+        if (s_sc[c] > bv) {
+          bv = s_sc[c];
+          best = c;
+        }
+      }
+      int chosen = top_id[j * 16u + best];
+      s_pred = chosen;
+      out_toks[j] = chosen;
+    }
+    barrier();
+  }
+}

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// In-place Layer-1 PLE conv_state [8192, 9] commit of `n_commit` (1..8) verified tokens from `gvn_8`.
+// Matches `k_ple_commit_all` (q4_hc_ple.cu:1089-1097) bit-for-bit.
+// Grid: (32, 1, 1), Local: 256 (8192 channels). Static SMEM: 0 B.
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0)           buffer InOutState { float state[]; };
+layout(std430, binding = 1) readonly  buffer InGvn8     { float gvn_8[]; };
+
+layout(push_constant) uniform Push {
+  uint n_commit;
+} pc;
+
+void main() {
+  if (pc.n_commit == 0u) return;
+  uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  if (c >= 8192u) return;
+
+  uint sb = c * 9u;
+  float orig[9];
+  for (uint i = 0u; i < 9u; ++i) {
+    orig[i] = state[sb + i];
+  }
+  for (uint i = 0u; i < 9u; ++i) {
+    uint idx = pc.n_commit + i;
+    if (idx < 9u) {
+      state[sb + i] = orig[idx];
+    } else {
+      state[sb + i] = gvn_8[(idx - 9u) * 8192u + c];
+    }
+  }
+}

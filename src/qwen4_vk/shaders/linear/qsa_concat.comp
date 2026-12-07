@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Concatenate split QSA `[T, 9216]` + `[T, 640]` -> unified `[T, 9856]`.
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InQkv  { float qkv[]; };
+layout(std430, binding = 1) readonly buffer InIdx  { float idx[]; };
+layout(std430, binding = 2) writeonly buffer OutU  { float out_u[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+} pc;
+
+void main() {
+  uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T || c >= 9856u) return;
+
+  out_u[t * 9856u + c] = (c < 9216u) ? qkv[t * 9216u + c] : idx[t * 640u + (c - 9216u)];
+}

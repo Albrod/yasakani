@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 fused block embed ([prev_tok, mask x 7]) + Layer-0 RMSNorm (RAW BF16) + BF16/Q8_32 prep.
+// Supports target `embed` in DT_BF16 (1), DT_Q8_32 (2), and DT_LNORD_ROW (10).
+// Static SMEM: s_w[8] + s_emb[2048] = 8,224 B (<= 32,768 B Honeykrisp limit).
+// Exact match to `src/qwen4/q4_dflash2.cu::k_dfl_embed_ln0_prep`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer EmbDataBuf  { uint  emb_data[]; };
+layout(std430, binding = 1) readonly buffer EmbScaleBuf { uint  emb_scale[]; };
+layout(std430, binding = 2) readonly buffer EmbLutBuf   { uint  emb_lut_f16[]; };
+layout(std430, binding = 3) readonly buffer EmbSgBuf    { uint  emb_sg_in[]; };
+layout(std430, binding = 4) readonly buffer Ln0Buf      { uint  ln0_bf16[]; };
+layout(std430, binding = 5) writeonly buffer HOutBuf    { float h_out[]; };
+layout(std430, binding = 6) writeonly buffer X1OutBuf   { float x1_out[]; };
+layout(std430, binding = 7) writeonly buffer XbfBuf     { uint  x_bf16[]; };
+layout(std430, binding = 8) writeonly buffer QxBuf      { uint  qx_u32[]; };
+layout(std430, binding = 9) writeonly buffer XsBuf      { float xs_f32[]; };
+
+layout(push_constant) uniform Push {
+  int   prev_tok;
+  int   mask_id;
+  uint  embed_dtype;  // 1=BF16, 2=Q8_32, 10=LNORD_ROW
+  uint  lnord_k;      // 4, 6, or 8 when embed_dtype == 10
+  uint  prep_flags;   // bit 0 = BF16, bit 1 = Q8_32
+  float eps;
+} pc;
+
+shared float s_w[8];
+shared float s_emb[2048];
+
+void main() {
+  uint m = gl_WorkGroupID.x;  // 0..7
+  uint warp = gl_SubgroupID;  // 0..7
+  uint lane = gl_SubgroupInvocationID;  // 0..31
+  uint tok = uint((m == 0u) ? pc.prev_tok : pc.mask_id);
+
+  if (pc.embed_dtype == 10u) {
+    // DT_LNORD_ROW: warps 0..3 decode 4 H512 blocks of row `tok` into s_emb[2048]
+    uint K_bits = pc.lnord_k;
+    uint sc_w = emb_scale[tok >> 1u];
+    float row_sc = f16_to_f32(((tok & 1u) == 0u) ? (sc_w & 0xFFFFu) : (sc_w >> 16u));
+    if (warp < 4u && lane < 2u) {
+      uint wps = 4u * K_bits;
+      uint ks = 2u * warp + lane;
+      uint seq_base = (tok * 8u + ks) * wps;
+      uint st = 0u;
+      uint kmask = (1u << K_bits) - 1u;
+      for (uint j = 0u; j < 128u; ++j) {
+        uint bit = j * K_bits;
+        uint wi = bit >> 5u;
+        uint sh = bit & 31u;
+        uint sym = emb_data[seq_base + wi] >> sh;
+        if (sh + K_bits > 32u) sym |= emb_data[seq_base + wi + 1u] << (32u - sh);
+        sym &= kmask;
+        st = ((st >> K_bits) | (sym << (12u - K_bits))) & 0xFFFu;
+        uint lut_w = emb_lut_f16[st];
+        s_emb[warp * 512u + lane * 256u + 2u * j + 0u] = f16_to_f32(lut_w & 0xFFFFu) * row_sc;
+        s_emb[warp * 512u + lane * 256u + 2u * j + 1u] = f16_to_f32(lut_w >> 16u) * row_sc;
+      }
+    }
+    barrier();
+    if (warp < 4u) {
+      float v[16];
+      for (int i = 0; i < 16; ++i) {
+        v[i] = s_emb[warp * 512u + lane + uint(i) * 32u];
+      }
+      wfwht512(v, lane);
+      for (int i = 0; i < 16; ++i) {
+        uint idx = warp * 512u + lane + uint(i) * 32u;
+        uint sgw = emb_sg_in[idx >> 2u];
+        int sgn = bitfieldExtract(int(sgw), int((idx & 3u) * 8u), 8);
+        s_emb[idx] = q4_mul(q4_mul(v[i], Q4_LNORD_K512), float(sgn));
+      }
+    }
+    barrier();
+  }
+
+  float hv[8];
+  float sq = 0.0;
+  for (uint b = 0u; b < 8u; ++b) {
+    uint blk = warp * 8u + b;
+    uint c = blk * 32u + lane;
+    float v;
+    if (pc.embed_dtype == 10u) {
+      v = s_emb[c];
+    } else if (pc.embed_dtype == 1u) {
+      uint elem = tok * 2048u + c;
+      uint w = emb_data[elem >> 1u];
+      v = bf16_to_f32(((elem & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u));
+    } else {
+      // DT_Q8_32
+      uint elem = tok * 2048u + c;
+      uint qw = emb_data[elem >> 2u];
+      int q = bitfieldExtract(int(qw), int((elem & 3u) * 8u), 8);
+      uint sidx = tok * 64u + blk;
+      uint sw = emb_scale[sidx >> 1u];
+      float sc = f16_to_f32(((sidx & 1u) == 0u) ? (sw & 0xFFFFu) : (sw >> 16u));
+      v = float(q) * sc;
+    }
+    hv[b] = v;
+    h_out[m * 2048u + c] = v;
+    sq = fma(v, v, sq);
+  }
+
+  sq = subgroupAdd(sq);
+  if (lane == 0u) s_w[warp] = sq;
+  barrier();
+  float tot = 0.0;
+  for (uint k = 0u; k < 8u; ++k) tot += s_w[k];
+  float r = inversesqrt(tot * (1.0 / 2048.0) + pc.eps);
+
+  for (uint b = 0u; b < 8u; ++b) {
+    uint blk = warp * 8u + b;
+    uint c = blk * 32u + lane;
+    uint lw = ln0_bf16[c >> 1u];
+    float ln_w = bf16_to_f32(((c & 1u) == 0u) ? (lw & 0xFFFFu) : (lw >> 16u));
+    float xn = hv[b] * r * ln_w;
+    x1_out[m * 2048u + c] = xn;
+
+    if ((pc.prep_flags & 1u) != 0u) {
+      uint bf = f32_to_bf16(xn);
+      uint bp = subgroupShuffleXor(bf, 1u);
+      if ((lane & 1u) == 0u) {
+        x_bf16[m * 1024u + (c >> 1u)] = bf | (bp << 16u);
+      }
+    }
+    if ((pc.prep_flags & 2u) != 0u) {
+      float amax = subgroupMax(abs(xn));
+      float sc = amax * (1.0 / 127.0);
+      float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+      int q = clamp(q4_rne_i32(xn * inv), -127, 127);
+      uint qb = uint(q) & 0xFFu;
+      uint bl = lane & ~3u;
+      uint q0 = subgroupShuffle(qb, bl + 0u);
+      uint q1 = subgroupShuffle(qb, bl + 1u);
+      uint q2 = subgroupShuffle(qb, bl + 2u);
+      uint q3 = subgroupShuffle(qb, bl + 3u);
+      if ((lane & 3u) == 0u) {
+        qx_u32[m * 512u + (c >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+      }
+      if (lane == 0u) {
+        xs_f32[m * 64u + blk] = sc;
+      }
+    }
+  }
+}

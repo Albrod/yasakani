@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 fused LNORD K=8 target LM Head + `suppress_bits` bitmask + per-WG warp Top-16 across 7 slots.
+// Static SMEM: s_lut[2048] (8,192 B) + s_al[7][4] (112 B) + s_lg[7][256] (7,168 B) = 15,472 B (<= 32 KiB).
+// Matches `src/qwen4/q4_dflash2.cu::k_dfl_lmhead_top16_lnord_k8_smem` using `dotPacked4x8EXT`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer LnoBuf   { uvec4 lno[]; };
+layout(std430, binding = 1) readonly buffer LutBuf   { uint  lut8[]; };
+layout(std430, binding = 2) readonly buffer TauBuf   { float tau[]; };
+layout(std430, binding = 3) readonly buffer QxBuf    { uint  qx_u32[]; };
+layout(std430, binding = 4) readonly buffer AlBuf    { float alpha[]; };
+layout(std430, binding = 5) readonly buffer SupBuf   { uint  suppress_bits[]; };
+layout(std430, binding = 6) writeonly buffer PartV   { float part_val[]; };
+layout(std430, binding = 7) writeonly buffer PartI   { int   part_id[]; };
+
+layout(push_constant) uniform Push {
+  uint  V;
+  uint  n_groups;
+  uint  suppress_active;
+  uint  suppress_words;
+  float mul;
+  uint  _pad;
+} pc;
+
+shared uint  s_lut[2048];
+shared float s_al[7][4];
+shared float s_lg[7][256];
+
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+bool is_suppressed(uint v) {
+  if (pc.suppress_active == 0u) return false;
+  uint widx = v >> 5u;
+  if (widx >= pc.suppress_words) return false;
+  return (suppress_bits[widx] & (1u << (v & 31u))) != 0u;
+}
+
+uint lookup_lut16(uint idx) {
+  uint w = s_lut[idx >> 1u];
+  return ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+}
+
+uint pair_a(uint p, uint q) {
+  uint W = q | (p << 4u);
+  return lookup_lut16(W & 0xFFFu) | (lookup_lut16((W >> 8u) & 0xFFFu) << 16u);
+}
+
+int reduce4(int v) {
+  v += subgroupShuffleXor(v, 1u);
+  v += subgroupShuffleXor(v, 2u);
+  return v;
+}
+
+void extract_top16_all7(uint cnt, uint v0, uint g_cta) {
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  for (uint j = warp; j < 7u; j += 4u) {
+    float v[8];
+    for (uint k = 0u; k < 8u; ++k) {
+      uint r = lane + (k << 5u);
+      v[k] = (r < cnt) ? s_lg[j][r] : NEG_INF;
+    }
+    float lv = v[0];
+    uint best_k = 0u;
+    for (uint k = 1u; k < 8u; ++k) {
+      if (v[k] > lv) { lv = v[k]; best_k = k; }
+    }
+    int li = (lv > NEG_INF) ? int(v0 + lane + (best_k << 5u)) : 0x7fffffff;
+
+    float out_v = NEG_INF;
+    int out_i = 0x7fffffff;
+    for (uint t = 0u; t < 16u; ++t) {
+      float bv = lv;
+      int bi = li;
+      for (uint o = 16u; o > 0u; o >>= 1u) {
+        float ov = subgroupShuffleXor(bv, o);
+        int oi = subgroupShuffleXor(bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      if (lane == t) {
+        out_v = bv;
+        out_i = bi;
+      }
+      if (li == bi && bi != 0x7fffffff) {
+        if (best_k == 0u) v[0] = NEG_INF;
+        else if (best_k == 1u) v[1] = NEG_INF;
+        else if (best_k == 2u) v[2] = NEG_INF;
+        else if (best_k == 3u) v[3] = NEG_INF;
+        else if (best_k == 4u) v[4] = NEG_INF;
+        else if (best_k == 5u) v[5] = NEG_INF;
+        else if (best_k == 6u) v[6] = NEG_INF;
+        else v[7] = NEG_INF;
+        lv = v[0];
+        best_k = 0u;
+        for (uint k = 1u; k < 8u; ++k) {
+          if (v[k] > lv) { lv = v[k]; best_k = k; }
+        }
+        li = (lv > NEG_INF) ? int(v0 + lane + (best_k << 5u)) : 0x7fffffff;
+      }
+    }
+    if (lane < 16u) {
+      uint off = (j * pc.n_groups + g_cta) * 16u + lane;
+      part_val[off] = out_v;
+      part_id[off] = out_i;
+    }
+  }
+}
+
+void main() {
+  uint g_cta = gl_WorkGroupID.x;
+  if (g_cta >= pc.n_groups) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint gi = lane >> 2u;   // 0..7
+  uint tig = lane & 3u;   // 0..3
+  uint src_lane = (lane & ~3u) | ((tig + 3u) & 3u);
+
+  for (uint i = tid; i < 2048u; i += 128u) {
+    s_lut[i] = lut8[i];
+  }
+  if (tid < 28u) {
+    s_al[tid >> 2u][tid & 3u] = alpha[tid] * pc.mul;
+  }
+  barrier();
+
+  uint ntiles = pc.V >> 4u;
+  uint base_t = ntiles / pc.n_groups;
+  uint rem_t = ntiles % pc.n_groups;
+  uint t0 = g_cta * base_t + min(g_cta, rem_t);
+  uint t_cnt = base_t + ((g_cta < rem_t) ? 1u : 0u);
+  uint t_end = t0 + t_cnt;
+
+  for (uint tile = t0 + warp; tile < t_end; tile += 4u) {
+    float p0[7] = float[7](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float p1[7] = float[7](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    int d0[7] = int[7](0, 0, 0, 0, 0, 0, 0);
+    int d1[7] = int[7](0, 0, 0, 0, 0, 0, 0);
+
+    for (uint bi = 0u; bi < 8u; ++bi) {
+      uint grp = bi >> 1u;
+      uint blk = bi & 1u;
+      uint sp = tile * 1024u + bi * 128u + lane;
+      uvec4 n0 = lno[sp + 0u];
+      uvec4 n1 = lno[sp + 32u];
+      uvec4 n2 = lno[sp + 64u];
+      uvec4 n3 = lno[sp + 96u];
+      uint w[16] = uint[16](
+          n0.x, n0.y, n0.z, n0.w,
+          n1.x, n1.y, n1.z, n1.w,
+          n2.x, n2.y, n2.z, n2.w,
+          n3.x, n3.y, n3.z, n3.w);
+
+      uint carry_e = (w[7] >> 28u) | ((w[15] >> 28u) << 4u);
+      uint nbv = subgroupShuffle(carry_e, src_lane);
+      uint q0 = (tig != 0u) ? (nbv & 0xFu) : 0u;
+      uint q1 = (tig != 0u) ? (nbv >> 4u) : 0u;
+
+      uint x_seg = grp * 128u + blk * 64u + 16u * tig;
+      for (uint m = 0u; m < 8u; ++m) {
+        uint f0 = w[m];
+        uint f1 = w[8u + m];
+        uint p10 = f0 & 0xFFFFu, p20 = f0 >> 16u;
+        uint p11 = f1 & 0xFFFFu, p21 = f1 >> 16u;
+        int A0 = int(pair_a(p10, q0));
+        int A2 = int(pair_a(p20, p10 >> 12u));
+        int A1 = int(pair_a(p11, q1));
+        int A3 = int(pair_a(p21, p11 >> 12u));
+        q0 = p20 >> 12u;
+        q1 = p21 >> 12u;
+
+        uint xm = x_seg + 2u * m;
+        for (uint j = 0u; j < 7u; ++j) {
+          int xlo = int(qx_u32[j * 512u + xm + 0u]);
+          int xhi = int(qx_u32[j * 512u + xm + 1u]);
+          d0[j] += dotPacked4x8EXT(A0, xlo) + dotPacked4x8EXT(A2, xhi);
+          d1[j] += dotPacked4x8EXT(A1, xlo) + dotPacked4x8EXT(A3, xhi);
+        }
+      }
+
+      if (blk == 1u) {
+        for (uint j = 0u; j < 7u; ++j) {
+          int s0 = reduce4(d0[j]);
+          int s1 = reduce4(d1[j]);
+          float al = s_al[j][grp];
+          p0[j] = q4_add(p0[j], q4_mul(al, float(s0)));
+          p1[j] = q4_add(p1[j], q4_mul(al, float(s1)));
+          d0[j] = 0;
+          d1[j] = 0;
+        }
+      }
+    }
+
+    if (tig == 0u) {
+      uint n0 = tile * 16u + gi;
+      uint n1 = n0 + 8u;
+      float t0_sc = tau[n0];
+      float t1_sc = tau[n1];
+      bool sup0 = is_suppressed(n0);
+      bool sup1 = is_suppressed(n1);
+      uint lr0 = (tile - t0) * 16u + gi;
+      uint lr1 = lr0 + 8u;
+      for (uint j = 0u; j < 7u; ++j) {
+        s_lg[j][lr0] = sup0 ? NEG_INF : q4_mul(p0[j], t0_sc);
+        s_lg[j][lr1] = sup1 ? NEG_INF : q4_mul(p1[j], t1_sc);
+      }
+    }
+  }
+  barrier();
+
+  extract_top16_all7(t_cnt * 16u, t0 * 16u, g_cta);
+}

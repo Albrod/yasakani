@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// QSA Prep (exact BF16 KV path):
+//   - Q/K/iQ/iK per-head RMSNorm (pre-baked 1+w)
+//   - 3D Interleaved mRoPE (partial_dim=64, sections [11,11,10], portable trig.glsl)
+//   - Direct packed BF16 KV writes (`k_bf16`, `v_bf16`)
+//   - 4-token mean-pooled OCP FP8 E4M3FN Indexer K cache + verify_m8 tail snapshots
+// Grid: (25, T, 1), Local: 256. Static SMEM: 2,080 B.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0)  readonly  buffer InQkvIdx   { float qkv_idx[];   };
+layout(std430, binding = 1)  readonly  buffer InQNorm    { float q_norm[];    };
+layout(std430, binding = 2)  readonly  buffer InKNorm    { float k_norm[];    };
+layout(std430, binding = 3)  readonly  buffer InIqNorm   { float iq_norm[];   };
+layout(std430, binding = 4)  readonly  buffer InIkNorm   { float ik_norm[];   };
+layout(std430, binding = 5)  readonly  buffer InMrope    { int   mrope_pos3[];};
+layout(std430, binding = 6)  writeonly buffer OutQ       { float q_out[];     };
+layout(std430, binding = 7)  writeonly buffer OutGate    { float gate_out[];  };
+layout(std430, binding = 8)  writeonly buffer OutIq      { float iq_out[];    };
+layout(std430, binding = 9)  writeonly buffer OutKBf16   { uint  k_bf16_u32[];};
+layout(std430, binding = 10) writeonly buffer OutVBf16   { uint  v_bf16_u32[];};
+layout(std430, binding = 11) writeonly buffer OutIdxFp8  { uint  kp_fp8_u32[];};
+layout(std430, binding = 12) writeonly buffer OutIdxSc   { float kp_sc[];     };
+layout(std430, binding = 13)           buffer InOutTailK { float tail_k[];    };
+layout(std430, binding = 14)           buffer InOutPos0  { int   tail_pos0[]; };
+layout(std430, binding = 15)           buffer InOutLen   { int   tail_len[];  };
+layout(std430, binding = 16) writeonly buffer OutSnapK8  { float snap_k8[];   };
+layout(std430, binding = 17) writeonly buffer OutSnapM8  { int   snap_m8[];   };
+
+layout(push_constant) uniform Push {
+  int pos0;
+  int T;
+  int max_ctx;
+  float rope_theta;
+  float eps;
+  int rope_delta;
+  uint has_snap8;
+  uint has_mrope;
+} pc;
+
+shared float sh[256];
+shared float sm[8];
+shared uint  s_e8[128];
+
+void apply_mrope64_sh(uint d, int pt, int ph, int pw) {
+  float rot_val = 0.0;
+  if (d < 64u) {
+    uint i = d & 31u;
+    uint rem = i % 3u;
+    int pos = (rem == 0u) ? pt : ((rem == 1u) ? ph : pw);
+    float inv_freq = (i == 0u) ? 1.0 : pow(pc.rope_theta, -float(2u * i) * (1.0 / 64.0));
+    vec2 sc = yskn_sincos_reduced(float(pos) * inv_freq);
+    float v_self = sh[d];
+    float v_pair = sh[d ^ 32u];
+    rot_val = (d < 32u) ? (v_self * sc.y - v_pair * sc.x) : (v_self * sc.y + v_pair * sc.x);
+  }
+  barrier();
+  if (d < 64u) sh[d] = rot_val;
+}
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  int pos = pc.pos0 + int(t);
+  int pt = (pc.has_mrope != 0u) ? mrope_pos3[t] : (pos + pc.rope_delta);
+  int ph = (pc.has_mrope != 0u) ? mrope_pos3[uint(pc.T) + t] : pt;
+  int pw = (pc.has_mrope != 0u) ? mrope_pos3[2u * uint(pc.T) + t] : pt;
+
+  uint row_off = t * 9856u;
+
+  if (blk < 16u) {
+    float qv = qkv_idx[row_off + blk * 512u + d];
+    float gv = qkv_idx[row_off + blk * 512u + 256u + d];
+    gate_out[(t * 16u + blk) * 256u + d] = gv;
+
+    float ss = q4_subgroup_sum(qv * qv);
+    if (lane == 0u) sm[sg] = ss;
+    barrier();
+    float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
+    sh[d] = qv * inversesqrt(tot * (1.0 / 256.0) + pc.eps) * q_norm[d];
+    barrier();
+
+    apply_mrope64_sh(d, pt, ph, pw);
+    barrier();
+
+    q_out[(t * 16u + blk) * 256u + d] = sh[d];
+  } else if (blk < 18u) {
+    uint kh = blk - 16u;
+    float kv = qkv_idx[row_off + 8192u + kh * 256u + d];
+    float ss = q4_subgroup_sum(kv * kv);
+    if (lane == 0u) sm[sg] = ss;
+    barrier();
+    float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
+    sh[d] = kv * inversesqrt(tot * (1.0 / 256.0) + pc.eps) * k_norm[d];
+    barrier();
+
+    apply_mrope64_sh(d, pt, ph, pw);
+    barrier();
+
+    if (d < 128u) {
+      k_bf16_u32[(kh * uint(pc.max_ctx) + uint(pos)) * 128u + d] = pack_bf16x2(sh[2u * d], sh[2u * d + 1u]);
+    }
+  } else if (blk < 20u) {
+    uint vh = blk - 18u;
+    sh[d] = qkv_idx[row_off + 8192u + 512u + vh * 256u + d];
+    barrier();
+    if (d < 128u) {
+      v_bf16_u32[(vh * uint(pc.max_ctx) + uint(pos)) * 128u + d] = pack_bf16x2(sh[2u * d], sh[2u * d + 1u]);
+    }
+  } else if (blk < 24u) {
+    uint h = blk - 20u;
+    float v = (d < 128u) ? qkv_idx[row_off + 9216u + h * 128u + d] : 0.0;
+    float ss = q4_subgroup_sum(v * v);
+    if (lane == 0u) sm[sg] = ss;
+    barrier();
+    float r = inversesqrt((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0 / 128.0) + pc.eps);
+    if (d < 128u) sh[d] = v * r * iq_norm[d];
+    barrier();
+
+    apply_mrope64_sh(d, pt, ph, pw);
+    barrier();
+
+    if (d < 128u) iq_out[(t * 4u + h) * 128u + d] = sh[d];
+  } else if (t == 0u) {
+    int tlen = tail_len[0];
+    int tpos = tail_pos0[0];
+    int tpt = tpos + pc.rope_delta;
+    int tph = tpt;
+    int tpw = tpt;
+    float acc = (d < 128u && tlen > 0) ? tail_k[d] : 0.0;
+    float nw = (d < 128u) ? ik_norm[d] : 1.0;
+
+    for (int tt = 0; tt < pc.T; ++tt) {
+      float kv = (d < 128u) ? qkv_idx[uint(tt) * 9856u + 9216u + 512u + d] : 0.0;
+      if (tlen == 0) {
+        tpos = pc.pos0 + tt;
+        tpt = (pc.has_mrope != 0u) ? mrope_pos3[uint(tt)] : (tpos + pc.rope_delta);
+        tph = (pc.has_mrope != 0u) ? mrope_pos3[uint(pc.T + tt)] : tpt;
+        tpw = (pc.has_mrope != 0u) ? mrope_pos3[uint(2 * pc.T + tt)] : tpt;
+      }
+      acc += kv;
+      tlen += 1;
+
+      if (tlen == 4) {
+        float mean_v = acc * 0.25;
+        float ss = q4_subgroup_sum(mean_v * mean_v);
+        if (lane == 0u) sm[sg] = ss;
+        barrier();
+        float r = inversesqrt((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0 / 128.0) + pc.eps);
+        if (d < 128u) sh[d] = mean_v * r * nw;
+        barrier();
+
+        apply_mrope64_sh(d, tpt, tph, tpw);
+        barrier();
+
+        float val = (d < 128u) ? sh[d] : 0.0;
+        float am = q4_subgroup_max(abs(val));
+        if (lane == 0u) sm[sg] = am;
+        barrier();
+
+        float vmax = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+        float sc = max(vmax * (1.0 / 448.0), 1e-12);
+        uint g_idx = uint(tpos) >> 2u;
+        if (d < 128u) {
+          s_e8[d] = f32_to_e4m3(val / sc);
+        }
+        barrier();
+        if (d < 32u) {
+          uint b4 = d * 4u;
+          kp_fp8_u32[g_idx * 32u + d] = s_e8[b4] | (s_e8[b4 + 1u] << 8u) |
+                                        (s_e8[b4 + 2u] << 16u) | (s_e8[b4 + 3u] << 24u);
+        }
+        if (d == 0u) kp_sc[g_idx] = sc;
+        acc = 0.0;
+        tlen = 0;
+        barrier();
+      }
+
+      if (pc.has_snap8 != 0u && tt < 8) {
+        if (d < 128u) snap_k8[uint(tt) * 128u + d] = acc;
+        if (d == 0u) {
+          snap_m8[uint(tt) * 2u + 0u] = tpos;
+          snap_m8[uint(tt) * 2u + 1u] = tlen;
+        }
+      }
+    }
+
+    if (d < 128u) tail_k[d] = acc;
+    if (d == 0u) {
+      tail_len[0] = tlen;
+      tail_pos0[0] = tpos;
+    }
+  }
+}

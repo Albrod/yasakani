@@ -103,7 +103,7 @@ def _gpu_lines() -> List[str]:
     if found:
         return [_fmt_gpu_line(g) for g in found]
     if not exe:
-        return ["nvidia-smi not found (is the NVIDIA or AMD ROCm driver installed?)"]
+        return ["nvidia-smi not found (is the NVIDIA, AMD ROCm, or Vulkan driver installed?)"]
     return ["nvidia-smi reported no GPU"]
 
 
@@ -158,7 +158,8 @@ def _visible_gpu(det, device: int, environ=None, cuda_started: Optional[bool] = 
     g = gpus.visible_only(det, env)
     if g is None:
         k = det.gpu
-        if (k is not None and not getattr(k, "is_rocm", False) and len(det.gpus) > 1 and det.numbered
+        if (k is not None and not getattr(k, "is_rocm", False) and not getattr(k, "is_vulkan", False)
+                and len(det.gpus) > 1 and det.numbered
                 and "CUDA_VISIBLE_DEVICES" not in env and not gpus.has_uuid(k)):
             _say("gpu: GPU %d of nvidia-smi (%s); nvidia-smi gave no UUID for it, so the engine also sees the other GPUs" % (k.index, k.name))
         return device

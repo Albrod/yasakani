@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// In-place token suppression bitmask (`-INFINITY` for suppressed token IDs).
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Logits            { float logits[]; };
+layout(std430, binding = 1) readonly buffer Suppress { uint suppress_bits[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint V;
+} pc;
+
+void main() {
+  uint v = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T || v >= pc.V) return;
+
+  if (((suppress_bits[v >> 5u] >> (v & 31u)) & 1u) != 0u) {
+    logits[t * pc.V + v] = uintBitsToFloat(0xFF800000u);  // -INFINITY
+  }
+}

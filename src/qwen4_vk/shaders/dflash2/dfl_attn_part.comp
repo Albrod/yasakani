@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 2-Pass Split-K Causal Sliding-Window GQA Attention (Pass 1: Partials).
+//   16 Q heads : 2 KV heads, HD = 128, sliding window W = 2048, block_size = 8.
+//   Tiled online-softmax over TILE_KV = 16 context keys keeps static SMEM at 8,192 B
+//   (<= 32,768 B Honeykrisp limit; CUDA's 64-key tile used 41,216 B).
+//   Grid: (2 KV heads, 33 splits, 2 m-halves), local_size_x = 256 (8 subgroups = 8 Q heads).
+// Matches `src/qwen4/q4_dflash2.cu::k_dfl_attn_part` mathematically to FP32 precision.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer QBuf    { vec4  q_buf[]; };
+layout(std430, binding = 1) readonly buffer KbBuf   { vec4  kb_buf[]; };
+layout(std430, binding = 2) readonly buffer VbBuf   { vec4  vb_buf[]; };
+layout(std430, binding = 3) readonly buffer RkBuf   { uint  rk_bf16[]; };
+layout(std430, binding = 4) readonly buffer RvBuf   { uint  rv_bf16[]; };
+layout(std430, binding = 5) writeonly buffer PartBuf { float part[]; };
+
+layout(push_constant) uniform Push {
+  int  pos;
+  uint is_causal;
+  uint _p0;
+  uint _p1;
+} pc;
+
+shared uint s_k[16][64];
+shared uint s_v[16][64];
+
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+void main() {
+  uint g = gl_WorkGroupID.x;       // 0..1 (KV head)
+  uint s = gl_WorkGroupID.y;       // 0..32 (0..31 ctx splits, 32 = block self)
+  uint m0 = gl_WorkGroupID.z * 4u; // 0 or 4
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;       // 0..7
+  uint lane = gl_SubgroupInvocationID; // 0..31 (4 dims per lane = 128)
+  uint hq = g * 8u + warp;         // 0..15
+
+  int p = pc.pos;
+  int k0 = max(0, p - 2047);
+  int nctx = max(0, p - k0);
+  int chunk = max(32, (nctx + 31) / 32);
+  int j0 = int(s) * chunk;
+  int cnt = max(0, min(nctx, j0 + chunk) - j0);
+
+  if (s < 32u && cnt == 0) return;
+
+  // Load 4 queries for this Q head, pre-scaled by 1/sqrt(128).
+  vec4 qv[4];
+  for (uint r = 0u; r < 4u; ++r) {
+    qv[r] = q_buf[((m0 + r) * 16u + hq) * 32u + lane] * Q4_INV_SQRT128;
+  }
+
+  float mx[4] = float[4](NEG_INF, NEG_INF, NEG_INF, NEG_INF);
+  float l[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  vec4 o[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+
+  if (s == 32u) {
+    // Block self-attention over 8 FP32 keys/values
+    for (uint j = 0u; j < 8u; ++j) {
+      uint base = (j * 2u + g) * 32u + lane;
+      vec4 kf = kb_buf[base];
+      vec4 vf = vb_buf[base];
+      for (uint r = 0u; r < 4u; ++r) {
+        uint m = m0 + r;
+        if (pc.is_causal != 0u && j > m) continue;
+        float sc = subgroupAdd(dot(qv[r], kf));
+        float mn = max(mx[r], sc);
+        float cf = (mx[r] == NEG_INF) ? 0.0 : exp(mx[r] - mn);
+        float e = exp(sc - mn);
+        l[r] = fma(l[r], cf, e);
+        o[r] = fma(o[r], vec4(cf), e * vf);
+        mx[r] = mn;
+      }
+    }
+  } else {
+    // Sliding-window context keys/values in circular BF16 rings, tiled by 16
+    for (uint t0 = 0u; t0 < uint(cnt); t0 += 16u) {
+      uint tcnt = min(16u, uint(cnt) - t0);
+      for (uint idx = tid; idx < tcnt * 64u; idx += 256u) {
+        uint r = idx >> 6u;
+        uint c = idx & 63u;
+        uint ring_pos = uint(k0 + j0 + int(t0 + r)) & 2047u;
+        uint src_off = (g * 2048u + ring_pos) * 64u + c;
+        s_k[r][c] = rk_bf16[src_off];
+        s_v[r][c] = rv_bf16[src_off];
+      }
+      barrier();
+
+      for (uint j = 0u; j < tcnt; ++j) {
+        int kpos = k0 + j0 + int(t0 + j);
+        vec4 kf = vec4(unpack_bf16x2(s_k[j][2u * lane + 0u]), unpack_bf16x2(s_k[j][2u * lane + 1u]));
+        vec4 vf = vec4(unpack_bf16x2(s_v[j][2u * lane + 0u]), unpack_bf16x2(s_v[j][2u * lane + 1u]));
+        for (uint r = 0u; r < 4u; ++r) {
+          if (kpos >= p + int(m0 + r) - 2047) {
+            float sc = subgroupAdd(dot(qv[r], kf));
+            float mn = max(mx[r], sc);
+            float cf = (mx[r] == NEG_INF) ? 0.0 : exp(mx[r] - mn);
+            float e = exp(sc - mn);
+            l[r] = fma(l[r], cf, e);
+            o[r] = fma(o[r], vec4(cf), e * vf);
+            mx[r] = mn;
+          }
+        }
+      }
+      barrier();
+    }
+  }
+
+  for (uint r = 0u; r < 4u; ++r) {
+    uint pp = ((s * 16u + hq) * 8u + (m0 + r)) * 132u;
+    if (lane == 0u) {
+      part[pp + 0u] = mx[r];
+      part[pp + 1u] = l[r];
+    }
+    if (mx[r] > NEG_INF) {
+      part[pp + 4u + 4u * lane + 0u] = o[r].x;
+      part[pp + 4u + 4u * lane + 1u] = o[r].y;
+      part[pp + 4u + 4u * lane + 2u] = o[r].z;
+      part[pp + 4u + 4u * lane + 3u] = o[r].w;
+    }
+  }
+}

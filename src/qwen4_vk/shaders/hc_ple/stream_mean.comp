@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Collapse 4 HC streams by mean: out_2048[t, c] = 0.25 * sum_{s=0..3} H[t, s, c].
+// Grid: (2, T, 1), Local: 256 (512 vec4 = 2048 floats). Static SMEM: 0 B.
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InH   { vec4 H[];   };
+layout(std430, binding = 1) writeonly buffer OutX  { vec4 out_x[]; };
+
+layout(push_constant) uniform Push {
+  uint T;
+} pc;
+
+void main() {
+  uint t = gl_WorkGroupID.y;
+  uint c4 = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  if (t >= pc.T || c4 >= 512u) return;
+
+  uint base4 = t * 2048u;  // 8192 floats = 2048 vec4s
+  vec4 s0 = H[base4 + 0u * 512u + c4];
+  vec4 s1 = H[base4 + 1u * 512u + c4];
+  vec4 s2 = H[base4 + 2u * 512u + c4];
+  vec4 s3 = H[base4 + 3u * 512u + c4];
+  out_x[t * 512u + c4] = (s0 + s1 + s2 + s3) * 0.25;
+}

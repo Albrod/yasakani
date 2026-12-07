@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Fused K_top-Slot Weighted Combine + Shared Output Inv-H512 (ONCE per token, 0 SMEM).
+// Exact match to `q4_moe_lnord.cu::k_q4_moe_lnord_combine_rot_out`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer PairOut  { float pair_out[]; };  // [T, K_top, H]
+layout(std430, binding = 1) readonly buffer SgOutW2  { uint sg_out_w2[]; };  // [H/4] packed 4x i8
+layout(std430, binding = 2) writeonly buffer OutY    { float out_y[]; };     // [T, H]
+
+layout(push_constant) uniform Push {
+  uint T;
+  uint H;          // multiple of 512 (default 2048)
+  uint K_top;      // default 8
+  uint has_sg_out; // 1 = apply inv-H512 * sg_out_w2
+} pc;
+
+void main() {
+  uint G = pc.H >> 9u;
+  uint g = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
+  uint lane = gl_LocalInvocationID.x & 31u;
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.T || g >= G) return;
+
+  uint pbase = t * pc.K_top * pc.H + g * 512u;
+  float z[16];
+  for (int i = 0; i < 16; ++i) {
+    uint c = lane + uint(i) * 32u;
+    float s = 0.0;
+    for (uint k = 0u; k < pc.K_top; ++k) {
+      s = q4_add(s, pair_out[pbase + k * pc.H + c]);
+    }
+    z[i] = s;
+  }
+
+  if (pc.has_sg_out != 0u) {
+    wfwht512(z, lane);
+    uint sg_base = g * 512u;
+    for (int i = 0; i < 16; ++i) {
+      uint c = lane + uint(i) * 32u;
+      uint idx = sg_base + c;
+      float sg = float(bitfieldExtract(int(sg_out_w2[idx >> 2u]), int((idx & 3u) * 8u), 8));
+      z[i] = q4_mul(q4_mul(z[i], Q4_LNORD_K512), sg);
+    }
+  }
+
+  uint dst = t * pc.H + g * 512u;
+  for (int i = 0; i < 16; ++i) {
+    out_y[dst + lane + uint(i) * 32u] = z[i];
+  }
+}

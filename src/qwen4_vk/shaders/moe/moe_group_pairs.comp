@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Group `(t, k)` routed pairs (`n_pairs <= 512`) by `expert_id` in 1 single WG (0 atomics).
+// Exact match to `q4_moe_lnord.cu::k_lno_group_small`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InEid     { uint eid[]; };
+layout(std430, binding = 1) writeonly buffer OutCnt   { int gcount[]; };
+layout(std430, binding = 2) writeonly buffer OutExp   { int gexp[]; };
+layout(std430, binding = 3) writeonly buffer OutOff   { int goff[]; };
+layout(std430, binding = 4) writeonly buffer OutPairs { int gpairs[]; };
+
+layout(push_constant) uniform Push {
+  uint n_pairs;  // <= 512 (kTmax=64 * kMoeTopK=8)
+} pc;
+
+shared uint s_eid[512];
+shared int s_poff[8];
+shared int s_eoff[8];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;  // 0..255 (one thread per expert id)
+  uint warp = tid >> 5u;
+  uint lane = tid & 31u;
+
+  for (uint i = tid; i < pc.n_pairs; i += 256u) {
+    s_eid[i] = eid[i];
+  }
+  barrier();
+
+  int cnt = 0;
+  for (uint i = 0u; i < pc.n_pairs; ++i) {
+    if (s_eid[i] == tid) cnt += 1;
+  }
+  int act = (cnt > 0) ? 1 : 0;
+
+  int pin = subgroupInclusiveAdd(cnt);
+  int ein = subgroupInclusiveAdd(act);
+  if (lane == 31u) {
+    s_poff[warp] = pin;
+    s_eoff[warp] = ein;
+  }
+  barrier();
+
+  int pbase = 0;
+  int ebase = 0;
+  for (uint w = 0u; w < 8u; ++w) {
+    if (w < warp) {
+      pbase += s_poff[w];
+      ebase += s_eoff[w];
+    }
+  }
+  int p0 = pbase + (pin - cnt);
+  int e0 = ebase + (ein - act);
+
+  if (act != 0) {
+    gexp[e0] = int(tid);
+    goff[e0] = p0;
+    int wp = p0;
+    for (uint i = 0u; i < pc.n_pairs; ++i) {
+      if (s_eid[i] == tid) gpairs[wp++] = int(i);
+    }
+  }
+  if (tid == 255u) {
+    int u = ebase + ein;
+    goff[u] = pbase + pin;
+    gcount[0] = u;
+  }
+}

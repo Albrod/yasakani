@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 global Top-16 merge across `n_groups` (<= 1024) partial sorted top-16 lists per draft slot.
+// Grid: (7, 1, 1), local_size_x = 256. Static SMEM: s_wv[8] + s_wi[8] + s_win = 68 B.
+// Exact match to `src/qwen4/q4_dflash2.cu::k_dfl_top16_merge`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer PartVBuf { float part_val[]; };
+layout(std430, binding = 1) readonly buffer PartIBuf { int   part_id[]; };
+layout(std430, binding = 2) writeonly buffer TopVBuf { float top_val[]; };
+layout(std430, binding = 3) writeonly buffer TopIBuf { int   top_id[]; };
+
+layout(push_constant) uniform Push {
+  uint n_groups;
+  uint _pad;
+} pc;
+
+shared float s_wv[8];
+shared int   s_wi[8];
+shared int   s_win;
+
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+void main() {
+  uint j = gl_WorkGroupID.x;  // 0..6
+  uint tid = gl_LocalInvocationID.x;
+  uint warp = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint base = j * pc.n_groups * 16u;
+  uint p[4] = uint[4](0u, 0u, 0u, 0u);
+  float cv[4];
+  int ci[4];
+
+  for (uint k = 0u; k < 4u; ++k) {
+    uint g = tid + k * 256u;
+    if (g < pc.n_groups) {
+      cv[k] = part_val[base + g * 16u];
+      ci[k] = part_id[base + g * 16u];
+    } else {
+      cv[k] = NEG_INF;
+      ci[k] = 0x7fffffff;
+    }
+  }
+
+  for (uint t = 0u; t < 16u; ++t) {
+    float bv = cv[0];
+    int bi = ci[0];
+    for (uint k = 1u; k < 4u; ++k) {
+      if (cv[k] > bv || (cv[k] == bv && ci[k] < bi)) { bv = cv[k]; bi = ci[k]; }
+    }
+
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+      float ov = subgroupShuffleXor(bv, o);
+      int oi = subgroupShuffleXor(bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) {
+      s_wv[warp] = bv;
+      s_wi[warp] = bi;
+    }
+    barrier();
+
+    if (tid == 0u) {
+      float mv = s_wv[0];
+      int mi = s_wi[0];
+      for (uint k = 1u; k < 8u; ++k) {
+        if (s_wv[k] > mv || (s_wv[k] == mv && s_wi[k] < mi)) { mv = s_wv[k]; mi = s_wi[k]; }
+      }
+      top_val[j * 16u + t] = mv;
+      top_id[j * 16u + t] = mi;
+      s_win = mi;
+    }
+    barrier();
+
+    int win = s_win;
+    for (uint k = 0u; k < 4u; ++k) {
+      if (ci[k] == win && win != 0x7fffffff) {
+        p[k] += 1u;
+        uint g = tid + k * 256u;
+        if (g < pc.n_groups && p[k] < 16u) {
+          cv[k] = part_val[base + g * 16u + p[k]];
+          ci[k] = part_id[base + g * 16u + p[k]];
+        } else {
+          cv[k] = NEG_INF;
+          ci[k] = 0x7fffffff;
+        }
+      }
+    }
+  }
+}

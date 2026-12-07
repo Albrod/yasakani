@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// DFlash2 2-Pass Split-K GQA Attention (Pass 2: Combine + fused BF16 / Q8_32 prep for `o_proj`).
+// Grid: (16, 8, 1), local_size_x = 128, 0 B SMEM.
+// Matches `src/qwen4/q4_dflash2.cu::k_dfl_attn_comb_prep`.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer PartBuf { float part[]; };
+layout(std430, binding = 1) writeonly buffer XbfBuf { uint  x_bf16[]; };
+layout(std430, binding = 2) writeonly buffer QxBuf  { uint  qx_u32[]; };
+layout(std430, binding = 3) writeonly buffer XsBuf  { float xs_f32[]; };
+
+layout(push_constant) uniform Push {
+  int  pos;
+  uint prep_flags;  // bit 0 = BF16, bit 1 = Q8_32
+  uint _pad;
+} pc;
+
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+void main() {
+  uint h = gl_WorkGroupID.x;  // 0..15
+  uint m = gl_WorkGroupID.y;  // 0..7
+  uint d = gl_LocalInvocationID.x;  // 0..127
+  uint warp = gl_SubgroupID;        // 0..3
+  uint lane = gl_SubgroupInvocationID;  // 0..31
+
+  int p = pc.pos;
+  int k0 = max(0, p - 2047);
+  int nctx = max(0, p - k0);
+  int chunk = max(32, (nctx + 31) / 32);
+  int n_act = (nctx > 0) ? ((nctx + chunk - 1) / chunk) : 0;
+
+  uint hm_off = (h * 8u + m) * 132u;
+  uint s_stride = 16u * 8u * 132u;
+
+  float mx = part[32u * s_stride + hm_off];
+  for (uint s = 0u; s < uint(n_act); ++s) {
+    mx = max(mx, part[s * s_stride + hm_off]);
+  }
+
+  float L = 0.0;
+  float O = 0.0;
+  for (uint s = 0u; s < uint(n_act); ++s) {
+    uint pp = s * s_stride + hm_off;
+    float ms = part[pp];
+    if (ms == NEG_INF) continue;
+    float cf = exp(ms - mx);
+    L = fma(part[pp + 1u], cf, L);
+    O = fma(part[pp + 4u + d], cf, O);
+  }
+  {
+    uint pp = 32u * s_stride + hm_off;
+    float ms = part[pp];
+    if (ms != NEG_INF) {
+      float cf = exp(ms - mx);
+      L = fma(part[pp + 1u], cf, L);
+      O = fma(part[pp + 4u + d], cf, O);
+    }
+  }
+
+  float val = (L > 0.0) ? (O / L) : 0.0;
+  uint c = h * 128u + d;
+
+  if ((pc.prep_flags & 1u) != 0u) {
+    uint bf = f32_to_bf16(val);
+    uint bp = subgroupShuffleXor(bf, 1u);
+    if ((lane & 1u) == 0u) {
+      x_bf16[m * 1024u + (c >> 1u)] = bf | (bp << 16u);
+    }
+  }
+  if ((pc.prep_flags & 2u) != 0u) {
+    uint blk = h * 4u + warp;
+    float amax = subgroupMax(abs(val));
+    float sc = amax * (1.0 / 127.0);
+    float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    int q = clamp(q4_rne_i32(val * inv), -127, 127);
+    uint qb = uint(q) & 0xFFu;
+    uint bl = lane & ~3u;
+    uint q0 = subgroupShuffle(qb, bl + 0u);
+    uint q1 = subgroupShuffle(qb, bl + 1u);
+    uint q2 = subgroupShuffle(qb, bl + 2u);
+    uint q3 = subgroupShuffle(qb, bl + 3u);
+    if ((lane & 3u) == 0u) {
+      qx_u32[m * 512u + (c >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+    }
+    if (lane == 0u) {
+      xs_f32[m * 64u + blk] = sc;
+    }
+  }
+}

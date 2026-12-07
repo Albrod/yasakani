@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// Restore QSA indexer tail (`idx_tail_k`, `idx_tail_pos0`, `idx_tail_len`) to slot `n_commit - 1`.
+// Matches `k_qsa_idx_restore_slot` (q4_qsa_rotg4.cu:1104-1112).
+// Grid: (1, 1, 1), Local: 128. Static SMEM: 0 B.
+#version 460
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer InSnapK8  { float snap_k8[];   };
+layout(std430, binding = 1) readonly  buffer InSnapM8  { int   snap_m8[];   };
+layout(std430, binding = 2) writeonly buffer OutTailK  { float tail_k[];    };
+layout(std430, binding = 3) writeonly buffer OutPos0   { int   tail_pos0[]; };
+layout(std430, binding = 4) writeonly buffer OutLen    { int   tail_len[];  };
+
+layout(push_constant) uniform Push {
+  int slot;
+} pc;
+
+void main() {
+  if (pc.slot < 0) return;
+  uint d = gl_LocalInvocationID.x;
+  uint s = uint(pc.slot);
+  tail_k[d] = snap_k8[s * 128u + d];
+  if (d == 0u) {
+    tail_pos0[0] = snap_m8[s * 2u + 0u];
+    tail_len[0] = snap_m8[s * 2u + 1u];
+  }
+}

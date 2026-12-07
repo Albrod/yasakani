@@ -409,16 +409,24 @@ OPTIONAL_SIGNATURES.update(STATE_VERSION_SIGNATURES)
 
 
 
-MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so", "libyskn_hip.so")
-QWEN4_LIBRARY_NAME = "yskn_qwen4.dll" if sys.platform == "win32" else "libyskn_qwen4.so"
-MAIN_LIBRARY_NAME = "yskn.dll" if sys.platform == "win32" else "libyskn.so"
+MAIN_LIBRARY_NAMES = ("yskn.dll", "libyskn.so", "libyskn_hip.so", "libyskn.dylib")
+QWEN4_LIBRARY_NAME = (
+    "yskn_qwen4.dll"
+    if sys.platform == "win32"
+    else ("libyskn_qwen4.dylib" if sys.platform == "darwin" else "libyskn_qwen4.so")
+)
+MAIN_LIBRARY_NAME = (
+    "yskn.dll"
+    if sys.platform == "win32"
+    else ("libyskn.dylib" if sys.platform == "darwin" else "libyskn.so")
+)
 QWEN4_HIP_LIBRARY_NAME = "libyskn_qwen4_hip.so"
 
 
 def _is_rocm_environment(environ: Optional[Dict[str, str]] = None, plat: Optional[str] = None) -> bool:
     """Best-effort detection of an AMD ROCm/HIP Linux environment without initializing HIP/CUDA."""
     p = sys.platform if plat is None else plat
-    if p == "win32":
+    if p in ("win32", "darwin"):
         return False
     env = os.environ if environ is None else environ
     for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
@@ -446,14 +454,27 @@ def _candidate_paths(
     seen: set[str] = set()
     p_sys = sys.platform if plat is None else plat
     is_win = (p_sys == "win32")
+    is_darwin = (p_sys == "darwin")
     env = os.environ if environ is None else environ
     hip_first = _is_rocm_environment(env, plat=p_sys) if prefer_hip is None else bool(prefer_hip)
     q4_names = (
         ("yskn_qwen4.dll",)
         if is_win
-        else ((QWEN4_HIP_LIBRARY_NAME, "libyskn_qwen4.so") if hip_first else ("libyskn_qwen4.so", QWEN4_HIP_LIBRARY_NAME))
+        else (
+            ("libyskn_qwen4.dylib", "libyskn_qwen4.so")
+            if is_darwin
+            else ((QWEN4_HIP_LIBRARY_NAME, "libyskn_qwen4.so") if hip_first else ("libyskn_qwen4.so", QWEN4_HIP_LIBRARY_NAME))
+        )
     )
-    main_names = ("yskn.dll",) if is_win else (("libyskn_hip.so", "libyskn.so") if hip_first else ("libyskn.so", "libyskn_hip.so"))
+    main_names = (
+        ("yskn.dll",)
+        if is_win
+        else (
+            ("libyskn.dylib", "libyskn.so")
+            if is_darwin
+            else (("libyskn_hip.so", "libyskn.so") if hip_first else ("libyskn.so", "libyskn_hip.so"))
+        )
+    )
 
     def _add(p: Path) -> None:
         key = os.path.normcase(os.path.abspath(str(p)))
@@ -515,6 +536,8 @@ def _candidate_paths(
             root / "build" / "Release",
             root / "build_qwen4" / "bin",
             root / "build_qwen4" / "Release",
+            root / "build_qwen4_vk" / "bin",
+            root / "build_qwen4_vk",
         ]
         if hip_first and not is_win:
             search_dirs.extend(hip_dirs)
@@ -530,11 +553,14 @@ def _candidate_paths(
         [
             here.parent / "work" / "engine" / "build" / "Release",
             here.parent / "work" / "engine" / "build",
+            Path.cwd() / "build_qwen4_vk" / "bin",
             Path.cwd() / "engine",
             Path.cwd() / "bin",
         ]
     )
-    if not is_win:
+    if is_darwin:
+        search_dirs.extend([Path("/opt/homebrew/lib"), Path("/usr/local/lib"), Path("/usr/lib")])
+    elif not is_win:
         search_dirs.extend([Path("/usr/local/lib"), Path("/usr/lib")])
 
     # Prefer dedicated yskn_qwen4.{dll,so} (and HIP builds on ROCm) across all search dirs before falling back to yskn.{dll,so}.
@@ -554,14 +580,14 @@ def find_qwen4_library(
     prefer_hip: Optional[bool] = None,
     environ: Optional[Dict[str, str]] = None,
 ) -> Path:
-    """Locate ``yskn_qwen4.dll`` / ``libyskn_qwen4.so`` (CUDA or ROCm HIP build, or ``yskn`` carrying Qwen4 exports)."""
+    """Locate ``yskn_qwen4.dll`` / ``libyskn_qwen4.so`` / ``libyskn_qwen4.dylib``."""
     tried: List[str] = []
     for p in _candidate_paths(explicit, plat=plat, prefer_hip=prefer_hip, environ=environ):
         tried.append(str(p))
         if p.is_file():
             return p.resolve()
     raise Qwen4Error(
-        "Qwen4 engine library (yskn_qwen4.dll / libyskn_qwen4.so) not found; "
+        "Qwen4 engine library (yskn_qwen4.dll / libyskn_qwen4.so / libyskn_qwen4.dylib) not found; "
         "set YASAKANI_QWEN4_DLL or pass dll=. Looked in: " + "; ".join(tried)
     )
 
@@ -659,8 +685,20 @@ class Qwen4NativeLib:
         return "spec_sample=1" in {tok.strip() for tok in info.split(";") if tok.strip()}
 
     @property
+    def is_vulkan(self) -> bool:
+        info = self.build_info()
+        return "backend=vulkan" in {tok.strip() for tok in info.split(";") if tok.strip()}
+
+    @property
     def supports_vision(self) -> bool:
-        return all(name in self.fn for name in VISION_SIGNATURES)
+        if not all(name in self.fn for name in VISION_SIGNATURES):
+            return False
+        info = self.build_info()
+        if info:
+            tokens = {tok.strip() for tok in info.split(";") if tok.strip()}
+            if "vision=0" in tokens:
+                return False
+        return True
 
     @property
     def supports_loop(self) -> bool:

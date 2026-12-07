@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 the YASAKANI authors
+//
+// QSA Split-K GQA-8 Attention (RotG4-256 KV path: Sink16 -> Ring512 -> on-the-fly RotG4-256 decode).
+// Dense (`sparse_now == 0`) or Sparse (`sparse_now != 0`, `sel_idx[T, 2051]`).
+// Grid: (2 KV heads, n_splits, T), Local: 256 (8 subgroups = 8 Q heads; 32 lanes x 8 dims = 256).
+// Static SMEM: 4,128 B (4.03 KiB <= 8 KiB!).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0)  readonly  buffer InQ      { vec4     q[];         };
+layout(std430, binding = 1)  readonly  buffer InKp     { uint     kp_u32[];    };
+layout(std430, binding = 2)  readonly  buffer InVp     { uint     vp_u32[];    };
+layout(std430, binding = 3)  readonly  buffer InKs     { uint64_t ks_u64[];    };
+layout(std430, binding = 4)  readonly  buffer InVs     { uint64_t vs_u64[];    };
+layout(std430, binding = 5)  readonly  buffer InKsink  { uvec4    ksink_u4[];  };
+layout(std430, binding = 6)  readonly  buffer InVsink  { uvec4    vsink_u4[];  };
+layout(std430, binding = 7)  readonly  buffer InKring  { uvec4    kring_u4[];  };
+layout(std430, binding = 8)  readonly  buffer InVring  { uvec4    vring_u4[];  };
+layout(std430, binding = 9)  readonly  buffer InRtag   { int      rtag[];      };
+layout(std430, binding = 10) readonly  buffer InSel    { int      sel_idx[];   };
+layout(std430, binding = 11) writeonly buffer OutPM    { float    part_m[];    };
+layout(std430, binding = 12) writeonly buffer OutPL    { float    part_l[];    };
+layout(std430, binding = 13) writeonly buffer OutPO    { vec4     part_o[];    };
+
+layout(push_constant) uniform Push {
+  int pos0;
+  int max_ctx;
+  uint n_splits;
+  uint sparse_now;
+} pc;
+
+shared uvec4 s_kv[8][32];  // 4,096 B (shared sequentially by K tile then V tile)
+shared int   s_valid[8];   //    32 B
+
+uvec4 rotg4_decode_8_bf16(uint kv_idx, uint lane, bool is_v) {
+  uint64_t pk = is_v ? vs_u64[kv_idx] : ks_u64[kv_idx];
+  uint svb = uint(pk & uint64_t(0x7FFFu));
+  uint rg = uint((pk >> uint(16u + 6u * (lane >> 2u))) & uint64_t(63u));
+  if (svb == 0u || rg == 0u) return uvec4(0u);
+  float gsc = q4_mul(bf16_to_f32(svb), q4_mul(float(rg), (1.0 / 63.0)));
+  uint mode = uint((pk >> 15u) & uint64_t(1u));
+  uint b4 = is_v ? vp_u32[kv_idx * 32u + lane] : kp_u32[kv_idx * 32u + lane];
+
+  uint c0 = (b4       ) & 15u, c1 = (b4 >>  4u) & 15u;
+  uint c2 = (b4 >>  8u) & 15u, c3 = (b4 >> 12u) & 15u;
+  uint c4 = (b4 >> 16u) & 15u, c5 = (b4 >> 20u) & 15u;
+  uint c6 = (b4 >> 24u) & 15u, c7 = (b4 >> 28u) & 15u;
+
+  float v0 = q4_mul((mode != 0u) ? R4_M4[c0] : R4_G4[c0], gsc);
+  float v1 = q4_mul((mode != 0u) ? R4_M4[c1] : R4_G4[c1], gsc);
+  float v2 = q4_mul((mode != 0u) ? R4_M4[c2] : R4_G4[c2], gsc);
+  float v3 = q4_mul((mode != 0u) ? R4_M4[c3] : R4_G4[c3], gsc);
+  float v4 = q4_mul((mode != 0u) ? R4_M4[c4] : R4_G4[c4], gsc);
+  float v5 = q4_mul((mode != 0u) ? R4_M4[c5] : R4_G4[c5], gsc);
+  float v6 = q4_mul((mode != 0u) ? R4_M4[c6] : R4_G4[c6], gsc);
+  float v7 = q4_mul((mode != 0u) ? R4_M4[c7] : R4_G4[c7], gsc);
+
+  return uvec4(pack_bf16x2(v0, v1), pack_bf16x2(v2, v3), pack_bf16x2(v4, v5), pack_bf16x2(v6, v7));
+}
+
+uvec4 fetch_rotg4_u4(uint kvh, int kp, uint lane, bool is_v) {
+  if (kp < 16) {
+    uint idx = (kvh * 16u + uint(kp)) * 32u + lane;
+    return is_v ? vsink_u4[idx] : ksink_u4[idx];
+  }
+  uint rslot = uint(kp) & 511u;
+  if (rtag[rslot] == kp + 1) {
+    uint idx = (kvh * 512u + rslot) * 32u + lane;
+    return is_v ? vring_u4[idx] : kring_u4[idx];
+  }
+  return rotg4_decode_8_bf16(kvh * uint(pc.max_ctx) + uint(kp), lane, is_v);
+}
+
+float dot_u4_q(uvec4 kv, float q0, float q1, float q2, float q3, float q4, float q5, float q6, float q7) {
+  vec2 a0 = unpack_bf16x2(kv.x);
+  vec2 a1 = unpack_bf16x2(kv.y);
+  vec2 a2 = unpack_bf16x2(kv.z);
+  vec2 a3 = unpack_bf16x2(kv.w);
+  float d = fma(a0.x, q0, fma(a0.y, q1, fma(a1.x, q2, fma(a1.y, q3,
+            fma(a2.x, q4, fma(a2.y, q5, fma(a3.x, q6, a3.y * q7)))))));
+  return q4_subgroup_sum(d) * Q4_INV_SQRT256;
+}
+
+void main() {
+  uint kvh = gl_WorkGroupID.x;
+  uint sp = gl_WorkGroupID.y;
+  uint t = gl_WorkGroupID.z;
+  uint warp = gl_SubgroupID;          // 0..7
+  uint lane = gl_SubgroupInvocationID;// 0..31
+  uint qh = kvh * 8u + warp;
+
+  int pos = pc.pos0 + int(t);
+  uint n_kv = (pc.sparse_now != 0u) ? 2051u : uint(pos + 1);
+  uint chunk = (n_kv + pc.n_splits - 1u) / pc.n_splits;
+  uint j0 = sp * chunk;
+  uint j1 = min(n_kv, j0 + chunk);
+
+  uint q_base = (t * 16u + qh) * 64u;
+  vec4 qa = q[q_base + 2u * lane + 0u];
+  vec4 qb = q[q_base + 2u * lane + 1u];
+  float qr0 = qa.x, qr1 = qa.y, qr2 = qa.z, qr3 = qa.w;
+  float qr4 = qb.x, qr5 = qb.y, qr6 = qb.z, qr7 = qb.w;
+
+  uint sel_base = t * 2051u;
+
+  float m_max = -1e30;
+  float l_sum = 0.0;
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+
+  for (uint j_base = j0; j_base < j1; j_base += 8u) {
+    uint j = j_base + warp;
+    int kp = (j < j1) ? ((pc.sparse_now != 0u) ? sel_idx[sel_base + j] : int(j)) : -1;
+    if (lane == 0u) s_valid[warp] = (kp >= 0) ? 1 : 0;
+    if (kp >= 0) {
+      s_kv[warp][lane] = fetch_rotg4_u4(kvh, kp, lane, false);
+    }
+    barrier();
+
+    float sc0 = (s_valid[0] != 0) ? dot_u4_q(s_kv[0][lane], qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7) : -1e30;
+    float sc1 = (s_valid[1] != 0) ? dot_u4_q(s_kv[1][lane], qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7) : -1e30;
+    float sc2 = (s_valid[2] != 0) ? dot_u4_q(s_kv[2][lane], qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7) : -1e30;
+    float sc3 = (s_valid[3] != 0) ? dot_u4_q(s_kv[3][lane], qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7) : -1e30;
+    float sc4 = (s_valid[4] != 0) ? dot_u4_q(s_kv[4][lane], qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7) : -1e30;
+    float sc5 = (s_valid[5] != 0) ? dot_u4_q(s_kv[5][lane], qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7) : -1e30;
+    float sc6 = (s_valid[6] != 0) ? dot_u4_q(s_kv[6][lane], qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7) : -1e30;
+    float sc7 = (s_valid[7] != 0) ? dot_u4_q(s_kv[7][lane], qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7) : -1e30;
+
+    float m_tile = max(max(max(sc0, sc1), max(sc2, sc3)), max(max(sc4, sc5), max(sc6, sc7)));
+    float p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0, p4 = 0.0, p5 = 0.0, p6 = 0.0, p7 = 0.0;
+    if (m_tile > -1e29) {
+      float m_new = max(m_max, m_tile);
+      float alpha = (m_max > -1e29) ? exp(m_max - m_new) : 0.0;
+      if (s_valid[0] != 0) p0 = exp(sc0 - m_new);
+      if (s_valid[1] != 0) p1 = exp(sc1 - m_new);
+      if (s_valid[2] != 0) p2 = exp(sc2 - m_new);
+      if (s_valid[3] != 0) p3 = exp(sc3 - m_new);
+      if (s_valid[4] != 0) p4 = exp(sc4 - m_new);
+      if (s_valid[5] != 0) p5 = exp(sc5 - m_new);
+      if (s_valid[6] != 0) p6 = exp(sc6 - m_new);
+      if (s_valid[7] != 0) p7 = exp(sc7 - m_new);
+      l_sum = fma(l_sum, alpha, ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)));
+      m_max = m_new;
+      acc0 *= alpha; acc1 *= alpha; acc2 *= alpha; acc3 *= alpha;
+      acc4 *= alpha; acc5 *= alpha; acc6 *= alpha; acc7 *= alpha;
+    }
+
+    barrier();
+    if (kp >= 0) {
+      s_kv[warp][lane] = fetch_rotg4_u4(kvh, kp, lane, true);
+    }
+    barrier();
+
+    if (m_tile > -1e29) {
+      if (s_valid[0] != 0) {
+        uvec4 vv = s_kv[0][lane]; vec2 b0 = unpack_bf16x2(vv.x), b1 = unpack_bf16x2(vv.y), b2 = unpack_bf16x2(vv.z), b3 = unpack_bf16x2(vv.w);
+        acc0 = fma(p0, b0.x, acc0); acc1 = fma(p0, b0.y, acc1); acc2 = fma(p0, b1.x, acc2); acc3 = fma(p0, b1.y, acc3);
+        acc4 = fma(p0, b2.x, acc4); acc5 = fma(p0, b2.y, acc5); acc6 = fma(p0, b3.x, acc6); acc7 = fma(p0, b3.y, acc7);
+      }
+      if (s_valid[1] != 0) {
+        uvec4 vv = s_kv[1][lane]; vec2 b0 = unpack_bf16x2(vv.x), b1 = unpack_bf16x2(vv.y), b2 = unpack_bf16x2(vv.z), b3 = unpack_bf16x2(vv.w);
+        acc0 = fma(p1, b0.x, acc0); acc1 = fma(p1, b0.y, acc1); acc2 = fma(p1, b1.x, acc2); acc3 = fma(p1, b1.y, acc3);
+        acc4 = fma(p1, b2.x, acc4); acc5 = fma(p1, b2.y, acc5); acc6 = fma(p1, b3.x, acc6); acc7 = fma(p1, b3.y, acc7);
+      }
+      if (s_valid[2] != 0) {
+        uvec4 vv = s_kv[2][lane]; vec2 b0 = unpack_bf16x2(vv.x), b1 = unpack_bf16x2(vv.y), b2 = unpack_bf16x2(vv.z), b3 = unpack_bf16x2(vv.w);
+        acc0 = fma(p2, b0.x, acc0); acc1 = fma(p2, b0.y, acc1); acc2 = fma(p2, b1.x, acc2); acc3 = fma(p2, b1.y, acc3);
+        acc4 = fma(p2, b2.x, acc4); acc5 = fma(p2, b2.y, acc5); acc6 = fma(p2, b3.x, acc6); acc7 = fma(p2, b3.y, acc7);
+      }
+      if (s_valid[3] != 0) {
+        uvec4 vv = s_kv[3][lane]; vec2 b0 = unpack_bf16x2(vv.x), b1 = unpack_bf16x2(vv.y), b2 = unpack_bf16x2(vv.z), b3 = unpack_bf16x2(vv.w);
+        acc0 = fma(p3, b0.x, acc0); acc1 = fma(p3, b0.y, acc1); acc2 = fma(p3, b1.x, acc2); acc3 = fma(p3, b1.y, acc3);
+        acc4 = fma(p3, b2.x, acc4); acc5 = fma(p3, b2.y, acc5); acc6 = fma(p3, b3.x, acc6); acc7 = fma(p3, b3.y, acc7);
+      }
+      if (s_valid[4] != 0) {
+        uvec4 vv = s_kv[4][lane]; vec2 b0 = unpack_bf16x2(vv.x), b1 = unpack_bf16x2(vv.y), b2 = unpack_bf16x2(vv.z), b3 = unpack_bf16x2(vv.w);
+        acc0 = fma(p4, b0.x, acc0); acc1 = fma(p4, b0.y, acc1); acc2 = fma(p4, b1.x, acc2); acc3 = fma(p4, b1.y, acc3);
+        acc4 = fma(p4, b2.x, acc4); acc5 = fma(p4, b2.y, acc5); acc6 = fma(p4, b3.x, acc6); acc7 = fma(p4, b3.y, acc7);
+      }
+      if (s_valid[5] != 0) {
+        uvec4 vv = s_kv[5][lane]; vec2 b0 = unpack_bf16x2(vv.x), b1 = unpack_bf16x2(vv.y), b2 = unpack_bf16x2(vv.z), b3 = unpack_bf16x2(vv.w);
+        acc0 = fma(p5, b0.x, acc0); acc1 = fma(p5, b0.y, acc1); acc2 = fma(p5, b1.x, acc2); acc3 = fma(p5, b1.y, acc3);
+        acc4 = fma(p5, b2.x, acc4); acc5 = fma(p5, b2.y, acc5); acc6 = fma(p5, b3.x, acc6); acc7 = fma(p5, b3.y, acc7);
+      }
+      if (s_valid[6] != 0) {
+        uvec4 vv = s_kv[6][lane]; vec2 b0 = unpack_bf16x2(vv.x), b1 = unpack_bf16x2(vv.y), b2 = unpack_bf16x2(vv.z), b3 = unpack_bf16x2(vv.w);
+        acc0 = fma(p6, b0.x, acc0); acc1 = fma(p6, b0.y, acc1); acc2 = fma(p6, b1.x, acc2); acc3 = fma(p6, b1.y, acc3);
+        acc4 = fma(p6, b2.x, acc4); acc5 = fma(p6, b2.y, acc5); acc6 = fma(p6, b3.x, acc6); acc7 = fma(p6, b3.y, acc7);
+      }
+      if (s_valid[7] != 0) {
+        uvec4 vv = s_kv[7][lane]; vec2 b0 = unpack_bf16x2(vv.x), b1 = unpack_bf16x2(vv.y), b2 = unpack_bf16x2(vv.z), b3 = unpack_bf16x2(vv.w);
+        acc0 = fma(p7, b0.x, acc0); acc1 = fma(p7, b0.y, acc1); acc2 = fma(p7, b1.x, acc2); acc3 = fma(p7, b1.y, acc3);
+        acc4 = fma(p7, b2.x, acc4); acc5 = fma(p7, b2.y, acc5); acc6 = fma(p7, b3.x, acc6); acc7 = fma(p7, b3.y, acc7);
+      }
+    }
+    barrier();
+  }
+
+  uint idx_sp = (t * 16u + qh) * pc.n_splits + sp;
+  if (lane == 0u) {
+    part_m[idx_sp] = m_max;
+    part_l[idx_sp] = l_sum;
+  }
+  part_o[idx_sp * 64u + 2u * lane + 0u] = vec4(acc0, acc1, acc2, acc3);
+  part_o[idx_sp * 64u + 2u * lane + 1u] = vec4(acc4, acc5, acc6, acc7);
+}
