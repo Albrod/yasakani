@@ -312,6 +312,24 @@ YSKN_Q4_API int32_t yskn_q4_clear_steer(yskn_q4_engine* e);
 /* Return number of steering specs currently loaded on the engine (0 when unsteered). */
 YSKN_Q4_API int32_t yskn_q4_steer_count(const yskn_q4_engine* e);
 
+/* Query and reset steer_v2 CAST trigger counters (fired evaluations, total token-layer evaluations). */
+YSKN_Q4_API int32_t yskn_q4_steer_stats(const yskn_q4_engine* e,
+                                        uint64_t* out_cast_fired,
+                                        uint64_t* out_cast_total);
+YSKN_Q4_API int32_t yskn_q4_steer_reset_stats(yskn_q4_engine* e);
+
+/* Unit-test harness applying stacked steer_v1 / steer_v2 specs to a host [T, D] FP32 tensor on CUDA. */
+YSKN_Q4_API int32_t yskn_q4_steer_test_apply(const char* const* specs,
+                                             int32_t n_specs,
+                                             int32_t layer,
+                                             int32_t site,
+                                             int32_t T,
+                                             int32_t D,
+                                             int32_t L,
+                                             float* host_y_inout,
+                                             uint64_t* out_fired,
+                                             uint64_t* out_total);
+
 /* =========================================================================
  * Optional Process-Wide Output Token Suppression (`--suppress-tokens`)
  * ========================================================================= */

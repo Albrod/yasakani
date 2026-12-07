@@ -27,6 +27,10 @@ class SteerSpec:
     ffn: float = 1.0
     has_norm: bool = False
     preserve_norm: bool = False
+    has_alpha: bool = False
+    alpha: float = 1.0
+    has_tau_shift: bool = False
+    tau_shift: float = 0.0
 
 
 def _parse_finite_float(raw: str, opt_name: str) -> float:
@@ -51,7 +55,7 @@ def _parse_bool_flag(raw: str, opt_name: str) -> bool:
 
 
 def parse_steer_spec(raw: str) -> SteerSpec:
-    """Parse ``FILE[:scale=S,attn=A,ffn=F,norm=0|1]`` preserving Windows ``C:\\...`` drive letters."""
+    """Parse ``FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T]`` preserving Windows ``C:\\...`` drive letters."""
     if not raw:
         raise YasakaniError("Invalid --steer specification: empty string")
     colon = raw.rfind(":")
@@ -77,6 +81,10 @@ def parse_steer_spec(raw: str) -> SteerSpec:
     ffn = 1.0
     has_norm = False
     preserve_norm = False
+    has_alpha = False
+    alpha = 1.0
+    has_tau_shift = False
+    tau_shift = 0.0
 
     for item in opts.split(","):
         if not item:
@@ -98,8 +106,16 @@ def parse_steer_spec(raw: str) -> SteerSpec:
         elif kl == "norm":
             has_norm = True
             preserve_norm = _parse_bool_flag(v, "norm")
+        elif kl == "alpha":
+            has_alpha = True
+            alpha = _parse_finite_float(v, "alpha")
+        elif kl == "tau_shift":
+            has_tau_shift = True
+            tau_shift = _parse_finite_float(v, "tau_shift")
         else:
-            raise YasakaniError("Invalid --steer option key %r (expected scale, attn, ffn, or norm)" % k)
+            raise YasakaniError(
+                "Invalid --steer option key %r (expected scale, attn, ffn, norm, alpha, or tau_shift)" % k
+            )
 
     return SteerSpec(
         raw=raw,
@@ -111,6 +127,10 @@ def parse_steer_spec(raw: str) -> SteerSpec:
         ffn=ffn,
         has_norm=has_norm,
         preserve_norm=preserve_norm,
+        has_alpha=has_alpha,
+        alpha=alpha,
+        has_tau_shift=has_tau_shift,
+        tau_shift=tau_shift,
     )
 
 
@@ -299,13 +319,87 @@ def _load_steer_v1_subblock(
     )
 
 
+def _load_steer_v2_cast_subblock(
+    hdr: Dict[str, Any],
+    blob: bytes,
+    prefix: str,
+    num_layers: int,
+    hidden_size: int,
+    alpha_mult: float,
+    tau_shift: float,
+) -> Optional[Dict[str, Any]]:
+    import numpy as np
+
+    k_g = f"{prefix}_gate"
+    k_a = f"{prefix}_add"
+    k_t = f"{prefix}_tau"
+    k_c = f"{prefix}_cap"
+    k_al = f"{prefix}_alpha"
+    has_g, has_a, has_t = k_g in hdr, k_a in hdr, k_t in hdr
+    if not has_g and not has_a:
+        if has_t or k_c in hdr or k_al in hdr:
+            raise YasakaniError(f"Invalid steer_v2: {prefix} scalars present without {k_g}")
+        return None
+    if not (has_g and has_a):
+        raise YasakaniError(f"Invalid steer_v2: both {k_g} and {k_a} must be present")
+
+    def norm_mat(arr: np.ndarray, name: str) -> np.ndarray:
+        if arr.ndim == 2 and arr.shape == (num_layers, hidden_size):
+            return arr[:, np.newaxis, :]
+        if arr.ndim == 3 and arr.shape[0] == num_layers and arr.shape[2] == hidden_size and arr.shape[1] > 0:
+            return arr
+        raise YasakaniError(f"Invalid steer_v2 shape for {name}: {tuple(arr.shape)}")
+
+    def load_lm(name: str, m_rank: int, default_val: float, mult: float, shift: float) -> np.ndarray:
+        if name not in hdr:
+            arr = np.full((num_layers, m_rank), np.float32(default_val * mult + shift), dtype=np.float32)
+        else:
+            raw = _decode_safetensor(hdr, blob, name)
+            if raw.shape == (num_layers,):
+                arr = (np.repeat(raw[:, np.newaxis], m_rank, axis=1) * np.float32(mult) + np.float32(shift)).astype(
+                    np.float32
+                )
+            elif raw.shape == (num_layers, m_rank):
+                arr = (raw * np.float32(mult) + np.float32(shift)).astype(np.float32)
+            else:
+                raise YasakaniError(f"Invalid steer_v2 scalar shape for {name}: {tuple(raw.shape)}")
+        if not np.all(np.isfinite(arr)):
+            raise YasakaniError(f"Non-finite float in steer_v2 scalar {name}")
+        return arr
+
+    gate = norm_mat(_decode_safetensor(hdr, blob, k_g), k_g).copy()
+    add = norm_mat(_decode_safetensor(hdr, blob, k_a), k_a).copy()
+    if add.shape != gate.shape:
+        raise YasakaniError(f"Invalid steer_v2 shape mismatch between {k_g} and {k_a}")
+    m_rank = int(gate.shape[1])
+    gate64 = gate.astype(np.float64)
+    gnorm = np.linalg.norm(gate64, axis=-1, keepdims=True)
+    gate = np.where(
+        gnorm > 0.0,
+        gate64 / np.where(gnorm > 0.0, gnorm, 1.0),
+        0.0,
+    ).astype(np.float32)
+    tau = load_lm(k_t, m_rank, 0.0, 1.0, tau_shift)
+    cap = load_lm(k_c, m_rank, 1.0, 1.0, 0.0)
+    alpha = load_lm(k_al, m_rank, 1.0, alpha_mult, 0.0)
+    if np.any(cap < 0.0):
+        raise YasakaniError(f"Invalid negative steer_v2 cap in {k_c}")
+    return dict(
+        gate=np.ascontiguousarray(gate, dtype=np.float32),
+        add=np.ascontiguousarray(add, dtype=np.float32),
+        tau=np.ascontiguousarray(tau, dtype=np.float32),
+        cap=np.ascontiguousarray(cap, dtype=np.float32),
+        alpha=np.ascontiguousarray(alpha, dtype=np.float32),
+    )
+
+
 def load_steer_data(
     raw_spec: str,
     *,
     hidden_size: Optional[int] = None,
     num_layers: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Load and validate a ``steer_v1`` ``.safetensors`` or raw ``.f32`` ``[L, D]`` steering spec."""
+    """Load and validate a ``steer_v1`` / ``steer_v2`` ``.safetensors`` or raw ``.f32`` ``[L, D]`` steering spec."""
     import numpy as np
 
     spec = parse_steer_spec(raw_spec)
@@ -334,32 +428,55 @@ def load_steer_data(
         if not isinstance(hdr, dict) or not isinstance(hdr.get("__metadata__"), dict):
             raise YasakaniError("Missing __metadata__ object in steer_v1 safetensors: %s" % p)
         meta = hdr["__metadata__"]
-        if meta.get("format") != "steer_v1":
-            raise YasakaniError("Unsupported steer format %r (expected steer_v1) in: %s" % (meta.get("format"), p))
+        fmt_val = meta.get("format")
+        if fmt_val not in ("steer_v1", "steer_v2"):
+            raise YasakaniError(
+                "Unsupported steer format %r (expected steer_v1 or steer_v2) in: %s" % (fmt_val, p)
+            )
         site = meta.get("site", "subblock")
         if site != "subblock":
-            raise YasakaniError("Unsupported steer_v1 site %r (expected subblock) in: %s" % (site, p))
+            raise YasakaniError("Unsupported steer site %r (expected subblock) in: %s" % (site, p))
         file_d = _parse_meta_int(meta, "hidden_size")
         file_l = _parse_meta_int(meta, "num_layers")
         if hidden_size is not None and file_d != int(hidden_size):
-            raise YasakaniError("steer_v1 hidden_size=%d does not match model hidden_size=%d (%s)" % (file_d, hidden_size, p))
+            raise YasakaniError("steer hidden_size=%d does not match model hidden_size=%d (%s)" % (file_d, hidden_size, p))
         if num_layers is not None and file_l != int(num_layers):
-            raise YasakaniError("steer_v1 num_layers=%d does not match model num_layers=%d (%s)" % (file_l, num_layers, p))
+            raise YasakaniError("steer num_layers=%d does not match model num_layers=%d (%s)" % (file_l, num_layers, p))
 
         eff_norm = spec.preserve_norm if spec.has_norm else _parse_meta_bool(meta, "preserve_norm", False)
         attn_mult = float(spec.scale) * (float(spec.attn) if spec.has_attn else 1.0)
         ffn_mult = float(spec.scale) * (float(spec.ffn) if spec.has_ffn else 1.0)
+        alpha_extra = float(spec.alpha) if spec.has_alpha else 1.0
+        tau_shift = float(spec.tau_shift) if spec.has_tau_shift else 0.0
         blob = raw_bytes[8 + hdr_len :]
         attn = _load_steer_v1_subblock(hdr, blob, "attn", file_l, file_d, attn_mult)
         ffn = _load_steer_v1_subblock(hdr, blob, "ffn", file_l, file_d, ffn_mult)
-        if attn is None and ffn is None:
-            raise YasakaniError("Invalid steer_v1 file (neither attn_in nor ffn_in present): %s" % p)
+        attn_cast = (
+            _load_steer_v2_cast_subblock(hdr, blob, "attn", file_l, file_d, attn_mult * alpha_extra, tau_shift)
+            if fmt_val == "steer_v2"
+            else None
+        )
+        ffn_cast = (
+            _load_steer_v2_cast_subblock(hdr, blob, "ffn", file_l, file_d, ffn_mult * alpha_extra, tau_shift)
+            if fmt_val == "steer_v2"
+            else None
+        )
+        if attn is None and ffn is None and attn_cast is None and ffn_cast is None:
+            raise YasakaniError("Invalid steer file (no erasure or CAST tensors present): %s" % p)
         if attn is not None:
             attn["preserve_norm"] = eff_norm
         if ffn is not None:
             ffn["preserve_norm"] = eff_norm
+        if attn_cast is not None:
+            if attn is None:
+                attn = {"preserve_norm": eff_norm}
+            attn["cast"] = attn_cast
+        if ffn_cast is not None:
+            if ffn is None:
+                ffn = {"preserve_norm": eff_norm}
+            ffn["cast"] = ffn_cast
         return dict(
-            format="steer_v1",
+            format=fmt_val,
             spec=spec,
             num_layers=file_l,
             hidden_size=file_d,
@@ -434,7 +551,7 @@ def validate_steer_specs(
     cur_d = hidden_size
     for raw in specs:
         loaded = load_steer_data(raw, hidden_size=cur_d, num_layers=cur_l)
-        if loaded["format"] == "steer_v1":
+        if loaded["format"] in ("steer_v1", "steer_v2"):
             cur_l = loaded["num_layers"]
             cur_d = loaded["hidden_size"]
         parsed.append(loaded["spec"])
@@ -461,27 +578,62 @@ def apply_steer_numpy(
         sub = entry.get(site)
         if sub is None:
             continue
-        scales = sub["scales"][layer]
-        q_mat = sub["vec_in"][layer]
-        p_mat = sub["vec_out"][layer]
         preserve = bool(sub.get("preserve_norm", entry.get("preserve_norm", False)))
+        cast = sub.get("cast")
+        has_erasure = "vec_in" in sub
 
         y_in = cur.copy()
         y_out = cur.copy()
-        norm_before = np.sqrt(np.sum(y_in * y_in, axis=-1, keepdims=True)) if preserve else None
+        norm_before = (
+            np.sqrt(np.sum(y_in * y_in, axis=-1, keepdims=True))
+            if (preserve or cast is not None)
+            else None
+        )
         edited = np.zeros(y_in.shape[:-1] + (1,), dtype=bool)
-        for k in range(int(q_mat.shape[0])):
-            sc = np.float32(scales[k])
-            if float(sc) == 0.0:
-                continue
-            qk = q_mat[k]
-            pk = p_mat[k]
-            ck = np.sum(y_in * qk, axis=-1, keepdims=True, dtype=np.float32)
-            wk = sc * ck
-            tok_edit = wk != np.float32(0.0)
-            if np.any(tok_edit):
-                edited |= tok_edit
-                y_out = y_out - wk * pk
+        if has_erasure:
+            scales = sub["scales"][layer]
+            q_mat = sub["vec_in"][layer]
+            p_mat = sub["vec_out"][layer]
+            for k in range(int(q_mat.shape[0])):
+                sc = np.float32(scales[k])
+                if float(sc) == 0.0:
+                    continue
+                qk = q_mat[k]
+                pk = p_mat[k]
+                ck = np.sum(y_in * qk, axis=-1, keepdims=True, dtype=np.float32)
+                wk = sc * ck
+                tok_edit = wk != np.float32(0.0)
+                if np.any(tok_edit):
+                    edited |= tok_edit
+                    y_out = y_out - wk * pk
+        if cast is not None:
+            g_mat = cast["gate"][layer]
+            v_mat = cast["add"][layer]
+            taus = cast["tau"][layer]
+            caps = cast["cap"][layer]
+            alphas = cast["alpha"][layer]
+            for m in range(int(g_mat.shape[0])):
+                al = np.float32(alphas[m])
+                cap_v = np.float32(caps[m])
+                if float(al) == 0.0 or float(cap_v) <= 0.0:
+                    continue
+                gm = g_mat[m]
+                vm = v_mat[m]
+                gsum = np.sum(y_in * gm, axis=-1, keepdims=True, dtype=np.float32)
+                cos_val = np.where(
+                    norm_before > np.float32(1e-8),
+                    gsum / np.maximum(norm_before, np.float32(1e-8)),
+                    np.float32(0.0),
+                )
+                excess = cos_val - np.float32(taus[m])
+                trig = excess > np.float32(0.0)
+                if np.any(trig):
+                    clamped = np.minimum(np.maximum(excess, np.float32(0.0)), cap_v)
+                    coeff = al * clamped
+                    tok_edit = trig & (coeff != np.float32(0.0))
+                    if np.any(tok_edit):
+                        edited |= tok_edit
+                        y_out = y_out + np.where(tok_edit, coeff * vm, np.float32(0.0))
         if preserve and np.any(edited):
             norm_after = np.sqrt(np.sum(y_out * y_out, axis=-1, keepdims=True))
             mask = edited & (norm_after > np.float32(1e-8))

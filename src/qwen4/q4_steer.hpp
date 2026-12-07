@@ -22,9 +22,13 @@ struct Q4SteerSpec {
   float ffn = 1.0f;
   bool has_norm = false;
   bool preserve_norm = false;
+  bool has_alpha = false;
+  float alpha = 1.0f;
+  bool has_tau_shift = false;
+  float tau_shift = 0.0f;
 };
 
-// Parse `FILE[:scale=S,attn=A,ffn=F,norm=0|1]` (preserves Windows `C:\...` drive prefixes).
+// Parse `FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T]` (preserves Windows `C:\...` drive prefixes).
 Q4SteerSpec parse_q4_steer_spec(const std::string& raw);
 
 // Device descriptor for one stacked steering entry at a single `(layer, site)`.
@@ -34,6 +38,15 @@ struct Q4SteerLayerOp {
   const float* d_scale = nullptr;  // [K] effective scale (global_scale * block_mult * layer_scale)
   int32_t K = 0;
   int32_t preserve_norm = 0;       // 0 or 1
+  // Optional steer_v2 CAST (Conditional Activation Steering) tensors:
+  const float* d_gate = nullptr;   // [M, D] unit detector vectors
+  const float* d_add = nullptr;    // [M, D] additive steering vectors
+  const float* d_tau = nullptr;    // [M] cosine thresholds (with tau_shift applied)
+  const float* d_cap = nullptr;    // [M] clamp ceilings
+  const float* d_alpha = nullptr;  // [M] effective alphas
+  int32_t M = 0;
+  unsigned long long* d_fired_cnt = nullptr;
+  unsigned long long* d_total_cnt = nullptr;
 };
 
 // Launch directional projection across `n_ops` stacked entries in-place on `y [T, D]`.
@@ -67,6 +80,8 @@ class Q4SteerEngine {
 
   void apply_attn(int layer, float* d_y, int T, cudaStream_t stream) const;
   void apply_ffn(int layer, float* d_y, int T, cudaStream_t stream) const;
+  void stats(uint64_t* out_fired, uint64_t* out_total, cudaStream_t stream) const;
+  void reset_stats(cudaStream_t stream);
 
  private:
   struct SubblockPlan {
@@ -89,6 +104,12 @@ class Q4SteerEngine {
     const float* d_scale = nullptr;
     int32_t K = 0;
     int32_t preserve_norm = 0;
+    const float* d_gate = nullptr;
+    const float* d_add = nullptr;
+    const float* d_tau = nullptr;
+    const float* d_cap = nullptr;
+    const float* d_alpha = nullptr;
+    int32_t M = 0;
   };
 
   struct LoadedEntry {
@@ -112,6 +133,7 @@ class Q4SteerEngine {
   size_t d_all_ops_bytes_ = 0;
   float* d_large_scratch_ = nullptr;
   size_t d_large_scratch_floats_ = 0;
+  unsigned long long* d_stats_ = nullptr;  // [0]=fired, [1]=total
   std::vector<int> attn_off_;
   std::vector<int> attn_cnt_;
   std::vector<int> ffn_off_;

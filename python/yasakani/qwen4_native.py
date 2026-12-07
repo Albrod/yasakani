@@ -350,6 +350,11 @@ STEER_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_steer_count": ([P], I32),
 }
 
+STEER_STATS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
+    "yskn_q4_steer_stats": ([P, C.POINTER(U64), C.POINTER(U64)], I32),
+    "yskn_q4_steer_reset_stats": ([P], I32),
+}
+
 # Additive process-wide token suppression C ABI extension (bound optionally so legacy DLLs keep supports_suppress=False).
 SUPPRESS_SIGNATURES: Dict[str, Tuple[list, Any]] = {
     "yskn_q4_set_suppress": ([P, C.POINTER(I32), I32], I32),
@@ -615,6 +620,7 @@ class Qwen4NativeLib:
             OPTIONAL_SIGNATURES,
             LOOP_SIGNATURES,
             STEER_SIGNATURES,
+            STEER_STATS_SIGNATURES,
             SUPPRESS_SIGNATURES,
             VERIFY_SIGNATURES,
         ):
@@ -802,6 +808,8 @@ class Qwen4Engine:
         self._suppress_ids: Tuple[int, ...] = ()
         self._suppress_set: frozenset[int] = frozenset()
         self._suppress_arr: Optional[np.ndarray] = None
+        self._cached_steer_count: int = 0
+        self._cached_cast_stats: Tuple[int, int] = (0, 0)
 
         kv_code = KV_ROTG4 if kv_mode in (KV_ROTG4, "rotg4") else (KV_BF16 if kv_mode in (KV_BF16, "bf16") else int(kv_mode))
         ple_code = PLE_MODE_BY_NAME[ple_mode] if isinstance(ple_mode, str) else int(ple_mode)
@@ -1303,7 +1311,40 @@ class Qwen4Engine:
         with self._lock:
             if not self._handle or "yskn_q4_steer_count" not in self._f:
                 return 0
-            return max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+            cnt = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+            self._cached_steer_count = cnt
+            return cnt
+
+    def steer_stats(self) -> Tuple[int, int]:
+        with self._lock:
+            if not self._handle or "yskn_q4_steer_stats" not in self._f:
+                return (0, 0)
+            fired = U64(0)
+            total = U64(0)
+            rc = int(self._f["yskn_q4_steer_stats"](self._handle, C.byref(fired), C.byref(total)))
+            self._check(rc, "yskn_q4_steer_stats")
+            stats = (int(fired.value), int(total.value))
+            self._cached_cast_stats = stats
+            return stats
+
+    def steer_stats_snapshot(self) -> Tuple[int, int, int]:
+        """Return ``(steer_count, cast_fired, cast_total)`` without blocking on active inference."""
+        if not self._lock.acquire(blocking=False):
+            return (self._cached_steer_count, self._cached_cast_stats[0], self._cached_cast_stats[1])
+        try:
+            cnt = self.steer_count()
+            fired, total = self.steer_stats() if cnt > 0 else self._cached_cast_stats
+            return (cnt, fired, total)
+        finally:
+            self._lock.release()
+
+    def steer_reset_stats(self) -> None:
+        with self._lock:
+            if not self._handle or "yskn_q4_steer_reset_stats" not in self._f:
+                return
+            rc = int(self._f["yskn_q4_steer_reset_stats"](self._handle))
+            self._check(rc, "yskn_q4_steer_reset_stats")
+            self._cached_cast_stats = (0, 0)
 
     def clear_steer(self) -> None:
         with self._lock:
@@ -1312,6 +1353,8 @@ class Qwen4Engine:
                 raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (yskn_q4_clear_steer)")
             rc = int(self._f["yskn_q4_clear_steer"](self._handle))
             self._check(rc, "yskn_q4_clear_steer")
+            self._cached_steer_count = 0
+            self._cached_cast_stats = (0, 0)
             self._reset_locked()
 
     def add_steer(self, spec: str) -> int:
@@ -1324,7 +1367,9 @@ class Qwen4Engine:
             rc = int(self._f["yskn_q4_add_steer"](self._handle, str(spec).encode("utf-8")))
             self._check(rc, "yskn_q4_add_steer")
             self._reset_locked()
-            return max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+            cnt = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+            self._cached_steer_count = cnt
+            return cnt
 
     def set_steer(self, specs: Sequence[str]) -> int:
         with self._lock:
@@ -1332,6 +1377,7 @@ class Qwen4Engine:
             if not specs:
                 if self.supports_steer and self.steer_count() > 0:
                     self.clear_steer()
+                self._cached_steer_count = 0
                 return 0
             if not self.supports_steer:
                 raise Qwen4Error("loaded yskn_qwen4 library does not export steering APIs (yskn_q4_add_steer)")
@@ -1342,7 +1388,9 @@ class Qwen4Engine:
             except Exception:
                 self.clear_steer()
                 raise
-            return max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+            cnt = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
+            self._cached_steer_count = cnt
+            return cnt
 
     def prefill(self, ids: Sequence[int] | np.ndarray) -> int:
         """Feed ``ids`` into the engine starting from the current position; return greedy next token."""

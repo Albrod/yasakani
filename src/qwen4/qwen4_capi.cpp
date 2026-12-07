@@ -697,4 +697,71 @@ YSKN_Q4_API int32_t yskn_q4_verify_batch_logits(yskn_q4_engine* eng,
   }
 }
 
+YSKN_Q4_API int32_t yskn_q4_steer_stats(const yskn_q4_engine* e,
+                                        uint64_t* out_cast_fired,
+                                        uint64_t* out_cast_total) {
+  clear_err();
+  if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
+  try {
+    cudaSetDevice(e->device);
+    e->eng->steer_stats(out_cast_fired, out_cast_total);
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_steer_reset_stats(yskn_q4_engine* e) {
+  clear_err();
+  if (!e || !e->eng) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Null engine handle");
+  try {
+    cudaSetDevice(e->device);
+    e->eng->steer_reset_stats();
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_steer_test_apply(const char* const* specs,
+                                             int32_t n_specs,
+                                             int32_t layer,
+                                             int32_t site,
+                                             int32_t T,
+                                             int32_t D,
+                                             int32_t L,
+                                             float* host_y_inout,
+                                             uint64_t* out_fired,
+                                             uint64_t* out_total) {
+  clear_err();
+  if (n_specs < 0 || (n_specs > 0 && !specs) || !host_y_inout || T <= 0 || D <= 0 || L <= 0 ||
+      layer < 0 || layer >= L || (site != 0 && site != 1)) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_steer_test_apply arguments");
+  }
+  float* d_y = nullptr;
+  try {
+    cudaSetDevice(0);
+    yskn_q4::Q4SteerEngine eng;
+    for (int32_t i = 0; i < n_specs; ++i) {
+      if (!specs[i] || !specs[i][0]) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Empty steer spec");
+      eng.add_spec(specs[i], D, L, nullptr);
+    }
+    const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(D) * sizeof(float);
+    cudaError_t ce = cudaMalloc(&d_y, bytes);
+    if (ce != cudaSuccess) throw std::runtime_error(cudaGetErrorString(ce));
+    ce = cudaMemcpy(d_y, host_y_inout, bytes, cudaMemcpyHostToDevice);
+    if (ce != cudaSuccess) throw std::runtime_error(cudaGetErrorString(ce));
+    if (site == 0) eng.apply_attn(layer, d_y, T, nullptr);
+    else eng.apply_ffn(layer, d_y, T, nullptr);
+    ce = cudaMemcpy(host_y_inout, d_y, bytes, cudaMemcpyDeviceToHost);
+    if (ce != cudaSuccess) throw std::runtime_error(cudaGetErrorString(ce));
+    eng.stats(out_fired, out_total, nullptr);
+    cudaFree(d_y);
+    return YSKN_Q4_OK;
+  } catch (const std::exception& ex) {
+    if (d_y) cudaFree(d_y);
+    return map_exception(ex);
+  }
+}
+
 }  // extern "C"

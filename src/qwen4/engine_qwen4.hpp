@@ -1201,6 +1201,8 @@ class EngineQwen4 {
   void add_steer(const std::string& steer_spec);
   void clear_steer();
   int steer_count() const noexcept { return steer_.count(); }
+  void steer_stats(uint64_t* out_fired, uint64_t* out_total) const { steer_.stats(out_fired, out_total, st_); }
+  void steer_reset_stats() { steer_.reset_stats(st_); }
   bool has_vision() const { return vision_ && vision_->is_loaded(); }
   size_t vision_vram_bytes() const {
     return (vision_ && vision_->is_loaded()) ? (vision_->weight_bytes() + vision_->scratch_bytes()) : 0u;
