@@ -840,13 +840,17 @@ class DraftPolicyTests(unittest.TestCase):
 
         self.assertFalse(pol.auto_spec_disabled)
         self.assertEqual(notes, [])
+        self.assertEqual(pol.draft_passes, 7)
+        self.assertEqual(pol.draft_proposed, 28)
+        self.assertEqual(pol.draft_accepted, 21)
         tel = pol.telemetry(total_tokens=29, total_passes=7)
         self.assertIsNotNone(tel)
         assert tel is not None
+        self.assertEqual(tel["draft_mode"], "DFlash2")
         self.assertEqual(tel["draft_passes"], 7)
         self.assertNotIn("auto_fallback", tel)
 
-    def test_adaptive_cost_auto_disables_above_115x_and_persists_across_turns(self):
+    def test_adaptive_cost_auto_never_disables_on_slow_passes_or_across_turns(self):
         clk = _VirtualClock()
         notes: list[str] = []
         pol = AdaptiveCostDraftPolicy("auto", say=notes.append, clock=clk)
@@ -855,195 +859,233 @@ class DraftPolicyTests(unittest.TestCase):
         adapter = self._stub_adapter(block_size=8)
         pol.begin_turn(adapter, ChatParams(messages=[], temperature=0.0))
 
-        # Pass 1 (capture): excluded
+        # Pass 1 (capture spike) + 10 slow warm passes (40 ms/tok >> 12 ms * 1.15) + extreme spike
         pol.on_draft_burst(
             DraftBurst(emitted=[1, 2, 3], draft_proposed=3, draft_accepted=2, elapsed_ms=180.0),
             pos=1, was_graph_warm=False, is_probe=False,
         )
-        # Passes 2..4 (3 measured passes < 4): not yet disabled
-        for i in range(3):
+        for i in range(10):
             pol.on_draft_burst(
                 DraftBurst(emitted=[1, 2, 3], draft_proposed=3, draft_accepted=2, elapsed_ms=120.0),
                 pos=4 + 3 * i, was_graph_warm=True, is_probe=False,
             )
             self.assertFalse(pol.auto_spec_disabled)
-
-        # Pass 5 (4th measured pass): 40.0 ms/tok > 12.0 * 1.15 (13.8 ms/tok) -> auto-disable!
+            self.assertFalse(pol.is_probing)
+        # Simulated mid-session CUDA graph re-capture / PLE_MMAP stall spike (1500 ms)
         pol.on_draft_burst(
-            DraftBurst(emitted=[1, 2, 3], draft_proposed=3, draft_accepted=2, elapsed_ms=120.0),
-            pos=13, was_graph_warm=True, is_probe=False,
+            DraftBurst(emitted=[1], draft_proposed=8, draft_accepted=0, elapsed_ms=1500.0),
+            pos=40, was_graph_warm=False, is_probe=False,
         )
-        self.assertTrue(pol.auto_spec_disabled)
-        self.assertEqual(len(notes), 1)
-        self.assertIn("auto-disabled DFlash2", notes[0])
+
+        self.assertFalse(pol.auto_spec_disabled)
+        # Setter retained for compatibility, never flips auto_spec_disabled to True
+        pol.auto_spec_disabled = True
+        self.assertFalse(pol.auto_spec_disabled)
+        self.assertEqual(notes, [])
 
         dec_after = pol.decide(
-            pos=16, rem_tokens=30, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
+            pos=41, rem_tokens=30, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
             thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
         )
-        self.assertFalse(dec_after.use_draft)
-        self.assertEqual(dec_after.reason, "auto_disabled")
+        self.assertTrue(dec_after.use_draft)
+        self.assertEqual(dec_after.max_draft, 8)
+        self.assertFalse(dec_after.is_probe)
+        self.assertEqual(dec_after.reason, "ok")
 
-        tel1 = pol.telemetry(total_tokens=45, total_passes=34)
+        self.assertEqual(pol.draft_passes, 12)
+        self.assertEqual(pol.draft_proposed, 11 * 3 + 8)
+        self.assertEqual(pol.draft_accepted, 11 * 2)
+        tel1 = pol.telemetry(total_tokens=45, total_passes=12)
         self.assertIsNotNone(tel1)
         assert tel1 is not None
-        self.assertIs(tel1["auto_fallback"], True)
-        self.assertEqual(tel1["draft_passes"], 5)
-        self.assertAlmostEqual(tel1["eff_ms_per_tok"], 40.0, places=2)
-        self.assertAlmostEqual(tel1["baseline_ms_per_tok"], 12.0, places=2)
+        self.assertEqual(tel1["draft_mode"], "DFlash2")
+        self.assertEqual(tel1["draft_passes"], 12)
+        self.assertNotIn("auto_fallback", tel1)
 
-        # Engine reset + Turn 2 stays disabled, 0 new notes, telemetry still reports auto_fallback=True
+        # Engine reset + Turn 2 stays enabled, counters reset cleanly on begin_turn
         pol.on_reset()
         pol.begin_turn(adapter, ChatParams(messages=[], temperature=0.0))
+        self.assertEqual(pol.draft_passes, 0)
+        self.assertEqual(pol.draft_proposed, 0)
+        self.assertEqual(pol.draft_accepted, 0)
+        self.assertIsNone(pol.telemetry(total_tokens=0, total_passes=0))
         dec_turn2 = pol.decide(
             pos=1, rem_tokens=40, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
             thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
         )
-        self.assertFalse(dec_turn2.use_draft)
-        self.assertEqual(len(notes), 1)
-        tel2 = pol.telemetry(total_tokens=45, total_passes=45)
-        self.assertIsNotNone(tel2)
-        assert tel2 is not None
-        self.assertIs(tel2["auto_fallback"], True)
-        self.assertEqual(tel2["draft_passes"], 0)
+        self.assertTrue(dec_turn2.use_draft)
+        self.assertFalse(pol.auto_spec_disabled)
+        self.assertEqual(notes, [])
 
-    def test_adaptive_cost_unwarmed_3step_probe_disables_slow_and_resumes_fast(self):
-        # Case A: unwarmed slow drafter (40 ms/tok >= 25 ms/tok) -> 3-step probe measures 12 ms -> disables
+    def test_adaptive_cost_unwarmed_never_probes_or_disables_on_slow_passes(self):
+        # Unwarmed session (baseline_step_ms is None) with slow passes (>= 25 ms/tok) never enters T=1 probe
         clk = _VirtualClock()
         notes: list[str] = []
         pol = AdaptiveCostDraftPolicy("auto", say=notes.append, clock=clk)
         self.assertIsNone(pol.baseline_step_ms)
         pol.begin_turn(self._stub_adapter(block_size=8), ChatParams(messages=[], temperature=0.0))
 
-        # 1 capture pass + 4 warm slow passes (120 ms / 3 tok = 40 ms/tok >= 25 ms/tok)
         pol.on_draft_burst(DraftBurst(emitted=[1, 2, 3], elapsed_ms=150.0), pos=1, was_graph_warm=False, is_probe=False)
-        for i in range(4):
-            pol.on_draft_burst(DraftBurst(emitted=[1, 2, 3], elapsed_ms=120.0), pos=4 + 3 * i, was_graph_warm=True, is_probe=False)
-
-        self.assertTrue(pol.is_probing)
-        self.assertFalse(pol.auto_spec_disabled)
-
-        # 3-step probe via injectable clock: step 1 (90 ms capture, ignored), step 2 (14 ms), step 3 (12 ms)
-        probe_latencies = [90.0, 14.0, 12.0]
-        for step_idx, ms in enumerate(probe_latencies):
-            dec = pol.decide(
-                pos=20 + step_idx, rem_tokens=30, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
-                thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
+        for i in range(8):
+            pol.on_draft_burst(
+                DraftBurst(emitted=[1, 2, 3], draft_proposed=3, draft_accepted=2, elapsed_ms=120.0),
+                pos=4 + 3 * i, was_graph_warm=True, is_probe=False,
             )
-            self.assertFalse(dec.use_draft)
-            self.assertTrue(dec.is_probe)
-            _, measured_ms = pol.measure_ms(lambda d=ms: clk.advance_ms(d))
-            pol.on_plain_step(measured_ms, pos=20 + step_idx)
 
         self.assertFalse(pol.is_probing)
-        self.assertAlmostEqual(pol.baseline_step_ms or 0.0, 12.0, places=2)
-        self.assertTrue(pol.auto_spec_disabled)
-        self.assertEqual(len(notes), 1)
-
-        # Case B: unwarmed probe reveals T=1 is actually slower (45 ms vs 30 ms/tok draft) -> resumes drafting!
-        pol_ok = AdaptiveCostDraftPolicy("auto", say=notes.append, clock=clk)
-        pol_ok.begin_turn(self._stub_adapter(block_size=8), ChatParams(messages=[], temperature=0.0))
-        pol_ok.on_draft_burst(DraftBurst(emitted=[1, 2, 3], elapsed_ms=120.0), pos=1, was_graph_warm=False, is_probe=False)
-        for i in range(4):
-            pol_ok.on_draft_burst(DraftBurst(emitted=[1, 2, 3], elapsed_ms=90.0), pos=4 + 3 * i, was_graph_warm=True, is_probe=False)
-        self.assertTrue(pol_ok.is_probing)
-        for step_idx, ms in enumerate((110.0, 48.0, 45.0)):
-            pol_ok.on_plain_step(ms, pos=20 + step_idx)
-        self.assertFalse(pol_ok.is_probing)
-        self.assertAlmostEqual(pol_ok.baseline_step_ms or 0.0, 45.0, places=2)
-        self.assertFalse(pol_ok.auto_spec_disabled)
-        dec_resume = pol_ok.decide(
-            pos=25, rem_tokens=30, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
+        self.assertFalse(pol.auto_spec_disabled)
+        self.assertIsNone(pol.baseline_step_ms)
+        dec = pol.decide(
+            pos=30, rem_tokens=30, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
             thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
         )
-        self.assertTrue(dec_resume.use_draft)
+        self.assertTrue(dec.use_draft)
+        self.assertFalse(dec.is_probe)
+        self.assertEqual(dec.reason, "ok")
+
+        # Calling on_plain_step is a safe no-op and never modifies baseline or disables drafting
+        pol.on_plain_step(12.0, pos=31)
+        self.assertFalse(pol.is_probing)
+        self.assertFalse(pol.auto_spec_disabled)
+        self.assertIsNone(pol.baseline_step_ms)
+        self.assertEqual(notes, [])
 
     def test_adaptive_cost_modes_on_off_and_step_guards(self):
-        # mode="on" never auto-disables even when slow
-        pol_on = AdaptiveCostDraftPolicy("on")
-        pol_on.record_warmup_step_ms(10.0)
-        pol_on.begin_turn(self._stub_adapter(block_size=8), ChatParams(messages=[], temperature=0.0))
-        pol_on.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=200.0), pos=1, was_graph_warm=False, is_probe=False)
-        for i in range(6):
-            pol_on.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=200.0), pos=3 + 2 * i, was_graph_warm=True, is_probe=False)
-        self.assertFalse(pol_on.auto_spec_disabled)
-        self.assertTrue(
-            pol_on.decide(
-                pos=20, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
-                thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
-            ).use_draft
-        )
+        # Both mode="auto" and mode="on" keep drafting enabled on slow passes and enforce all exact guards
+        for mode in ("auto", "on"):
+            pol = AdaptiveCostDraftPolicy(mode)
+            pol.record_warmup_step_ms(10.0)
+            pol.begin_turn(self._stub_adapter(block_size=8), ChatParams(messages=[], temperature=0.0))
+            pol.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=200.0), pos=1, was_graph_warm=False, is_probe=False)
+            for i in range(6):
+                pol.on_draft_burst(
+                    DraftBurst(emitted=[1, 2], elapsed_ms=200.0), pos=3 + 2 * i, was_graph_warm=True, is_probe=False,
+                )
+            self.assertFalse(pol.auto_spec_disabled)
+            self.assertTrue(
+                pol.decide(
+                    pos=20, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
+                    thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
+                ).use_draft
+            )
 
-        # Guard checks: constraint, forced, thinking_budget proximity, temperature>0 without spec_sampling
-        self.assertFalse(
-            pol_on.decide(
+            # Exact correctness guards: constraint, forced, thinking_budget proximity,
+            # temperature>0 without spec_sampling, rem_tokens/ctx_rem < 2
+            d_con = pol.decide(
                 pos=20, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
                 thinking_budget=0, has_constraint=True, has_forced=False, temperature=0.0,
-            ).use_draft
-        )
-        self.assertFalse(
-            pol_on.decide(
+            )
+            self.assertFalse(d_con.use_draft)
+            self.assertEqual(d_con.reason, "constrained")
+
+            d_frc = pol.decide(
                 pos=20, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
                 thinking_budget=0, has_constraint=False, has_forced=True, temperature=0.0,
-            ).use_draft
-        )
-        self.assertFalse(
-            pol_on.decide(
+            )
+            self.assertFalse(d_frc.use_draft)
+            self.assertEqual(d_frc.reason, "forced")
+
+            d_tb = pol.decide(
                 pos=20, rem_tokens=20, ctx_rem=500, in_reasoning=True, reasoning_tokens=15,
                 thinking_budget=20, has_constraint=False, has_forced=False, temperature=0.0,
-            ).use_draft
+            )
+            self.assertFalse(d_tb.use_draft)
+            self.assertEqual(d_tb.reason, "thinking_budget_near")
+
+            d_st = pol.decide(
+                pos=20, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
+                thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.7,
+            )
+            self.assertFalse(d_st.use_draft)
+            self.assertEqual(d_st.reason, "stochastic_unsupported")
+
+            d_rem = pol.decide(
+                pos=20, rem_tokens=1, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
+                thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
+            )
+            self.assertFalse(d_rem.use_draft)
+            self.assertEqual(d_rem.reason, "near_limit")
+
+            d_ctx = pol.decide(
+                pos=20, rem_tokens=20, ctx_rem=1, in_reasoning=False, reasoning_tokens=0,
+                thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
+            )
+            self.assertFalse(d_ctx.use_draft)
+            self.assertEqual(d_ctx.reason, "near_limit")
+
+        # When supports_spec_sampling=True, temperature > 0 keeps drafting active even under slow passes
+        pol_stoch = AdaptiveCostDraftPolicy("auto")
+        pol_stoch.begin_turn(
+            self._stub_adapter(block_size=8, supports_spec_sampling=True),
+            ChatParams(messages=[], temperature=0.7),
         )
-        self.assertFalse(
-            pol_on.decide(
+        for i in range(6):
+            pol_stoch.on_draft_burst(
+                DraftBurst(emitted=[1, 2], elapsed_ms=300.0), pos=1 + 2 * i, was_graph_warm=(i > 0), is_probe=False,
+            )
+        self.assertFalse(pol_stoch.auto_spec_disabled)
+        self.assertTrue(
+            pol_stoch.decide(
                 pos=20, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
                 thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.7,
             ).use_draft
         )
 
+        # supports_draft=False disables drafting via unsupported guard
+        pol_unsup = AdaptiveCostDraftPolicy("auto")
+        pol_unsup.begin_turn(self._stub_adapter(supports_draft=False, block_size=8), ChatParams(messages=[]))
+        d_unsup = pol_unsup.decide(
+            pos=1, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
+            thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
+        )
+        self.assertFalse(d_unsup.use_draft)
+        self.assertEqual(d_unsup.reason, "unsupported")
+
         # mode="off" never drafts
         pol_off = AdaptiveCostDraftPolicy("off")
         pol_off.begin_turn(self._stub_adapter(block_size=8), ChatParams(messages=[], temperature=0.0))
-        self.assertFalse(
-            pol_off.decide(
-                pos=1, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
-                thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
-            ).use_draft
+        d_off = pol_off.decide(
+            pos=1, rem_tokens=20, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
+            thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
         )
+        self.assertFalse(d_off.use_draft)
+        self.assertEqual(d_off.reason, "mode_off")
         self.assertIsNone(pol_off.telemetry(20, 20))
 
-    def test_adaptive_cost_boundary_subms_mock_and_cross_turn_accumulation(self):
-        # 1. Exact 1.15x boundary does NOT disable; > 1.15x DOES disable
-        pol_eq = AdaptiveCostDraftPolicy("auto")
-        pol_eq.record_warmup_step_ms(10.0)
-        adapter = self._stub_adapter(block_size=8)
-        pol_eq.begin_turn(adapter, ChatParams(messages=[], temperature=0.0))
-        pol_eq.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=100.0), pos=1, was_graph_warm=False, is_probe=False)
-        for i in range(4):
-            # 23.0 ms / 2 tokens = 11.5 ms/tok == 10.0 * 1.15 -> stays enabled!
-            pol_eq.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=23.0), pos=3 + 2 * i, was_graph_warm=True, is_probe=False)
-        self.assertFalse(pol_eq.auto_spec_disabled)
-
-        # 2. Sub-millisecond mock engine baseline (< 1.0 ms) is ignored
+    def test_adaptive_cost_subms_baseline_and_multi_turn_never_disable(self):
+        # 1. Sub-millisecond mock engine baseline (< 1.0 ms) is ignored
         pol_mock = AdaptiveCostDraftPolicy("auto")
         pol_mock.record_warmup_step_ms(0.2)
         self.assertIsNone(pol_mock.baseline_step_ms)
 
-        # 3. Cross-turn accumulation: 2 warm slow passes in Turn 1 + 2 warm slow passes in Turn 2 -> disables!
+        # 2. Multi-turn slow passes (including long-context pos and re-captures) NEVER disable drafting
         notes: list[str] = []
-        pol_xt = AdaptiveCostDraftPolicy("auto", say=notes.append)
-        pol_xt.record_warmup_step_ms(10.0)
-        pol_xt.begin_turn(adapter, ChatParams(messages=[], temperature=0.0))
-        pol_xt.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=100.0), pos=1, was_graph_warm=False, is_probe=False)
-        pol_xt.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=40.0), pos=3, was_graph_warm=True, is_probe=False)
-        pol_xt.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=40.0), pos=5, was_graph_warm=True, is_probe=False)
-        self.assertFalse(pol_xt.auto_spec_disabled)
-
-        pol_xt.begin_turn(adapter, ChatParams(messages=[], temperature=0.0))
-        pol_xt.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=40.0), pos=1, was_graph_warm=True, is_probe=False)
-        self.assertFalse(pol_xt.auto_spec_disabled)
-        pol_xt.on_draft_burst(DraftBurst(emitted=[1, 2], elapsed_ms=40.0), pos=3, was_graph_warm=True, is_probe=False)
-        self.assertTrue(pol_xt.auto_spec_disabled)
-        self.assertEqual(len(notes), 1)
+        adapter = self._stub_adapter(block_size=8)
+        pol_mt = AdaptiveCostDraftPolicy("auto", say=notes.append)
+        pol_mt.record_warmup_step_ms(10.0)
+        for turn in range(3):
+            pol_mt.begin_turn(adapter, ChatParams(messages=[], temperature=0.0))
+            pol_mt.on_draft_burst(
+                DraftBurst(emitted=[1, 2], draft_proposed=8, draft_accepted=1, elapsed_ms=300.0),
+                pos=65536 * turn + 1, was_graph_warm=False, is_probe=False,
+            )
+            for i in range(5):
+                pol_mt.on_draft_burst(
+                    DraftBurst(emitted=[1, 2], draft_proposed=8, draft_accepted=1, elapsed_ms=150.0),
+                    pos=65536 * turn + 3 + 2 * i, was_graph_warm=True, is_probe=False,
+                )
+            self.assertFalse(pol_mt.auto_spec_disabled)
+            dec = pol_mt.decide(
+                pos=65536 * turn + 20, rem_tokens=32, ctx_rem=500, in_reasoning=False, reasoning_tokens=0,
+                thinking_budget=0, has_constraint=False, has_forced=False, temperature=0.0,
+            )
+            self.assertTrue(dec.use_draft)
+            tel = pol_mt.telemetry(total_tokens=12, total_passes=6)
+            self.assertIsNotNone(tel)
+            assert tel is not None
+            self.assertNotIn("auto_fallback", tel)
+            self.assertEqual(tel["draft_passes"], 6)
+        self.assertEqual(notes, [])
 
 
 if __name__ == "__main__":

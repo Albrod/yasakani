@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 the YASAKANI authors
-"""CPU-only unit tests for Issue #48 two-stage Qwen4 16 GB auto-DFlash2 protection (v0.6.7).
+"""CPU-only unit tests for Qwen4 16 GB startup auto-DFlash2 VRAM protection and always-on runtime policy.
 
 Runs 100% offline on CPU (zero GPU initialization, zero external files):
   1. RTX 5070 Ti 16 GB Windows (total=16303, free=14850) + v1 Quality 16 GB (12.64 GiB) + DFlash2 Q8:
      `_qwen4_plan` / `plan_qwen4_auto_draft` reserves the 512 MiB CUDA context cushion and selects
      <= 65,536 tokens instead of 131,072 so VRAM never spills into WDDM shared memory.
   2. Tighter 16 GB VRAM budgets automatically fall back to `drafter="off"` under `--draft auto`
-     with a clear note, while explicit `--draft on` preserves DFlash2 (or raises `Qwen4PlanError`
-     when physically impossible). Also verifies post-load `_gpu_memory_warning` in `_qwen4_open_stack`
-     and Quickstart `serve` / `loop` wiring.
+     with a clear note before engine creation, while explicit `--draft on` preserves DFlash2 (or
+     raises `Qwen4PlanError` when physically impossible). Also verifies post-load `_gpu_memory_warning`
+     in `_qwen4_open_stack` and Quickstart `serve` / `loop` wiring.
   3. Simulated slow-drafter engine (`step` = 12.0 ms, `step_draft` = 120.0 ms advancing 3 tokens/pass):
-     `Qwen4Runner.warmup()` records `_baseline_step_ms = 12.0` (excluding first-step graph capture),
-     `Qwen4Runner.run()` skips first-pass draft graph capture, detects `40.0 ms/tok > 12.0 * 1.15`
-     after 4 measured passes, falls back live to `engine.step()`, sets `usage.spec["auto_fallback"] = True`,
-     keeps subsequent requests on `step()` immediately, and produces the exact bit-identical token sequence
-     with zero dropped or duplicated tokens.
+     runtime latency-based auto-disable is removed, so `Qwen4Runner` with `draft_policy="auto"` NEVER
+     disables DFlash2 mid-session (`_auto_spec_disabled` stays `False`, `usage.spec` never sets
+     `auto_fallback`, zero `auto-disabled` notes), keeps `step_draft` across multi-turn sessions,
+     and produces the exact bit-identical token sequence with zero dropped or duplicated tokens.
   4. Simulated fast engine (`step` = 3.0 ms, `step_draft` = 4.6 ms advancing 4 tokens/pass, RTX 5090 class):
-     even with a slow first-pass CUDA graph capture, `Qwen4Runner.run()` never triggers `auto_fallback`
-     and keeps `step_draft` throughout.
-  5. Explicit `--draft on` (`draft_policy="on"`) keeps `step_draft` even when slow, and `--draft off`
-     (`draft_policy="off"`) never invokes `step_draft`.
+     even with a slow first-pass CUDA graph capture, `Qwen4Runner.run()` keeps `step_draft` throughout.
+  5. Explicit `--draft on` (`draft_policy="on"`) keeps `step_draft`, `--draft off` (`draft_policy="off"`)
+     never invokes `step_draft`, unwarmed (`--no-warmup`) sessions never probe T=1 or auto-disable,
+     multi-run `bench` never emits `draft_auto_fallback`, and `temperature > 0` respects the exact
+     `supports_spec_sampling` correctness guard without ever disabling DFlash2 on timing spikes.
 """
 from __future__ import annotations
 
@@ -161,6 +161,7 @@ class _TimedDeterministicQwen4Engine:
         first_draft_capture_ms: float = 95.0,
         tokens_per_draft_pass: int = 3,
         supports_draft: bool = True,
+        supports_spec_sampling: bool = False,
         draft_block_size: int = 8,
     ) -> None:
         self.script = [int(x) for x in script]
@@ -178,7 +179,7 @@ class _TimedDeterministicQwen4Engine:
         self.ple_mode_name = "fp8_pinned"
         self.supports_vision = False
         self.vision_loaded = False
-        self.supports_spec_sampling = False
+        self.supports_spec_sampling = bool(supports_spec_sampling)
 
         self._prompt_len = 0
         self._fed_ids: list[int] = []
@@ -280,6 +281,12 @@ class _TimedDeterministicQwen4Engine:
         n_d = max(1, int(max_draft))
         n_a = max(0, len(emitted) - 1)
         return emitted, n_d, n_a, stopped
+
+    def get_logits(self, *, copy: bool = False) -> np.ndarray:
+        lg = np.full(512, -20.0, dtype=np.float32)
+        tok = self._last_pred if self._last_pred is not None else self._token_at_gen_index(0)
+        lg[int(tok)] = 30.0
+        return lg.copy() if copy else lg
 
     def truncate(self, pos: int) -> bool:
         target = max(0, int(pos))
@@ -511,14 +518,14 @@ class Qwen4AutoDraftVramProtectionTests(unittest.TestCase):
 
 
 # =====================================================================================================================
-# Stage B Tests: Qwen4Runner Online Cost-Model Auto-Fallback, Fast Retention, and --draft on Override
+# Stage B Tests: Qwen4Runner Always-On Auto Draft Policy (No Runtime Latency Auto-Off) & Mode Controls
 # =====================================================================================================================
 class Qwen4RunnerAutoDraftCostModelTests(unittest.TestCase):
     def _build_script(self, length: int = 64) -> list[int]:
         return [100 + i for i in range(length)]
 
-    def test_slow_drafter_auto_falls_back_mid_generation_with_exact_token_parity(self):
-        """Issue #48 reproduction: step=12.0 ms, step_draft=120.0 ms (3 tok/pass -> 40.0 ms/tok > 12.0 * 1.15)."""
+    def test_slow_drafter_auto_never_disables_mid_generation_with_exact_token_parity(self):
+        """Even with slow passes (120 ms for 3 tok vs 12 ms single-step), draft_policy='auto' never auto-disables."""
         script = self._build_script(80)
         fmt = _SeqQwen4Formatter()
 
@@ -549,9 +556,9 @@ class Qwen4RunnerAutoDraftCostModelTests(unittest.TestCase):
             script,
             clk_slow,
             step_ms=12.0,
-            first_step_capture_ms=85.0,   # must be excluded from warmup baseline!
+            first_step_capture_ms=85.0,
             draft_ms=120.0,
-            first_draft_capture_ms=180.0,  # must be excluded as first-pass verify/commit graph capture!
+            first_draft_capture_ms=180.0,
             tokens_per_draft_pass=3,
             supports_draft=True,
         )
@@ -560,6 +567,7 @@ class Qwen4RunnerAutoDraftCostModelTests(unittest.TestCase):
             runner = qrun.Qwen4Runner(eng_slow, fmt, draft_policy="auto")
             runner.warmup(say=notes.append)
             self.assertAlmostEqual(runner._baseline_step_ms or 0.0, 12.0, places=3)
+            step_calls_after_warmup = eng_slow.step_calls
 
             got_chunks: list[str] = []
             p1 = qrun.ChatParams(
@@ -572,38 +580,37 @@ class Qwen4RunnerAutoDraftCostModelTests(unittest.TestCase):
             )
             u1 = runner.run(p1, lambda k, v: got_chunks.append(v) if k == "content" else None)
 
-            # 1 warmup graph-capture draft pass + 4 measured draft passes = 5 draft passes total,
-            # then live switch to fast single-token step() for the remaining 45 - 1 - 5*3 = 29 tokens!
-            self.assertEqual(eng_slow.draft_calls, 5)
-            self.assertTrue(runner._auto_spec_disabled)
+            # All 44 post-prefill tokens run via step_draft (14 * 3 + 2 = 44 -> 15 draft passes, 0 step() fallbacks)!
+            self.assertEqual(eng_slow.draft_calls, 15)
+            self.assertEqual(eng_slow.step_calls, step_calls_after_warmup)
+            self.assertFalse(runner._auto_spec_disabled)
             self.assertIsNotNone(u1.spec)
             assert u1.spec is not None
-            self.assertIs(u1.spec.get("auto_fallback"), True)
-            self.assertEqual(u1.spec.get("draft_passes"), 5)
-            self.assertAlmostEqual(u1.spec["eff_ms_per_tok"], 40.0, places=2)
-            self.assertAlmostEqual(u1.spec["baseline_ms_per_tok"], 12.0, places=2)
+            self.assertNotIn("auto_fallback", u1.spec)
+            self.assertEqual(u1.spec.get("draft_mode"), qnat.DRAFT_MODE_NAMES[qnat.DRAFT_DFLASH2])
+            self.assertEqual(u1.spec.get("draft_passes"), 15)
 
             # Exact token-by-token output & engine KV/GDN state parity (0 dropped, 0 duplicated tokens!)
             self.assertEqual(u1.completion_tokens, 45)
             self.assertEqual("".join(got_chunks), ref_text)
             self.assertEqual(eng_slow.fed_ids, eng_ref.fed_ids)
-            fallback_notes = [n for n in notes if "auto-disabled" in n]
-            self.assertEqual(len(fallback_notes), 1)
+            self.assertFalse(any("auto-disabled" in n for n in notes))
 
-            # Subsequent request in the same session skips step_draft completely (0 wasted 120 ms passes!)
+            # Subsequent request in the same session keeps step_draft active throughout
             eng_slow.reset()
             got_chunks2: list[str] = []
             u2 = runner.run(p1, lambda k, v: got_chunks2.append(v) if k == "content" else None)
-            self.assertEqual(eng_slow.draft_calls, 5)  # unchanged: 0 new draft calls!
+            self.assertEqual(eng_slow.draft_calls, 30)
+            self.assertEqual(eng_slow.step_calls, step_calls_after_warmup)
+            self.assertFalse(runner._auto_spec_disabled)
             self.assertEqual(u2.completion_tokens, 45)
             self.assertEqual("".join(got_chunks2), ref_text)
             self.assertEqual(eng_slow.fed_ids, eng_ref.fed_ids)
             self.assertIsNotNone(u2.spec)
             assert u2.spec is not None
-            self.assertIs(u2.spec.get("auto_fallback"), True)
-            self.assertEqual(u2.spec.get("draft_passes"), 0)
-            # Diagnostic note emitted only once per session
-            self.assertEqual(len([n for n in notes if "auto-disabled" in n]), 1)
+            self.assertNotIn("auto_fallback", u2.spec)
+            self.assertEqual(u2.spec.get("draft_passes"), 15)
+            self.assertFalse(any("auto-disabled" in n for n in notes))
 
     def test_fast_drafter_5090_profile_never_falls_back_even_with_slow_graph_capture_first_pass(self):
         """RTX 5090 profile: step=3.0 ms, step_draft=4.6 ms advancing 4 tokens (1.15 ms/tok << 3.0 * 1.15)."""
@@ -696,7 +703,7 @@ class Qwen4RunnerAutoDraftCostModelTests(unittest.TestCase):
         self.assertEqual(u_off.completion_tokens, 31)
         self.assertIsNone(u_off.spec)
 
-    def test_cli_qwen4_bench_records_auto_fallback_across_runs(self):
+    def test_cli_qwen4_bench_keeps_dflash2_active_across_runs_without_auto_fallback(self):
         parser = ycli.build_parser()
         script = self._build_script(120)
         fmt = _SeqQwen4Formatter()
@@ -735,14 +742,15 @@ class Qwen4RunnerAutoDraftCostModelTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(out_buf.getvalue())
         self.assertEqual(len(payload["runs"]), 2)
-        self.assertTrue(payload["runs"][0].get("draft_auto_fallback"))
-        self.assertTrue(payload["runs"][1].get("draft_auto_fallback"))
-        # Run 2 had 0 draft_n because auto_fallback disabled DFlash2 during Run 1!
-        self.assertNotIn("draft_n", payload["runs"][1])
-        self.assertIn("auto-disabled", err_buf.getvalue())
+        self.assertNotIn("draft_auto_fallback", payload["runs"][0])
+        self.assertNotIn("draft_auto_fallback", payload["runs"][1])
+        # Both runs keep DFlash2 active!
+        self.assertGreater(payload["runs"][0].get("draft_n", 0), 0)
+        self.assertGreater(payload["runs"][1].get("draft_n", 0), 0)
+        self.assertNotIn("auto-disabled", err_buf.getvalue())
 
-    def test_no_warmup_severe_slowdown_probes_single_step_and_falls_back_cleanly(self):
-        """Even when --no-warmup skips warmup(), >=25 ms/tok over 4 passes probes T=1 and falls back losslessly."""
+    def test_no_warmup_slow_drafter_never_probes_or_disables_dflash2(self):
+        """Even when --no-warmup skips warmup() and passes are slow, auto mode never probes T=1 or disables DFlash2."""
         script = self._build_script(80)
         fmt = _SeqQwen4Formatter()
 
@@ -772,15 +780,71 @@ class Qwen4RunnerAutoDraftCostModelTests(unittest.TestCase):
             got_out: list[str] = []
             u = runner.run(p, lambda k, v: got_out.append(v) if k == "content" else None)
 
-        self.assertTrue(runner._auto_spec_disabled)
-        self.assertAlmostEqual(runner._baseline_step_ms or 0.0, 12.0, places=2)
+        self.assertFalse(runner._auto_spec_disabled)
+        self.assertIsNone(runner._baseline_step_ms)
+        self.assertEqual(eng.step_calls, 0)     # zero T=1 probe or fallback steps!
+        self.assertEqual(eng.draft_calls, 16)   # 1 prefill + 15*3 + 2 = 48 tokens all via step_draft
         self.assertIsNotNone(u.spec)
         assert u.spec is not None
-        self.assertIs(u.spec.get("auto_fallback"), True)
+        self.assertNotIn("auto_fallback", u.spec)
+        self.assertEqual(u.spec.get("draft_passes"), 16)
         self.assertEqual(u.completion_tokens, 48)
         self.assertEqual("".join(got_out), "".join(ref_out))
         self.assertEqual(eng.fed_ids, eng_ref.fed_ids)
-        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes, [])
+
+    def test_auto_mode_keeps_dflash2_with_graph_recapture_and_temperature_spec_sampling(self):
+        """Mid-session graph re-capture spikes and temperature > 0 (when supported) never disable DFlash2."""
+        script = self._build_script(80)
+        fmt = _SeqQwen4Formatter()
+        clk = _VirtualClock()
+        eng = _TimedDeterministicQwen4Engine(
+            script,
+            clk,
+            step_ms=10.0,
+            draft_ms=250.0,
+            first_draft_capture_ms=400.0,
+            tokens_per_draft_pass=3,
+            supports_draft=True,
+            supports_spec_sampling=True,
+        )
+        notes: list[str] = []
+        with mock.patch("yasakani.qwen4_runner.time.perf_counter", side_effect=clk):
+            runner = qrun.Qwen4Runner(eng, fmt, draft_policy="auto", say=notes.append)
+            runner.warmup(say=notes.append)
+            step_after_warm = eng.step_calls
+
+            p_stoch = qrun.ChatParams(
+                messages=[{"role": "user", "content": "stochastic"}],
+                max_tokens=31,
+                temperature=0.7,
+                top_p=0.95,
+                top_k=20,
+                seed=42,
+                ignore_eos=True,
+                loop_guard=False,
+                template_kwargs={"enable_thinking": False},
+            )
+            u1 = runner.run(p_stoch, lambda k, v: None)
+            self.assertFalse(runner._auto_spec_disabled)
+            self.assertEqual(eng.step_calls, step_after_warm)
+            self.assertEqual(eng.draft_calls, 10)
+            self.assertIsNotNone(u1.spec)
+            assert u1.spec is not None
+            self.assertNotIn("auto_fallback", u1.spec)
+
+            # Simulate a mid-session CUDA graph re-capture spike on turn 2
+            eng.reset()
+            eng._draft_graph_captured = False
+            runner._spec_graph_warmed = False
+            u2 = runner.run(p_stoch, lambda k, v: None)
+            self.assertFalse(runner._auto_spec_disabled)
+            self.assertEqual(eng.step_calls, step_after_warm)
+            self.assertEqual(eng.draft_calls, 20)
+            self.assertIsNotNone(u2.spec)
+            assert u2.spec is not None
+            self.assertNotIn("auto_fallback", u2.spec)
+            self.assertFalse(any("auto-disabled" in n for n in notes))
 
 
 if __name__ == "__main__":

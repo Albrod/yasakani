@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import sys
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Protocol, Sequence, Tuple, TypeVar, runtime_checkable
 
@@ -14,13 +13,16 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-# Online --draft auto cost-model thresholds (protecting against VRAM spill / slow drafter passes).
+# Draft policy modes and legacy exported constants kept for CLI/API/import backward compatibility.
+# Runtime latency-based auto-disable / unwarmed probing is intentionally removed: startup VRAM
+# planning (qwen4_gpu_plan.py) decides drafter eligibility before engine creation, and at runtime
+# both "auto" and "on" keep speculative drafting enabled whenever loaded.
 DRAFT_POLICIES: Tuple[str, ...] = ("auto", "on", "off")
-AUTO_DRAFT_MIN_BASELINE_MS: float = 1.0          # ignore sub-millisecond CPU mock engines
-AUTO_DRAFT_MIN_MEASURED_PASSES: int = 4          # post-graph-capture speculative passes before evaluating
-AUTO_DRAFT_SLOWDOWN_RATIO: float = 1.15          # disable when eff_ms_per_tok > baseline_step_ms * 1.15
-AUTO_DRAFT_UNWARMED_PROBE_MS: float = 25.0       # when --no-warmup sees >=25 ms/tok over 4 passes, probe 3 T=1 steps
-AUTO_DRAFT_UNWARMED_PROBE_STEPS: int = 3         # 1 graph-capture step + 2 measured T=1 steps
+AUTO_DRAFT_MIN_BASELINE_MS: float = 1.0          # legacy export (runtime latency auto-off removed)
+AUTO_DRAFT_MIN_MEASURED_PASSES: int = 4          # legacy export (runtime latency auto-off removed)
+AUTO_DRAFT_SLOWDOWN_RATIO: float = 1.15          # legacy export (runtime latency auto-off removed)
+AUTO_DRAFT_UNWARMED_PROBE_MS: float = 25.0       # legacy export (runtime latency auto-off removed)
+AUTO_DRAFT_UNWARMED_PROBE_STEPS: int = 3         # legacy export (runtime latency auto-off removed)
 
 
 @dataclass(frozen=True)
@@ -35,7 +37,7 @@ class DraftDecision:
 
 @runtime_checkable
 class DraftPolicy(Protocol):
-    """Speculative drafting decision, depth, and online cost-model contract."""
+    """Speculative drafting decision, depth, and telemetry contract."""
 
     mode: Literal["auto", "on", "off"]
 
@@ -169,18 +171,19 @@ class NativeBatchDraftPolicy:
 
 
 class AdaptiveCostDraftPolicy:
-    """Session-wide online cost-model policy for token-step speculative drafting.
+    """Session-wide speculative drafting policy for token-step engines (e.g. Qwen4 DFlash2).
 
-    Implements the Issue #48 online cost model:
-      * Excludes the first speculative pass from measurement (CUDA graph capture).
-      * After ``min_measured_passes`` (default 4) warm passes, compares effective
-        ``ms/tok`` against ``baseline_step_ms * slowdown_ratio`` (default ``1.15x``).
-      * When warm-up was skipped (``baseline_step_ms is None``) and effective
-        latency reaches ``unwarmed_probe_ms`` (default ``25.0 ms/tok``) over 4
-        warm passes, runs a 3-step single-token probe (discarding step 1 for T=1
-        graph capture, taking ``min`` of steps 2 and 3) to establish the baseline
-        and either disable drafting for the session or resume drafting.
-      * Emits a diagnostic note at most once per session.
+    Both ``mode="auto"`` and ``mode="on"`` keep speculative drafting enabled whenever
+    the engine loaded a drafter (``supports_draft=True``) and never disable drafting
+    mid-session based on runtime latency spikes, CUDA graph re-captures, long context,
+    ``temperature > 0``, ``PLE_MMAP``, or unwarmed probing.  Startup VRAM safety
+    planning in ``qwen4_gpu_plan.py`` determines drafter eligibility before engine
+    creation.
+
+    All exact per-step correctness guards are enforced in :meth:`decide`
+    (``mode == "off"``, forced tokens, active constraints, unsupported drafter,
+    stochastic sampling without native speculative sampling support, near output or
+    context limit, ``thinking_budget`` proximity, and zero draft depth).
     """
 
     def __init__(
@@ -207,6 +210,7 @@ class AdaptiveCostDraftPolicy:
         self._draft_block_size: int = max(0, int(draft_block_size))
         self._supports_spec_sampling: bool = bool(supports_spec_sampling)
         self._min_baseline_ms: float = float(min_baseline_ms)
+        # Legacy constructor arguments retained for API compatibility (runtime latency auto-off removed).
         self._min_measured_passes: int = max(1, int(min_measured_passes))
         self._slowdown_ratio: float = float(slowdown_ratio)
         self._unwarmed_probe_ms: float = float(unwarmed_probe_ms)
@@ -214,12 +218,6 @@ class AdaptiveCostDraftPolicy:
         # Session-wide state (persists across turns and engine resets).
         self._baseline_step_ms: Optional[float] = None
         self._spec_graph_warmed: bool = False
-        self._spec_measured_passes: int = 0
-        self._spec_measured_tokens: int = 0
-        self._spec_measured_ms: float = 0.0
-        self._auto_spec_disabled: bool = False
-        self._auto_spec_fallback_noted: bool = False
-        self._auto_spec_eff_ms_per_tok: Optional[float] = None
 
         # Per-turn state (reset by begin_turn).
         self._adapter: Any = None
@@ -227,11 +225,6 @@ class AdaptiveCostDraftPolicy:
         self._draft_passes: int = 0
         self._draft_proposed: int = 0
         self._draft_accepted: int = 0
-        self._req_spec_passes: int = 0
-        self._req_spec_tokens: int = 0
-        self._req_spec_ms: float = 0.0
-        self._unwarmed_probe_rem: int = 0
-        self._unwarmed_probe_samples: List[float] = []
 
     @property
     def baseline_step_ms(self) -> Optional[float]:
@@ -243,11 +236,13 @@ class AdaptiveCostDraftPolicy:
 
     @property
     def auto_spec_disabled(self) -> bool:
-        return self._auto_spec_disabled
+        """Always ``False``: runtime latency-based auto-disable has been removed."""
+        return False
 
     @auto_spec_disabled.setter
     def auto_spec_disabled(self, value: bool) -> None:
-        self._auto_spec_disabled = bool(value)
+        # Retained as a no-op for backward compatibility; runtime auto-disable is permanently removed.
+        return None
 
     @property
     def spec_graph_warmed(self) -> bool:
@@ -261,7 +256,8 @@ class AdaptiveCostDraftPolicy:
 
     @property
     def is_probing(self) -> bool:
-        return self._unwarmed_probe_rem > 0
+        """Always ``False``: runtime unwarmed T=1 probing has been removed."""
+        return False
 
     @property
     def draft_passes(self) -> int:
@@ -313,22 +309,6 @@ class AdaptiveCostDraftPolicy:
             samples.append(dt_ms)
         return self.record_warmup_samples(samples)
 
-    def _trigger_fallback(self, eff_ms_per_tok: float, baseline_ms: float) -> None:
-        """Disable auto speculative drafting for the remainder of the session and emit a one-time note."""
-        self._auto_spec_disabled = True
-        self._auto_spec_eff_ms_per_tok = float(eff_ms_per_tok)
-        if not self._auto_spec_fallback_noted:
-            self._auto_spec_fallback_noted = True
-            msg = (
-                f"note: auto-disabled {self._draft_mode_name} drafter for this session "
-                f"({eff_ms_per_tok:.1f} ms/tok > {baseline_ms:.1f} ms/tok single-step; "
-                f"likely GPU VRAM spill — pass --draft on to force)."
-            )
-            if self._say is not None:
-                self._say(msg)
-            else:
-                print(msg, file=sys.stderr, flush=True)
-
     def begin_turn(self, adapter: "EngineAdapter", params: "ChatParams") -> None:
         self._adapter = adapter
         caps = getattr(adapter, "caps", None)
@@ -362,11 +342,6 @@ class AdaptiveCostDraftPolicy:
         self._draft_passes = 0
         self._draft_proposed = 0
         self._draft_accepted = 0
-        self._req_spec_passes = 0
-        self._req_spec_tokens = 0
-        self._req_spec_ms = 0.0
-        self._unwarmed_probe_rem = 0
-        self._unwarmed_probe_samples.clear()
 
     def decide(
         self,
@@ -391,10 +366,6 @@ class AdaptiveCostDraftPolicy:
             return DraftDecision(False, 0, False, "unsupported")
         if temperature > 0.0 and not self._supports_spec_sampling:
             return DraftDecision(False, 0, False, "stochastic_unsupported")
-        if self.mode == "auto" and self._auto_spec_disabled:
-            return DraftDecision(False, 0, False, "auto_disabled")
-        if self._unwarmed_probe_rem > 0:
-            return DraftDecision(False, 0, True, "unwarmed_probe")
         if rem_tokens < 2 or ctx_rem < 2:
             return DraftDecision(False, 0, False, "near_limit")
         bs = self._draft_block_size
@@ -408,20 +379,7 @@ class AdaptiveCostDraftPolicy:
         return DraftDecision(True, max_d, False, "ok")
 
     def on_plain_step(self, elapsed_ms: float, *, pos: int) -> None:
-        if self._unwarmed_probe_rem <= 0:
-            return
-        # Step 1 of the 3-step probe (rem == 3) is discarded for T=1 CUDA graph capture;
-        # steps 2 and 3 (rem == 2, 1) are recorded and their min becomes the baseline.
-        if self._unwarmed_probe_rem <= 2:
-            self._unwarmed_probe_samples.append(float(elapsed_ms))
-        self._unwarmed_probe_rem -= 1
-        if self._unwarmed_probe_rem == 0 and self._unwarmed_probe_samples:
-            probe_ms = min(self._unwarmed_probe_samples)
-            if probe_ms >= self._min_baseline_ms:
-                self._baseline_step_ms = probe_ms
-                eff_ms_per_tok = self._req_spec_ms / max(1, self._req_spec_tokens)
-                if eff_ms_per_tok > probe_ms * self._slowdown_ratio:
-                    self._trigger_fallback(eff_ms_per_tok, probe_ms)
+        return None
 
     def on_draft_burst(self, burst: "DraftBurst", *, pos: int, was_graph_warm: bool, is_probe: bool) -> None:
         if not was_graph_warm:
@@ -437,60 +395,19 @@ class AdaptiveCostDraftPolicy:
         self._draft_proposed += int(burst.draft_proposed)
         self._draft_accepted += int(burst.draft_accepted)
 
-        # First pass is excluded from cost-model measurement (verify/commit CUDA graph capture).
-        if not was_graph_warm or self.mode != "auto" or self._auto_spec_disabled:
-            return
-        n_pass_toks = len(burst.emitted)
-        if n_pass_toks <= 0:
-            return
-
-        dt_sd_ms = float(burst.elapsed_ms)
-        self._req_spec_passes += 1
-        self._req_spec_tokens += n_pass_toks
-        self._req_spec_ms += dt_sd_ms
-        if self._spec_measured_passes >= 8:
-            self._spec_measured_passes //= 2
-            self._spec_measured_tokens = max(1, self._spec_measured_tokens // 2)
-            self._spec_measured_ms *= 0.5
-        self._spec_measured_passes += 1
-        self._spec_measured_tokens += n_pass_toks
-        self._spec_measured_ms += dt_sd_ms
-
-        if self._baseline_step_ms is not None and self._baseline_step_ms >= self._min_baseline_ms:
-            eff_ms_per_tok: Optional[float] = None
-            if self._req_spec_passes >= self._min_measured_passes:
-                eff_ms_per_tok = self._req_spec_ms / max(1, self._req_spec_tokens)
-            elif self._spec_measured_passes >= self._min_measured_passes:
-                eff_ms_per_tok = self._spec_measured_ms / max(1, self._spec_measured_tokens)
-            if eff_ms_per_tok is not None and eff_ms_per_tok > self._baseline_step_ms * self._slowdown_ratio:
-                self._trigger_fallback(eff_ms_per_tok, self._baseline_step_ms)
-        elif self._req_spec_passes >= self._min_measured_passes and self._unwarmed_probe_rem == 0:
-            eff_unwarmed = self._req_spec_ms / max(1, self._req_spec_tokens)
-            if eff_unwarmed >= self._unwarmed_probe_ms:
-                self._unwarmed_probe_rem = AUTO_DRAFT_UNWARMED_PROBE_STEPS
-                self._unwarmed_probe_samples.clear()
-
     def on_reset(self) -> None:
-        # Session-wide baseline and auto-disable decision survive engine resets.
         return None
 
     def on_truncate(self, pos: int) -> None:
         return None
 
     def telemetry(self, total_tokens: int, total_passes: int) -> Optional[Dict[str, Any]]:
-        if self._draft_passes > 0 or (self._auto_spec_disabled and self._can_spec and self.mode == "auto"):
-            spec_info: Dict[str, Any] = {
+        if self._draft_passes > 0:
+            return {
                 "draft_mode": self._draft_mode_name,
                 "draft_passes": self._draft_passes,
                 "tokens_per_pass": round(int(total_tokens) / max(1, int(total_passes)), 3),
             }
-            if self._auto_spec_disabled and self.mode == "auto":
-                spec_info["auto_fallback"] = True
-                if self._auto_spec_eff_ms_per_tok is not None:
-                    spec_info["eff_ms_per_tok"] = round(self._auto_spec_eff_ms_per_tok, 3)
-                if self._baseline_step_ms is not None:
-                    spec_info["baseline_ms_per_tok"] = round(self._baseline_step_ms, 3)
-            return spec_info
         return None
 
 

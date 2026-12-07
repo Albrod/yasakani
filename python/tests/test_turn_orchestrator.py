@@ -1808,16 +1808,16 @@ class TurnOrchestratorTokenStepTests(unittest.TestCase):
         self.assertEqual(usage_rf.finish, "stop")
         self.assertEqual(eng_rf.end_logits_calls, 1)
 
-        # 2. AdaptiveCostDraftPolicy live inside TurnOrchestrator with virtual clock auto-disables slow drafter
+        # 2. AdaptiveCostDraftPolicy("auto") live inside TurnOrchestrator NEVER disables DFlash2 on slow passes
         clk = _VirtualClock()
         notes: List[str] = []
         pol = AdaptiveCostDraftPolicy("auto", draft_block_size=2, say=notes.append, clock=clk)
         pol.record_warmup_step_ms(10.0)
-        # 1 capture pass + 4 slow passes (2 tokens @ 60 ms = 30 ms/tok > 11.5 ms/tok) -> auto-disables!
-        bursts = [[tok_a, tok_a]] * 8
+        # Slow passes (2 tokens @ 60 ms = 30 ms/tok >> 10 ms single-step) across 2 turns must keep DFlash2 active!
+        bursts = [[tok_a, tok_a]] * 16
         eng_ac = _FakeQwen4Engine(
             fmt,
-            script=[tok_a] * 30 + [fmt.im_end],
+            script=[tok_a] * 60 + [fmt.im_end],
             draft_bursts=bursts,
             draft_block_size=2,
             clock=clk,
@@ -1833,21 +1833,34 @@ class TurnOrchestratorTokenStepTests(unittest.TestCase):
             min_output_room=0,
             min_tool_output_room=0,
         )
-        usage_ac = orch_ac.run(
-            ChatParams(
-                messages=[{"role": "user", "content": "hi"}],
-                max_tokens=16,
-                temperature=0.0,
-                template_kwargs={"enable_thinking": False},
-            ),
-            lambda k, v: None,
+        p_ac = ChatParams(
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            temperature=0.0,
+            template_kwargs={"enable_thinking": False},
         )
-        self.assertTrue(pol.auto_spec_disabled)
-        self.assertEqual(len(notes), 1)
+        usage_ac = orch_ac.run(p_ac, lambda k, v: None)
+        self.assertFalse(pol.auto_spec_disabled)
+        self.assertEqual(notes, [])
         self.assertIsNotNone(usage_ac.spec)
         assert usage_ac.spec is not None
-        self.assertIs(usage_ac.spec["auto_fallback"], True)
-        self.assertEqual(usage_ac.spec["draft_passes"], 5)
+        self.assertNotIn("auto_fallback", usage_ac.spec)
+        # 1 prefill token + 7 draft passes * 2 tokens = 15 tokens, then 1 final near_limit step() -> 16 tokens
+        self.assertEqual(usage_ac.spec["draft_passes"], 7)
+        self.assertEqual(len(eng_ac.step_calls), 1)
+        self.assertEqual(usage_ac.completion_tokens, 16)
+
+        # Turn 2 on the same session continues using step_draft for all 7 eligible passes
+        eng_ac.reset()
+        usage_ac2 = orch_ac.run(p_ac, lambda k, v: None)
+        self.assertFalse(pol.auto_spec_disabled)
+        self.assertEqual(notes, [])
+        self.assertIsNotNone(usage_ac2.spec)
+        assert usage_ac2.spec is not None
+        self.assertNotIn("auto_fallback", usage_ac2.spec)
+        self.assertEqual(usage_ac2.spec["draft_passes"], 7)
+        self.assertEqual(len(eng_ac.step_calls), 2)
+        self.assertEqual(usage_ac2.completion_tokens, 16)
 
     def test_ink2_mid_burst_inject_and_constraint_rollback_sync(self) -> None:
         fmt = _FakeInk2Formatter()

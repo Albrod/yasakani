@@ -908,8 +908,6 @@ def cmd_bench(args) -> int:
         )
         if u.draft_n > 0:
             row.update(draft_n=u.draft_n, draft_n_accepted=u.draft_n_accepted)
-        if isinstance(u.spec, dict) and u.spec.get("auto_fallback"):
-            row["draft_auto_fallback"] = True
         return row
 
     def _row_printer(row: dict) -> str:

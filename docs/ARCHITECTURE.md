@@ -36,7 +36,7 @@ All four supported model families run through a single model-agnostic inference 
   - [`adapter.py`](../python/yasakani/core/adapter.py): `EngineAdapter`, `EngineCaps`, `PrefillResult`, `DraftBurst`, and `BatchGenResult` abstracting `batch_poll` and `token_step` native engines.
   - [`sampler.py`](../python/yasakani/core/sampler.py): `UnifiedSampler`, `SamplingConfig`, and `AllowSet` (deterministic PCG64 seek, allow/ban/suppress masks, NaN-safe fallbacks).
   - [`image_cache.py`](../python/yasakani/core/image_cache.py): `UnifiedImageCache` (byte-budget LRU + atomic disk cache for encoded visual feature arrays).
-  - [`draft_policy.py`](../python/yasakani/core/draft_policy.py): `DraftPolicy`, `NullDraftPolicy`, `NativeBatchDraftPolicy`, and `AdaptiveCostDraftPolicy`.
+  - [`draft_policy.py`](../python/yasakani/core/draft_policy.py): `DraftPolicy`, `NullDraftPolicy`, `NativeBatchDraftPolicy`, and `AdaptiveCostDraftPolicy` (deterministic step-level correctness guards and telemetry; both `auto` and `on` keep loaded DFlash2 enabled throughout the session with no runtime latency-based auto-disable).
   - [`pipeline.py`](../python/yasakani/core/pipeline.py): `TokenPipeline` (canonical 7-stage token consumption pipeline shared across all execution modes).
   - [`orchestrator.py`](../python/yasakani/core/orchestrator.py): `TurnOrchestrator` implementing the unified 12-transition-stage finite state machine (`TurnState`: `S0_INIT` → `S1_PREPARE` → `S2_PREFILL` → `S3_THINK_FREE` → `S4_THINK_BRIDGE` → `S5_ANSWER_FREE` → `S6_CONSTRAINED` → `S7_TOOL_FALLBACK` → `S8_TOOL_INLINE_CONSTRAINED` → `S9_ROLLBACK_SYNC` → `S10_FLUSH` → `S11_FINALIZE` → `S12_DONE`).
 - **Declarative model families (`python/yasakani/families/`)**:
@@ -49,7 +49,7 @@ All four supported model families run through a single model-agnostic inference 
 ### 2.2 Data-Driven Catalog & Universal Resource Planning
 
 - **Single source of truth**: [`models_catalog.json`](../python/yasakani/models_catalog.json) and [`models_catalog.py`](../python/yasakani/models_catalog.py) store canonical model definitions, Hugging Face asset revisions/hashes, memory constants, and projection builders shared across runtime planning, Quickstart, and `chat.html`.
-- **Universal VRAM / Host-RAM planner**: [`resource_plan.py`](../python/yasakani/resource_plan.py) consolidates all five context-budgeting paths (Qwen3.8 single-stream, Qwen3.8 `--parallel N`, Gemma 4 31B, Inkling-2 converted/HF, and Qwen4-35B-A3B MoE with Host-RAM PLE tiers and 16 GB WDDM Auto-Draft protection) onto `vram_budget_fit` and `solve_ple_tier`, with generalized `TP=N` asymmetric-rank support and NVIDIA RTX Spark / DGX Spark (`sm_121`) unified-memory awareness. [`gpu.py`](../python/yasakani/gpu.py) and [`qwen4_gpu_plan.py`](../python/yasakani/qwen4_gpu_plan.py) expose compatible facades over this planner.
+- **Universal VRAM / Host-RAM planner**: [`resource_plan.py`](../python/yasakani/resource_plan.py) consolidates all five context-budgeting paths (Qwen3.8 single-stream, Qwen3.8 `--parallel N`, Gemma 4 31B, Inkling-2 converted/HF, and Qwen4-35B-A3B MoE with Host-RAM PLE tiers and startup 16 GB WDDM Auto-Draft VRAM protection) onto `vram_budget_fit` and `solve_ple_tier`, with generalized `TP=N` asymmetric-rank support and NVIDIA RTX Spark / DGX Spark (`sm_121`) unified-memory awareness. [`gpu.py`](../python/yasakani/gpu.py) and [`qwen4_gpu_plan.py`](../python/yasakani/qwen4_gpu_plan.py) expose compatible facades over this planner.
 
 ### 2.3 Unified CLI, HTTP API Dialects & Generalized Multi-Stream Scheduler
 

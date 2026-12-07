@@ -1528,6 +1528,7 @@ class Qwen4Runner:
 
     @property
     def _auto_spec_disabled(self) -> bool:
+        """Always ``False``: runtime latency-based auto-disable was removed (retained for compatibility)."""
         return self._draft_policy.auto_spec_disabled
 
     @_auto_spec_disabled.setter
