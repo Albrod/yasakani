@@ -17,6 +17,53 @@
 namespace yskn_q4 {
 namespace {
 
+// YSKN_Q4_VRAM_TRACE=1: one stderr line per device allocation of the engine (phase tag, bytes asked, free/total from
+// cudaMemGetInfo before and after), a line at each load phase, and the name of the reservation that failed when one
+// does.  Off (the default) the allocation path is the same as before: no cudaMemGetInfo, no output.
+bool vram_trace_on() {
+  static const bool on = [] {
+    const char* v = std::getenv("YSKN_Q4_VRAM_TRACE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return on;
+}
+const char* g_vram_phase = "init";
+size_t g_vram_phase_bytes = 0;
+size_t g_vram_n = 0;
+std::string g_vram_tag;  // the tensor / buffer the next alloc_gpu belongs to (set by the upload helpers)
+struct VramTag {  // scoped name for the trace
+  std::string prev;
+  explicit VramTag(const std::string& n) : prev(g_vram_tag) { if (vram_trace_on()) g_vram_tag = n; }
+  ~VramTag() { if (vram_trace_on()) g_vram_tag = prev; }
+};
+
+void vram_trace_phase(const char* phase, size_t engine_bytes) {
+  if (!vram_trace_on()) return;
+  size_t fr = 0, tot = 0;
+  (void) cudaMemGetInfo(&fr, &tot);
+  std::fprintf(stderr, "[q4-vram] phase %-12s done: %8.2f MiB in this phase | engine counter %9.2f MiB | free %9.2f / %9.2f MiB\n",
+               g_vram_phase, double(g_vram_phase_bytes) / 1048576.0, double(engine_bytes) / 1048576.0,
+               double(fr) / 1048576.0, double(tot) / 1048576.0);
+  g_vram_phase = phase;
+  g_vram_phase_bytes = 0;
+}
+
+// cudaMalloc with the trace above.  `what` names the reservation in the trace and in the error.
+cudaError_t traced_malloc(void** p, size_t sz, const char* what) {
+  if (!vram_trace_on()) return cudaMalloc(p, sz);
+  size_t f0 = 0, tot = 0, f1 = 0;
+  (void) cudaMemGetInfo(&f0, &tot);
+  const cudaError_t e = cudaMalloc(p, sz);
+  (void) cudaMemGetInfo(&f1, &tot);
+  ++g_vram_n;
+  if (e == cudaSuccess) g_vram_phase_bytes += sz;
+  if (e != cudaSuccess || sz >= (1u << 20) || std::getenv("YSKN_Q4_VRAM_TRACE_ALL") != nullptr)
+    std::fprintf(stderr, "[q4-vram] #%zu %-12s %-28s %10.3f MiB | free %9.2f -> %9.2f MiB%s\n", g_vram_n, g_vram_phase,
+                 what ? what : "?", double(sz) / 1048576.0, double(f0) / 1048576.0, double(f1) / 1048576.0,
+                 e == cudaSuccess ? "" : "  <-- FAILED");
+  return e;
+}
+
 inline void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess) {
 #if defined(YSKN_HIP) || defined(__HIP_PLATFORM_AMD__)
@@ -253,13 +300,19 @@ inline DFlashWeight to_dflash_weight(const Q4Weight& w) {
 void* EngineQwen4::alloc_gpu(size_t bytes) {
   void* p = nullptr;
   const size_t sz = std::max<size_t>(bytes, 256);
-  ck(cudaMalloc(&p, sz), "cudaMalloc");
+  const char* what = g_vram_tag.empty() ? "buffer" : g_vram_tag.c_str();
+  const cudaError_t e = traced_malloc(&p, sz, what);
+  if (e != cudaSuccess && vram_trace_on())
+    throw std::runtime_error(std::string("CUDA error in cudaMalloc (") + what + ", " + std::to_string(sz) + " B, phase " +
+                             g_vram_phase + "): " + cudaGetErrorString(e));
+  ck(e, "cudaMalloc");
   gpu_allocs_.push_back(p);
   vram_alloc_ += sz;
   return p;
 }
 
 float* EngineQwen4::upload_f32(const Yqk4Container& c, const std::string& name) {
+  VramTag vt(name);
   const auto& e = c.entry(name);
   float* p = static_cast<float*>(alloc_gpu(e.bytes));
   ck(q4_h2d_staged(p, c.ptr(name), e.bytes), name.c_str());
@@ -281,7 +334,8 @@ float* EngineQwen4::upload_f16_as_tau(const Yqk4Container& c, const std::string&
   const auto& e = c.entry(sc_name);
   const size_t count = e.bytes / sizeof(uint16_t);
   uint16_t* tmp = nullptr;
-  ck(cudaMalloc(&tmp, std::max<size_t>(e.bytes, 256)), "tmp f16 sc");
+  VramTag vt(sc_name + "->tau");
+  ck(traced_malloc(reinterpret_cast<void**>(&tmp), std::max<size_t>(e.bytes, 256), "tmp f16 sc"), "tmp f16 sc");
   // Copy on the same stream as the kernel that reads it: a cudaMemcpy from pageable (mmapped) memory may return
   // before the DMA completes, and st_ is non-blocking, so it is not ordered after the legacy-stream copy.
   ck(q4_h2d_staged(tmp, c.ptr(sc_name), e.bytes, st_), sc_name.c_str());
@@ -293,6 +347,7 @@ float* EngineQwen4::upload_f16_as_tau(const Yqk4Container& c, const std::string&
 }
 
 Q4Weight EngineQwen4::upload_linear(const Yqk4Container& c, const std::string& name, bool has_rot_out) {
+  VramTag vt(name);
   Q4Weight w{};
   if (c.has(name)) {
     const auto& e = c.entry(name);
@@ -408,6 +463,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   reset_token_history(0);
   ck(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "streamCreate");
   ck(cudaStreamCreateWithFlags(&st_ple_, cudaStreamNonBlocking), "streamCreate PLE");
+  vram_trace_phase("luts+ple", vram_bytes());  // free here = after the CUDA context and the two streams
   ck(cudaEventCreateWithFlags(&ev_ple_start_, cudaEventDisableTiming), "ev_ple_start");
   ck(cudaEventCreateWithFlags(&ev_ple_done_, cudaEventDisableTiming), "ev_ple_done");
   int cur_dev = 0;
@@ -628,6 +684,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   }
   d_ple_ctx2_ = static_cast<int32_t*>(alloc_gpu(2 * sizeof(int32_t)));
 
+  vram_trace_phase("embed+head", vram_bytes());
   embed_ = upload_linear(c, "embed", /*has_rot_out=*/false);
   lm_head_ = upload_linear(c, "lm_head", /*has_rot_out=*/false);
   final_hc_norm_ = upload_f32(c, "final_hc.norm");
@@ -695,9 +752,27 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   n_gdn_total_ = n_gdn_base_ + n_loop_extra * core_gdn;
   n_qsa_total_ = n_qsa_base_ + n_loop_extra * core_qsa;
 
+  vram_trace_phase("gdn-state", vram_bytes());
+  { VramTag vt("gdn_S_pool+conv_pool");
   d_gdn_S_pool_ = static_cast<float*>(alloc_gpu(size_t(n_gdn_total_) * 32ull * 128 * 128 * sizeof(float)));
   d_gdn_conv_pool_ = static_cast<float*>(alloc_gpu(size_t(n_gdn_total_) * 8192ull * 3 * sizeof(float)));
+  }
+  vram_trace_phase("layers", vram_bytes());
 
+  if (const char* he = std::getenv("YSKN_Q4_HOST_EXPERT_LAYERS")) {
+    char* end = nullptr;
+    const long v = std::strtol(he, &end, 10);
+    if (end == he || *end != '\0' || v < 0 || v > L_) {
+      throw std::runtime_error(std::string("YSKN_Q4_HOST_EXPERT_LAYERS must be an integer in [0, ") + std::to_string(L_) +
+                               "], got '" + he + "'");
+    }
+    host_expert_layers_ = int(v);
+  }
+  if (host_expert_layers_ > 0) {
+    std::printf("[EngineQwen4] host expert layers: the routed-expert codes of layers %d..%d go to pinned mapped host RAM "
+                "(YSKN_Q4_HOST_EXPERT_LAYERS=%d)\n", L_ - host_expert_layers_, L_ - 1, host_expert_layers_);
+    std::fflush(stdout);
+  }
   layers_.resize(L_);
   const int max_groups = (max_ctx_ + 3) / 4;
   int gi = 0, qi = 0;
@@ -789,10 +864,36 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     lw.sh_gate = upload_f32(c, p + "sh.gate");
 
     auto up_raw = [&](const std::string& n) -> void* {
+      VramTag vt(n);
       const auto& e = c.entry(n);
       void* d = alloc_gpu(e.bytes);
       ck(q4_h2d_staged(d, c.ptr(n), e.bytes), n.c_str());
       return d;
+    };
+    const bool host_experts = host_expert_layers_ > 0 && i >= L_ - host_expert_layers_;
+    // Same bytes, same layout, one allocation per tensor (page-aligned base, like cudaMalloc's); only the residence changes.
+    auto up_host = [&](const std::string& n) -> void* {
+      const auto& e = c.entry(n);
+      const size_t sz = std::max<size_t>(e.bytes, 256);
+      void* hp = nullptr;
+      cudaError_t ae = cudaHostAlloc(&hp, sz, cudaHostAllocMapped);
+      if (ae != cudaSuccess) {
+        (void)cudaGetLastError();
+        throw std::runtime_error("YSKN_Q4_HOST_EXPERT_LAYERS: cudaHostAlloc(" + std::to_string(sz) + " B) for " + n +
+                                 " failed (" + cudaGetErrorString(ae) + "); " + std::to_string(host_expert_bytes_ >> 20) +
+                                 " MiB were already pinned.  Lower the value, free host RAM or raise the memlock limit.");
+      }
+      host_expert_allocs_.p.push_back(hp);  // freed by the destructor even if the next step throws
+      std::memcpy(hp, c.ptr(n), e.bytes);
+      void* dp = nullptr;
+      cudaError_t ge = cudaHostGetDevicePointer(&dp, hp, 0);
+      if (ge != cudaSuccess || !dp) {
+        (void)cudaGetLastError();
+        throw std::runtime_error("YSKN_Q4_HOST_EXPERT_LAYERS: cudaHostGetDevicePointer for " + n + " failed (" +
+                                 cudaGetErrorString(ge) + ")");
+      }
+      host_expert_bytes_ += sz;
+      return dp;
     };
 
     if (c.has(p + "moe.w13.lno")) {
@@ -817,11 +918,11 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       lw.moe_lnord.E = 256;
       lw.moe_lnord.H = H_;
       lw.moe_lnord.I = 512;
-      lw.moe_lnord.w13_lno = static_cast<const uint4*>(up_raw(p + "moe.w13.lno"));
+      lw.moe_lnord.w13_lno = static_cast<const uint4*>(host_experts ? up_host(p + "moe.w13.lno") : up_raw(p + "moe.w13.lno"));
       lw.moe_lnord.w13_lut8 = d_lnord_lut8_[ki13];
       lw.moe_lnord.w13_lut_stride = 0;
       lw.moe_lnord.w13_tau = upload_f16_as_tau(c, p + "moe.w13.sc", lnord_gamma_[ki13]);
-      lw.moe_lnord.w2_lno = static_cast<const uint4*>(up_raw(p + "moe.w2.lno"));
+      lw.moe_lnord.w2_lno = static_cast<const uint4*>(host_experts ? up_host(p + "moe.w2.lno") : up_raw(p + "moe.w2.lno"));
       lw.moe_lnord.w2_lut8 = d_lnord_lut8_[ki2];
       lw.moe_lnord.w2_lut_stride = 0;
       lw.moe_lnord.w2_tau = upload_f16_as_tau(c, p + "moe.w2.sc", lnord_gamma_[ki2]);
@@ -888,6 +989,13 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     }
   }
 
+  if (host_expert_layers_ > 0) {
+    std::printf("[EngineQwen4] host expert layers: %d, %.1f MiB of expert codes in pinned mapped host RAM (not in VRAM)\n",
+                host_expert_layers_, double(host_expert_bytes_) / 1048576.0);
+    std::fflush(stdout);
+  }
+  vram_trace_phase("activations", vram_bytes());
+  VramTag vt_act("activations(kTmax)");
   d_ids_ = static_cast<int32_t*>(alloc_gpu(kTmax * sizeof(int32_t)));
   d_pos0_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
   d_tok_out_ = static_cast<int32_t*>(alloc_gpu(sizeof(int32_t)));
@@ -964,6 +1072,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   d_q8_qx_tmp_ = static_cast<int32_t*>(alloc_gpu(size_t(kTmax) * 1024 * sizeof(int32_t)));
   d_q8_xsc_tmp_ = static_cast<float*>(alloc_gpu(size_t(kTmax) * 128 * sizeof(float)));
 
+  vram_trace_phase("workspaces", vram_bytes());
   ck(dt_ws_.allocate(16), "dt_ws_.allocate");
 #if defined(YSKN_HIP_RDNA4)
   ck(cudaEventCreateWithFlags(&ev_pf_chunk_[0], cudaEventDisableTiming), "ev_pf_chunk_0");
@@ -987,15 +1096,18 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     vram_alloc_ += 44ull * 1024 * 1024;
   }
 
+  vram_trace_phase("dflash2", vram_bytes());
   if (!dflash2_path.empty()) {
     load_dflash2(dflash2_path);
   }
+  vram_trace_phase("graphs/reset", vram_bytes());
 
   // Drain all legacy-stream (stream-0) weight/table uploads and workspace memsets
   // before non-blocking streams (`st_`, `st_ple_`) execute `reset()` or inference.
   ck(cudaStreamSynchronize(nullptr), "init legacy stream sync");
 
   reset();
+  vram_trace_phase("ready", vram_bytes());
   const char* head_s = lm_head_.dtype == DT_LNORD_K8 ? "LNORD-K8"
                        : (lm_head_.dtype == DT_NVFP4 ? "NVFP4"
                        : (lm_head_.dtype == DT_Q8_32 ? "Q8" : "BF16"));
@@ -1127,6 +1239,7 @@ void EngineQwen4::release_resources() noexcept {
     ev_pf_chunk_[1] = nullptr;
   }
 #endif
+  host_expert_allocs_.release();
   if (ev_ple_stage_done_) {
     (void)cudaEventDestroy(ev_ple_stage_done_);
     ev_ple_stage_done_ = nullptr;
