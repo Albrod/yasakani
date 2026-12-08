@@ -1056,7 +1056,7 @@ k_q4_moe_lnord_grouped(
 template <int K>
 __global__ void __launch_bounds__(128, 4)
 k_q4_moe_lnord_prefill_w13(
-    const uint4* __restrict__ lno_all,
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
     const uint16_t* __restrict__ lut8_all, int lut_stride,
     const float* __restrict__ tau_all,
     int32_t* __restrict__ slice_meta,
@@ -1136,8 +1136,8 @@ k_q4_moe_lnord_prefill_w13(
     }
     __syncthreads();
 
-    const uint4* sp = lno_all + static_cast<size_t>(e) * e_lno_stride
-                              + static_cast<size_t>(tile) * 8 * NU * 32 + lane;
+    const uint4* e_base = (eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_lno_stride);
+    const uint4* sp = e_base + static_cast<size_t>(tile) * 8 * NU * 32 + lane;
 #if defined(YSKN_HIP_RDNA4)
     if constexpr (K == 8) {
       const int r    = lane & 15;
@@ -1148,8 +1148,7 @@ k_q4_moe_lnord_prefill_w13(
       const int pl1  = pl0 + 1;
       const bool has_hi = (ng > 16);
 
-      const uint4* sp_blk = lno_all + static_cast<size_t>(e) * e_lno_stride
-                                    + static_cast<size_t>(tile) * 8 * 128;
+      const uint4* sp_blk = e_base + static_cast<size_t>(tile) * 8 * 128;
       auto load_blk = [&](const uint4* bp, uint4 (&dst)[4]) {
         dst[0] = lno_ldcs_u4(bp + u_off + 0  + pl0);
         dst[1] = lno_ldcs_u4(bp + u_off + 32 + pl0);
@@ -1616,7 +1615,7 @@ k_q4_moe_lnord_prefill_w13(
 template <int K>
 __global__ void __launch_bounds__(128, Q4_HAS_SM80 ? 4 : 3)
 k_q4_moe_lnord_prefill_w2(
-    const uint4* __restrict__ lno_all,
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
     const uint16_t* __restrict__ lut8_all, int lut_stride,
     const float* __restrict__ tau_all,
     const float* __restrict__ ew,        // [T*8]
@@ -1697,8 +1696,8 @@ k_q4_moe_lnord_prefill_w2(
     }
     __syncthreads();
 
-    const uint4* sp = lno_all + static_cast<size_t>(e) * e_lno_stride
-                              + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
+    const uint4* e_base = (eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_lno_stride);
+    const uint4* sp = e_base + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
 #if defined(YSKN_HIP_RDNA4)
     if constexpr (K == 8) {
       const int r    = lane & 15;
@@ -1709,8 +1708,7 @@ k_q4_moe_lnord_prefill_w2(
       const int pl1  = pl0 + 1;
       const bool has_hi = (ng > 16);
 
-      const uint4* sp_blk = lno_all + static_cast<size_t>(e) * e_lno_stride
-                                    + static_cast<size_t>(tile) * 2 * 128;
+      const uint4* sp_blk = e_base + static_cast<size_t>(tile) * 2 * 128;
       auto load_blk = [&](const uint4* bp, uint4 (&dst)[4]) {
         dst[0] = lno_ldcs_u4(bp + u_off + 0  + pl0);
         dst[1] = lno_ldcs_u4(bp + u_off + 32 + pl0);
@@ -4524,7 +4522,8 @@ __global__ void __launch_bounds__(UW * 64, 2)
 __global__ void __launch_bounds__(UW * 64, Q4_HAS_SM80 ? ((UW == 2) ? 6 : 3) : ((UW == 2) ? 4 : 2))
 #endif
 k_q4_moe_lnord_w13_direct_ks2(
-    const uint4* __restrict__ lno_all, const uint16_t* __restrict__ lut8_all, int lut_stride,
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
+    const uint16_t* __restrict__ lut8_all, int lut_stride,
     const float* __restrict__ tau_all,
     const uint4* __restrict__ sh_lno, const uint16_t* __restrict__ sh_lut8,
     const float* __restrict__ sh_tau,
@@ -4634,7 +4633,7 @@ k_q4_moe_lnord_w13_direct_ks2(
   const int pb = lb_ldca_i32(goff + ue);
   const int pe = lb_ldca_i32(goff + ue + 1);
   const float* tau_e = tau_all + static_cast<size_t>(e) * 1024;
-  const uint4* sp_blk = lno_all + static_cast<size_t>(e) * e_stride + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32;
+  const uint4* sp_blk = ((eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_stride)) + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32;
 
   constexpr int G_STEP = (K_MOE == 8) ? 16 : 8;
   for (int g0 = pb; g0 < pe; g0 += G_STEP) {
@@ -4773,7 +4772,7 @@ k_q4_moe_lnord_w13_direct_ks2(
     __syncthreads();
   }
 
-  const uint4* sp = lno_all + static_cast<size_t>(e) * e_stride + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
+  const uint4* sp = ((eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_stride)) + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictM8>(sp + 32 * u);
@@ -4986,7 +4985,8 @@ __global__ void __launch_bounds__(UW * 32, 2)
 __global__ void __launch_bounds__(UW * 32, Q4_HAS_SM80 ? ((UW == 8) ? 3 : ((UW == 2) ? 10 : 6)) : ((UW == 8) ? 2 : ((UW == 2) ? 8 : 4)))
 #endif
 k_q4_moe_lnord_w2_direct(
-    const uint4* __restrict__ lno_all, const uint16_t* __restrict__ lut8_all, int lut_stride,
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
+    const uint16_t* __restrict__ lut8_all, int lut_stride,
     const float* __restrict__ tau_all,
     const uint4* __restrict__ sh_lno, const uint16_t* __restrict__ sh_lut8,
     const float* __restrict__ sh_tau, const float* sh_g,
@@ -5077,7 +5077,7 @@ k_q4_moe_lnord_w2_direct(
   const int pb = lb_ldca_i32(goff + ue);
   const int pe = lb_ldca_i32(goff + ue + 1);
   const float* tau_e = tau_all + static_cast<size_t>(e) * 2048;
-  const uint4* sp_blk = lno_all + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32;
+  const uint4* sp_blk = ((eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_stride)) + static_cast<size_t>(tile) * 2 * NU * 32;
 
   constexpr int G_STEP = (K_MOE == 8) ? 16 : 8;
   for (int g0 = pb; g0 < pe; g0 += G_STEP) {
@@ -5162,7 +5162,7 @@ k_q4_moe_lnord_w2_direct(
     }
   }
 #else
-  const uint4* sp = lno_all + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
+  const uint4* sp = ((eptr != nullptr) ? eptr[e] : (lno_all + static_cast<size_t>(e) * e_stride)) + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<EvictM8>(sp + 32 * u);
@@ -5354,7 +5354,7 @@ inline void launch_lnord_w13_direct_impl(
   if constexpr (UsePDL) {
     lb_launch_pdl<16>(dim3(g_dir), dim3(128), 0, s,
                       k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 2, true, EvictM8>,
-                      W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+                      W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
                       sh_gu_lno, sh_gu_lut, sh_gu_tau,
                       ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
                       ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
@@ -5362,14 +5362,14 @@ inline void launch_lnord_w13_direct_impl(
 #if defined(YSKN_HIP_RDNA4)
     // RDNA 4: 4 tiles x 2 K-splits per 256-thread CTA (half the CTAs of the UW=2 grid).
     k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 4, false, EvictM8><<<g_dir / 2, 256, 0, s>>>(
-        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
         sh_gu_lno, sh_gu_lut, sh_gu_tau,
         ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
         ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
     return;
 #endif
     k_q4_moe_lnord_w13_direct_ks2<K_W13, K_SH, 2, false, EvictM8><<<g_dir, 128, 0, s>>>(
-        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
         sh_gu_lno, sh_gu_lut, sh_gu_tau,
         ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
         ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, T, K_top);
@@ -5408,7 +5408,7 @@ inline void launch_lnord_w2_direct_impl(
   if constexpr (UsePDL) {
     lb_launch_pdl<16>(dim3(g_dir), dim3(128), 0, s,
                       k_q4_moe_lnord_w2_direct<K_W2, K_SH, 4, true, EvictM8>,
-                      W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+                      W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
                       sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
                       ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
                       ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
@@ -5416,14 +5416,14 @@ inline void launch_lnord_w2_direct_impl(
 #if defined(YSKN_HIP_RDNA4)
     // RDNA 4: 8 tiles per 256-thread CTA (half the CTAs of the UW=4 grid).
     k_q4_moe_lnord_w2_direct<K_W2, K_SH, 8, false, EvictM8><<<g_dir / 2, 256, 0, s>>>(
-        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
         sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
         ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
         ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
     return;
 #endif
     k_q4_moe_lnord_w2_direct<K_W2, K_SH, 4, false, EvictM8><<<g_dir, 128, 0, s>>>(
-        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
         sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_ew,
         ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_gpairs,
         ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out, T, K_top);
@@ -5460,19 +5460,19 @@ inline void launch_lnord_prefill_w13(
   switch (k_w13) {
     case 8:
       k_q4_moe_lnord_prefill_w13<8><<<g_persist, 128, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
       break;
     case 6:
       k_q4_moe_lnord_prefill_w13<6><<<g_persist, 128, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
       break;
     case 4:
       k_q4_moe_lnord_prefill_w13<4><<<g_persist, 128, 0, s>>>(
-          W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+          W.w13_lno, W.w13_eptr_mt, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot, K_top);
       break;
@@ -5488,19 +5488,19 @@ inline void launch_lnord_prefill_w2(
   switch (k_w2) {
     case 8:
       k_q4_moe_lnord_prefill_w2<8><<<g_persist, 128, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
       break;
     case 6:
       k_q4_moe_lnord_prefill_w2<6><<<g_persist, 128, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
       break;
     case 4:
       k_q4_moe_lnord_prefill_w2<4><<<g_persist, 128, 0, s>>>(
-          W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
+          W.w2_lno, W.w2_eptr_mt, W.w2_lut8, W.w2_lut_stride, W.w2_tau, d_ew,
           slice_meta, slice_e, slice_g0, slice_ng, ws.d_gpairs,
           ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
       break;

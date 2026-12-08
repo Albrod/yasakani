@@ -1069,14 +1069,22 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     c.base2 = b2;
     c.n13 = n13;
     c.n2 = n2;
+    // Experimental: YSKN_Q4_EXPERT_CACHE_PREFILL=1 also lets the T > 1 kernels read the experts that are in a slot (read only).
+    bool xc_prefill = false;
+    if (const char* xp = std::getenv("YSKN_Q4_EXPERT_CACHE_PREFILL"); xp && std::atoi(xp) > 0) xc_prefill = true;
     for (int l = 0; l < c.M; ++l) {
       auto& mw = layers_[size_t(c.L0 + l)].moe_lnord;
       mw.w13_eptr = e13 + size_t(l) * 256;
       mw.w2_eptr = e2 + size_t(l) * 256;
+      if (xc_prefill) {
+        mw.w13_eptr_mt = mw.w13_eptr;
+        mw.w2_eptr_mt = mw.w2_eptr;
+      }
     }
     xcache_ = c;
-    std::printf("[EngineQwen4] expert cache: %d slots (%.1f MiB VRAM) for the last %d host layers (%d..%d), decode only%s\n",
-                c.S, double(pool_bytes) / 1048576.0, c.M, c.L0, L_ - 1, c.check ? ", invariant check ON" : "");
+    std::printf("[EngineQwen4] expert cache: %d slots (%.1f MiB VRAM) for the last %d host layers (%d..%d), %s%s\n",
+                c.S, double(pool_bytes) / 1048576.0, c.M, c.L0, L_ - 1,
+                xc_prefill ? "decode fills, prompt reads use the slots" : "decode only", c.check ? ", invariant check ON" : "");
     std::fflush(stdout);
   }
   vram_trace_phase("activations", vram_bytes());

@@ -171,6 +171,10 @@ struct Q4MoeLnordWeights {
   // read expert e's codes at w13_eptr[e] / w2_eptr[e] instead of w13_lno + e*stride (other paths still use the base).
   const uint4* const* w13_eptr = nullptr;
   const uint4* const* w2_eptr  = nullptr;
+  // Same tables for the T > 1 kernels (prompt reads, verify blocks). They only read the tables; nothing resolves or fills
+  // the cache when T > 1, so they see whatever decode left in the slots. nullptr = base pointer (default).
+  const uint4* const* w13_eptr_mt = nullptr;
+  const uint4* const* w2_eptr_mt  = nullptr;
 
   // Shared H512 rotation signs (+1 / -1 as int8_t)
   const int8_t* sg_in_w13  = nullptr; // [H=2048] REQUIRED (input rotation shared by all 8 experts!)
