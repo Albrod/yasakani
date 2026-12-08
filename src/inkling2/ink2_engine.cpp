@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #endif
 #if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+#include "../core/mapped_file.hpp"
 #include "../core/steer_hook.cuh"
 #endif
 #ifdef INK2_WITH_VISION
@@ -79,7 +80,7 @@ void ink2_make_tables(float* e4m3, float* exp2t) {
 
 namespace {
 
-std::string g_last_error;
+thread_local std::string g_last_error;
 
 double now_s() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -337,6 +338,11 @@ struct Engine {
   inkling2::Ink2PrefixCache prefix_cache_;
   std::vector<int32_t> live_tokens_;
   std::vector<uint64_t> live_vis_hash_;
+  uint64_t steer_hash_ = 0ull;
+  uint64_t drf_epoch_ = 0ull;
+  bool in_feed_many_ = false;
+  int just_prefilled_pos_ = 0;
+  int consec_feeds_ = 0;
   inkling2::tree::TreeGraphState tree_state_;
   float **d_tree_kh_ = nullptr, **d_tree_vh_ = nullptr, **d_tree_ah_ = nullptr, **d_tree_mh_ = nullptr;
   int *d_tree_kvw_ = nullptr, *d_tree_path_ = nullptr;
@@ -349,6 +355,30 @@ struct Engine {
   void drf_record_pending(int depth);
   void drf_free_graphs();
   void drf_destroy();
+  bool drf_has_pending() const noexcept;
+  inkling2::PrefixDrfDesc make_drf_desc() const noexcept;
+  void drf_reset_state();
+  inkling2::PrefixDFlashDesc make_dflash_desc() const noexcept {
+    inkling2::PrefixDFlashDesc out{};
+    if (!dflash_.active || !dflash_.taps[0] || dflash_.tap_rows <= 0) return out;
+    out.active = true;
+    for (int i = 0; i < 4; ++i) {
+      out.tap_ids[i] = dflash_.cfg.taps[i];
+      out.taps[i] = dflash_.taps[i];
+    }
+    out.tap_rows_cap = dflash_.tap_rows;
+    out.valid_rows = dflash_.valid_rows;
+    out.pass_start_pos = dflash_.pass_start_pos;
+    return out;
+  }
+  bool capture_prefix(int snap_pos, inkling2::PrefixSnapKind kind, int replace_unhit_pos = -1) {
+    if (!prefix_cache_.enabled() || tp_size != 1 || snap_pos <= 0 || !be) return false;
+    const inkling2::PrefixDrfDesc dd = make_drf_desc();
+    const inkling2::PrefixDFlashDesc dfd = make_dflash_desc();
+    return prefix_cache_.capture(snap_pos, kind, live_tokens_, live_vis_hash_, be->native_stream(),
+                                 steer_hash_, dd.active ? &dd : nullptr, dfd.active ? &dfd : nullptr,
+                                 replace_unhit_pos);
+  }
 
   ~Engine() {
 #ifdef INK2_WITH_CUDA
@@ -788,6 +818,17 @@ struct Engine {
       be->zero(V.mhist, (size_t)hr * H * 4);
       if (V.kv.tags) be->zero(V.kv.tags, (size_t)V.kv.hot_slots * sizeof(int));
     }
+    drf_reset_state();
+    if (dflash_.taps[0] && dflash_.tap_rows > 0) {
+      const size_t tbytes = (size_t)dflash_.tap_rows * (size_t)H * sizeof(float);
+      for (int i = 0; i < 4; ++i) {
+        if (dflash_.taps[i]) be->zero(dflash_.taps[i], tbytes);
+      }
+    }
+    dflash_.valid_rows = 0;
+    dflash_.pass_start_pos = 0;
+    just_prefilled_pos_ = 0;
+    consec_feeds_ = 0;
     pos = 0;
     live_tokens_.clear();
     live_vis_hash_.clear();
@@ -824,6 +865,14 @@ struct Engine {
       check_backend();
     }
     pos = n;
+    just_prefilled_pos_ = 0;
+    consec_feeds_ = 0;
+    if (n <= dflash_.pass_start_pos) {
+      dflash_.valid_rows = 0;
+      dflash_.pass_start_pos = n;
+    } else if (n < dflash_.pass_start_pos + dflash_.valid_rows) {
+      dflash_.valid_rows = n - dflash_.pass_start_pos;
+    }
     if ((int)live_tokens_.size() > n) live_tokens_.resize((size_t)n);
     if ((int)live_vis_hash_.size() > n) live_vis_hash_.resize((size_t)n);
     prefix_cache_.invalidate_after(n);
@@ -1849,7 +1898,7 @@ struct Engine {
       }
     }
     for (int i = c.loop_end; i < c.layers; ++i, ++vi) step_visit(vi, nullptr, nullptr);
-    if (!with_logits && !r0->drf) {
+    if (!with_logits && !r0->drf && !r0->dflash_.active) {
       r0->f2_flush();
       r1->f2_flush();
       return;
@@ -1862,6 +1911,19 @@ struct Engine {
     };
     run_final(r0, blocks0, hidden0);
     run_final(r1, blocks1, hidden1);
+    if (YSKN_UNLIKELY(r0->dflash_.active && r0->dflash_.taps[0])) {
+      const int nfloats = R * H;
+      const int grid = (nfloats + 255) / 256;
+      const int nv = (int)r0->visits.size();
+      for (int ti = 0; ti < 4; ++ti) {
+        const int tv = r0->dflash_.cfg.taps[ti];
+        const float* src = (tv >= 0 && tv < nv) ? r0->visits[tv].hid : r0->fh;
+        CopyF32Args ca{src, r0->dflash_.taps[ti], nfloats};
+        r0->run(KID_copy_f32, &ca, grid, 256, INK2_PROF_COPY);
+      }
+      r0->dflash_.pass_start_pos = r0->pos;
+      r0->dflash_.valid_rows = R;
+    }
     if (r0->drf) r0->drf_commit(R);
     if (!with_logits) return;
 
@@ -1946,6 +2008,8 @@ struct Engine {
         CopyF32Args ca{src, dflash_.taps[ti], nfloats};
         run(KID_copy_f32, &ca, grid, 256, INK2_PROF_COPY);
       }
+      dflash_.pass_start_pos = pos;
+      dflash_.valid_rows = R;
     }
     if (drf) drf_commit(R);  // drafter hook
     if (!with_logits) return;
@@ -2061,6 +2125,7 @@ struct Engine {
     }
     check_backend();
     if (tp_peer) tp_peer->check_backend();
+    const int pos0 = pos;
     const uint64_t vh = (img_row >= 0 && (size_t)img_row < img_row_hash_.size()) ? img_row_hash_[(size_t)img_row] : 0ull;
     if ((int)live_tokens_.size() == pos) {
       live_tokens_.push_back(token);
@@ -2073,6 +2138,21 @@ struct Engine {
     }
     ++pos;
     if (tp_peer) ++tp_peer->pos;
+    if (!in_feed_many_) {
+      const int prev_prefill = just_prefilled_pos_;
+      just_prefilled_pos_ = 0;
+      const int prev_feeds = consec_feeds_;
+      consec_feeds_ = with_logits ? 0 : (prev_feeds + 1);
+      if (prefix_cache_.enabled() && tp_size == 1) {
+        if (with_logits && prev_prefill > 0 && pos0 == prev_prefill && pos >= 16) {
+          capture_prefix(pos, inkling2::PrefixSnapKind::kPromptEnd, prev_prefill);
+        } else if (with_logits && prev_feeds >= 15 && pos >= 16) {
+          capture_prefix(pos, inkling2::PrefixSnapKind::kPromptEnd);
+        } else if (inkling2::is_ink2_turn_boundary(token)) {
+          capture_prefix(pos, inkling2::PrefixSnapKind::kEndMessage);
+        }
+      }
+    }
   }
 
   // One pass over R consecutive positions (R >= 2). img (may be NULL): per row -1 for text, else the
@@ -2083,6 +2163,8 @@ struct Engine {
     if (R < 2 || R > max_rows) fail(fmt("rows of a pass must be 2 .. %d", max_rows));
     if (with_logits && R > logit_rows) fail(fmt("at most %d rows with logits", logit_rows));
     if (pos + R > c.max_positions) fail(fmt("context full: %d positions", c.max_positions));
+    const int pos0 = pos;
+    const bool had_pending_drf = drf_has_pending();
     const int full_embed = tp_size > 1 ? c_full.embed_rows : c.embed_rows;
     for (int r = 0; r < R; ++r) {
       if (ids[r] < 0 || ids[r] >= full_embed) fail("token id out of range");
@@ -2092,7 +2174,8 @@ struct Engine {
     caps.clear();
     be->upload(st, st_host.data(), (size_t)R * sizeof(StepState));
     if (tp_peer) tp_peer->be->upload(tp_peer->st, st_host.data(), (size_t)R * sizeof(StepState));
-    const bool direct = (tp_size > 1) || !(use_graph && be->graph_supported()) || prof || bench_reps > 0 || (R > logit_rows && !with_logits);
+    const bool direct = (tp_size > 1) || !(use_graph && be->graph_supported()) || prof || cap_visit >= 0 || bench_reps > 0 ||
+                        (R > logit_rows && !with_logits);
     const int joint_key = drf ? drf_before_pass(R, joined_draft_graph && !direct && with_logits) : 0;
     if (prof) {
       be->sync();
@@ -2179,6 +2262,21 @@ struct Engine {
     }
     pos += R;
     if (tp_peer) tp_peer->pos += R;
+    if (!in_feed_many_) {
+      just_prefilled_pos_ = 0;
+      consec_feeds_ = 0;
+      if (!had_pending_drf && prefix_cache_.enabled() && tp_size == 1) {
+        if (!with_logits && pos >= 16) {
+          capture_prefix(pos, inkling2::PrefixSnapKind::kPromptEnd);
+        } else if (with_logits) {
+          for (int r = 0; r < R; ++r) {
+            if (inkling2::is_ink2_turn_boundary(ids[r])) {
+              capture_prefix(pos0 + r + 1, inkling2::PrefixSnapKind::kEndMessage);
+            }
+          }
+        }
+      }
+    }
   }
 
   // Prompt tokens: passes of `chunk` rows; any large remainder (> logit_rows) runs in a
@@ -2186,13 +2284,20 @@ struct Engine {
   // (<= logit_rows) use falling powers of two so small graphs stay reused.
   // img (may be NULL): the feature rows of image positions, -1 for text (checked by the caller).
   void feed_many(const int* ids, int n, const int* img = nullptr) {
+    if (!finalized) fail("feed_many before finalize");
     if (n < 0) fail("negative count");
+    if (n > 0 && !ids) fail("no token ids");
     if (pos + n > c.max_positions) fail(fmt("context full: %d positions", c.max_positions));
     if (YSKN_UNLIKELY(cancel_.is_cancelled())) {
       be->sync();
       if (tp_peer) tp_peer->be->sync();
       fail("cancelled");
     }
+    struct ScopedFeedMany {
+      bool& f;
+      explicit ScopedFeedMany(bool& b) : f(b) { f = true; }
+      ~ScopedFeedMany() { f = false; }
+    } scoped_fm(in_feed_many_);
     int i = 0;
     if (prefix_cache_.enabled() && pos == 0 && n > 0 && tp_size == 1) {
       std::vector<uint64_t> req_vh((size_t)n, 0ull);
@@ -2202,11 +2307,19 @@ struct Engine {
           if (ir >= 0 && (size_t)ir < img_row_hash_.size()) req_vh[(size_t)k] = img_row_hash_[(size_t)ir];
         }
       }
+      const inkling2::PrefixDrfDesc dd = make_drf_desc();
       const int slot = prefix_cache_.find_best_match(
-          reinterpret_cast<const int32_t*>(ids), n, req_vh.data(), n);
+          reinterpret_cast<const int32_t*>(ids), n, req_vh.data(), n, steer_hash_, dd.active, dd.epoch);
       if (slot >= 0) {
-        pos = prefix_cache_.restore(slot, live_tokens_, live_vis_hash_, be->native_stream());
+        const inkling2::PrefixDFlashDesc dfd = make_dflash_desc();
+        pos = prefix_cache_.restore(slot, live_tokens_, live_vis_hash_, be->native_stream(),
+                                    dd.active ? &dd : nullptr, dfd.active ? &dfd : nullptr,
+                                    &dflash_.valid_rows, &dflash_.pass_start_pos);
         i = pos;
+        if (i == n && dflash_.active && dflash_.taps[0] && dflash_.valid_rows == 0 && pos >= 1 && margin >= 1) {
+          truncate(pos - 1);
+          i = pos;
+        }
       } else {
         prefix_cache_.record_miss();
       }
@@ -2230,10 +2343,13 @@ struct Engine {
       else pass(ids + i, R, false, nullptr, nullptr, nullptr, img ? img + i : nullptr);
       i += R;
     }
-    if (prefix_cache_.enabled() && tp_size == 1 && pos > 0) {
-      prefix_cache_.capture(pos, inkling2::PrefixSnapKind::kPromptEnd,
-                            live_tokens_, live_vis_hash_, be->native_stream());
+    if (prefix_cache_.enabled() && tp_size == 1 && n > 0 && pos > 0) {
+      capture_prefix(pos, inkling2::PrefixSnapKind::kPromptEnd);
+      just_prefilled_pos_ = (pos >= 16) ? pos : 0;
+    } else {
+      just_prefilled_pos_ = 0;
     }
+    consec_feeds_ = 0;
   }
 };
 
@@ -2550,6 +2666,9 @@ INK2_API const char* ink2_last_error(void* h) { return h ? ((Engine*)h)->err.c_s
 
 INK2_API int ink2_set_tensor(void* h, const char* name, const void* data, long long nbytes) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (!name || !name[0]) fail("empty tensor name");
+  if (!data) fail(std::string("null tensor data: ") + name);
   if (e->finalized) fail("set_tensor after finalize");
   if (nbytes <= 0) fail(std::string("empty tensor ") + name);
   if (e->tp_size == 2 && e->tp_peer) {
@@ -2563,6 +2682,7 @@ INK2_API int ink2_set_tensor(void* h, const char* name, const void* data, long l
 
 INK2_API int ink2_finalize(void* h) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   e->finalize();
   if (e->tp_size == 2 && e->tp_peer) {
     e->tp_peer->finalize();
@@ -2583,6 +2703,7 @@ INK2_API int ink2_finalize(void* h) {
 
 INK2_API int ink2_reset(void* h) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   e->reset();
   std::fill(e->img_valid.begin(), e->img_valid.end(), (unsigned char)0);  // image rows must be written again
   std::fill(e->img_row_hash_.begin(), e->img_row_hash_.end(), 0ull);
@@ -2592,12 +2713,14 @@ INK2_API int ink2_reset(void* h) {
 
 INK2_API int ink2_step(void* h, int token, float* logits_out) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   e->step(token, logits_out, true);
   return 0;
   API_END
 }
 INK2_API int ink2_step_top1(void* h, int token, int* winner) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   if (!winner || !e->device_greedy) fail("step_top1 requires device_greedy and a destination");
   e->step(token, nullptr, true, winner);
   return 0;
@@ -2606,6 +2729,7 @@ INK2_API int ink2_step_top1(void* h, int token, int* winner) {
 
 INK2_API int ink2_feed(void* h, int token) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   e->step(token, nullptr, false);
   return 0;
   API_END
@@ -2613,6 +2737,8 @@ INK2_API int ink2_feed(void* h, int token) {
 
 INK2_API int ink2_feed_many(void* h, const int* ids, int n) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (n > 0 && !ids) fail("no token ids");
   e->feed_many(ids, n);
   return 0;
   API_END
@@ -2620,6 +2746,9 @@ INK2_API int ink2_feed_many(void* h, const int* ids, int n) {
 
 INK2_API int ink2_step_many(void* h, const int* ids, int n, float* logits_out, int* argmax_out, float* max_out) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (n < 1) fail("step_many needs at least 1 row");
+  if (!ids) fail("no token ids");
   if (n == 1) {  // one row: the single step (bit for bit the same results)
     float* lo = logits_out ? logits_out : e->logits_host.data();
     e->step(ids[0], lo, true);
@@ -2638,20 +2767,30 @@ INK2_API int ink2_step_many(void* h, const int* ids, int n, float* logits_out, i
 
 INK2_API int ink2_truncate(void* h, int n_positions) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   e->truncate(n_positions);
   return 0;
   API_END
 }
 
-INK2_API int ink2_position(void* h) { return ((Engine*)h)->pos; }
+INK2_API int ink2_position(void* h) {
+  if (!h) {
+    g_last_error = "no engine";
+    return -1;
+  }
+  return ((Engine*)h)->pos;
+}
 
 INK2_API int ink2_limits(void* h, int* out4) {
-  Engine* e = (Engine*)h;
+  API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (!out4) fail("no output buffer");
   out4[0] = e->max_rows;
   out4[1] = e->finalized ? e->logit_rows : (e->max_rows < 32 ? e->max_rows : 32);
   out4[2] = e->finalized ? e->margin : (e->max_rows > e->rollback ? e->max_rows : e->rollback);
   out4[3] = e->c.max_positions;
   return 0;
+  API_END
 }
 
 static void set_option_single(Engine* e, const std::string& n, int value) {
@@ -2845,6 +2984,8 @@ static void set_option_single(Engine* e, const std::string& n, int value) {
 
 INK2_API int ink2_set_option(void* h, const char* name, int value) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (!name) fail("no option name");
   std::string n = name;
   set_option_single(e, n, value);
   if (e->tp_size == 2 && e->tp_peer) set_option_single(e->tp_peer, n, value);
@@ -2853,7 +2994,9 @@ INK2_API int ink2_set_option(void* h, const char* name, int value) {
 }
 
 INK2_API int ink2_timing(void* h, double* out4) {
-  Engine* e = (Engine*)h;
+  API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (!out4) fail("no output buffer");
   out4[0] = e->t_enqueue;
   out4[1] = e->t_wait;
   out4[2] = (double)e->t_steps;
@@ -2861,12 +3004,21 @@ INK2_API int ink2_timing(void* h, double* out4) {
   e->t_enqueue = e->t_wait = 0;
   e->t_steps = e->n_launch = 0;
   return e->graphs_built;
+  API_END
 }
 
-INK2_API int ink2_num_visits(void* h) { return (int)((Engine*)h)->visits.size(); }
+INK2_API int ink2_num_visits(void* h) {
+  if (!h) {
+    g_last_error = "no engine";
+    return -1;
+  }
+  return (int)((Engine*)h)->visits.size();
+}
 
 INK2_API int ink2_visit_info(void* h, int visit, int* layer, int* pass) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (!layer || !pass) fail("visit_info needs two output pointers");
   if (visit < 0 || visit >= (int)e->visits.size()) fail("visit out of range");
   *layer = e->visits[visit].layer;
   *pass = e->visits[visit].pass;
@@ -2876,6 +3028,8 @@ INK2_API int ink2_visit_info(void* h, int visit, int* layer, int* pass) {
 
 INK2_API int ink2_get_row(void* h, int what, int visit, int row, void* out, long long out_bytes) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (!out) fail("no output buffer");
   if (!e->finalized) fail("get before finalize");
   const void* src = nullptr;
   long long n = 0;
@@ -2917,10 +3071,18 @@ INK2_API int ink2_get(void* h, int what, int visit, void* out, long long out_byt
   return ink2_get_row(h, what, visit, 0, out, out_bytes);
 }
 
-INK2_API long long ink2_memory_used(void* h) { return (long long)((Engine*)h)->be->bytes_allocated(); }
+INK2_API long long ink2_memory_used(void* h) {
+  Engine* e = (Engine*)h;
+  if (!e || !e->be) {
+    g_last_error = "no engine";
+    return -1;
+  }
+  return (long long)e->be->bytes_allocated();
+}
 
 INK2_API int ink2_kv_memory(void* h, long long* cache, long long* workspace) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   if (!e->finalized || !cache || !workspace) fail("kv_memory needs a finalized engine and two outputs");
   *cache = (long long)e->kv_cache_bytes;
   *workspace = (long long)e->kv_work_bytes;
@@ -2952,15 +3114,28 @@ INK2_API int ink2_tp_info(void* h, int* tp_size, int* devs2, int* mode, long lon
 }
 
 INK2_API int ink2_device_memory(void* h, long long* free_bytes, long long* total_bytes) {
-  return ((Engine*)h)->be->device_memory(free_bytes, total_bytes) ? 0 : -1;
+  API_BEGIN(h)
+  if (!e || !e->be) fail("no engine");
+  if (!free_bytes && !total_bytes) fail("device_memory needs an output pointer");
+  long long f = 0, t = 0;
+  if (!e->be->device_memory(&f, &t)) fail("device_memory unavailable on this backend");
+  if (free_bytes) *free_bytes = f;
+  if (total_bytes) *total_bytes = t;
+  return 0;
+  API_END
 }
 
 INK2_API int ink2_profile(void* h, int enable, double* seconds_out, int n) {
-  Engine* e = (Engine*)h;
-  for (int i = 0; i < n && i < INK2_PROF_COUNT; ++i) seconds_out[i] = e->prof_t[i];
+  API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (n > 0 && !seconds_out) fail("no output buffer");
+  if (seconds_out) {
+    for (int i = 0; i < n && i < INK2_PROF_COUNT; ++i) seconds_out[i] = e->prof_t[i];
+  }
   for (int i = 0; i < INK2_PROF_COUNT; ++i) e->prof_t[i] = 0;
   e->prof = enable != 0;
   return 0;
+  API_END
 }
 
 INK2_API const char* ink2_kernel_name(int kid) {
@@ -2976,36 +3151,55 @@ INK2_API const char* ink2_kernel_name(int kid) {
 // is timed alone (the results of those steps are not valid; reset afterwards).
 // Returns the seconds of one run and the launch counts per kernel, and clears them.
 INK2_API int ink2_bench(void* h, int reps, double* seconds_out, long long* counts_out, int n) {
-  Engine* e = (Engine*)h;
+  API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (n > 0 && (!seconds_out || !counts_out)) fail("no output buffer");
   for (int i = 0; i < n && i < KID_COUNT; ++i) {
-    seconds_out[i] = e->bench_t[i];
-    counts_out[i] = e->bench_n[i];
+    if (seconds_out) seconds_out[i] = e->bench_t[i];
+    if (counts_out) counts_out[i] = e->bench_n[i];
   }
   for (int i = 0; i < KID_COUNT; ++i) e->bench_t[i] = 0, e->bench_n[i] = 0;
   e->bench_reps = reps;
   return KID_COUNT;
+  API_END
 }
 
 INK2_API int ink2_capture(void* h, int visit) {
-  Engine* e = (Engine*)h;
+  API_BEGIN(h)
+  if (!e) fail("no engine");
   e->cap_visit = visit;
   e->caps.clear();
   return 0;
+  API_END
 }
 
-INK2_API int ink2_capture_count(void* h) { return (int)((Engine*)h)->caps.size(); }
+INK2_API int ink2_capture_count(void* h) {
+  if (!h) {
+    g_last_error = "no engine";
+    return -1;
+  }
+  return (int)((Engine*)h)->caps.size();
+}
 
 INK2_API int ink2_capture_get(void* h, int i, char* name_out, int name_cap, float* data_out, long long max_floats) {
   Engine* e = (Engine*)h;
-  if (i < 0 || i >= (int)e->caps.size()) return -1;
+  if (!e) {
+    g_last_error = "no engine";
+    return -1;
+  }
+  if (i < 0 || i >= (int)e->caps.size() || (data_out && max_floats < 0)) return -1;
   const Capture& c = e->caps[i];
   if (name_out && name_cap > 0) snprintf(name_out, name_cap, "%s", c.name.c_str());
   long long n = (long long)c.data.size();
-  if (data_out) memcpy(data_out, c.data.data(), (size_t)(n < max_floats ? n : max_floats) * 4);
+  if (data_out && max_floats > 0) memcpy(data_out, c.data.data(), (size_t)(n < max_floats ? n : max_floats) * 4);
   return (int)n;
 }
 
 INK2_API int ink2_microbench(char* report, int report_cap) {
+  if (!report || report_cap <= 0) {
+    g_last_error = "microbench needs a report buffer";
+    return -1;
+  }
 #ifdef INK2_WITH_CUDA
   return ink2_cuda_microbench(report, report_cap);
 #else

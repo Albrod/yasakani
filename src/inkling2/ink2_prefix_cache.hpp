@@ -22,7 +22,12 @@
 namespace inkling2 {
 
 constexpr int kInk2MaxSnapshots = 6;
-constexpr int32_t kInk2EndMessageId = 200010;  // <|end_message|>
+constexpr int32_t kInk2EndSamplingId = 200006;  // <|content_model_end_sampling|>
+constexpr int32_t kInk2EndMessageId = 200010;   // <|end_message|>
+
+inline bool is_ink2_turn_boundary(int32_t tok) noexcept {
+  return tok == kInk2EndMessageId || tok == kInk2EndSamplingId;
+}
 
 struct PrefixHostBuf {
   void* ptr = nullptr;
@@ -126,6 +131,34 @@ struct PrefixVisitDesc {
   float* mhist = nullptr;
 };
 
+struct PrefixDrfLayerDesc {
+  bool local = false;
+  int cap = 0;
+  float* ck = nullptr;
+  float* cv = nullptr;
+};
+
+struct PrefixDrfDesc {
+  bool active = false;
+  uint64_t epoch = 0;
+  int live_pos = 0;
+  int kv_heads = 0;
+  int head_dim = 128;
+  int window = 0;
+  int fring = 0;
+  float* frnn = nullptr;
+  PrefixDrfLayerDesc layers[3]{};
+};
+
+struct PrefixDFlashDesc {
+  bool active = false;
+  int tap_ids[4] = {0, 0, 0, 0};
+  int tap_rows_cap = 0;
+  int valid_rows = 0;
+  int pass_start_pos = 0;
+  float* taps[4] = {nullptr, nullptr, nullptr, nullptr};
+};
+
 struct PrefixSnapshot {
   bool valid = false;
   int pos = 0;
@@ -133,6 +166,14 @@ struct PrefixSnapshot {
   uint64_t lru_seq = 0;
   uint32_t hit_count = 0;
   bool has_visual = false;
+  uint64_t steer_hash = 0;
+  bool has_drf = false;
+  uint64_t drf_epoch = 0;
+  int drf_swa_rows = 0;
+  int drf_frnn_rows = 0;
+  bool has_dflash = false;
+  int dflash_tap_ids[4] = {0, 0, 0, 0};
+  int dflash_rows = 0;
   std::vector<int32_t> tokens;
   std::vector<uint64_t> vis_hashes;
 
@@ -143,12 +184,18 @@ struct PrefixSnapshot {
   //                RotG4-128 -> cold key[pos*nkv*64] + val[pos*nkv*64] + ks[pos*nkv] + vs[pos*nkv]
   //                             + near sinks[min(pos,sinks)*C*2]*2 + hot[n_hot*C*2]*2 + tags[hot_slots]
   //                FP32      -> kc[pos*C] + vc[pos*C]
+  //   h_drf    : MTP/Drafter ck/cv rings + frnn ring (when drf active at capture)
+  //   h_dflash : DFlash2 4-tap hidden vectors taps[0..3] (when dflash_ active at capture)
   PrefixHostBuf h_conv;
   PrefixHostBuf h_swa_kv;
   PrefixHostBuf h_glob_kv;
+  PrefixHostBuf h_drf;
+  PrefixHostBuf h_dflash;
   size_t conv_used = 0;
   size_t swa_used = 0;
   size_t glob_used = 0;
+  size_t drf_used = 0;
+  size_t dflash_used = 0;
   int swa_rows = 0;
   int glob_sink_rows = 0;
   int glob_hot_rows = 0;
@@ -235,14 +282,16 @@ class Ink2PrefixCache {
   long long host_bytes() const noexcept {
     size_t total = 0;
     for (int i = 0; i < kInk2MaxSnapshots; ++i) {
-      total += slots_[i].h_conv.cap + slots_[i].h_swa_kv.cap + slots_[i].h_glob_kv.cap;
+      total += slots_[i].h_conv.cap + slots_[i].h_swa_kv.cap + slots_[i].h_glob_kv.cap +
+               slots_[i].h_drf.cap + slots_[i].h_dflash.cap;
     }
     return static_cast<long long>(total);
   }
 
-  // Find longest matching snapshot with s.pos <= max_pos (matching both tokens and visual hashes).
+  // Find longest matching snapshot with s.pos <= max_pos (matching tokens, visual hashes, steer hash, and drafter epoch).
   int find_best_match(const int32_t* prompt, int n_prompt, const uint64_t* vis_hashes,
-                      int max_match_pos = -1) const noexcept {
+                      int max_match_pos = -1, uint64_t steer_hash = 0,
+                      bool need_drf = false, uint64_t drf_epoch = 0) const noexcept {
     if (!enabled_ || !prompt || n_prompt <= 0) return -1;
     const int lim = (max_match_pos >= 0 && max_match_pos < n_prompt) ? max_match_pos : n_prompt;
     int best_idx = -1;
@@ -251,6 +300,8 @@ class Ink2PrefixCache {
     for (int i = 0; i < kInk2MaxSnapshots; ++i) {
       const PrefixSnapshot& s = slots_[i];
       if (!s.valid || s.pos <= 0 || s.pos > lim) continue;
+      if (s.steer_hash != steer_hash) continue;
+      if (need_drf && (!s.has_drf || s.drf_epoch != drf_epoch)) continue;
       if (s.pos < best_pos) continue;
       if (s.pos == best_pos && s.lru_seq <= best_seq) continue;
       if (!std::equal(s.tokens.begin(), s.tokens.end(), prompt)) continue;
@@ -272,18 +323,37 @@ class Ink2PrefixCache {
 
   // Snapshot live state at logical position `pos` into an LRU slot (gracefully skips on host OOM).
   bool capture(int pos, PrefixSnapKind kind, const std::vector<int32_t>& live_tokens,
-               const std::vector<uint64_t>& live_vis_hash, void* native_stream) {
+               const std::vector<uint64_t>& live_vis_hash, void* native_stream,
+               uint64_t steer_hash = 0, const PrefixDrfDesc* drf = nullptr,
+               const PrefixDFlashDesc* dflash = nullptr, int replace_unhit_pos = -1) {
     if (!enabled_ || pos <= 0 || visits_.empty()) return false;
     if (pos > static_cast<int>(live_tokens.size()) || pos > static_cast<int>(live_vis_hash.size())) return false;
 
+    const bool want_drf = (drf != nullptr && drf->active && drf->kv_heads > 0 && drf->head_dim > 0);
+    const int n_dflash =
+        (dflash != nullptr && dflash->active && dflash->taps[0] != nullptr &&
+         pos > dflash->pass_start_pos && pos <= dflash->pass_start_pos + dflash->valid_rows)
+            ? (pos - dflash->pass_start_pos)
+            : 0;
+    const bool want_dflash = (n_dflash > 0);
+
+    int upgrade_slot = -1;
     for (int i = 0; i < kInk2MaxSnapshots; ++i) {
       PrefixSnapshot& s = slots_[i];
-      if (!s.valid || s.pos != pos) continue;
+      if (!s.valid || s.pos != pos || s.steer_hash != steer_hash) continue;
       if (std::equal(s.tokens.begin(), s.tokens.end(), live_tokens.begin()) &&
           std::equal(s.vis_hashes.begin(), s.vis_hashes.end(), live_vis_hash.begin())) {
-        s.lru_seq = ++clock_;
-        if (kind == PrefixSnapKind::kPromptEnd) s.kind = PrefixSnapKind::kPromptEnd;
-        return false;
+        const bool missing_drf = want_drf && (!s.has_drf || s.drf_epoch != drf->epoch);
+        const bool missing_dflash =
+            want_dflash && (!s.has_dflash ||
+                            !std::equal(s.dflash_tap_ids, s.dflash_tap_ids + 4, dflash->tap_ids));
+        if (!missing_drf && !missing_dflash) {
+          s.lru_seq = ++clock_;
+          if (kind == PrefixSnapKind::kPromptEnd) s.kind = PrefixSnapKind::kPromptEnd;
+          return false;
+        }
+        upgrade_slot = i;
+        break;
       }
     }
 
@@ -312,11 +382,38 @@ class Ink2PrefixCache {
       }
     }
 
-    const int slot_idx = pick_slot_for_insert(live_tokens, live_vis_hash, pos);
+    size_t drf_bytes = 0;
+    int n_drf_sw = 0;
+    int n_drf_fr = 0;
+    if (want_drf) {
+      const size_t drf_row_b =
+          static_cast<size_t>(drf->kv_heads) * static_cast<size_t>(drf->head_dim) * sizeof(float);
+      const int delta = (drf->live_pos > pos) ? (drf->live_pos - pos) : 0;
+      const int avail_fr = (drf->fring > delta) ? (drf->fring - delta) : 0;
+      n_drf_sw = std::min(pos, drf->window);
+      n_drf_fr = std::min(pos, avail_fr);
+      for (int l = 0; l < 3; ++l) {
+        const int rows_l = drf->layers[l].local ? n_drf_sw : pos;
+        drf_bytes += 2u * static_cast<size_t>(rows_l) * drf_row_b;
+      }
+      drf_bytes += static_cast<size_t>(n_drf_fr) * static_cast<size_t>(hidden_) * sizeof(float);
+    }
+
+    const size_t dflash_bytes =
+        want_dflash ? (4u * static_cast<size_t>(n_dflash) * static_cast<size_t>(hidden_) * sizeof(float)) : 0u;
+
+    const int slot_idx =
+        upgrade_slot >= 0 ? upgrade_slot
+                          : pick_slot_for_insert(live_tokens, live_vis_hash, pos, steer_hash, replace_unhit_pos);
     PrefixSnapshot& s = slots_[slot_idx];
+    const PrefixSnapKind merged_kind =
+        (upgrade_slot >= 0 && s.kind == PrefixSnapKind::kPromptEnd) ? PrefixSnapKind::kPromptEnd : kind;
+    const uint32_t prev_hits = (upgrade_slot >= 0) ? s.hit_count : 0u;
     if (!s.h_conv.try_ensure(conv_bytes_, is_cuda_, native_stream) ||
         !s.h_swa_kv.try_ensure(swa_bytes, is_cuda_, native_stream) ||
-        !s.h_glob_kv.try_ensure(glob_bytes, is_cuda_, native_stream)) {
+        !s.h_glob_kv.try_ensure(glob_bytes, is_cuda_, native_stream) ||
+        !s.h_drf.try_ensure(drf_bytes, is_cuda_, native_stream) ||
+        !s.h_dflash.try_ensure(dflash_bytes, is_cuda_, native_stream)) {
       invalidate_slot(s, true, native_stream);
       s.h_conv.release(native_stream);
       return false;
@@ -388,9 +485,12 @@ class Ink2PrefixCache {
           hg += static_cast<size_t>(nh) * near_row_b;
         }
         if (v.kv.tags && v.kv.hot_slots > 0) {
-          const size_t tb = static_cast<size_t>(v.kv.hot_slots) * sizeof(int);
-          copy_bytes(hg, v.kv.tags, tb, true, native_stream);
-          hg += tb;
+          int* h_tags = reinterpret_cast<int*>(hg);
+          std::memset(h_tags, 0, static_cast<size_t>(v.kv.hot_slots) * sizeof(int));
+          for (int p = hstart; p < pos; ++p) {
+            h_tags[ring_slot(p, v.kv.hot_slots)] = p + 1;
+          }
+          hg += static_cast<size_t>(v.kv.hot_slots) * sizeof(int);
         }
       } else {
         const size_t bytes = static_cast<size_t>(pos) * c * sizeof(float);
@@ -400,16 +500,69 @@ class Ink2PrefixCache {
         hg += bytes;
       }
     }
+
+    // 4. Capture MTP / Drafter (`drf`) context KV rings (`ck/cv`) and feature RNN ring (`frnn`).
+    if (want_drf) {
+      uint8_t* hd = static_cast<uint8_t*>(s.h_drf.ptr);
+      const size_t drf_row_b =
+          static_cast<size_t>(drf->kv_heads) * static_cast<size_t>(drf->head_dim) * sizeof(float);
+      const int dsw_start = pos - n_drf_sw;
+      for (int l = 0; l < 3; ++l) {
+        if (drf->layers[l].local) {
+          copy_ring_slice(hd, drf->layers[l].ck, dsw_start, n_drf_sw, drf->layers[l].cap, drf_row_b, true,
+                          native_stream);
+          hd += static_cast<size_t>(n_drf_sw) * drf_row_b;
+          copy_ring_slice(hd, drf->layers[l].cv, dsw_start, n_drf_sw, drf->layers[l].cap, drf_row_b, true,
+                          native_stream);
+          hd += static_cast<size_t>(n_drf_sw) * drf_row_b;
+        } else {
+          const size_t fb = static_cast<size_t>(pos) * drf_row_b;
+          copy_bytes(hd, drf->layers[l].ck, fb, true, native_stream);
+          hd += fb;
+          copy_bytes(hd, drf->layers[l].cv, fb, true, native_stream);
+          hd += fb;
+        }
+      }
+      if (n_drf_fr > 0 && drf->frnn && drf->fring > 0) {
+        const size_t h_b = static_cast<size_t>(hidden_) * sizeof(float);
+        copy_ring_slice(hd, drf->frnn, pos - n_drf_fr, n_drf_fr, drf->fring, h_b, true, native_stream);
+      }
+    }
+
+    // 5. Capture DFlash2 4-layer hidden taps (`dflash_.taps[0..3]`).
+    if (want_dflash) {
+      uint8_t* hdf = static_cast<uint8_t*>(s.h_dflash.ptr);
+      const size_t tb = static_cast<size_t>(n_dflash) * static_cast<size_t>(hidden_) * sizeof(float);
+      for (int ti = 0; ti < 4; ++ti) {
+        copy_bytes(hdf, dflash->taps[ti], tb, true, native_stream);
+        hdf += tb;
+      }
+    }
     sync_stream(native_stream);
 
     s.valid = true;
     s.pos = pos;
-    s.kind = kind;
+    s.kind = merged_kind;
     s.lru_seq = ++clock_;
-    s.hit_count = 0;
+    s.hit_count = prev_hits;
+    s.steer_hash = steer_hash;
+    s.has_drf = want_drf;
+    s.drf_epoch = want_drf ? drf->epoch : 0ULL;
+    s.drf_swa_rows = want_drf ? n_drf_sw : 0;
+    s.drf_frnn_rows = want_drf ? n_drf_fr : 0;
+    s.has_dflash = want_dflash;
+    if (want_dflash) {
+      for (int ti = 0; ti < 4; ++ti) s.dflash_tap_ids[ti] = dflash->tap_ids[ti];
+      s.dflash_rows = n_dflash;
+    } else {
+      for (int ti = 0; ti < 4; ++ti) s.dflash_tap_ids[ti] = 0;
+      s.dflash_rows = 0;
+    }
     s.conv_used = conv_bytes_;
     s.swa_used = swa_bytes;
     s.glob_used = glob_bytes;
+    s.drf_used = drf_bytes;
+    s.dflash_used = dflash_bytes;
     s.swa_rows = n_sw;
     s.glob_sink_rows = ref_sinks;
     s.glob_hot_rows = ref_hot;
@@ -426,9 +579,11 @@ class Ink2PrefixCache {
     return true;
   }
 
-  // Restore snapshot `slot_idx` back into live GPU/host KV & conv buffers; returns restored pos.
+  // Restore snapshot `slot_idx` back into live GPU/host KV, conv, and drafter buffers; returns restored pos.
   int restore(int slot_idx, std::vector<int32_t>& live_tokens, std::vector<uint64_t>& live_vis_hash,
-              void* native_stream) {
+              void* native_stream, const PrefixDrfDesc* drf = nullptr,
+              const PrefixDFlashDesc* dflash = nullptr, int* out_dflash_valid_rows = nullptr,
+              int* out_dflash_pass_start = nullptr) {
     if (slot_idx < 0 || slot_idx >= kInk2MaxSnapshots || !slots_[slot_idx].valid) {
       throw std::runtime_error("ink2 prefix cache: invalid snapshot slot");
     }
@@ -520,6 +675,86 @@ class Ink2PrefixCache {
         hg += bytes;
       }
     }
+
+    // 4. Restore or cleanly reset MTP / Drafter (`drf`) rings.
+    if (drf != nullptr && drf->active && drf->kv_heads > 0 && drf->head_dim > 0) {
+      const size_t drf_row_b =
+          static_cast<size_t>(drf->kv_heads) * static_cast<size_t>(drf->head_dim) * sizeof(float);
+      const size_t h_b = static_cast<size_t>(hidden_) * sizeof(float);
+      if (s.has_drf && s.drf_epoch == drf->epoch && s.h_drf.ptr != nullptr) {
+        uint8_t* hd = static_cast<uint8_t*>(s.h_drf.ptr);
+        const int n_dsw = s.drf_swa_rows;
+        const int dsw_start = target_pos - n_dsw;
+        for (int l = 0; l < 3; ++l) {
+          if (drf->layers[l].local) {
+            if (target_pos < drf->layers[l].cap) {
+              zero_bytes(drf->layers[l].ck, static_cast<size_t>(drf->layers[l].cap) * drf_row_b, native_stream);
+              zero_bytes(drf->layers[l].cv, static_cast<size_t>(drf->layers[l].cap) * drf_row_b, native_stream);
+            }
+            copy_ring_slice(hd, drf->layers[l].ck, dsw_start, n_dsw, drf->layers[l].cap, drf_row_b, false,
+                            native_stream);
+            hd += static_cast<size_t>(n_dsw) * drf_row_b;
+            copy_ring_slice(hd, drf->layers[l].cv, dsw_start, n_dsw, drf->layers[l].cap, drf_row_b, false,
+                            native_stream);
+            hd += static_cast<size_t>(n_dsw) * drf_row_b;
+          } else {
+            const size_t fb = static_cast<size_t>(target_pos) * drf_row_b;
+            copy_bytes(drf->layers[l].ck, hd, fb, false, native_stream);
+            hd += fb;
+            copy_bytes(drf->layers[l].cv, hd, fb, false, native_stream);
+            hd += fb;
+          }
+        }
+        if (drf->frnn && drf->fring > 0) {
+          if (target_pos < drf->fring) {
+            zero_bytes(drf->frnn, static_cast<size_t>(drf->fring) * h_b, native_stream);
+          }
+          const int n_fr = s.drf_frnn_rows;
+          if (n_fr > 0) {
+            copy_ring_slice(hd, drf->frnn, target_pos - n_fr, n_fr, drf->fring, h_b, false, native_stream);
+          }
+        }
+      } else {
+        for (int l = 0; l < 3; ++l) {
+          const int zrows = drf->layers[l].local ? drf->layers[l].cap : std::min(target_pos, drf->layers[l].cap);
+          if (drf->layers[l].ck && zrows > 0)
+            zero_bytes(drf->layers[l].ck, static_cast<size_t>(zrows) * drf_row_b, native_stream);
+          if (drf->layers[l].cv && zrows > 0)
+            zero_bytes(drf->layers[l].cv, static_cast<size_t>(zrows) * drf_row_b, native_stream);
+        }
+        if (drf->frnn && drf->fring > 0) {
+          zero_bytes(drf->frnn, static_cast<size_t>(drf->fring) * h_b, native_stream);
+        }
+      }
+    }
+
+    // 5. Restore or cleanly reset DFlash2 4-layer hidden taps (`dflash_.taps[0..3]`).
+    int df_restored_rows = 0;
+    int df_pass_start = target_pos;
+    if (dflash != nullptr && dflash->active && dflash->taps[0] != nullptr && dflash->tap_rows_cap > 0) {
+      const size_t df_row_b = static_cast<size_t>(hidden_) * sizeof(float);
+      const size_t cap_b = static_cast<size_t>(dflash->tap_rows_cap) * df_row_b;
+      for (int ti = 0; ti < 4; ++ti) {
+        if (dflash->taps[ti]) zero_bytes(dflash->taps[ti], cap_b, native_stream);
+      }
+      if (s.has_dflash && s.dflash_rows > 0 && s.h_dflash.ptr != nullptr &&
+          std::equal(s.dflash_tap_ids, s.dflash_tap_ids + 4, dflash->tap_ids)) {
+        const int n_res = std::min(s.dflash_rows, dflash->tap_rows_cap);
+        const int skip = s.dflash_rows - n_res;
+        const size_t src_stride_b = static_cast<size_t>(s.dflash_rows) * df_row_b;
+        const size_t skip_b = static_cast<size_t>(skip) * df_row_b;
+        const size_t copy_b = static_cast<size_t>(n_res) * df_row_b;
+        const uint8_t* hdf = static_cast<const uint8_t*>(s.h_dflash.ptr);
+        for (int ti = 0; ti < 4; ++ti) {
+          copy_bytes(dflash->taps[ti], hdf + static_cast<size_t>(ti) * src_stride_b + skip_b, copy_b, false,
+                     native_stream);
+        }
+        df_restored_rows = n_res;
+        df_pass_start = target_pos - n_res;
+      }
+    }
+    if (out_dflash_valid_rows) *out_dflash_valid_rows = df_restored_rows;
+    if (out_dflash_pass_start) *out_dflash_pass_start = df_pass_start;
     sync_stream(native_stream);
 
     s.lru_seq = ++clock_;
@@ -625,9 +860,19 @@ class Ink2PrefixCache {
     s.lru_seq = 0;
     s.hit_count = 0;
     s.has_visual = false;
+    s.steer_hash = 0;
+    s.has_drf = false;
+    s.drf_epoch = 0;
+    s.drf_swa_rows = 0;
+    s.drf_frnn_rows = 0;
+    s.has_dflash = false;
+    for (int ti = 0; ti < 4; ++ti) s.dflash_tap_ids[ti] = 0;
+    s.dflash_rows = 0;
     s.conv_used = 0;
     s.swa_used = 0;
     s.glob_used = 0;
+    s.drf_used = 0;
+    s.dflash_used = 0;
     s.swa_rows = 0;
     s.glob_sink_rows = 0;
     s.glob_hot_rows = 0;
@@ -637,18 +882,29 @@ class Ink2PrefixCache {
     if (release_kv) {
       s.h_swa_kv.release(native_stream);
       s.h_glob_kv.release(native_stream);
+      s.h_drf.release(native_stream);
+      s.h_dflash.release(native_stream);
     }
   }
 
   static bool is_prefix_of(const PrefixSnapshot& s, const std::vector<int32_t>& live_tokens,
-                           const std::vector<uint64_t>& live_vis_hash, int pos) noexcept {
-    if (!s.valid || s.pos <= 0 || s.pos > pos) return false;
+                           const std::vector<uint64_t>& live_vis_hash, int pos, uint64_t steer_hash) noexcept {
+    if (!s.valid || s.pos <= 0 || s.pos > pos || s.steer_hash != steer_hash) return false;
     return std::equal(s.tokens.begin(), s.tokens.end(), live_tokens.begin()) &&
            std::equal(s.vis_hashes.begin(), s.vis_hashes.end(), live_vis_hash.begin());
   }
 
   int pick_slot_for_insert(const std::vector<int32_t>& live_tokens, const std::vector<uint64_t>& live_vis_hash,
-                           int pos) const noexcept {
+                           int pos, uint64_t steer_hash, int replace_unhit_pos = -1) const noexcept {
+    if (replace_unhit_pos > 0) {
+      for (int i = 0; i < kInk2MaxSnapshots; ++i) {
+        const PrefixSnapshot& s = slots_[i];
+        if (s.valid && s.pos == replace_unhit_pos && s.hit_count == 0 && s.kind == PrefixSnapKind::kPromptEnd &&
+            is_prefix_of(s, live_tokens, live_vis_hash, pos, steer_hash)) {
+          return i;
+        }
+      }
+    }
     for (int i = 0; i < kInk2MaxSnapshots; ++i) {
       if (!slots_[i].valid) return i;
     }
@@ -658,7 +914,7 @@ class Ink2PrefixCache {
     for (int i = 0; i < kInk2MaxSnapshots; ++i) {
       const PrefixSnapshot& s = slots_[i];
       if (s.kind != PrefixSnapKind::kPromptEnd) continue;
-      if (!is_prefix_of(s, live_tokens, live_vis_hash, pos)) continue;
+      if (!is_prefix_of(s, live_tokens, live_vis_hash, pos, steer_hash)) continue;
       const bool pref = s.has_visual || (s.hit_count > 0);
       if (protected_idx < 0 || (pref && !best_root_pref) || (pref == best_root_pref && s.pos < best_root_pos)) {
         protected_idx = i;

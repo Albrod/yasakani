@@ -41,6 +41,8 @@ void dflash_release_taps(Engine* e) noexcept {
   e->dflash_.active = false;
   e->dflash_.cert_argmax = false;
   e->dflash_.tap_rows = 0;
+  e->dflash_.valid_rows = 0;
+  e->dflash_.pass_start_pos = 0;
   // Owned pointers are released with Engine::owned; zero flags and invalidate graphs.
   if (e->finalized) e->free_graphs();
 }
@@ -48,13 +50,53 @@ void dflash_release_taps(Engine* e) noexcept {
 void dflash_ensure_taps(Engine* e) {
   const int rows = e->max_rows;
   const int H = e->c.hidden;
+  const size_t bytes = (size_t)rows * (size_t)H * sizeof(float);
   if (!e->dflash_.taps[0] || e->dflash_.tap_rows < rows) {
     for (int i = 0; i < 4; ++i) {
       e->dflash_.taps[i] = e->alloc<float>((size_t)rows * (size_t)H);
     }
     e->dflash_.tap_rows = rows;
   }
+  for (int i = 0; i < 4; ++i) {
+    if (e->dflash_.taps[i]) e->be->zero(e->dflash_.taps[i], bytes);
+  }
+  e->dflash_.valid_rows = 0;
+  e->dflash_.pass_start_pos = e->pos;
 }
+
+#if defined(INK2_WITH_CUDA) && defined(INK2_WITH_STEER)
+uint64_t compute_next_steer_hash(uint64_t prev_hash, const char* raw_spec) {
+  uint64_t h = prev_hash ? prev_hash : 14695981039346656037ull;
+  const yskn::core::SteerSpec sp = yskn::core::parse_steer_spec(raw_spec);
+  h = ext_fnv1a(raw_spec, strlen(raw_spec), h);
+  h = ext_fnv1a(&sp.scale, sizeof(sp.scale), h);
+  h = ext_fnv1a(&sp.has_attn, sizeof(sp.has_attn), h);
+  h = ext_fnv1a(&sp.attn, sizeof(sp.attn), h);
+  h = ext_fnv1a(&sp.has_ffn, sizeof(sp.has_ffn), h);
+  h = ext_fnv1a(&sp.ffn, sizeof(sp.ffn), h);
+  h = ext_fnv1a(&sp.has_norm, sizeof(sp.has_norm), h);
+  h = ext_fnv1a(&sp.preserve_norm, sizeof(sp.preserve_norm), h);
+  yskn::core::MappedFile mf;
+  mf.open(sp.path);
+  const uint64_t fsz = static_cast<uint64_t>(mf.size());
+  h = ext_fnv1a(&fsz, sizeof(fsz), h);
+  if (mf.data() && mf.size() > 0) {
+    const uint8_t* p = mf.data();
+    const size_t n = mf.size();
+    const size_t n8 = n / 8u;
+    for (size_t i = 0; i < n8; ++i) {
+      uint64_t w = 0;
+      memcpy(&w, p + i * 8u, sizeof(w));
+      h ^= w + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+      h *= 1099511628211ull;
+    }
+    if (n & 7u) {
+      h = ext_fnv1a(p + n8 * 8u, n & 7u, h);
+    }
+  }
+  return h ? h : 1ull;
+}
+#endif
 
 }  // namespace
 
@@ -88,7 +130,10 @@ INK2_API int ink2_set_suppress(void* h, const int* ids, int n) {
 
 INK2_API int ink2_cancel(void* h) {
   Engine* e = (Engine*)h;
-  if (!e) return -1;
+  if (!e) {
+    g_last_error = "no engine";
+    return -1;
+  }
   e->cancel_.request();
   if (e->tp_peer) e->tp_peer->cancel_.request();
   return 0;
@@ -96,7 +141,10 @@ INK2_API int ink2_cancel(void* h) {
 
 INK2_API int ink2_cancel_clear(void* h) {
   Engine* e = (Engine*)h;
-  if (!e) return -1;
+  if (!e) {
+    g_last_error = "no engine";
+    return -1;
+  }
   e->cancel_.clear();
   if (e->tp_peer) e->tp_peer->cancel_.clear();
   return 0;
@@ -127,13 +175,24 @@ INK2_API int ink2_steer_add(void* h, const char* spec) {
     } catch (...) {
       cudaSetDevice(e->be->device_id());
       e->steer_.clear();
+      e->steer_hash_ = 0ull;
+      e->prefix_cache_.invalidate_all();
       cudaSetDevice(e->tp_peer->be->device_id());
       e->tp_peer->steer_.clear();
+      e->tp_peer->steer_hash_ = 0ull;
+      e->tp_peer->prefix_cache_.invalidate_all();
       throw;
     }
   }
+  const uint64_t next_sh = compute_next_steer_hash(e->steer_hash_, spec);
+  e->steer_hash_ = next_sh;
+  e->prefix_cache_.invalidate_all();
   e->free_graphs();
-  if (e->tp_peer) e->tp_peer->free_graphs();
+  if (e->tp_peer) {
+    e->tp_peer->steer_hash_ = next_sh;
+    e->tp_peer->prefix_cache_.invalidate_all();
+    e->tp_peer->free_graphs();
+  }
   return 0;
 #else
   fail("ink2_steer_add requires a CUDA/HIP steering-enabled build");
@@ -154,8 +213,14 @@ INK2_API int ink2_steer_clear(void* h) {
     }
   }
 #endif
+  e->steer_hash_ = 0ull;
+  e->prefix_cache_.invalidate_all();
   e->free_graphs();
-  if (e->tp_peer) e->tp_peer->free_graphs();
+  if (e->tp_peer) {
+    e->tp_peer->steer_hash_ = 0ull;
+    e->tp_peer->prefix_cache_.invalidate_all();
+    e->tp_peer->free_graphs();
+  }
   return 0;
   API_END
 }
@@ -201,8 +266,7 @@ INK2_API int ink2_prefix_cache_save(void* h) {
   if (!e->finalized) fail("prefix_cache_save before finalize");
   if (!e->prefix_cache_.enabled()) return 0;
   if (e->pos <= 0) return 0;
-  const bool saved = e->prefix_cache_.capture(e->pos, inkling2::PrefixSnapKind::kPromptEnd,
-                                              e->live_tokens_, e->live_vis_hash_, e->be->native_stream());
+  const bool saved = e->capture_prefix(e->pos, inkling2::PrefixSnapKind::kPromptEnd);
   return saved ? 1 : 0;
   API_END
 }
@@ -251,19 +315,21 @@ INK2_API int ink2_tree_commit(void* h, const int* path, int path_len,
   float* t1 = tap1;
   float* t2 = tap2;
   float* t3 = tap3;
+  bool internal_taps = false;
   if (!t0 && !t1 && !t2 && !t3 && e->dflash_.active && e->dflash_.taps[0]) {
     t0 = e->dflash_.taps[0];
     t1 = e->dflash_.taps[1];
     t2 = e->dflash_.taps[2];
     t3 = e->dflash_.taps[3];
+    internal_taps = true;
   }
+  const int n_clamped = path_len < INK2_MAX_TREE ? path_len : INK2_MAX_TREE;
 
   const bool is_cuda = std::string(e->be->name()) == "cuda";
 #ifdef INK2_WITH_CUDA
   if (is_cuda) {
     void* stream = e->be->native_stream();
     if (!e->d_tree_path_) e->d_tree_path_ = e->alloc<int>(INK2_MAX_TREE);
-    const int n_clamped = path_len < INK2_MAX_TREE ? path_len : INK2_MAX_TREE;
     e->be->upload(e->d_tree_path_, path, (size_t)n_clamped * sizeof(int));
     if (stage_sconv && rows_per_visit > 0) {
       if (!e->d_tree_kh_) {
@@ -296,6 +362,7 @@ INK2_API int ink2_tree_commit(void* h, const int* path, int path_len,
       inkling2::tree::launch_tree_compact_taps(
           t0, t1, t2, t3, reinterpret_cast<const int32_t*>(e->d_tree_path_), n_clamped, H, stream);
     }
+    if (internal_taps) e->dflash_.valid_rows = n_clamped;
     e->be->sync();
     e->check_backend();
     return 0;
@@ -320,6 +387,7 @@ INK2_API int ink2_tree_commit(void* h, const int* path, int path_len,
   if (t0 || t1 || t2 || t3) {
     inkling2::tree::compact_taps_host(t0, t1, t2, t3, reinterpret_cast<const int32_t*>(path), path_len, H);
   }
+  if (internal_taps) e->dflash_.valid_rows = n_clamped;
   return 0;
   API_END
 }

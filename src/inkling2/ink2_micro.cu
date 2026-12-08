@@ -92,7 +92,7 @@ int ink2_cuda_microbench(char* report, int cap) {
   std::string r;
   cudaDeviceProp prop;
   if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
-    snprintf(report, cap, "microbench: no device\n");
+    if (report && cap > 0) snprintf(report, cap, "microbench: no device\n");
     return -1;
   }
   cudaStream_t stream;
@@ -183,6 +183,6 @@ int ink2_cuda_microbench(char* report, int cap) {
   cudaFree(sink);
   cudaFree(st);
   cudaStreamDestroy(stream);
-  snprintf(report, cap, "%s", r.c_str());
+  if (report && cap > 0) snprintf(report, cap, "%s", r.c_str());
   return 0;
 }

@@ -58,6 +58,8 @@ struct DFlash2State {
   Ink2DFlashConfig cfg = default_dflash_config();
   float* taps[4] = {nullptr, nullptr, nullptr, nullptr};  // lazily allocated when active (0 VRAM idle)
   int tap_rows = 0;
+  int valid_rows = 0;
+  int pass_start_pos = 0;
 };
 
 }  // namespace inkling2::dflash2

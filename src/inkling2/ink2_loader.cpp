@@ -27,20 +27,23 @@ void write_err(char* err_out, int err_cap, const std::string& msg) noexcept {
   }
 }
 
-uint32_t crc32_ieee(const uint8_t* data, size_t len) noexcept {
-  static uint32_t table[256] = {};
-  static bool ready = false;
-  if (!ready) {
+struct Crc32Table {
+  uint32_t v[256]{};
+  constexpr Crc32Table() noexcept {
     for (uint32_t i = 0; i < 256u; ++i) {
       uint32_t c = i;
       for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-      table[i] = c;
+      v[i] = c;
     }
-    ready = true;
   }
+};
+
+constexpr Crc32Table kCrc32Table{};
+
+uint32_t crc32_ieee(const uint8_t* data, size_t len) noexcept {
   uint32_t crc = 0xFFFFFFFFu;
   for (size_t i = 0; i < len; ++i) {
-    crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    crc = kCrc32Table.v[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
   }
   return crc ^ 0xFFFFFFFFu;
 }
@@ -242,21 +245,53 @@ INK2_API int ink2_load_file(void* h, const char* utf8_path, const char* prefix_f
         const std::string tname = entry.at("name").get<std::string>();
         if (!pfx.empty() && tname.compare(0, pfx.size(), pfx) != 0) continue;
         const std::string enc = entry.value("encoding", "");
+        const std::string role = entry.value("role", "");
+        const bool is_experts =
+            (role == "experts") ||
+            (entry.contains("shape") && entry.at("shape").is_array() && entry.at("shape").size() == 3);
+        bool saw_factor = false;
+        bool have_amax = false, have_den = false;
+        float amax_val = 0.0f, den_val = 0.0f;
         for (const auto& part : entry.at("parts")) {
           const std::string pname = part.at("part").get<std::string>();
           const uint64_t off = part.at("offset").get<uint64_t>();
           const uint64_t nb = part.at("nbytes").get<uint64_t>();
           std::string reg = tname;
-          if (enc != "bf16" && enc != "f32") {
+          if (pname == "factor") {
+            reg += "_factor";
+            saw_factor = true;
+          } else if (pname == "format") {
+            reg += "_format";
+          } else if (enc != "bf16" && enc != "f32") {
             if (pname == "scale") reg += "_scale";
-            else if (pname == "amax") reg += "_amax";
-            else if (pname == "denominator") reg += "_den";
+            else if (pname == "amax") {
+              reg += "_amax";
+              if (!is_experts && nb == sizeof(float)) {
+                std::memcpy(&amax_val, mf.data() + off, sizeof(float));
+                have_amax = true;
+              }
+            } else if (pname == "denominator") {
+              reg += "_den";
+              if (!is_experts && nb == sizeof(float)) {
+                std::memcpy(&den_val, mf.data() + off, sizeof(float));
+                have_den = true;
+              }
+            }
           }
           if (ink2_set_tensor(h, reg.c_str(), mf.data() + off, static_cast<long long>(nb)) != 0) {
             const char* le = ink2_last_error(h);
             throw std::runtime_error(le && le[0] ? le : ("ink2_set_tensor failed for " + reg));
           }
           mf.release_file_pages(static_cast<size_t>(off), static_cast<size_t>(nb));
+          ++uploaded;
+        }
+        if (enc == "nvfp4" && !is_experts && !saw_factor && have_amax && have_den && den_val != 0.0f) {
+          const float fac = amax_val / den_val;
+          const std::string fac_name = tname + "_factor";
+          if (ink2_set_tensor(h, fac_name.c_str(), &fac, static_cast<long long>(sizeof(float))) != 0) {
+            const char* le = ink2_last_error(h);
+            throw std::runtime_error(le && le[0] ? le : ("ink2_set_tensor failed for " + fac_name));
+          }
           ++uploaded;
         }
       }

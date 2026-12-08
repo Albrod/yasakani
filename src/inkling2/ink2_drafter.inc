@@ -105,6 +105,46 @@ void Engine::drf_destroy() {
   drf = nullptr;
 }
 
+bool Engine::drf_has_pending() const noexcept {
+  return drf != nullptr && drf->pending > 0;
+}
+
+inkling2::PrefixDrfDesc Engine::make_drf_desc() const noexcept {
+  inkling2::PrefixDrfDesc out{};
+  if (!drf || !drf->finalized) return out;
+  out.active = true;
+  out.epoch = drf_epoch_;
+  out.live_pos = pos;
+  out.kv_heads = drf->c.kv_heads;
+  out.head_dim = drf->c.head_dim;
+  out.window = drf->c.window;
+  out.fring = drf->fring;
+  out.frnn = drf->frnn;
+  for (int l = 0; l < 3; ++l) {
+    out.layers[l].local = drf->L[l].local != 0;
+    out.layers[l].cap = drf->L[l].cap;
+    out.layers[l].ck = drf->L[l].ck;
+    out.layers[l].cv = drf->L[l].cv;
+  }
+  return out;
+}
+
+void Engine::drf_reset_state() {
+  if (!drf || !drf->finalized || !be) return;
+  const size_t C = (size_t)drf->c.kv_heads * (size_t)drf->c.head_dim;
+  if (drf->frnn && drf->fring > 0) {
+    be->zero(drf->frnn, (size_t)drf->fring * (size_t)c.hidden * sizeof(float));
+  }
+  for (int l = 0; l < 3; ++l) {
+    const int zrows = drf->L[l].local ? drf->L[l].cap : (pos < drf->L[l].cap ? pos : drf->L[l].cap);
+    if (zrows > 0) {
+      if (drf->L[l].ck) be->zero(drf->L[l].ck, (size_t)zrows * C * sizeof(float));
+      if (drf->L[l].cv) be->zero(drf->L[l].cv, (size_t)zrows * C * sizeof(float));
+    }
+  }
+  drf->pending = 0;
+}
+
 namespace {
 
 template <class T>
@@ -174,7 +214,7 @@ void drf_finalize(Engine* e) {
   Drafter& d = *e->drf;
   const Ink2DraftConfig& c = d.c;
   const long long H = c.hidden, A = (long long)c.heads * 128, C = (long long)c.kv_heads * 128, I = c.inter, R = c.rank;
-  const long long V = e->c.vocab;
+  const long long V = e->tp_size > 1 ? e->c_full.vocab : e->c.vocab;
   if (!e->finalized) fail("drafter: finalize the engine first");
   if (d.finalized) fail("drafter: finalize called twice");
   if (H != e->c.hidden) fail("drafter: hidden size differs from the engine's");
@@ -290,6 +330,7 @@ void drf_finalize(Engine* e) {
   e->be->sync();
   e->check_backend();
   e->free_graphs();  // the passes are recorded again, now with the commit
+  ++e->drf_epoch_;
   d.finalized = true;
 }
 
@@ -345,7 +386,8 @@ namespace {
 void drf_kernels(Engine* e, int depth, bool cut) {
   Drafter& d = *e->drf;
   const Ink2DraftConfig& c = d.c;
-  const int H = c.hidden, A = c.heads * 128, C = c.kv_heads * 128, I = c.inter, R = c.rank, V = e->c.vocab;
+  const int H = c.hidden, A = c.heads * 128, C = c.kv_heads * 128, I = c.inter, R = c.rank;
+  const int V = e->tp_size > 1 ? e->c_full.vocab : e->c.vocab;
   auto mark = [&](int part) {
     if (!d.prof) return;
     static double t_last = 0;
@@ -364,18 +406,48 @@ void drf_kernels(Engine* e, int depth, bool cut) {
     ~KeepRows() { e->pgemvcm_rows = old; }
   } keep_rows(e, d.mrows);
   mark(-1);
-  {  // row 0: RMSNorm(embed[anchor]) * embed_norm, the engine's own embedding kernel
-    NormArgs n0{};
-    drf_embed_src(n0, e->embed);
-    n0.job[0].w = e->embed_norm;
-    n0.job[0].out = d.h;
-    n0.st = e->st;
-    n0.embed_stride = H;
-    n0.n = H;
-    n0.eps = c.eps;
-    n0.nj = 1;
-    n0.rows = 1;
-    e->run(KID_norm, &n0, 1, 256, INK2_PROF_MIX_NORM);
+  if (e->tp_size == 2 && e->tp_peer) {
+    Engine* r1 = e->tp_peer;
+    NormArgs na0{};
+    drf_embed_src(na0, e->embed);
+    na0.job[0].w = e->embed_norm;
+    na0.job[0].out = d.h;
+    na0.st = e->st;
+    na0.embed_stride = H;
+    na0.n = H;
+    na0.eps = c.eps;
+    na0.nj = 1;
+    na0.rows = 1;
+    na0.embed_lo = e->tp_embed_lo;
+    na0.embed_hi = e->tp_embed_hi;
+    e->run(KID_norm, &na0, 1, 256, INK2_PROF_MIX_NORM);
+
+    NormArgs na1{};
+    drf_embed_src(na1, r1->embed);
+    na1.job[0].w = r1->embed_norm;
+    na1.job[0].out = r1->emb;
+    na1.st = r1->st;
+    na1.embed_stride = H;
+    na1.n = H;
+    na1.eps = c.eps;
+    na1.nj = 1;
+    na1.rows = 1;
+    na1.embed_lo = r1->tp_embed_lo;
+    na1.embed_hi = r1->tp_embed_hi;
+    r1->run(KID_norm, &na1, 1, 256, INK2_PROF_MIX_NORM);
+    e->tp_allreduce(d.h, r1->emb, (size_t)H);
+  } else {  // row 0: RMSNorm(embed[anchor]) * embed_norm, the engine's own embedding kernel
+    NormArgs na0{};
+    drf_embed_src(na0, e->embed);
+    na0.job[0].w = e->embed_norm;
+    na0.job[0].out = d.h;
+    na0.st = e->st;
+    na0.embed_stride = H;
+    na0.n = H;
+    na0.eps = c.eps;
+    na0.nj = 1;
+    na0.rows = 1;
+    e->run(KID_norm, &na0, 1, 256, INK2_PROF_MIX_NORM);
   }
   DEmbArgs em{};
   em.mask = d.mask;
@@ -486,7 +558,28 @@ void drf_kernels(Engine* e, int depth, bool cut) {
     e->run(KID_daddnorm, &a2, 8, 256, INK2_PROF_MIX_NORM);
   }
   mark(0);
-  {  // base logits U h of rows 1 .. depth (ink2_draft.compute_base_logits)
+  if (e->tp_size == 2 && e->tp_peer) {
+    Engine* r1 = e->tp_peer;
+    const int v0 = e->c.vocab, v1 = r1->c.vocab;
+    r1->be->zero(r1->fh, (size_t)depth * (size_t)H * sizeof(float));
+    e->tp_allreduce(d.hn + H, r1->fh, (size_t)depth * (size_t)H);
+    GemvArgs b0{};
+    b0.job[0] = Engine::job(e->unembed, d.hn + H, e->logits, v0, H);
+    b0.njobs = 1;
+    e->k_gemv(b0, INK2_PROF_OUTPUT, depth);
+    GemvArgs b1{};
+    b1.job[0] = Engine::job(r1->unembed, r1->fh, r1->logits, v1, H);
+    b1.njobs = 1;
+    r1->k_gemv(b1, INK2_PROF_OUTPUT, depth);
+    std::vector<float> h1((size_t)depth * (size_t)v1);
+    r1->be->download(h1.data(), r1->logits, h1.size() * sizeof(float));
+    for (int r = 0; r < depth; ++r) {
+      CopyF32Args ca{e->logits + (size_t)r * (size_t)v0, d.base + (size_t)r * (size_t)V, v0};
+      e->run(KID_copy_f32, &ca, (v0 + 255) / 256, 256, INK2_PROF_OUTPUT);
+      e->be->upload(d.base + (size_t)r * (size_t)V + v0, h1.data() + (size_t)r * (size_t)v1,
+                    (size_t)v1 * sizeof(float));
+    }
+  } else {  // base logits U h of rows 1 .. depth (ink2_draft.compute_base_logits)
     GemvArgs b{};
     b.job[0] = Engine::job(e->unembed, d.hn + H, d.base, V, H);
     b.njobs = 1;
@@ -559,7 +652,8 @@ void drf_kernels(Engine* e, int depth, bool cut) {
 
 void drf_draft(Engine* e, int depth, bool cut = false) {
   Drafter& d = *e->drf;
-  bool direct = !(e->use_graph && e->be->graph_supported()) || e->prof || e->bench_reps > 0 || d.prof;
+  bool direct = (e->tp_size > 1) || !(e->use_graph && e->be->graph_supported()) || e->prof || e->cap_visit >= 0 ||
+                e->bench_reps > 0 || d.prof;
   if (direct) {
     drf_kernels(e, depth, cut);
     return;
@@ -576,6 +670,7 @@ void drf_draft(Engine* e, int depth, bool cut = false) {
 
 Engine* drf_engine(void* h) {
   Engine* e = (Engine*)h;
+  if (!e) fail("no engine");
   if (!e->drf || !e->drf->finalized) fail("no drafter loaded");
   return e;
 }
@@ -603,6 +698,8 @@ INK2_API int ink2_draft_abi(void) { return INK2_DRAFT_ABI; }
 
 INK2_API int ink2_draft_create(void* h, const Ink2DraftConfig* cfg) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (!cfg) fail("drafter: no config");
   if (!e->finalized) fail("drafter: finalize the engine first");
   e->drf_destroy();
   e->free_graphs();
@@ -614,6 +711,9 @@ INK2_API int ink2_draft_create(void* h, const Ink2DraftConfig* cfg) {
 
 INK2_API int ink2_draft_set_tensor(void* h, const char* name, const void* data, long long nbytes) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
+  if (!name || !name[0]) fail("drafter: empty tensor name");
+  if (!data) fail(std::string("drafter: null data for ") + name);
   if (!e->drf) fail("drafter: create first");
   Drafter& d = *e->drf;
   if (d.finalized) fail("drafter: set_tensor after finalize");
@@ -633,6 +733,7 @@ INK2_API int ink2_draft_set_tensor(void* h, const char* name, const void* data, 
 
 INK2_API int ink2_draft_finalize(void* h) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   if (!e->drf) fail("drafter: create first");
   try {
     drf_finalize(e);
@@ -647,6 +748,7 @@ INK2_API int ink2_draft_finalize(void* h) {
 
 INK2_API int ink2_draft_unload(void* h) {
   API_BEGIN(h)
+  if (!e) fail("no engine");
   e->drf_destroy();
   e->free_graphs();
   return 0;
@@ -661,6 +763,7 @@ INK2_API int ink2_draft_loaded(void* h) {
 INK2_API int ink2_draft_set_option(void* h, const char* name, int value) {
   API_BEGIN(h)
   Engine* x = drf_engine(h);
+  if (!name) fail("drafter: null option name");
   Drafter& d = *x->drf;
   std::string n = name;
   if (n == "fold") {
@@ -700,23 +803,55 @@ INK2_API int ink2_draft_set_option(void* h, const char* name, int value) {
 INK2_API int ink2_spec_pass(void* h, int anchor, int depth, int* drafts_out, int* argmax_out, int truncate) {
   API_BEGIN(h)
   drf_engine(h);
+  if (!drafts_out || !argmax_out) fail("drafter: null output buffer");
   if (depth < 1 || depth > 7) fail("drafter: depth must be 1 .. 7");
   if (e->pos < 1) fail("drafter: no context yet (feed the prompt first)");
+  const int full_embed = e->tp_size > 1 ? e->c_full.embed_rows : e->c.embed_rows;
+  if (anchor < 0 || anchor >= full_embed) fail("token id out of range");
   int R = depth + 1;
   if (R > e->logit_rows || R > e->max_rows) fail("drafter: pass of depth + 1 rows is too large for this engine");
-  std::vector<int> ids((size_t)R, anchor);  // rows 1 .. depth: written by the draft call on the device
-  e->drf->pending = depth;
-  try {
-    e->pass(ids.data(), R, true, nullptr, argmax_out, nullptr);
-  } catch (...) {
+  const int pos0 = e->pos;
+  if (e->tp_size == 2 && e->tp_peer) {
+    StepState s = e->state_at(anchor, e->pos);
+    e->be->upload(e->st, &s, sizeof s);
+    e->tp_peer->be->upload(e->tp_peer->st, &s, sizeof s);
+    drf_draft(e, depth);
+    e->be->download(drafts_out, e->drf->drafts, (size_t)depth * 4);
+    e->check_backend();
+    std::vector<int> ids((size_t)R);
+    ids[0] = anchor;
+    for (int j = 0; j < depth; ++j) ids[(size_t)j + 1] = drafts_out[j];
     e->drf->pending = 0;
-    throw;
+    e->pass(ids.data(), R, true, nullptr, argmax_out, nullptr);
+  } else {
+    std::vector<int> ids((size_t)R, anchor);  // rows 1 .. depth: written by the draft call on the device
+    e->drf->pending = depth;
+    try {
+      e->pass(ids.data(), R, true, nullptr, argmax_out, nullptr);
+    } catch (...) {
+      e->drf->pending = 0;
+      throw;
+    }
+    e->be->download(drafts_out, e->drf->drafts, (size_t)depth * 4);
+    e->check_backend();
+    for (int j = 0; j < depth; ++j) {
+      if ((size_t)(pos0 + 1 + j) < e->live_tokens_.size()) {
+        e->live_tokens_[(size_t)(pos0 + 1 + j)] = drafts_out[j];
+      }
+    }
   }
-  e->be->download(drafts_out, e->drf->drafts, (size_t)depth * 4);
-  e->check_backend();
   int acc = 0;
   while (acc < depth && drafts_out[acc] == argmax_out[acc]) ++acc;
   if (truncate) e->truncate(e->pos - (depth - acc));
+  if (e->prefix_cache_.enabled() && e->tp_size == 1) {
+    const int committed_end = pos0 + 1 + acc;
+    const int scan_end = committed_end < e->pos ? committed_end : e->pos;
+    for (int p = pos0; p < scan_end; ++p) {
+      if (inkling2::is_ink2_turn_boundary(e->live_tokens_[(size_t)p])) {
+        e->capture_prefix(p + 1, inkling2::PrefixSnapKind::kEndMessage);
+      }
+    }
+  }
   return acc;
   API_END
 }
@@ -724,11 +859,14 @@ INK2_API int ink2_spec_pass(void* h, int anchor, int depth, int* drafts_out, int
 INK2_API int ink2_draft_propose(void* h, int anchor, int pos, int depth, int* drafts_out) {
   API_BEGIN(h)
   drf_engine(h);
+  if (!drafts_out) fail("drafter: null drafts_out");
   if (depth < 1 || depth > 7) fail("drafter: depth must be 1 .. 7");
   if (pos < 1 || pos >= e->c.max_positions) fail("drafter: position out of range");
-  if (anchor < 0 || anchor >= e->c.embed_rows) fail("token id out of range");
+  const int full_embed = e->tp_size > 1 ? e->c_full.embed_rows : e->c.embed_rows;
+  if (anchor < 0 || anchor >= full_embed) fail("token id out of range");
   StepState s = e->state_at(anchor, pos);
   e->be->upload(e->st, &s, sizeof s);
+  if (e->tp_peer) e->tp_peer->be->upload(e->tp_peer->st, &s, sizeof s);
   drf_draft(e, depth);
   e->be->download(drafts_out, e->drf->drafts, (size_t)depth * 4);
   e->check_backend();
@@ -739,6 +877,7 @@ INK2_API int ink2_draft_propose(void* h, int anchor, int pos, int depth, int* dr
 INK2_API int ink2_draft_commit_features(void* h, const float* feats, int p0, int n) {
   API_BEGIN(h)
   drf_engine(h);
+  if (!feats) fail("drafter: null features");
   if (n < 1 || n > e->max_rows) fail("drafter: 1 .. max_rows rows");
   if (p0 < 0 || p0 + n > e->c.max_positions) fail("drafter: positions out of range");
   Drafter& d = *e->drf;
@@ -767,11 +906,13 @@ INK2_API int ink2_draft_commit_features(void* h, const float* feats, int p0, int
 INK2_API int ink2_draft_time(void* h, int depth, int reps, double* out5) {
   API_BEGIN(h)
   drf_engine(h);
+  if (!out5) fail("drafter: null out5");
   Drafter& d = *e->drf;
   if (depth < 1 || depth > 7 || reps < 1) fail("drafter: depth 1 .. 7, reps >= 1");
   int pos = e->pos > 0 ? e->pos : 1;
   StepState s = e->state_at(0, pos);
   e->be->upload(e->st, &s, sizeof s);
+  if (e->tp_peer) e->tp_peer->be->upload(e->tp_peer->st, &s, sizeof s);
   drf_draft(e, depth);  // records the graph
   e->be->sync();
   double t0 = now_s();
@@ -803,8 +944,9 @@ INK2_API long long ink2_draft_memory(void* h) {
 INK2_API int ink2_draft_get(void* h, int what, int index, float* out, long long nfloats) {
   API_BEGIN(h)
   drf_engine(h);
+  if (!out) fail("drafter: null output buffer");
   Drafter& d = *e->drf;
-  const long long H = e->c.hidden, V = e->c.vocab;
+  const long long H = e->c.hidden, V = e->tp_size > 1 ? e->c_full.vocab : e->c.vocab;
   const float* src = nullptr;
   long long n = 0;
   if (what == 0) src = d.hn, n = 8 * H;
@@ -847,14 +989,17 @@ INK2_API int ink2_draft_set_cut(void* h, int mode, const float* thr7) {
 INK2_API int ink2_spec_pass2(void* h, int anchor, int depth, int* drafts_out, int* argmax_out, int truncate, int* info_out) {
   API_BEGIN(h)
   drf_engine(h);
+  if (!drafts_out || !argmax_out) fail("drafter: null output buffer");
   Drafter& d = *e->drf;
   if (depth < 1 || depth > 7) fail("drafter: depth must be 1 .. 7");
   if (e->pos < 1) fail("drafter: no context yet (feed the prompt first)");
-  if (anchor < 0 || anchor >= e->c.embed_rows) fail("token id out of range");
+  const int full_embed = e->tp_size > 1 ? e->c_full.embed_rows : e->c.embed_rows;
+  if (anchor < 0 || anchor >= full_embed) fail("token id out of range");
   if (depth + 1 > e->logit_rows || depth + 1 > e->max_rows) fail("drafter: pass of depth + 1 rows is too large for this engine");
   if (e->pos + depth + 1 > e->c.max_positions) fail("context full");
   StepState s = e->state_at(anchor, e->pos);
   e->be->upload(e->st, &s, sizeof s);
+  if (e->tp_peer) e->tp_peer->be->upload(e->tp_peer->st, &s, sizeof s);
   drf_draft(e, depth, true);
   int buf[9];
   e->be->download(buf, d.drafts, sizeof buf);
@@ -871,8 +1016,9 @@ INK2_API int ink2_spec_pass2(void* h, int anchor, int depth, int* drafts_out, in
     }
     e->step(anchor, nullptr, true);
     const float* lg = e->logits_host.data();
+    const int full_vocab = e->tp_size > 1 ? e->c_full.vocab : e->c.vocab;
     int best = 0;
-    for (int v = 1; v < e->c.vocab; ++v)
+    for (int v = 1; v < full_vocab; ++v)
       if (lg[v] > lg[best]) best = v;
     argmax_out[0] = best;
     return 0;

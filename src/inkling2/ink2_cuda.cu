@@ -360,8 +360,8 @@ struct CudaBackend : Backend {
     bind_dev();
     size_t f = 0, t = 0;
     if (cudaMemGetInfo(&f, &t) != cudaSuccess) return false;
-    *free_bytes = (long long)f;
-    *total_bytes = (long long)t;
+    if (free_bytes) *free_bytes = (long long)f;
+    if (total_bytes) *total_bytes = (long long)t;
     return true;
   }
   const char* error() override { return failed ? err.c_str() : nullptr; }

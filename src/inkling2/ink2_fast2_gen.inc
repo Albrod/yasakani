@@ -1273,6 +1273,7 @@ float f2c_uni(unsigned long long& s) { return (float)((double)(f2c_next(s) & 0xF
 #define INK2_F2_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 INK2_F2_EXPORT int ink2_f2_attn_check(const int* cfg, double* out) {
+  if (!cfg || !out) return -1;
   const int pos0 = cfg[0], R = cfg[1], nh = cfg[2], nkv = cfg[3], ring = cfg[4], window = cfg[5], drel = cfg[6];
   const int rext = cfg[7], sa = cfg[8], sw = cfg[9], seed = cfg[10], reps = cfg[11], pf = cfg[12], qmul = cfg[13];
   const int ng = cfg[15];
