@@ -5,6 +5,7 @@
 #include "signs.hpp"
 #include "devmem.hpp"
 #include "gpu_caps.hpp"
+#include "core/utf8_path.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -139,6 +140,14 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
 
   auto ienv = [](const char* k, int d) { const char* e = std::getenv(k); return (e && e[0]) ? std::atoi(e) : d; };
   edit_copy_ = ienv("YSKN_EDIT_COPY", 0) != 0;
+  sh_max_ = std::max(0, std::min(64, ienv("YSKN_SNAP_SLOTS", 4)));
+  sh_step_ = std::max(1, ienv("YSKN_SNAP_STEP", 1024));
+  if (sh_step_ % Pmax_) sh_step_ = ((sh_step_ + Pmax_ - 1) / Pmax_) * Pmax_;
+  sh_tail_ = std::max(0, ienv("YSKN_SNAP_TAIL", 4096));
+  sh_sparse_ = ienv("YSKN_SNAP_SPARSE", 65536);
+  if (sh_sparse_ > 0 && sh_sparse_ % sh_step_) sh_sparse_ = ((sh_sparse_ + sh_step_ - 1) / sh_step_) * sh_step_;
+  sh_min_ = std::max(0, ienv("YSKN_SNAP_MIN", 8192));
+  sh_fill_gaps_ = ienv("YSKN_SNAP_FILL_GAPS", 1) != 0;
 
   int dev = 0; cudaGetDevice(&dev);
   { cudaDeviceProp dp{}; if (cudaGetDeviceProperties(&dp, dev) == cudaSuccess) {
@@ -175,9 +184,17 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   for (int l = 0; l < nlayers_; ++l) {
     if (types[l].get<std::string>() == "full_attention") ++n_global;
   }
+  n_global_ = n_global;
+  n_sliding_ = nlayers_ - n_global;
+  const size_t sl_stride = (size_t)G4_SL_KVH * G4_SW_RING * G4_SL_HD;
   const size_t sink_stride = (size_t)G4_GL_KVH * G4_ROTG4_SINK_CAP * G4_GL_HD;
   const size_t ring_stride = (size_t)G4_GL_KVH * G4_ROTG4_RING_CAP * G4_GL_HD;
   size_t kv_bytes = 0;
+  if (n_sliding_ > 0) {
+    const size_t sl_bytes = (size_t)n_sliding_ * 2 * sl_stride * sizeof(uint16_t);
+    sl_kv_pool_ = dz_g4<uint16_t>(sl_bytes);
+    kv_bytes += sl_bytes;
+  }
   if (n_global > 0) {
     const size_t sink_bytes = (size_t)n_global * 2 * sink_stride * sizeof(uint16_t);
     const size_t ring_bytes = (size_t)n_global * 2 * ring_stride * sizeof(uint16_t);
@@ -186,7 +203,7 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
     kv_bytes += sink_bytes + ring_bytes;
   }
 
-  int gl_idx = 0;
+  int sl_idx = 0, gl_idx = 0;
   for (int l = 0; l < nlayers_; ++l) {
     G4Layer& Y = L_[l];
     const std::string p = "layers." + std::to_string(l) + ".";
@@ -209,10 +226,9 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
     Y.scalar = vec(p + "layer_scalar", 1);
 
     if (!Y.global) {
-      const size_t bytes = (size_t)G4_SL_KVH * G4_SW_RING * G4_SL_HD * 2;
-      Y.kc = dz_g4<uint16_t>(bytes);
-      Y.vc = dz_g4<uint16_t>(bytes);
-      kv_bytes += 2 * bytes;
+      Y.kc = sl_kv_pool_ + (size_t)(2 * sl_idx) * sl_stride;
+      Y.vc = sl_kv_pool_ + (size_t)(2 * sl_idx + 1) * sl_stride;
+      ++sl_idx;
     } else {
       const size_t rows = (size_t)G4_GL_KVH * max_ctx_;
       Y.kp = dz_g4<uint8_t>(rows * 256);
@@ -371,6 +387,7 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
 EngineGemma4::~EngineGemma4() {
   cudaStreamSynchronize(st_);
   drop_graphs();
+  snap_free();
   steer_.clear();
   if (steer_buf_) { cudaFree(steer_buf_); steer_buf_ = nullptr; }
   for (auto& row : bdr_.sgraph) for (cudaGraphExec_t& ge : row) if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
@@ -389,6 +406,8 @@ void EngineGemma4::drop_graphs() {
 void EngineGemma4::reset() {
   cancel_.clear();
   cudaStreamSynchronize(st_);
+  snap_drop();
+  live_drop();
   pos_ = 0; last_M_ = 0; wk_set_ = false; ++sh_epoch_;
   launch_set_int(d_pos_, 0, st_);
   cudaMemsetAsync(part_, 0, part_i64_ * sizeof(long long), st_);
@@ -518,6 +537,7 @@ void EngineGemma4::head_rows(int row0, int rows, bool advance, bool topk, bool n
 }
 
 void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool topk, bool nll) {
+  snap_note_dirty(pos_ + M);
   g_pdl_rows = M;
   lo_now_ = !gpu_volta_path() && (M >= 1 && M <= 8 && M <= max_co_m_);
   const int lo = lo_now_ ? 1 : 0;
@@ -646,6 +666,7 @@ void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool 
 }
 
 void EngineGemma4::run_pass(int M, bool advance, int head_mode, bool topk, bool nll, bool use_graph) {
+  snap_note_dirty(pos_ + M);
   wk_now_ = opt_lo_ && M <= 16 && head_mode == G4_HEAD_ALL && !advance && !nll;
   if (!use_graph || M > Mmax_ || nll) {
     pass_body(M, advance, nlayers_, head_mode, topk, nll);
@@ -706,6 +727,7 @@ int EngineGemma4::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, i
   wk_set_ = false;
   ++sh_epoch_;
   int32_t first = 0;
+  int last_chunk_m = 0;
   for (int done = 0; done < n;) {
     check_prefill_cancel("prefill_rows");
     const int m = std::min(Mmax_, n - done);
@@ -720,11 +742,19 @@ int EngineGemma4::prefill_rows(const int32_t* ids, int n, int32_t* out_argmax, i
     cudaStreamSynchronize(st_);
     pos_ += m;
     done += m;
+    last_chunk_m = m;
     check_prefill_cancel("prefill_rows");
     if (out_argmax) std::memcpy(out_argmax + (done - m), h_pin_ + G4_PIN_AM, (size_t)m * 4);
     if (top_ids) std::memcpy(top_ids + (size_t)(done - m) * 8, h_pin_ + G4_PIN_TI, (size_t)m * 32);
     if (top_vals) std::memcpy(top_vals + (size_t)(done - m) * 8, h_pinf_ + G4_PINF_TV, (size_t)m * 32);
     first = h_pin_[G4_PIN_AM + m - 1];
+  }
+  if (last_chunk_m > 0) {
+    const int tail_row = (last_chunk_m - 1) % HM_;
+    if (tail_row != 0) {
+      cudaMemcpyAsync(logits_, logits_ + (size_t)tail_row * V_, (size_t)V_ * sizeof(float),
+                      cudaMemcpyDeviceToDevice, st_);
+    }
   }
   cudaMemcpyAsync(d_toks_, &first, 4, cudaMemcpyHostToDevice, st_);
   launch_set_int(d_pos_, pos_, st_);
@@ -825,6 +855,18 @@ void EngineGemma4::commit(int n_accept) {
   pos_ += n_accept + 1;
   launch_set_int(d_pos_, pos_, st_);
   cudaMemcpyAsync(d_toks_, d_next8_ + n_accept, 4, cudaMemcpyDeviceToDevice, st_);
+  const int last_s0 = ((last_M_ - 1) / HM_) * HM_;
+  if (n_accept >= last_s0) {
+    const int src_row = n_accept - last_s0;
+    if (src_row != 0) {
+      cudaMemcpyAsync(logits_, logits_ + (size_t)src_row * V_, (size_t)V_ * sizeof(float),
+                      cudaMemcpyDeviceToDevice, st_);
+    }
+  } else {
+    lo_now_ = false;
+    wk_now_ = false;
+    head_rows(n_accept, 1, false, false, false);
+  }
   last_M_ = 0;
 }
 
@@ -879,6 +921,308 @@ void EngineGemma4::logits_rows(int row0, int n, float* out) {
   cudaMemcpy(out, logits_ + (size_t)row0 * V_, (size_t)n * V_ * 4, cudaMemcpyDeviceToHost);
 }
 
+int EngineGemma4::state_hash(uint64_t* out, int max_out) {
+  if (!out || max_out < 1) {
+    throw std::runtime_error("EngineGemma4::state_hash: invalid output buffer");
+  }
+  cudaStreamSynchronize(st_);
+  auto fnv1a_raw = [](uint64_t h, const void* data, size_t nbytes) noexcept -> uint64_t {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < nbytes; ++i) {
+      h ^= static_cast<uint64_t>(p[i]);
+      h *= 1099511628211ULL;
+    }
+    return h;
+  };
+  int n = 0;
+  out[n++] = static_cast<uint64_t>(pos_);
+  if (n < max_out) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_raw(h, "gemma4", 6);
+    const int32_t meta[3] = {pos_, V_, max_ctx_};
+    h = fnv1a_raw(h, meta, sizeof(meta));
+    if (pos_ > 0) {
+      std::vector<float> buf(static_cast<size_t>(V_));
+      logits(buf.data());
+      h = fnv1a_raw(h, buf.data(), buf.size() * sizeof(float));
+    }
+    if (steer_.count() > 0) {
+      const uint64_t sh = steer_.state_hash();
+      h = fnv1a_raw(h, &sh, sizeof(sh));
+    }
+    out[n++] = h;
+  }
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess) throw std::runtime_error(std::string("EngineGemma4::state_hash: ") + cudaGetErrorString(e));
+  return n;
+}
+
+bool EngineGemma4::snap_alloc(SnapSlot& sl) {
+  DevMemScope dm_scope(this);
+  auto pin = [](auto** p, size_t bytes) {
+    if (bytes == 0 || *p) return true;
+    if (cudaMallocHost(p, bytes) != cudaSuccess) {
+      *p = nullptr;
+      cudaGetLastError();
+      return false;
+    }
+    return true;
+  };
+  const size_t sl_bytes = (size_t)n_sliding_ * 2 * G4_SL_KVH * G4_SW * G4_SL_HD * sizeof(uint16_t);
+  const size_t gl_bytes = (size_t)n_global_ * 2 * G4_GL_KVH * G4_ROTG4_RING_CAP * G4_GL_HD * sizeof(uint16_t);
+  const size_t lg_bytes = (size_t)V_ * sizeof(float);
+  const size_t bdr_bytes = (size_t)10 * 16 * 2048 * 256 * sizeof(uint16_t);
+  bool ok = pin(&sl.sl_kv, sl_bytes) && pin(&sl.gl_ring, gl_bytes) && pin(&sl.logits, lg_bytes);
+  if (ok && bdr_.on) ok = pin(&sl.bdr_ring, bdr_bytes);
+  return ok;
+}
+
+void EngineGemma4::snap_free() {
+  for (SnapSlot& sl : sh_slots_) {
+    if (sl.sl_kv) cudaFreeHost(sl.sl_kv);
+    if (sl.gl_ring) cudaFreeHost(sl.gl_ring);
+    if (sl.bdr_ring) cudaFreeHost(sl.bdr_ring);
+    if (sl.logits) cudaFreeHost(sl.logits);
+    sl = SnapSlot{};
+  }
+  sh_slots_.clear();
+}
+
+int EngineGemma4::snap_best(int L) const {
+  int b = -1;
+  for (int i = 0; i < (int)sh_slots_.size(); ++i) {
+    const int p = sh_slots_[(size_t)i].pos;
+    if (p > 0 && p <= L && (b < 0 || p > sh_slots_[(size_t)b].pos)) b = i;
+  }
+  return b;
+}
+
+void EngineGemma4::snap_trim(int L) {
+  for (SnapSlot& sl : sh_slots_) {
+    if (sl.pos > L) sl.pos = -1;
+  }
+}
+
+bool EngineGemma4::snap_grow() {
+  if ((int)sh_slots_.size() >= sh_max_) return false;
+  SnapSlot sl;
+  if (snap_alloc(sl)) {
+    sh_slots_.push_back(sl);
+    return true;
+  }
+  if (sl.sl_kv) cudaFreeHost(sl.sl_kv);
+  if (sl.gl_ring) cudaFreeHost(sl.gl_ring);
+  if (sl.bdr_ring) cudaFreeHost(sl.bdr_ring);
+  if (sl.logits) cudaFreeHost(sl.logits);
+  sh_max_ = (int)sh_slots_.size();
+  if (!sh_warned_) {
+    std::fprintf(stderr, "[gemma4] prompt snapshots: pinned host memory for %d slot(s) only\n", sh_max_);
+    sh_warned_ = true;
+  }
+  return false;
+}
+
+void EngineGemma4::snap_add_gap_cuts(int n, std::vector<int>& cuts, std::vector<int>& extra) {
+  if (!sh_fill_gaps_ || !sh_sparse_ || n < sh_min_ || (int)cuts.size() >= sh_max_) return;
+  const int required = (int)cuts.size();
+  std::vector<int> anchors = cuts;
+  const long long gap = std::max(4LL * std::min(sh_step_, 1024), (long long)sh_tail_);
+  while ((int)anchors.size() < sh_max_) {
+    int left = 0, best = 0, width = 0;
+    for (size_t i = 0; i <= anchors.size(); ++i) {
+      const int right = i < anchors.size() ? anchors[i] : n;
+      const int mid = ((left + (right - left) / 2) / sh_step_) * sh_step_;
+      if (right - left > width && mid - left >= gap && right - mid >= gap) {
+        best = mid;
+        width = right - left;
+      }
+      left = right;
+    }
+    if (!best) break;
+    extra.push_back(best);
+    anchors.insert(std::lower_bound(anchors.begin(), anchors.end(), best), best);
+  }
+  if (extra.empty()) return;
+  const int wanted = required + (int)extra.size();
+  while ((int)sh_slots_.size() < wanted && snap_grow()) {}
+  extra.resize(std::min((int)extra.size(), std::max(0, (int)sh_slots_.size() - required)));
+  cuts.insert(cuts.end(), extra.begin(), extra.end());
+  std::sort(cuts.begin(), cuts.end());
+}
+
+bool EngineGemma4::snap_save_at(int n, bool extra) {
+  if (n != pos_ || n < 1 || n > (int)sh_seq_.size()) {
+    throw std::runtime_error("snap_save: the slot must be at the current position, inside the prompt ids");
+  }
+  if (sh_max_ < 1) return false;
+  int pick = -1;
+  for (int i = 0; i < (int)sh_slots_.size(); ++i) {
+    if (sh_slots_[(size_t)i].pos == n) pick = i;
+  }
+  if (pick < 0) {
+    for (int i = 0; i < (int)sh_slots_.size(); ++i) {
+      if (sh_slots_[(size_t)i].pos < 0 && sh_slots_[(size_t)i].logits) { pick = i; break; }
+    }
+  }
+  if (pick < 0 && snap_grow()) pick = (int)sh_slots_.size() - 1;
+  if (pick < 0) {
+    for (int i = 0; i < (int)sh_slots_.size(); ++i) {
+      if (i == sh_last_ && sh_slots_.size() > 1) continue;
+      const SnapSlot& s = sh_slots_[(size_t)i];
+      if (extra && !s.extra) continue;
+      if (pick < 0 || (s.extra != sh_slots_[pick].extra ? s.extra : s.tick < sh_slots_[pick].tick)) pick = i;
+    }
+  }
+  if (pick < 0) return false;
+  SnapSlot& sl = sh_slots_[(size_t)pick];
+  if (!snap_alloc(sl)) { sl.pos = -1; return false; }
+
+  if (n_sliding_ > 0 && sl_kv_pool_ && sl.sl_kv) {
+    const int p0 = std::max(0, n - G4_SW);
+    const int len = n - p0;
+    const int n_heads = n_sliding_ * 2 * G4_SL_KVH;
+    const size_t host_pitch = (size_t)G4_SW * G4_SL_HD * sizeof(uint16_t);
+    const size_t dev_pitch = (size_t)G4_SW_RING * G4_SL_HD * sizeof(uint16_t);
+    const int c1 = std::min(len, G4_SW - (p0 & (G4_SW - 1)));
+    cudaMemcpy2DAsync(sl.sl_kv + (size_t)(p0 & (G4_SW - 1)) * G4_SL_HD, host_pitch,
+                      sl_kv_pool_ + (size_t)(p0 & (G4_SW_RING - 1)) * G4_SL_HD, dev_pitch,
+                      (size_t)c1 * G4_SL_HD * sizeof(uint16_t), (size_t)n_heads,
+                      cudaMemcpyDeviceToHost, st_);
+    const int c2 = len - c1;
+    if (c2 > 0) {
+      const int q2 = p0 + c1;
+      cudaMemcpy2DAsync(sl.sl_kv, host_pitch,
+                        sl_kv_pool_ + (size_t)(q2 & (G4_SW_RING - 1)) * G4_SL_HD, dev_pitch,
+                        (size_t)c2 * G4_SL_HD * sizeof(uint16_t), (size_t)n_heads,
+                        cudaMemcpyDeviceToHost, st_);
+    }
+  }
+  if (n_global_ > 0 && gl_ring_pool_ && sl.gl_ring) {
+    const size_t gl_bytes = (size_t)n_global_ * 2 * G4_GL_KVH * G4_ROTG4_RING_CAP * G4_GL_HD * sizeof(uint16_t);
+    cudaMemcpyAsync(sl.gl_ring, gl_ring_pool_, gl_bytes, cudaMemcpyDeviceToHost, st_);
+  }
+  if (bdr_.on && bdr_ring_pool_ && sl.bdr_ring) {
+    const size_t bdr_bytes = (size_t)10 * 16 * 2048 * 256 * sizeof(uint16_t);
+    cudaMemcpyAsync(sl.bdr_ring, bdr_ring_pool_, bdr_bytes, cudaMemcpyDeviceToHost, st_);
+  }
+  const int r = (last_M_ > 0 && last_M_ <= HM_) ? (last_M_ - 1) : 0;
+  cudaMemcpyAsync(sl.logits, logits_ + (size_t)r * V_, (size_t)V_ * sizeof(float), cudaMemcpyDeviceToHost, st_);
+  cudaMemcpyAsync(h_pin_ + G4_PIN_GT, d_toks_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_);
+  cudaStreamSynchronize(st_);
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess) throw std::runtime_error(std::string("snap_save: ") + cudaGetErrorString(e));
+  sl.front_tok = h_pin_[G4_PIN_GT];
+  sl.pos = n;
+  sl.max_dirty = n;
+  sl.bdr_max_dirty = n;
+  sl.tick = ++sh_tick_;
+  sl.born = sl.tick;
+  sl.extra = extra;
+  return true;
+}
+
+void EngineGemma4::snap_load_slot(int i) {
+  if (i < 0 || i >= (int)sh_slots_.size() || sh_slots_[(size_t)i].pos < 1) {
+    throw std::runtime_error("snap_load: no snapshot");
+  }
+  SnapSlot& sl = sh_slots_[(size_t)i];
+  if (bdr_.on && !sl.bdr_ring) {
+    throw std::runtime_error("snap_load: the snapshot has no drafter state");
+  }
+  ++sh_epoch_;
+  const int P = sl.pos;
+
+  const int p0_sl = std::max(0, P - G4_SW);
+  const int end_sl = std::min(P, sl.max_dirty - G4_SW_RING);
+  if (n_sliding_ > 0 && sl_kv_pool_ && sl.sl_kv && end_sl > p0_sl) {
+    const int len = end_sl - p0_sl;
+    const int n_heads = n_sliding_ * 2 * G4_SL_KVH;
+    const size_t host_pitch = (size_t)G4_SW * G4_SL_HD * sizeof(uint16_t);
+    const size_t dev_pitch = (size_t)G4_SW_RING * G4_SL_HD * sizeof(uint16_t);
+    const int c1 = std::min(len, G4_SW - (p0_sl & (G4_SW - 1)));
+    cudaMemcpy2DAsync(sl_kv_pool_ + (size_t)(p0_sl & (G4_SW_RING - 1)) * G4_SL_HD, dev_pitch,
+                      sl.sl_kv + (size_t)(p0_sl & (G4_SW - 1)) * G4_SL_HD, host_pitch,
+                      (size_t)c1 * G4_SL_HD * sizeof(uint16_t), (size_t)n_heads,
+                      cudaMemcpyHostToDevice, st_);
+    const int c2 = len - c1;
+    if (c2 > 0) {
+      const int q2 = p0_sl + c1;
+      cudaMemcpy2DAsync(sl_kv_pool_ + (size_t)(q2 & (G4_SW_RING - 1)) * G4_SL_HD, dev_pitch,
+                        sl.sl_kv, host_pitch,
+                        (size_t)c2 * G4_SL_HD * sizeof(uint16_t), (size_t)n_heads,
+                        cudaMemcpyHostToDevice, st_);
+    }
+  }
+
+  const int p0_gl = std::max(0, P - G4_SW);
+  const int end_gl = std::min(P, sl.max_dirty - G4_ROTG4_RING_CAP);
+  if (n_global_ > 0 && gl_ring_pool_ && sl.gl_ring && end_gl > p0_gl) {
+    const int cnt = end_gl - p0_gl;
+    const int n_heads = n_global_ * 2 * G4_GL_KVH;
+    const size_t pitch = (size_t)G4_ROTG4_RING_CAP * G4_GL_HD * sizeof(uint16_t);
+    const int s0 = p0_gl % G4_ROTG4_RING_CAP;
+    const int c1 = std::min(cnt, G4_ROTG4_RING_CAP - s0);
+    cudaMemcpy2DAsync(gl_ring_pool_ + (size_t)s0 * G4_GL_HD, pitch,
+                      sl.gl_ring + (size_t)s0 * G4_GL_HD, pitch,
+                      (size_t)c1 * G4_GL_HD * sizeof(uint16_t), (size_t)n_heads,
+                      cudaMemcpyHostToDevice, st_);
+    const int c2 = cnt - c1;
+    if (c2 > 0) {
+      cudaMemcpy2DAsync(gl_ring_pool_, pitch,
+                        sl.gl_ring, pitch,
+                        (size_t)c2 * G4_GL_HD * sizeof(uint16_t), (size_t)n_heads,
+                        cudaMemcpyHostToDevice, st_);
+    }
+  }
+
+  const int p0_bdr = std::max(0, P - 2048);
+  const int end_bdr = std::min(P, sl.bdr_max_dirty - 2048);
+  if (bdr_.on && bdr_ring_pool_ && sl.bdr_ring && end_bdr > p0_bdr) {
+    const int cnt = end_bdr - p0_bdr;
+    if (cnt >= 2048) {
+      cudaMemcpyAsync(bdr_ring_pool_, sl.bdr_ring, (size_t)10 * 16 * 2048 * 256 * sizeof(uint16_t),
+                      cudaMemcpyHostToDevice, st_);
+    } else {
+      const int n_heads = 10 * 16;
+      const size_t pitch = (size_t)2048 * 256 * sizeof(uint16_t);
+      const int s0 = p0_bdr & 2047;
+      const int c1 = std::min(cnt, 2048 - s0);
+      cudaMemcpy2DAsync(bdr_ring_pool_ + (size_t)s0 * 256, pitch,
+                        sl.bdr_ring + (size_t)s0 * 256, pitch,
+                        (size_t)c1 * 256 * sizeof(uint16_t), (size_t)n_heads,
+                        cudaMemcpyHostToDevice, st_);
+      const int c2 = cnt - c1;
+      if (c2 > 0) {
+        cudaMemcpy2DAsync(bdr_ring_pool_, pitch,
+                          sl.bdr_ring, pitch,
+                          (size_t)c2 * 256 * sizeof(uint16_t), (size_t)n_heads,
+                          cudaMemcpyHostToDevice, st_);
+      }
+    }
+  }
+
+  cudaMemcpyAsync(logits_, sl.logits, (size_t)V_ * sizeof(float), cudaMemcpyHostToDevice, st_);
+  h_pin_[G4_PIN_GT] = sl.front_tok;
+  cudaMemcpyAsync(d_toks_, h_pin_ + G4_PIN_GT, sizeof(int32_t), cudaMemcpyHostToDevice, st_);
+  pos_ = P;
+  last_M_ = 0;
+  wk_set_ = false;
+  launch_set_int(d_pos_, pos_, st_);
+  sl.max_dirty = P;
+  sl.bdr_max_dirty = P;
+  sl.tick = ++sh_tick_;
+  sh_last_ = i;
+  for (size_t j = 0; j < sh_slots_.size(); ++j) {
+    if ((int)j != i && sh_slots_[j].pos > P) {
+      sh_slots_[j].max_dirty = std::max(sh_slots_[j].max_dirty, sh_slots_[j].pos + G4_SW_RING);
+      sh_slots_[j].bdr_max_dirty = std::max(sh_slots_[j].bdr_max_dirty, sh_slots_[j].pos + 2048);
+    }
+  }
+  cudaStreamSynchronize(st_);
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess) throw std::runtime_error(std::string("snap_load: ") + cudaGetErrorString(e));
+}
+
 void EngineGemma4::set_capture(const int* layers, int n) {
   if (n < 0 || (n > 0 && !layers)) throw std::runtime_error("EngineGemma4::set_capture: bad args");
   drop_graphs();
@@ -927,15 +1271,24 @@ void EngineGemma4::steer_add(const std::string& raw_spec) {
     const cudaError_t e = cudaMalloc(&steer_buf_, bytes);
     if (e != cudaSuccess) {
       steer_.clear();
+      snap_drop();
+      live_drop();
+      ++sh_epoch_;
       throw std::runtime_error(std::string("EngineGemma4::steer_add: ") + cudaGetErrorString(e));
     }
   }
+  snap_drop();
+  live_drop();
+  ++sh_epoch_;
 }
 
 void EngineGemma4::steer_clear() noexcept {
   if (st_) (void)cudaStreamSynchronize(st_);
   drop_graphs();
   steer_.clear();
+  snap_drop();
+  live_drop();
+  ++sh_epoch_;
   if (steer_buf_) {
     (void)cudaFree(steer_buf_);
     steer_buf_ = nullptr;
@@ -1054,6 +1407,7 @@ void EngineGemma4::lfrow_promote(int src, int dst) {
   if (src < 0 || src >= Mmax_ || dst < 0 || dst >= Mmax_ || pos_ + src >= max_ctx_ || pos_ + dst >= max_ctx_) {
     throw std::runtime_error("EngineGemma4::lfrow_promote: row out of range");
   }
+  snap_note_dirty(pos_ + std::max(src, dst) + 1);
   launch_g4_kv_promote(d_promote_, nlayers_, cap_, (int)cap_layers_.size(), Pmax_,
                        d_next8_, d_toks_, pos_, src, dst, st_);
 }
@@ -1154,6 +1508,8 @@ void EngineGemma4::load_bdraft(const std::string& path) {
   }
   bdr_.hnorm = vec("bdraft2.hidden_norm", G4_H, &bdr_.c);
   bdr_.fnorm = vec("bdraft2.norm", G4_H, &bdr_.c);
+  const size_t bdr_stride = (size_t)16 * 2048 * 256;
+  bdr_ring_pool_ = dz_g4<uint16_t>((size_t)10 * bdr_stride * sizeof(uint16_t));
   for (int i = 0; i < 5; ++i) {
     const std::string pf = "bdraft2.layers." + std::to_string(i) + ".";
     bdr_.ln1[i] = vec(pf + "ln1", G4_H, &bdr_.c);
@@ -1162,8 +1518,8 @@ void EngineGemma4::load_bdraft(const std::string& path) {
     bdr_.kn[i] = vec(pf + "k_norm", 256, &bdr_.c);
     bdr_.abase[i] = vec(pf + "abase", 4 * G4_H, &bdr_.c);
     bdr_.mbase[i] = vec(pf + "mbase", 4 * G4_H, &bdr_.c);
-    bdr_.rk[i] = dz_g4<uint16_t>((size_t)16 * 2048 * 256 * 2);
-    bdr_.rv[i] = dz_g4<uint16_t>((size_t)16 * 2048 * 256 * 2);
+    bdr_.rk[i] = bdr_ring_pool_ + (size_t)(2 * i) * bdr_stride;
+    bdr_.rv[i] = bdr_ring_pool_ + (size_t)(2 * i + 1) * bdr_stride;
   }
   bdr_.hp = vec("bdraft2.sel.hp", (size_t)256 * G4_H, &bdr_.c);
   bdr_.pc = vec("bdraft2.sel.pred", (size_t)V_ * 256, &bdr_.c);
@@ -1207,7 +1563,7 @@ void EngineGemma4::load_bdraft(const std::string& path) {
     const int M = (m && m[0]) ? std::atoi(m) : 512;
     std::string fn = off ? std::string() : std::string(s);
     if (!fn.empty() && M > 0) {
-      std::FILE* tf = std::fopen(fn.c_str(), "rb");
+      std::FILE* tf = yskn::core::fopen_utf8(fn.c_str(), "rb");
       if (tf) {
         std::fclose(tf);
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
@@ -1253,7 +1609,7 @@ void EngineGemma4::load_bdraft(const std::string& path) {
 
 void EngineGemma4::load_shead(const char* path) {
   DevMemScope dm_scope(this);
-  std::FILE* f = std::fopen(path, "rb");
+  std::FILE* f = yskn::core::fopen_utf8(path, "rb");
   if (!f) throw std::runtime_error(std::string("SHEAD: cannot open ") + path);
   // RTX Spark: drop the file (1.4 GB) from the page cache once it is on the GPU (devmem.hpp, drop_file_cache).
 #if defined(_WIN32)
@@ -1340,6 +1696,7 @@ void EngineGemma4::bdraft_ctx(int row0, int n, int pos0) {
     throw std::runtime_error("EngineGemma4::bdraft_ctx: bad context range");
   }
   ++sh_epoch_;
+  if (n > 0) snap_note_bdr_dirty(pos0 + n);
   for (int s = 0; s < n; s += 16) {
     launch_set_int(bdr_.cpos, pos0 + s, st_);
     bdr_ctx_rows(nullptr, row0 + s, std::min(16, n - s));
@@ -1418,6 +1775,7 @@ void EngineGemma4::bdraft_step(int n_ctx, int pos_ctx, int draft, int use_graph)
   }
   if (!n_ctx && !draft) return;
   ++sh_epoch_;
+  if (n_ctx > 0) snap_note_bdr_dirty(pos_ctx + n_ctx);
   SetInts S;
   if (n_ctx) S.set(bdr_.cpos, pos_ctx);
   if (draft) {

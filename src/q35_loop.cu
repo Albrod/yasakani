@@ -4,6 +4,7 @@
 #include "q35.hpp"
 #include "volta_compat.cuh"
 #include "devmem.hpp"
+#include "core/utf8_path.hpp"
 #include <cuda_bf16.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -84,7 +85,7 @@ struct SafeTensorReader {
   json hdr;
 
   explicit SafeTensorReader(const std::string& path) {
-    fp = std::fopen(path.c_str(), "rb");
+    fp = yskn::core::fopen_utf8(path.c_str(), "rb");
     if (!fp) throw std::runtime_error("q35_loop: cannot open adapter " + path);
     uint64_t hlen = 0;
     if (std::fread(&hlen, 8, 1, fp) != 1 || hlen == 0 || hlen > (64ull << 20)) {
@@ -559,7 +560,7 @@ void q35_loop_load(Q35LoopState& st, const std::string& ckpt_path, const std::ve
   size_t abytes = 0;
 
   // Read sibling .json metadata if present
-  std::filesystem::path jp(ckpt_path);
+  std::filesystem::path jp = yskn::core::path_from_utf8(ckpt_path);
   jp.replace_extension(".json");
   bool per_pass = true;
   int max_slot = -1;

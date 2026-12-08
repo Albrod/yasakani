@@ -253,15 +253,14 @@ public:
   // source has a live sequence), ms_step sets it to out_argmax of the stream's first row, ms_commit to the one after its accepted
   // drafts; ms_unload hands it to this engine with the live sequence.  While it is known, ms_step / ms_draft refuse a first row with
   // another token.  A light slot that no ms_load has filled takes no rows.
-  void ms_bind(Engine35* const* eng, int n, int n_light = 0);
+  void ms_bind(Engine35* const* eng, int n, int n_light = 0, const int32_t* cap_slots = nullptr);
   void ms_load(int slot, Engine35* src);
-  // The inverse of ms_load: this engine takes the stream of a light slot (its states, histories, KV rows, position, drafter memory and
-  // sampling); ids = the n tokens the slot holds (n = its position; checked: the tokens of its passes, and the ones it was loaded with
-  // when the source had a live sequence).  Its live sequence becomes ids, so that a read of ids + more tokens continues it (mode 1);
-  // when the source had none (the head of ids cannot be checked) it stays dropped and no saved state stays.  Its saved states stay
-  // only where they still match the KV rows it now holds (see the definition).  The slot is marked as moved out: passes refuse it
-  // until ms_load fills it again.
   void ms_unload(int slot, const int32_t* ids, int n);
+  void ms_unload_v2(int slot, int32_t* dst_opt, std::vector<int32_t>* out_seq = nullptr, int32_t* out_front = nullptr);
+  int  ms_bound_slots() const noexcept { return ms_ns_; }
+  int  ms_slot_cap(int slot) const;
+  int32_t ms_slot_front(int slot) const;
+  void ms_draft_read(int M, int32_t* out_toks);
   // what a caller needs to plan the slots (see yskn_ms_info in yskn_ms.h); returns the number of values written
   int ms_info(int64_t* out, int max_out) const;
   int  ms_slot_hash(int slot, uint64_t* out, int max_out);               // the values state_hash gives for an engine in that state
@@ -312,11 +311,12 @@ private:
   // front = the stream's frontier (-1 = not known: loaded from a source without a live sequence and no pass since); filled = an
   // ms_load has put a stream into the slot (a slot made by ms_bind holds none).
   struct MsLight { std::vector<MsLay> L; uint16_t* sink_pool = nullptr; uint16_t* ring_pool = nullptr;
-                   int pos = 0; MsSmp smp; bool out = false, src_self = false, src_known = false, ring = false;
+                   int pos = 0, cap_ctx = 0; MsSmp smp; bool out = false, src_self = false, src_known = false, ring = false;
                    unsigned long long src_tick = 0; std::vector<int32_t> src_ids; int load_pos = 0; std::vector<int32_t> tail;
                    int32_t front = -1; bool filled = false; };
   std::vector<MsLight> ms_light_; int ms_ns_ = 0;                        // light slots that exist; slots of the current binding (engines + light)
   int& ms_posr(int s) { const int ne = (int)ms_eng_.size(); return s < ne ? ms_eng_[(size_t)s]->pos_ : ms_light_[(size_t)(s - ne)].pos; }
+  int ms_capr(int s) const { const int ne = (int)ms_eng_.size(); if (s < ne) return ms_eng_[(size_t)s]->max_ctx_; const int c = ms_light_[(size_t)(s - ne)].cap_ctx; return c > 0 ? c : max_ctx_; }
   std::vector<MsSmp> ms_esmp_;                                           // the sampling of the engine slots (test-only form) of the binding
   MsSmp& ms_smpr(int s) { const int ne = (int)ms_eng_.size(); return s < ne ? ms_esmp_[(size_t)s] : ms_light_[(size_t)(s - ne)].smp; }
   std::vector<MsTab> ms_tab_; std::vector<Engine35*> ms_eng_; int ms_cap_ = 0; int *ms_pos_ = nullptr, *ms_slot_ = nullptr; bool ms_now_ = false;
@@ -611,7 +611,7 @@ private:
   
   struct SnapSlot { float* S = nullptr; uint16_t* hist = nullptr; uint16_t* ring = nullptr; uint16_t* pend = nullptr; uint16_t* kvx_ring = nullptr; int pos = -1; unsigned long long tick = 0;
                     unsigned long long born = 0; bool extra = false; };   // born: the tick of the save (a restore moves tick, not born)
-  std::vector<SnapSlot> sh_slots_; int sh_max_ = 1, sh_step_ = 1024, sh_tail_ = 4096, sh_sparse_ = 65536, sh_min_ = 8192, sh_last_ = -1;
+  std::vector<SnapSlot> sh_slots_; int sh_max_ = 4, sh_step_ = 1024, sh_tail_ = 4096, sh_sparse_ = 65536, sh_min_ = 8192, sh_last_ = -1;
   unsigned long long sh_tick_ = 0; bool sh_warned_ = false;
   std::vector<int32_t> sh_seq_, sh_cur_; unsigned long long sh_epoch_ = 1, sh_note_ = 0; int32_t sh_front_ = -1;
   bool snap_alloc(SnapSlot& s);

@@ -4,6 +4,7 @@
 #include "specx.hpp"
 #include "edit_copy.hpp"
 #include "prefill_mode.hpp"
+#include "core/utf8_path.hpp"
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
@@ -22,7 +23,7 @@ std::atomic<int> g_specx_cancel{0};
 static SpecxStatic g_static;
 const SpecxStatic& specx_static() { return g_static; }
 void specx_load_static(const std::string& path) {
-  FILE* f = std::fopen(path.c_str(), "rb"); if (!f) throw std::runtime_error("specx: cannot open static table " + path);
+  FILE* f = yskn::core::fopen_utf8(path.c_str(), "rb"); if (!f) throw std::runtime_error("specx: cannot open static table " + path);
   char magic[4]; int64_t hdr[2];
   if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "YD1S", 4) != 0 || std::fread(hdr, 8, 2, f) != 2) { std::fclose(f); throw std::runtime_error("specx: bad static table header"); }
   SpecxStatic s; s.uni.resize((size_t)hdr[0]);
@@ -328,7 +329,7 @@ template <class Eng> void SpecxT<Eng>::generate(int n_tokens, int32_t* out) {
   FILE* dump = nullptr;
   if constexpr (std::is_same_v<Eng, Engine35>) {
     static const char* dp = std::getenv("YSKN_SPECX_DUMP");
-    if (dp && dp[0] && d3l) { dump = std::fopen(dp, "a"); if (dump) e_.set_opt(4, 1); }
+    if (dp && dp[0] && d3l) { dump = yskn::core::fopen_utf8(dp, "a"); if (dump) e_.set_opt(4, 1); }
   }
   struct DumpOff { Eng& e; FILE*& f; ~DumpOff() { if (f) { std::fclose(f); if constexpr (std::is_same_v<Eng, Engine35>) e.set_opt(4, 0); } } } dump_off{e_, dump};
   std::vector<int32_t> lg_ids(16 * 8); std::vector<float> lg_vals(16 * 8);

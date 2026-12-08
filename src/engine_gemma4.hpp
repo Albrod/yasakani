@@ -115,6 +115,7 @@ public:
   int  position() const { return pos_; }
   int  vocab() const { return V_; }
   int  max_ctx() const { return max_ctx_; }
+  int  state_hash(uint64_t* out, int max_out);
 
   void verify(const int32_t* ids, int M, int use_graph, int32_t* out_argmax, int32_t* top_ids, float* top_vals,
               const int32_t* targets = nullptr, float* out_nll = nullptr);
@@ -171,29 +172,30 @@ public:
   void lfrow_fill(int, int) {}
   void lfrow_promote(int src, int dst);
 
-  // Prompt snapshot hooks (no-op or ring save for sliding + bdraft)
+  // Prompt snapshots: up to YSKN_SNAP_SLOTS saved states in pinned host memory (0 extra VRAM)
   int  prefill_chunk() const { return Pmax_; }
   void snap_set_seq(const int32_t* ids, int n) { sh_seq_.assign(ids, ids + n); }
   const std::vector<int32_t>& snap_seq() const { return sh_seq_; }
-  bool snap_save_at(int, bool = false) { return false; }
-  void snap_add_gap_cuts(int, std::vector<int>&, std::vector<int>&) {}
-  void snap_load_slot(int) {}
-  int  snap_best(int) const { return -1; }
-  int  snap_slot_pos(int) const { return -1; }
-  void snap_trim(int) {}
-  int  snap_count() const { return 0; }
-  int  snap_pos() const { return -1; }
+  bool snap_save_at(int n, bool extra = false);
+  void snap_add_gap_cuts(int n, std::vector<int>& cuts, std::vector<int>& extra);
+  void snap_load_slot(int i);
+  void snap_restore(int i) { snap_load_slot(i); }
+  int  snap_best(int L) const;
+  int  snap_slot_pos(int i) const { return sh_slots_[(size_t)i].pos; }
+  void snap_trim(int L);
+  int  snap_count() const { int c = 0; for (const SnapSlot& s : sh_slots_) c += s.pos > 0; return c; }
+  int  snap_pos() const { int p = -1; for (const SnapSlot& s : sh_slots_) p = std::max(p, s.pos); return p; }
   void snap_note(const int32_t* ids, int n, int32_t front) { sh_cur_.assign(ids, ids + n); sh_front_ = front; sh_note_ = sh_epoch_; }
   void live_drop() { sh_cur_.clear(); sh_front_ = -1; sh_note_ = 0; }
   bool snap_live_ok() const { return sh_note_ == sh_epoch_ && !sh_cur_.empty() && (int)sh_cur_.size() == pos_; }
   const std::vector<int32_t>& snap_live() const { return sh_cur_; }
-  int32_t snap_front() const { return sh_front_; }
-  void snap_drop() { sh_seq_.clear(); }
-  int  snap_slots_max() const { return 0; }
-  int  snap_step() const { return 1024; }
-  int  snap_tail() const { return 4096; }
-  int  snap_sparse() const { return 65536; }
-  int  snap_min() const { return 8192; }
+  int32_t snap_front() const { return snap_live_ok() ? sh_front_ : -1; }
+  void snap_drop() { for (SnapSlot& s : sh_slots_) s.pos = -1; sh_seq_.clear(); sh_last_ = -1; }
+  int  snap_slots_max() const { return sh_max_; }
+  int  snap_step() const { return sh_step_; }
+  int  snap_tail() const { return sh_tail_; }
+  int  snap_sparse() const { return sh_sparse_; }
+  int  snap_min() const { return sh_min_; }
   int  mtp_log_read(int32_t*, float*, int) { return 0; }
   void mtp_log_reset() {}
 
@@ -230,7 +232,10 @@ private:
   int max_ctx_ = 8192, pos_ = 0, last_M_ = 0, want_ = 0;
   int Mmax_ = 64, HM_ = 16, Pmax_ = 256;
   bool specx_scope_ = false;
+  int n_sliding_ = 0, n_global_ = 0;
+  uint16_t *sl_kv_pool_ = nullptr;
   uint16_t *gl_sink_pool_ = nullptr, *gl_ring_pool_ = nullptr;
+  uint16_t *bdr_ring_pool_ = nullptr;
   int cc_ = 0, code_arch_ = 0, sass_arch_ = 0, pci_[3] = {};
   uint8_t uuid_[16] = {};
   bool wide_ok_ = true, edit_copy_ = false;
@@ -298,6 +303,36 @@ private:
   uint64_t sh_epoch_ = 1, sh_note_ = 0;
   std::vector<int32_t> sh_seq_, sh_cur_;
   int32_t sh_front_ = -1;
+  struct SnapSlot {
+    uint16_t* sl_kv = nullptr;     // [n_sliding_ * 2 * G4_SL_KVH, G4_SW, G4_SL_HD]
+    uint16_t* gl_ring = nullptr;   // [n_global_ * 2 * G4_GL_KVH, G4_ROTG4_RING_CAP, G4_GL_HD]
+    uint16_t* bdr_ring = nullptr;  // [5 * 2 * 16, 2048, 256] when bdr_.on
+    float* logits = nullptr;       // [V_] frontier logits at row 0
+    int32_t front_tok = 0;         // d_toks_[0] at snapshot position
+    int pos = -1;
+    int max_dirty = 0;
+    int bdr_max_dirty = 0;
+    unsigned long long tick = 0;
+    unsigned long long born = 0;
+    bool extra = false;
+  };
+  std::vector<SnapSlot> sh_slots_;
+  int sh_max_ = 4, sh_step_ = 1024, sh_tail_ = 4096, sh_sparse_ = 65536, sh_min_ = 8192, sh_last_ = -1;
+  unsigned long long sh_tick_ = 0;
+  bool sh_warned_ = false, sh_fill_gaps_ = true;
+  bool snap_alloc(SnapSlot& sl);
+  bool snap_grow();
+  void snap_free();
+  void snap_note_dirty(int end_pos) noexcept {
+    for (SnapSlot& sl : sh_slots_) {
+      if (sl.pos > 0 && end_pos > sl.max_dirty) sl.max_dirty = end_pos;
+    }
+  }
+  void snap_note_bdr_dirty(int end_pos) noexcept {
+    for (SnapSlot& sl : sh_slots_) {
+      if (sl.pos > 0 && end_pos > sl.bdr_max_dirty) sl.bdr_max_dirty = end_pos;
+    }
+  }
 
   cudaStream_t st_ = nullptr;
   std::map<int, cudaGraphExec_t> pgraph_;

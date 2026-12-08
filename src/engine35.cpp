@@ -15,6 +15,7 @@
 #include "devmem.hpp"   
 #include "gpu_caps.hpp"
 #include "yskn_abi.h"
+#include "core/utf8_path.hpp"
 #include <cuda_fp16.h>
 #include <cmath>
 
@@ -40,8 +41,8 @@ static std::shared_ptr<Shared35Weights> get_shared35(const std::string& path, in
   if (!enabled || enabled[0] != '1') return {};
   static std::mutex mutex;
   static std::map<std::string, std::weak_ptr<Shared35Weights>> registry;
-  const auto file = std::filesystem::canonical(path);
-  const std::string key = file.string() + ":" + std::to_string(std::filesystem::file_size(file)) +
+  const auto file = std::filesystem::canonical(yskn::core::path_from_utf8(path));
+  const std::string key = yskn::core::path_to_utf8(file) + ":" + std::to_string(std::filesystem::file_size(file)) +
     ":" + std::to_string(std::filesystem::last_write_time(file).time_since_epoch().count()) +
     ":" + std::to_string(want) + ":" + std::to_string(xsm);
   std::lock_guard<std::mutex> guard(mutex);
@@ -480,7 +481,7 @@ void Engine35::init(const std::string& path, int max_ctx, int flags, const TpCon
     const char* p = std::getenv("YSKN_Q35_XSM_PART"); if (p && p[0]) xsm_part_ = std::atoi(p) != 0; }
   { const char* e = std::getenv("YSKN_Q35_PM"); if (e && std::atoi(e) > 0) PM_ = std::min(Pmax_, std::atoi(e)); }
   { auto ienv = [](const char* k, int d) { const char* e = std::getenv(k); return (e && e[0]) ? std::atoi(e) : d; };
-    sh_max_ = std::max(0, std::min(64, ienv("YSKN_SNAP_SLOTS", 1)));
+    sh_max_ = std::max(0, std::min(64, ienv("YSKN_SNAP_SLOTS", 4)));
     sh_step_ = std::max(1, ienv("YSKN_SNAP_STEP", 1024)); if (sh_step_ % PM_) sh_step_ = ((sh_step_ + PM_ - 1) / PM_) * PM_;   // on the prefill grid
     sh_tail_ = std::max(0, ienv("YSKN_SNAP_TAIL", 4096));
     sh_sparse_ = ienv("YSKN_SNAP_SPARSE", 65536); if (sh_sparse_ > 0 && sh_sparse_ % sh_step_) sh_sparse_ = ((sh_sparse_ + sh_step_ - 1) / sh_step_) * sh_step_;
@@ -1397,12 +1398,18 @@ void Engine35::set_suppress(const int32_t* ids, int n) {
 void Engine35::steer_add(const std::string& raw_spec) {
   drop_pass_graphs();
   steer_.add_spec(raw_spec, H_, nlayers_, st_, std::max(Pmax_, 512));
+  snap_drop();
+  live_drop();
+  ++sh_epoch_;
   if (peer_) {
     try {
       DevGuard g(peer_->dev_id_);
       peer_->steer_add(raw_spec);
     } catch (...) {
       steer_.clear();
+      snap_drop();
+      live_drop();
+      ++sh_epoch_;
       {
         DevGuard g(peer_->dev_id_);
         peer_->steer_clear();
@@ -1414,6 +1421,9 @@ void Engine35::steer_add(const std::string& raw_spec) {
 void Engine35::steer_clear() noexcept {
   drop_pass_graphs();
   steer_.clear();
+  snap_drop();
+  live_drop();
+  ++sh_epoch_;
   if (peer_) {
     DevGuard g(peer_->dev_id_);
     peer_->steer_clear();
@@ -2792,8 +2802,10 @@ void Engine35::set_opt(int key, int value) {
   else if (key == 44) { const int n = std::max(0, std::min(HM_, value)); if (n != decl_nc_) drop_pass_graphs(); decl_nc_ = n; }
   else if (key == 46) { if (value < -1000 || value > 1000) throw std::runtime_error("set_opt 46: loop_cd_omega x 1000 must be -1000..1000");
                         const float om = loop_.zero_mode ? 0.f : (value / 1000.0f);
-                        if (om != loop_.cd_omega) drop_pass_graphs(); loop_.cd_omega = om; }
-  else if (key == 47) { const int on = value ? 1 : 0; if (on != loop_.cd_think_only) drop_pass_graphs(); loop_.cd_think_only = on; }
+                        if (om != loop_.cd_omega) drop_pass_graphs();
+                        loop_.cd_omega = om; snap_drop(); live_drop(); ++sh_epoch_; }
+  else if (key == 47) { const int on = value ? 1 : 0; if (on != loop_.cd_think_only) drop_pass_graphs();
+                        loop_.cd_think_only = on; snap_drop(); live_drop(); ++sh_epoch_; }
   else throw std::runtime_error("set_opt: unknown key " + std::to_string(key));
   fwd_peer();
 }
@@ -2836,10 +2848,16 @@ void Engine35::ms_attention(Q35Layer& Y, const Q35AttnArgs& AT) {
   X.ksink = T.ksink; X.vsink = T.vsink; X.kring = T.kring; X.vring = T.vring;
   launch_q35_atx_rotg4_ms(U, X, st_);
 }
-void Engine35::ms_bind(Engine35* const* eng, int n, int n_light) {
+void Engine35::ms_bind(Engine35* const* eng, int n, int n_light, const int32_t* cap_slots) {
   if (tp_size_ > 1) throw std::runtime_error("ms_bind: multi-stream batching is not supported with TP=2");
   if (n < 0 || n_light < 0 || n + n_light < 1 || n + n_light > 64) throw std::runtime_error("ms_bind: 1..64 streams");
   if (n > 0 && !eng) throw std::runtime_error("ms_bind: no engine list");
+  if (cap_slots) {
+    for (int i = 0; i < n_light; ++i) {
+      if (cap_slots[i] < 0) throw std::runtime_error("ms_bind: invalid negative cap_slots entry");
+      if (cap_slots[i] > max_ctx_) throw std::runtime_error("ms_bind: context overflow (cap_slots exceeds max_ctx)");
+    }
+  }
   { std::string why; if (ms_unsupported(&why)) throw std::runtime_error("ms_bind: " + why); }
   for (int i = 0; i < n; ++i) { Engine35* e = eng[i];
     if (!e || e->shared_weights_ != shared_weights_ || e->max_ctx_ != max_ctx_ || e->nlayers_ != nlayers_ ||
@@ -2982,6 +3000,9 @@ void Engine35::ms_bind(Engine35* const* eng, int n, int n_light) {
       msd_ok_ = true; }
   }
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("ms_bind: ") + cudaGetErrorString(e));
+  for (int i = 0; i < n_light; ++i) {
+    ms_light_[(size_t)i].cap_ctx = (cap_slots && cap_slots[i] > 0) ? cap_slots[i] : max_ctx_;
+  }
   ms_last_acc_.assign((size_t)nt, 0);
   ms_eng_.assign(eng, eng + n); ms_esmp_.assign((size_t)n, MsSmp{smp_, smp_p_});   // engine slots: this engine's sampling (light slots keep theirs)
   ms_pend_.assign((size_t)nt, MsPend{}); ms_last_r0_.assign((size_t)nt, -1); ms_last_len_.assign((size_t)nt, 0); ms_last_toks_.clear(); ms_last_am_.clear();
@@ -3024,6 +3045,8 @@ void Engine35::ms_load(int slot, Engine35* src) {
   src->rp_launch(); cudaStreamSynchronize(src->st2_); src->replay_fence(); cudaStreamSynchronize(src->st_);
   replay_fence(); cudaStreamSynchronize(st_);
   MsLight& X = ms_light_[(size_t)(slot - ne)]; const size_t pos = (size_t)src->pos_;
+  const int slot_cap = X.cap_ctx > 0 ? X.cap_ctx : max_ctx_;
+  if ((int)pos > slot_cap) throw std::runtime_error("ms_load: context overflow");
   const size_t rotg4_sink_bytes = (rotg4_sink_ > 0) ? ((size_t)Q35_KVH * rotg4_sink_cap_ * Q35_HD * 2) : 0;
   const size_t rotg4_ring_bytes = (rotg4_ring_cap_ > 0) ? ((size_t)Q35_KVH * rotg4_ring_cap_ * Q35_HD * 2) : 0;
   auto cp = [&](void* d, const void* s, size_t bytes) { if (bytes) cudaMemcpyAsync(d, s, bytes, cudaMemcpyDeviceToDevice, st_); };
@@ -3134,6 +3157,60 @@ void Engine35::ms_unload(int slot, const int32_t* ids, int n) {
   X.out = true;
   if (X.src_known) snap_note(ids, n, X.front);                             // else the live sequence stays dropped (see above)
 }
+void Engine35::ms_unload_v2(int slot, int32_t* dst_opt, std::vector<int32_t>* out_seq, int32_t* out_front) {
+  const int ne = (int)ms_eng_.size();
+  if (ms_ns_ < 1) throw std::runtime_error("ms_unload: ms_bind first");
+  if (slot < ne || slot >= ms_ns_) throw std::runtime_error("ms_unload: not a light stream slot of the current binding");
+  MsLight& X = ms_light_[(size_t)(slot - ne)];
+  if (!X.filled) throw std::runtime_error("ms_unload: the slot holds no stream");
+  if (X.out) throw std::runtime_error("ms_unload: the slot's stream was moved to this engine already (ms_load a stream into the slot first)");
+  if (ms_open_) throw std::runtime_error("ms_unload: the last pass is not committed (call ms_commit first)");
+  if (X.pos < 1) throw std::runtime_error("ms_unload: the slot holds no tokens");
+  if (X.load_pos < 0 || X.load_pos + (int)X.tail.size() != X.pos) throw std::runtime_error("ms_unload: the slot's token record does not match its position");
+  const int32_t fr = X.front;
+  if (X.src_known) {
+    if ((int)X.src_ids.size() != X.load_pos) throw std::runtime_error("ms_unload: the slot's token record does not match its position");
+    std::vector<int32_t> held;
+    held.reserve((size_t)X.pos);
+    held.insert(held.end(), X.src_ids.begin(), X.src_ids.end());
+    held.insert(held.end(), X.tail.begin(), X.tail.end());
+    ms_unload(slot, held.data(), X.pos);
+    if (dst_opt) std::memcpy(dst_opt, held.data(), held.size() * sizeof(int32_t));
+    if (out_seq) *out_seq = std::move(held);
+    if (out_front) *out_front = fr;
+    return;
+  }
+  std::vector<int32_t> synth((size_t)X.pos, 0);
+  if (dst_opt && X.load_pos > 0) std::memcpy(synth.data(), dst_opt, (size_t)X.load_pos * sizeof(int32_t));
+  if (!X.tail.empty()) std::memcpy(synth.data() + X.load_pos, X.tail.data(), X.tail.size() * sizeof(int32_t));
+  ms_unload(slot, synth.data(), X.pos);
+  if (dst_opt && !X.tail.empty()) std::memcpy(dst_opt + X.load_pos, X.tail.data(), X.tail.size() * sizeof(int32_t));
+  if (out_seq) out_seq->clear();
+  if (out_front) *out_front = fr;
+}
+int Engine35::ms_slot_cap(int slot) const {
+  if (slot < 0 || slot >= ms_ns_) throw std::runtime_error("ms_slot_cap: no such stream slot");
+  return ms_capr(slot);
+}
+int32_t Engine35::ms_slot_front(int slot) const {
+  if (ms_ns_ < 1) throw std::runtime_error("ms_slot_front: ms_bind first");
+  if (slot < 0 || slot >= ms_ns_) throw std::runtime_error("ms_slot_front: no such stream slot");
+  const int ne = (int)ms_eng_.size();
+  if (slot < ne) return ms_eng_[(size_t)slot]->snap_front();
+  const MsLight& X = ms_light_[(size_t)(slot - ne)];
+  if (!X.filled) throw std::runtime_error("ms_draft: slot " + std::to_string(slot) + " holds no stream (ms_load one into it first)");
+  if (X.out) throw std::runtime_error("ms_draft: slot " + std::to_string(slot) + " was moved to the carrier (ms_unload); ms_load a stream into it first");
+  return X.front;
+}
+void Engine35::ms_draft_read(int M, int32_t* out_toks) {
+  if (!out_toks || M < 1 || M > HM_) throw std::runtime_error("ms_draft_read: invalid output buffer or row count");
+  if (!ms_dtoks_ || (int)ms_dlay_.size() != M) throw std::runtime_error("ms_draft_read: no active draft batch");
+  cudaMemcpyAsync(h_pin_ + PIN_MST, d_toks_, (size_t)M * 4, cudaMemcpyDeviceToHost, st_);
+  cudaStreamSynchronize(st_);
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess) throw std::runtime_error(std::string("ms_draft_read: ") + cudaGetErrorString(e));
+  std::memcpy(out_toks, h_pin_ + PIN_MST, (size_t)M * 4);
+}
 // this engine's sampling, with the conversions and the graph handling of set_opt 10 (temperature; <= 0 = greedy), 11, 12, 13, 16, 29
 void Engine35::smp_assign(int on, const Q35SmpParams& p) {
   rp_launch(); cudaStreamSynchronize(st2_); replay_fence();
@@ -3200,6 +3277,7 @@ int Engine35::ms_slot_hash(int slot, uint64_t* out, int max_out) {
     }
     put(hk); put(hv); put(hks); put(hvs);
   }
+  if (steer_.count() > 0) put(steer_.state_hash());
   const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) throw std::runtime_error(std::string("ms_slot_hash: ") + cudaGetErrorString(e));
   return n;
 }
@@ -3290,6 +3368,8 @@ void Engine35::ms_restore(int slot, const uint8_t* host, size_t n) {
   const bool ring = bdr_.on && (size_t)(slot - ne) < ms_dring_.size();
   if (ring != (H.has_ring != 0)) throw std::runtime_error("ms_restore: drafter memory does not match");
   MsLight& X = ms_light_[(size_t)(slot - ne)];
+  const int slot_cap = X.cap_ctx > 0 ? X.cap_ctx : max_ctx_;
+  if (H.pos > slot_cap) throw std::runtime_error("ms_restore: context overflow");
   {                                                    // the whole size, before anything is read past the header or overwritten
     size_t need = sizeof H + 4 * ((size_t)H.n_src + (size_t)H.n_tail);
     for (int l = 0; l < nlayers_; ++l) { const MsLay& Z = X.L[(size_t)l];
@@ -3440,7 +3520,7 @@ void Engine35::ms_step(int M, const int32_t* slots, const int32_t* toks, int use
   std::vector<int> settle;
   for (int s = 0; s < ns; ++s) {
     if (r0[(size_t)s] < 0) { if (ms_pend_[(size_t)s].n > 0) settle.push_back(s); continue; }
-    if (ms_posr(s) + len[(size_t)s] > max_ctx_) throw std::runtime_error("ms_step: context overflow");
+    if (ms_posr(s) + len[(size_t)s] > ms_capr(s)) throw std::runtime_error("ms_step: context overflow");
     if (s < ne) { Engine35* e = ms_eng_[(size_t)s];
       if (e->rp_pending_ || e->rp_deferred_) { e->rp_launch(); cudaStreamSynchronize(e->st2_); e->replay_fence(); cudaStreamSynchronize(e->st_); } }
   }
@@ -3643,7 +3723,7 @@ void Engine35::ms_draft(int M, const int32_t* slots, const int32_t* toks, const 
     r0[(size_t)s] = r; len[(size_t)s] = 1;
     if (s >= ne) { const MsLight& X = ms_light_[(size_t)(s - ne)]; ms_check_first("ms_draft", s, X.filled, X.front, toks, r); }
   }
-  for (int s = 0; s < ns; ++s) if (r0[(size_t)s] >= 0 && ms_posr(s) + len[(size_t)s] > max_ctx_) throw std::runtime_error("ms_draft: context overflow");
+  for (int s = 0; s < ns; ++s) if (r0[(size_t)s] >= 0 && ms_posr(s) + len[(size_t)s] > ms_capr(s)) throw std::runtime_error("ms_draft: context overflow");
   if (ms_dtoks_) cudaStreamSynchronize(st_);                               // a second call without a pass in between: the staging memory is reused
   ms_open_ = false;                                                        // the pass before can no longer be committed
   replay_fence(); ++sh_epoch_;
@@ -4969,6 +5049,17 @@ int Engine35::state_hash(uint64_t* out, int max_out) {
     }
   }
   if (loop_.on && loop_.d_think_state) put(dev(H0, loop_.d_think_state, sizeof(int32_t)));
+  if (loop_.on) {
+    const float om = (loop_.cd_omega == 0.0f) ? 0.0f : loop_.cd_omega;
+    uint32_t om_bits = 0;
+    std::memcpy(&om_bits, &om, sizeof(om_bits));
+    std::vector<uint8_t> lb(16);
+    std::memcpy(lb.data() + 0, &om_bits, 4);
+    const int32_t lcfg[3] = {loop_.cd_think_only, loop_.cd_ref_first, loop_.cd_rms_match};
+    std::memcpy(lb.data() + 4, lcfg, 12);
+    put(fnv_words(H0, lb));
+  }
+  if (steer_.count() > 0) put(steer_.state_hash());
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) throw std::runtime_error(std::string("state_hash: ") + cudaGetErrorString(e));
   return n;
@@ -5001,8 +5092,8 @@ int Engine35::layer_hash(int layer, int which, uint64_t* out) {
 void Engine35::load_bdraft(const std::string& path) {
   DevMemScope instance_owner(this);
   if (shared_weights_) {
-    const auto f = std::filesystem::canonical(path);
-    const std::string id = f.string() + ":" + std::to_string(std::filesystem::file_size(f)) + ":" +
+    const auto f = std::filesystem::canonical(yskn::core::path_from_utf8(path));
+    const std::string id = yskn::core::path_to_utf8(f) + ":" + std::to_string(std::filesystem::file_size(f)) + ":" +
       std::to_string(std::filesystem::last_write_time(f).time_since_epoch().count());
     std::lock_guard<std::mutex> guard(shared_weights_->mutex);
     if (!shared_weights_->draft_path.empty() && shared_weights_->draft_path != id)
@@ -5064,7 +5155,7 @@ void Engine35::load_bdraft(const std::string& path) {
       fn = (dot != std::string::npos && (sl == std::string::npos || dot > sl) ? fn.substr(0, dot) : fn) + ".shead";
       const int M = (m && m[0]) ? std::atoi(m) : 512;
       if (bad_m(M)) throw std::runtime_error("load_bdraft: YSKN_BDR_SHEAD_M must be 0 or 16..2048, a multiple of 8");
-      std::FILE* t = M > 0 ? std::fopen(fn.c_str(), "rb") : nullptr;
+      std::FILE* t = M > 0 ? yskn::core::fopen_utf8(fn.c_str(), "rb") : nullptr;
       if (t) {
         std::fclose(t);
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
@@ -5089,7 +5180,7 @@ void Engine35::load_bdraft(const std::string& path) {
 
 void Engine35::load_shead(const char* path) {
   DevMemScope dm_scope(this);
-  std::FILE* f = std::fopen(path, "rb");
+  std::FILE* f = yskn::core::fopen_utf8(path, "rb");
   if (!f) throw std::runtime_error(std::string("SHEAD: cannot open ") + path);
   // RTX Spark: drop the file (1.4 GB) from the page cache once it is on the GPU (devmem.hpp, drop_file_cache).
 #if defined(_WIN32)
@@ -5112,8 +5203,8 @@ void Engine35::load_shead(const char* path) {
       if (ce != cudaSuccess) throw std::runtime_error(std::string("SHEAD: upload failed: ") + cudaGetErrorString(ce));
       done += n;
     } };
-  const auto sk_file = std::filesystem::canonical(path);
-  const std::string sk_key = sk_file.string() + ":" + std::to_string(std::filesystem::file_size(sk_file)) + ":" +
+  const auto sk_file = std::filesystem::canonical(yskn::core::path_from_utf8(path));
+  const std::string sk_key = yskn::core::path_to_utf8(sk_file) + ":" + std::to_string(std::filesystem::file_size(sk_file)) + ":" +
     std::to_string(std::filesystem::last_write_time(sk_file).time_since_epoch().count());
   auto payload = [&](const char* name, size_t bytes) {
     const auto offset = _ftelli64(f);

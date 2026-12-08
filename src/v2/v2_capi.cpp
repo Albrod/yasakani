@@ -84,6 +84,12 @@ int32_t map_v2_exception(const std::exception& ex) {
       low.find("unsupported") != std::string::npos) {
     return YSKN_V2_ERR_UNSUPPORTED_CAP;
   }
+  if (low.find("cuda") != std::string::npos ||
+      low.find("hip") != std::string::npos ||
+      low.find("rocm") != std::string::npos ||
+      low.find("gpu") != std::string::npos) {
+    return YSKN_V2_ERR_BACKEND;
+  }
   if (low.find("null") != std::string::npos ||
       low.find("bad arg") != std::string::npos ||
       low.find("invalid") != std::string::npos ||
@@ -114,15 +120,6 @@ inline void require_engine(const yskn_v2_engine* e, const char* fn_name) {
   if (!e || !e->eng) {
     throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, std::string(fn_name) + ": null engine handle");
   }
-}
-
-inline uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t nbytes) noexcept {
-  const auto* p = static_cast<const uint8_t*>(data);
-  for (size_t i = 0; i < nbytes; ++i) {
-    h ^= static_cast<uint64_t>(p[i]);
-    h *= 1099511628211ULL;
-  }
-  return h;
 }
 
 // ---------------------------------------------------------------------------
@@ -177,15 +174,16 @@ class Engine35Adapter final : public yskn::IEngine,
   uint64_t capabilities() const noexcept override {
     uint64_t c = YSKN_CAP_ROTG4_KV |
                  YSKN_CAP_VERIFY_COMMIT |
+                 YSKN_CAP_TRUNCATE |
                  YSKN_CAP_SUPPRESS |
                  YSKN_CAP_STEER |
                  YSKN_CAP_MID_PREFILL_CANCEL |
-                 YSKN_CAP_PREFIX_CACHE |
                  YSKN_CAP_VISION |
                  YSKN_CAP_TP2 |
                  YSKN_CAP_PACKED_DENSE |
                  YSKN_CAP_EXACT_SUM |
                  YSKN_CAP_LOOP_WEIGHTS;
+    if (eng_->snap_slots_max() > 0) c |= YSKN_CAP_PREFIX_CACHE;
     if (eng_->tp_size() == 1) {
       c |= YSKN_CAP_MULTISTREAM | YSKN_CAP_MS_SAVE_RESTORE;
     }
@@ -207,6 +205,11 @@ class Engine35Adapter final : public yskn::IEngine,
   void reset() override {
     eng_->ms_gate();
     eng_->reset();
+    seq_.clear();
+    front_tok_ = -1;
+    pending_verify_.clear();
+    pending_argmax_.clear();
+    mtp_prev_a_ = -1;
   }
 
   int32_t prefill(const int32_t* ids, int32_t n) override {
@@ -215,17 +218,64 @@ class Engine35Adapter final : public yskn::IEngine,
     }
     eng_->ms_gate();
     eng_->clear_cancel();
-    return static_cast<int32_t>(eng_->prefill(ids, n));
+    if (eng_->position() == 0) {
+      seq_.clear();
+      front_tok_ = -1;
+    } else if (static_cast<int>(seq_.size()) != eng_->position()) {
+      seq_.clear();
+      front_tok_ = -1;
+    }
+    const bool track_seq = (static_cast<int>(seq_.size()) == eng_->position());
+    pending_verify_.clear();
+    pending_argmax_.clear();
+    mtp_prev_a_ = -1;
+    const int32_t first = static_cast<int32_t>(eng_->prefill(ids, n));
+    if (track_seq) {
+      seq_.insert(seq_.end(), ids, ids + n);
+      front_tok_ = first;
+      if (static_cast<int>(seq_.size()) == eng_->position()) {
+        eng_->snap_set_seq(seq_.data(), static_cast<int>(seq_.size()));
+        if (eng_->snap_slots_max() > 0) {
+          (void)eng_->snap_save_at(static_cast<int>(seq_.size()));
+        }
+        eng_->snap_note(seq_.data(), static_cast<int>(seq_.size()), front_tok_);
+      }
+    }
+    return first;
   }
 
   int32_t step(int32_t token_id, float* out_logits_opt) override {
     eng_->ms_gate();
+    const int pos0 = eng_->position();
+    if (pos0 == 0) {
+      seq_.clear();
+      front_tok_ = -1;
+    }
+    const bool track_seq = (static_cast<int>(seq_.size()) == pos0);
     int32_t next_tok = 0;
     eng_->verify(&token_id, 1, /*use_graph=*/1, &next_tok, nullptr, nullptr);
     if (out_logits_opt) {
       eng_->logits(out_logits_opt);
     }
+    if (eng_->has_draft()) {
+      eng_->hist_store(pos0, 1);
+    }
     eng_->commit(0);
+    if (eng_->has_bdraft()) {
+      eng_->bdraft_step(1, pos0, /*draft=*/0, /*use_graph=*/1);
+    }
+    mtp_prev_a_ = 0;
+    pending_verify_.clear();
+    pending_argmax_.clear();
+    if (track_seq && static_cast<int>(seq_.size()) + 1 == eng_->position()) {
+      seq_.push_back(token_id);
+      front_tok_ = next_tok;
+      eng_->snap_set_seq(seq_.data(), static_cast<int>(seq_.size()));
+      eng_->snap_note(seq_.data(), static_cast<int>(seq_.size()), front_tok_);
+    } else {
+      seq_.clear();
+      front_tok_ = -1;
+    }
     return next_tok;
   }
 
@@ -235,13 +285,38 @@ class Engine35Adapter final : public yskn::IEngine,
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "verify: ids must be non-null and M >= 1");
     }
     eng_->ms_gate();
-    eng_->verify(ids, M, use_graph ? 1 : 0, out.argmax, out.top_ids, out.top_vals,
+    pending_argmax_.resize(static_cast<size_t>(M));
+    int32_t* am_dst = out.argmax ? out.argmax : pending_argmax_.data();
+    eng_->verify(ids, M, use_graph ? 1 : 0, am_dst, out.top_ids, out.top_vals,
                  targets_opt, out.nll);
+    pending_verify_.assign(ids, ids + M);
+    if (out.argmax) {
+      std::memcpy(pending_argmax_.data(), out.argmax, static_cast<size_t>(M) * sizeof(int32_t));
+    }
   }
 
   void commit(int32_t n_accept) override {
     eng_->ms_gate();
+    const int pos0 = eng_->position();
+    if (eng_->has_draft() && n_accept >= 0 && n_accept < static_cast<int32_t>(pending_verify_.size())) {
+      eng_->hist_store(pos0, n_accept + 1);
+    }
     eng_->commit(n_accept);
+    mtp_prev_a_ = n_accept;
+    if (static_cast<int>(seq_.size()) == pos0 &&
+        n_accept >= 0 && n_accept < static_cast<int32_t>(pending_verify_.size())) {
+      seq_.insert(seq_.end(), pending_verify_.begin(), pending_verify_.begin() + (n_accept + 1));
+      front_tok_ = (n_accept < static_cast<int32_t>(pending_argmax_.size()))
+                       ? pending_argmax_[static_cast<size_t>(n_accept)]
+                       : -1;
+      eng_->snap_set_seq(seq_.data(), static_cast<int>(seq_.size()));
+      eng_->snap_note(seq_.data(), static_cast<int>(seq_.size()), front_tok_);
+    } else {
+      seq_.clear();
+      front_tok_ = -1;
+    }
+    pending_verify_.clear();
+    pending_argmax_.clear();
   }
 
   void truncate(int32_t new_pos) override {
@@ -250,19 +325,60 @@ class Engine35Adapter final : public yskn::IEngine,
     if (new_pos < 0 || new_pos > cur) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "truncate: new_pos out of range");
     }
+    pending_verify_.clear();
+    pending_argmax_.clear();
     if (new_pos == cur) return;
     if (new_pos == 0) {
-      eng_->reset();
+      reset();
       return;
     }
+    eng_->snap_trim(new_pos);
     const int sl = eng_->snap_best(new_pos);
     if (sl >= 0 && eng_->snap_slot_pos(sl) == new_pos) {
       eng_->snap_load_slot(sl);
+      mtp_prev_a_ = -1;
+      if (static_cast<int32_t>(seq_.size()) >= new_pos) {
+        front_tok_ = (static_cast<int32_t>(seq_.size()) > new_pos)
+                         ? seq_[static_cast<size_t>(new_pos)]
+                         : -1;
+        seq_.resize(static_cast<size_t>(new_pos));
+        eng_->snap_set_seq(seq_.data(), new_pos);
+        eng_->snap_note(seq_.data(), new_pos, front_tok_);
+      }
+      return;
+    }
+    if (sl >= 0 && static_cast<int32_t>(seq_.size()) >= new_pos) {
+      const int base_pos = eng_->snap_slot_pos(sl);
+      eng_->snap_load_slot(sl);
+      const int32_t next_tok = static_cast<int32_t>(
+          eng_->prefill(seq_.data() + base_pos, new_pos - base_pos));
+      seq_.resize(static_cast<size_t>(new_pos));
+      front_tok_ = next_tok;
+      mtp_prev_a_ = -1;
+      eng_->snap_set_seq(seq_.data(), new_pos);
+      if (eng_->snap_slots_max() > 0) {
+        (void)eng_->snap_save_at(new_pos);
+      }
+      eng_->snap_note(seq_.data(), new_pos, front_tok_);
+      return;
+    }
+    if (static_cast<int32_t>(seq_.size()) >= new_pos) {
+      std::vector<int32_t> prefix(seq_.begin(), seq_.begin() + new_pos);
+      eng_->reset();
+      const int32_t next_tok = static_cast<int32_t>(eng_->prefill(prefix.data(), new_pos));
+      seq_ = std::move(prefix);
+      front_tok_ = next_tok;
+      mtp_prev_a_ = -1;
+      eng_->snap_set_seq(seq_.data(), new_pos);
+      if (eng_->snap_slots_max() > 0) {
+        (void)eng_->snap_save_at(new_pos);
+      }
+      eng_->snap_note(seq_.data(), new_pos, front_tok_);
       return;
     }
     throw V2StatusError(
         YSKN_V2_ERR_UNSUPPORTED_CAP,
-        "truncate: qwen3_5 supports new_pos==0, current pos, or exact prompt snapshot rollback");
+        "truncate: qwen3_5 has no matching snapshot or tracked token history for new_pos");
   }
 
   void copy_logits(int32_t row0, int32_t n_rows, float* out) override {
@@ -343,7 +459,18 @@ class Engine35Adapter final : public yskn::IEngine,
     if (head_ids_opt && head_ids_opt[0]) {
       eng_->load_draft(path, head_ids_opt);
     } else {
-      eng_->load_bdraft(path);
+      std::string draft_arch;
+      try {
+        yskn::Container probe;
+        probe.open(path);
+        draft_arch = probe.model.arch;
+      } catch (...) {
+      }
+      if (draft_arch == "qwen3_5_mtp") {
+        eng_->load_draft(path, "");
+      } else {
+        eng_->load_bdraft(path);
+      }
     }
     return YSKN_V2_OK;
   }
@@ -354,8 +481,26 @@ class Engine35Adapter final : public yskn::IEngine,
 
   int32_t draft_step(int32_t n_ctx, int32_t pos_ctx, int32_t draft, int32_t use_graph) override {
     eng_->ms_gate();
-    eng_->bdraft_step(n_ctx, pos_ctx, draft, use_graph);
-    return YSKN_V2_OK;
+    if (eng_->has_bdraft()) {
+      eng_->bdraft_step(n_ctx, pos_ctx, draft, use_graph);
+      return YSKN_V2_OK;
+    }
+    if (eng_->has_draft()) {
+      if (n_ctx < 0 || draft < 0 || draft > 2 ||
+          (n_ctx > 0 && (pos_ctx < 0 || pos_ctx + n_ctx > eng_->max_ctx()))) {
+        throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "draft_step: invalid context or draft arguments");
+      }
+      if (n_ctx == 0 && draft == 0) return YSKN_V2_OK;
+      const int steps = (draft == 0) ? 0 : ((draft >= 2) ? 15 : 7);
+      const int mode = (n_ctx > 0 && mtp_prev_a_ >= 0) ? 1 : 0;
+      const int a = (mode == 1) ? std::max(0, std::min<int>(mtp_prev_a_, n_ctx - 1)) : 0;
+      if (draft > 0 || mode == 1) {
+        eng_->draft_round(mode, a, steps, use_graph);
+        mtp_prev_a_ = -1;
+      }
+      return YSKN_V2_OK;
+    }
+    throw V2StatusError(YSKN_V2_ERR_UNSUPPORTED_CAP, "draft_step: no drafter loaded");
   }
 
   int32_t draft_propose(int32_t use_graph, int32_t* out_drafts, int32_t max_drafts) override {
@@ -363,14 +508,29 @@ class Engine35Adapter final : public yskn::IEngine,
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "draft_propose: invalid output buffer");
     }
     eng_->ms_gate();
-    eng_->bdraft_draft(use_graph);
-    std::vector<int32_t> tmp(64, 0);
-    const int n = eng_->bdraft_out(tmp.data());
-    const int copy_n = std::min(n, static_cast<int>(max_drafts));
-    if (copy_n > 0) {
-      std::memcpy(out_drafts, tmp.data(), static_cast<size_t>(copy_n) * sizeof(int32_t));
+    if (eng_->has_bdraft()) {
+      eng_->bdraft_draft(use_graph);
+      std::vector<int32_t> tmp(64, 0);
+      const int n = eng_->bdraft_out(tmp.data());
+      const int copy_n = std::min(n, static_cast<int>(max_drafts));
+      if (copy_n > 0) {
+        std::memcpy(out_drafts, tmp.data(), static_cast<size_t>(copy_n) * sizeof(int32_t));
+      }
+      return static_cast<int32_t>(copy_n);
     }
-    return static_cast<int32_t>(copy_n);
+    if (eng_->has_draft()) {
+      const int steps = std::min<int>(static_cast<int>(max_drafts), 15);
+      const int mode = (mtp_prev_a_ >= 0) ? 1 : 0;
+      const int a = (mode == 1) ? mtp_prev_a_ : 0;
+      eng_->draft_round(mode, a, steps, use_graph);
+      mtp_prev_a_ = -1;
+      const int avail = std::max(0, std::min(steps, eng_->max_ctx() - eng_->position()));
+      for (int k = 0; k < avail; ++k) {
+        out_drafts[k] = eng_->get_verify_token(k + 1);
+      }
+      return static_cast<int32_t>(avail);
+    }
+    throw V2StatusError(YSKN_V2_ERR_UNSUPPORTED_CAP, "draft_propose: no drafter loaded");
   }
 
   // --- IVisionEngine ---
@@ -393,7 +553,9 @@ class Engine35Adapter final : public yskn::IEngine,
   }
 
   int32_t ms_bind(const int32_t* cap_slots, int32_t n_slots, int32_t flags) override {
-    (void)flags;
+    if (flags != 0) {
+      throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_bind: unsupported flags (must be 0)");
+    }
     if (n_slots < 1 || n_slots > 64) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_bind: n_slots must be in 1..64");
     }
@@ -402,9 +564,12 @@ class Engine35Adapter final : public yskn::IEngine,
         if (cap_slots[i] < 0) {
           throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_bind: negative cap_slots entry");
         }
+        if (cap_slots[i] > eng_->max_ctx()) {
+          throw V2StatusError(YSKN_V2_ERR_CTX_OVERFLOW, "ms_bind: cap_slots entry exceeds max_ctx");
+        }
       }
     }
-    eng_->ms_bind(nullptr, 0, n_slots);
+    eng_->ms_bind(nullptr, 0, n_slots, cap_slots);
     return YSKN_V2_OK;
   }
 
@@ -424,13 +589,13 @@ class Engine35Adapter final : public yskn::IEngine,
   }
 
   int32_t ms_unload(int32_t slot, int32_t* dst_opt, int32_t flags) override {
-    if (!dst_opt) {
-      throw V2StatusError(
-          YSKN_V2_ERR_INVALID_ARG,
-          "ms_unload: dst_opt must provide the slot token history");
+    if (flags != 0) {
+      throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_unload: unsupported flags (must be 0)");
     }
-    const int n = (flags > 0) ? flags : eng_->ms_slot_pos(slot);
-    eng_->ms_unload(slot, dst_opt, n);
+    eng_->ms_unload_v2(slot, dst_opt, &seq_, &front_tok_);
+    pending_verify_.clear();
+    pending_argmax_.clear();
+    mtp_prev_a_ = -1;
     return YSKN_V2_OK;
   }
 
@@ -443,12 +608,64 @@ class Engine35Adapter final : public yskn::IEngine,
 
   int32_t ms_draft(int32_t n_slots, const int32_t* slots,
                    int32_t* out_layout, int32_t* out_toks, int32_t max_rows) override {
-    if (!slots || !out_toks || n_slots < 1 || (max_rows > 0 && n_slots > max_rows)) {
+    if (!slots || !out_toks || n_slots < 1 || max_rows < 0 ||
+        (max_rows > 0 && n_slots > max_rows)) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_draft: invalid slot or token buffer");
     }
-    eng_->ms_draft(n_slots, slots, out_toks, nullptr, /*use_graph=*/1);
+    bool has_adj_dup = false;
+    for (int32_t i = 1; i < n_slots; ++i) {
+      if (slots[i] == slots[i - 1]) {
+        has_adj_dup = true;
+        break;
+      }
+    }
+    std::vector<int32_t> layout;
+    if (has_adj_dup || max_rows == n_slots) {
+      if (n_slots > 16) {
+        throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_draft: layout exceeds 16 rows");
+      }
+      layout.assign(slots, slots + n_slots);
+    } else {
+      const int budget = (max_rows > 0) ? std::min<int>(max_rows, 16) : std::min<int>(n_slots * 8, 16);
+      if (n_slots > budget) {
+        throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_draft: n_slots exceeds row budget");
+      }
+      layout.reserve(static_cast<size_t>(budget));
+      const int base = budget / n_slots;
+      const int extra = budget % n_slots;
+      for (int32_t i = 0; i < n_slots; ++i) {
+        const int s = slots[i];
+        for (int32_t j = 0; j < i; ++j) {
+          if (slots[j] == s) {
+            throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_draft: duplicate non-adjacent slot");
+          }
+        }
+        (void)eng_->ms_slot_front(s);
+        const int rem = eng_->ms_slot_cap(s) - eng_->ms_slot_pos(s);
+        if (rem < 1) {
+          throw V2StatusError(YSKN_V2_ERR_CTX_OVERFLOW, "ms_draft: context overflow");
+        }
+        const int L = std::min(base + (i < extra ? 1 : 0), rem);
+        for (int k = 0; k < L; ++k) layout.push_back(s);
+      }
+    }
+    const int M = static_cast<int>(layout.size());
+    std::vector<int32_t> in_toks(static_cast<size_t>(M), 0);
+    for (int r = 0; r < M;) {
+      const int s = layout[static_cast<size_t>(r)];
+      const int32_t front = eng_->ms_slot_front(s);
+      in_toks[static_cast<size_t>(r)] = (front >= 0) ? front : out_toks[r];
+      int L = 1;
+      while (r + L < M && layout[static_cast<size_t>(r + L)] == s) ++L;
+      r += L;
+    }
+    eng_->ms_draft(M, layout.data(), in_toks.data(), nullptr, /*use_graph=*/1);
+    eng_->ms_draft_read(M, out_toks);
     if (out_layout) {
-      std::memcpy(out_layout, slots, static_cast<size_t>(n_slots) * sizeof(int32_t));
+      std::memcpy(out_layout, layout.data(), static_cast<size_t>(M) * sizeof(int32_t));
+      if (max_rows > M) {
+        std::fill(out_layout + M, out_layout + max_rows, -1);
+      }
     }
     return YSKN_V2_OK;
   }
@@ -457,13 +674,14 @@ class Engine35Adapter final : public yskn::IEngine,
                   const int32_t* toks, int32_t flags,
                   int32_t* out_am, int32_t* out_top_ids,
                   float* out_top_vals, double* out_ms) override {
-    if (!layout || n_rows < 1) {
+    if (!layout || n_rows < 1 || n_rows > 16) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "ms_step: invalid layout or n_rows");
     }
+    ms_step_toks_.resize(static_cast<size_t>(n_rows));
     using clk = std::chrono::steady_clock;
     using ms_dur = std::chrono::duration<double, std::milli>;
     const auto t0 = clk::now();
-    eng_->ms_step(n_rows, layout, toks, (flags & 1), out_am, out_top_ids, out_top_vals, nullptr);
+    eng_->ms_step(n_rows, layout, toks, (flags & 1), out_am, out_top_ids, out_top_vals, ms_step_toks_.data());
     const auto t1 = clk::now();
     if (out_ms) {
       *out_ms = ms_dur(t1 - t0).count();
@@ -514,6 +732,12 @@ class Engine35Adapter final : public yskn::IEngine,
   int dev_id_ = 0;
   int32_t hidden_size_ = 0;
   int32_t num_layers_ = 0;
+  std::vector<int32_t> seq_;
+  int32_t front_tok_ = -1;
+  std::vector<int32_t> pending_verify_;
+  std::vector<int32_t> pending_argmax_;
+  std::vector<int32_t> ms_step_toks_;
+  int32_t mtp_prev_a_ = -1;
 };
 
 // ---------------------------------------------------------------------------
@@ -548,11 +772,13 @@ class EngineGemma4Adapter final : public yskn::IEngine,
   uint64_t capabilities() const noexcept override {
     uint64_t c = YSKN_CAP_ROTG4_KV |
                  YSKN_CAP_VERIFY_COMMIT |
+                 YSKN_CAP_TRUNCATE |
                  YSKN_CAP_SUPPRESS |
                  YSKN_CAP_STEER |
                  YSKN_CAP_MID_PREFILL_CANCEL |
                  YSKN_CAP_PACKED_DENSE |
                  YSKN_CAP_EXACT_SUM;
+    if (eng_->snap_slots_max() > 0) c |= YSKN_CAP_PREFIX_CACHE;
     if (eng_->wide_ok()) c |= YSKN_CAP_WIDE_COPY;
     if (eng_->has_bdraft()) c |= YSKN_CAP_SPEC_DFLASH2;
     if (eng_->hcap_on()) c |= YSKN_CAP_SPEC_TREE;
@@ -567,23 +793,71 @@ class EngineGemma4Adapter final : public yskn::IEngine,
   void request_cancel() noexcept override { eng_->request_cancel(); }
   void clear_cancel() noexcept override { eng_->clear_cancel(); }
 
-  void reset() override { eng_->reset(); }
+  void reset() override {
+    eng_->reset();
+    seq_.clear();
+    front_tok_ = -1;
+    pending_verify_.clear();
+    pending_argmax_.clear();
+  }
 
   int32_t prefill(const int32_t* ids, int32_t n) override {
     if (!ids || n < 1) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "prefill: ids must be non-null and n >= 1");
     }
     eng_->clear_cancel();
-    return static_cast<int32_t>(eng_->prefill(ids, n));
+    if (eng_->position() == 0) {
+      seq_.clear();
+      front_tok_ = -1;
+    } else if (static_cast<int>(seq_.size()) != eng_->position()) {
+      seq_.clear();
+      front_tok_ = -1;
+    }
+    const bool track_seq = (static_cast<int>(seq_.size()) == eng_->position());
+    pending_verify_.clear();
+    pending_argmax_.clear();
+    const int32_t first = static_cast<int32_t>(eng_->prefill(ids, n));
+    if (track_seq) {
+      seq_.insert(seq_.end(), ids, ids + n);
+      front_tok_ = first;
+      if (static_cast<int>(seq_.size()) == eng_->position()) {
+        eng_->snap_set_seq(seq_.data(), static_cast<int>(seq_.size()));
+        if (eng_->snap_slots_max() > 0) {
+          (void)eng_->snap_save_at(static_cast<int>(seq_.size()));
+        }
+        eng_->snap_note(seq_.data(), static_cast<int>(seq_.size()), front_tok_);
+      }
+    }
+    return first;
   }
 
   int32_t step(int32_t token_id, float* out_logits_opt) override {
+    const int pos0 = eng_->position();
+    if (pos0 == 0) {
+      seq_.clear();
+      front_tok_ = -1;
+    }
+    const bool track_seq = (static_cast<int>(seq_.size()) == pos0);
     int32_t next_tok = 0;
     eng_->verify(&token_id, 1, /*use_graph=*/1, &next_tok, nullptr, nullptr);
     if (out_logits_opt) {
       eng_->logits(out_logits_opt);
     }
     eng_->commit(0);
+    if (eng_->has_bdraft()) {
+      eng_->bdraft_step(1, pos0, /*draft=*/0, /*use_graph=*/1);
+    }
+    pending_verify_.clear();
+    pending_argmax_.clear();
+    if (track_seq && static_cast<int>(seq_.size()) + 1 == eng_->position()) {
+      seq_.push_back(token_id);
+      front_tok_ = next_tok;
+      eng_->snap_set_seq(seq_.data(), static_cast<int>(seq_.size()));
+      eng_->snap_note(seq_.data(), static_cast<int>(seq_.size()), front_tok_);
+    } else {
+      seq_.clear();
+      front_tok_ = -1;
+    }
     return next_tok;
   }
 
@@ -592,25 +866,91 @@ class EngineGemma4Adapter final : public yskn::IEngine,
     if (!ids || M < 1) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "verify: ids must be non-null and M >= 1");
     }
-    eng_->verify(ids, M, use_graph ? 1 : 0, out.argmax, out.top_ids, out.top_vals,
+    pending_argmax_.resize(static_cast<size_t>(M));
+    int32_t* am_dst = out.argmax ? out.argmax : pending_argmax_.data();
+    eng_->verify(ids, M, use_graph ? 1 : 0, am_dst, out.top_ids, out.top_vals,
                  targets_opt, out.nll);
+    pending_verify_.assign(ids, ids + M);
+    if (out.argmax) {
+      std::memcpy(pending_argmax_.data(), out.argmax, static_cast<size_t>(M) * sizeof(int32_t));
+    }
   }
 
-  void commit(int32_t n_accept) override { eng_->commit(n_accept); }
+  void commit(int32_t n_accept) override {
+    const int pos0 = eng_->position();
+    eng_->commit(n_accept);
+    if (static_cast<int>(seq_.size()) == pos0 &&
+        n_accept >= 0 && n_accept < static_cast<int32_t>(pending_verify_.size())) {
+      seq_.insert(seq_.end(), pending_verify_.begin(), pending_verify_.begin() + (n_accept + 1));
+      front_tok_ = (n_accept < static_cast<int32_t>(pending_argmax_.size()))
+                       ? pending_argmax_[static_cast<size_t>(n_accept)]
+                       : -1;
+      eng_->snap_set_seq(seq_.data(), static_cast<int>(seq_.size()));
+      eng_->snap_note(seq_.data(), static_cast<int>(seq_.size()), front_tok_);
+    } else {
+      seq_.clear();
+      front_tok_ = -1;
+    }
+    pending_verify_.clear();
+    pending_argmax_.clear();
+  }
 
   void truncate(int32_t new_pos) override {
     const int32_t cur = static_cast<int32_t>(eng_->position());
     if (new_pos < 0 || new_pos > cur) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "truncate: new_pos out of range");
     }
+    pending_verify_.clear();
+    pending_argmax_.clear();
     if (new_pos == cur) return;
     if (new_pos == 0) {
+      reset();
+      return;
+    }
+    eng_->snap_trim(new_pos);
+    const int sl = eng_->snap_best(new_pos);
+    if (sl >= 0 && eng_->snap_slot_pos(sl) == new_pos) {
+      eng_->snap_load_slot(sl);
+      if (static_cast<int32_t>(seq_.size()) >= new_pos) {
+        front_tok_ = (static_cast<int32_t>(seq_.size()) > new_pos)
+                         ? seq_[static_cast<size_t>(new_pos)]
+                         : -1;
+        seq_.resize(static_cast<size_t>(new_pos));
+        eng_->snap_set_seq(seq_.data(), new_pos);
+        eng_->snap_note(seq_.data(), new_pos, front_tok_);
+      }
+      return;
+    }
+    if (sl >= 0 && static_cast<int32_t>(seq_.size()) >= new_pos) {
+      const int base_pos = eng_->snap_slot_pos(sl);
+      eng_->snap_load_slot(sl);
+      const int32_t next_tok = static_cast<int32_t>(
+          eng_->prefill(seq_.data() + base_pos, new_pos - base_pos));
+      seq_.resize(static_cast<size_t>(new_pos));
+      front_tok_ = next_tok;
+      eng_->snap_set_seq(seq_.data(), new_pos);
+      if (eng_->snap_slots_max() > 0) {
+        (void)eng_->snap_save_at(new_pos);
+      }
+      eng_->snap_note(seq_.data(), new_pos, front_tok_);
+      return;
+    }
+    if (static_cast<int32_t>(seq_.size()) >= new_pos) {
+      std::vector<int32_t> prefix(seq_.begin(), seq_.begin() + new_pos);
       eng_->reset();
+      const int32_t next_tok = static_cast<int32_t>(eng_->prefill(prefix.data(), new_pos));
+      seq_ = std::move(prefix);
+      front_tok_ = next_tok;
+      eng_->snap_set_seq(seq_.data(), new_pos);
+      if (eng_->snap_slots_max() > 0) {
+        (void)eng_->snap_save_at(new_pos);
+      }
+      eng_->snap_note(seq_.data(), new_pos, front_tok_);
       return;
     }
     throw V2StatusError(
         YSKN_V2_ERR_UNSUPPORTED_CAP,
-        "truncate: gemma4 supports new_pos==0 or current pos");
+        "truncate: gemma4 has no matching snapshot or tracked token history for new_pos");
   }
 
   void copy_logits(int32_t row0, int32_t n_rows, float* out) override {
@@ -636,22 +976,7 @@ class EngineGemma4Adapter final : public yskn::IEngine,
     if (!out || max_out < 1) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "state_hash: invalid output buffer");
     }
-    const int32_t pos = static_cast<int32_t>(eng_->position());
-    int n = 0;
-    out[n++] = static_cast<uint64_t>(pos);
-    if (n < max_out) {
-      uint64_t h = 14695981039346656037ULL;
-      h = fnv1a_bytes(h, "gemma4", 6);
-      const int32_t meta[3] = {pos, static_cast<int32_t>(eng_->vocab()), static_cast<int32_t>(eng_->max_ctx())};
-      h = fnv1a_bytes(h, meta, sizeof(meta));
-      if (pos > 0) {
-        std::vector<float> buf(static_cast<size_t>(eng_->vocab()));
-        eng_->logits(buf.data());
-        h = fnv1a_bytes(h, buf.data(), buf.size() * sizeof(float));
-      }
-      out[n++] = h;
-    }
-    return n;
+    return eng_->state_hash(out, max_out);
   }
 
   // --- Mixin accessors ---
@@ -691,6 +1016,9 @@ class EngineGemma4Adapter final : public yskn::IEngine,
   bool has_drafter() const noexcept override { return eng_->has_bdraft(); }
 
   int32_t draft_step(int32_t n_ctx, int32_t pos_ctx, int32_t draft, int32_t use_graph) override {
+    if (!eng_->has_bdraft()) {
+      throw V2StatusError(YSKN_V2_ERR_UNSUPPORTED_CAP, "draft_step: no drafter loaded");
+    }
     eng_->bdraft_step(n_ctx, pos_ctx, draft, use_graph);
     return YSKN_V2_OK;
   }
@@ -698,6 +1026,9 @@ class EngineGemma4Adapter final : public yskn::IEngine,
   int32_t draft_propose(int32_t use_graph, int32_t* out_drafts, int32_t max_drafts) override {
     if (!out_drafts || max_drafts < 1) {
       throw V2StatusError(YSKN_V2_ERR_INVALID_ARG, "draft_propose: invalid output buffer");
+    }
+    if (!eng_->has_bdraft()) {
+      throw V2StatusError(YSKN_V2_ERR_UNSUPPORTED_CAP, "draft_propose: no drafter loaded");
     }
     eng_->bdraft_draft(use_graph);
     std::vector<int32_t> tmp(64, 0);
@@ -714,6 +1045,10 @@ class EngineGemma4Adapter final : public yskn::IEngine,
   int dev_id_ = 0;
   int32_t hidden_size_ = 0;
   int32_t num_layers_ = 0;
+  std::vector<int32_t> seq_;
+  int32_t front_tok_ = -1;
+  std::vector<int32_t> pending_verify_;
+  std::vector<int32_t> pending_argmax_;
 };
 
 void copy_cstr_bounded(char* dst, size_t cap, const char* src) noexcept {
@@ -989,7 +1324,10 @@ YSKN_V2_API int32_t yskn_v2_reset(yskn_v2_engine* e) {
 }
 
 YSKN_V2_API int32_t yskn_v2_position(const yskn_v2_engine* e) {
-  if (!e || !e->eng) return YSKN_V2_ERR_INVALID_ARG;
+  if (!e || !e->eng) {
+    return set_v2_err(YSKN_V2_ERR_INVALID_ARG, "yskn_v2_position: null engine handle");
+  }
+  clear_v2_err();
   return e->eng->position();
 }
 
@@ -997,6 +1335,7 @@ YSKN_V2_API int32_t yskn_v2_cancel(yskn_v2_engine* e) {
   if (!e || !e->eng) {
     return set_v2_err(YSKN_V2_ERR_INVALID_ARG, "yskn_v2_cancel: null engine handle");
   }
+  clear_v2_err();
   e->eng->request_cancel();
   return YSKN_V2_OK;
 }
