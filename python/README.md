@@ -371,6 +371,48 @@ Without the option the same card ran out of memory at 8K. With all 40 layers in 
 at 29.7 tok/s (32K): each layer moved to host RAM costs some speed, so `auto` picks the smallest N that fits. Not tested: Windows, other
 12 GB cards, 8 GB cards, `--loop`, images.
 
+#### Experimental: a VRAM cache of the experts in host RAM (`--expert-cache`)
+
+Each layer in host RAM costs decode speed, because every token reads the 8 routed experts of that layer over PCIe. A conversation
+keeps choosing many of the same experts, so `--expert-cache {off,auto,S}` keeps the most recently used ones in VRAM:
+
+* `off` (default): nothing changes.
+* `auto`: 2 more layers go to host RAM, and the VRAM their codes used becomes cache slots (one slot holds one expert; 512 slots,
+  448 MiB, in the 12 GB tier). The engine uses the same VRAM as without the cache.
+* `S` (16 to 65536): that many slots. With `--host-expert-layers auto` their VRAM is added to what `auto` covers, so more layers
+  go to host RAM to make room; with a fixed N nothing is moved, and the load fails if the slots do not fit. Never more slots than
+  the layers in host RAM have experts (256 per layer).
+
+It needs layers in host RAM: on a card where everything fits, it stays off and says so. Only generation uses it. Reading a prompt
+still reads the complete codes in host RAM, and with `auto` there are 2 more layers to read from there, so prompts read a little
+slower and generation is faster. `YSKN_Q4_EXPERT_CACHE_SLOTS=S` sets the slots directly and wins over the option. On closing, the
+engine prints how many expert reads the cache served (`expert cache stats: hits=... misses=...`).
+
+Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), 128K context, `--loop 2`, `--draft off`,
+`--host-expert-layers auto`, one run each. The same 4 new conversations per row (5K to 11K prompt tokens, up to 256 generated,
+no thinking, temperature 0), times as the engine reports them, differences paired per conversation against `off`:
+
+| `--expert-cache` | layers in host RAM | slots | VRAM in use (card) | cache hits | generation | per generated token | reading the prompt | whole request |
+|---|---|---|---|---|---|---|---|---|
+| `off` | 8 | — | 11,682 MiB | — | 49.1 tok/s | — | — | — |
+| `auto` | 10 | 512 | 11,684 MiB | 92.9 % | 59.7 tok/s | −3.64 ms | +0.42 s | −0.52 s (faster in 3 of 4) |
+| `1024` | 12 | 1024 | 11,684 MiB | 96.4 % | 60.3 tok/s | −3.81 ms | +0.82 s | −0.16 s (2 of 4) |
+| `1536` | 14 | 1536 | 11,686 MiB | 97.5 % | 60.4 tok/s | −3.84 ms | +1.63 s | +0.64 s (0 of 4) |
+
+More slots raise the hit rate but hardly the generation speed, and each 256 slots cost one more layer read from host RAM for
+the prompt, so `auto` stays at 2 layers. The cache pays off when the request generates enough tokens: with `auto`, the request
+with the 11K-token prompt generated 179 tokens and took 0.07 s longer; the other three (5K to 8K prompt tokens, 256 generated)
+took 0.41 to 0.65 s less.
+
+The cache does not change the results: with the same number of layers in host RAM, the logits were bit for bit the same with
+and without it (16, 512 and 1024 slots; 6, 8 and 10 layers; `--loop 1` and `--loop 2`; with the CUDA graph and without; short
+T=2..8 blocks mixed into the generation; a generation cancelled and another conversation run before repeating it; a conversation
+saved, two others run, and the first restored; a prompt cancelled half-way), on that RTX 3060. With `YSKN_Q4_EXPERT_CACHE_CHECK=1`
+the engine verifies the cache's tables after every lookup and prints the violations it counted when it closes (0 in all of
+those runs; slow, for debugging). If the slots do not fit in VRAM the load fails saying how many MiB they needed; under
+`--host-expert-layers auto` the usual retry then moves more layers to host RAM and keeps the slots. Not tested: other cards,
+Windows, `--draft on` together with the cache, images.
+
 ## The server
 
 ```bat
