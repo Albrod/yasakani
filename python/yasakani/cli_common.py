@@ -204,6 +204,8 @@ SUPPORTED_OPTIONS: Dict[str, OptionSpec] = {
     # Qwen4 specific options
     "host_expert_layers": _opt("--host-expert-layers", "host_expert_layers", _F_Q4, ENGINE_COMMANDS,
                                "Qwen4 LNORD expert host RAM option only", default="off", neutral_values=(None, "off")),
+    "expert_cache": _opt("--expert-cache", "expert_cache", _F_Q4, ENGINE_COMMANDS,
+                         "Qwen4 LNORD expert VRAM cache option only", default="off", neutral_values=(None, "off")),
     "ple_mode": _opt("--ple-mode", "ple_mode", _F_Q4, _C_Q4, "Qwen4 Layer-1 PLE host RAM tier option only"),
     "kv_mode": _opt("--kv-mode", "kv_mode", _F_Q4, _C_Q4, "Qwen4 QSA KV cache representation option only"),
     "dflash2": _opt("--dflash2", "dflash2", _F_Q4, _C_Q4, "Qwen4 DFlash2 sidecar option only"),

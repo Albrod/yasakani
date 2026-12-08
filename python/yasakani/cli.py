@@ -237,6 +237,11 @@ def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) 
                        help="place the last N LNORD expert-code layers in pinned host RAM (0..40); "
                             "auto: cover the planned VRAM deficit, off: disabled (default). "
                             "YSKN_Q4_HOST_EXPERT_LAYERS takes precedence")
+        g.add_argument("--expert-cache", default="off", metavar="{auto,off,S}",
+                       help="experimental: VRAM cache of host-resident experts for decode (needs --host-expert-layers). "
+                            "auto: 2 more layers in host RAM, their VRAM holds the cache (same VRAM); S: slots (16..65536, "
+                            "covered by more host layers under --host-expert-layers auto); off (default). "
+                            "YSKN_Q4_EXPERT_CACHE_SLOTS takes precedence")
     g.add_argument("--ple-mode", choices=("auto", "fp8_pinned", "q4_pinned", "mmap", "vram"), default=None,
                    help="Layer-1 20.5B PLE N-gram table Host RAM / VRAM tier: auto (default: fp8_pinned on >=32 GB RAM, "
                         "q4_pinned on 16-32 GB, else mmap), fp8_pinned (19.07 GiB), q4_pinned (9.83 GiB), mmap, or vram.  "

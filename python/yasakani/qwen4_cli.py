@@ -355,6 +355,7 @@ def plan(info: dict, args, det=None):
         host_expert_layers=host_request,
         _host_expert_ctx_cap=info["max_ctx"],
         host_expert_cuda_gap_mib=cuda_gap,
+        expert_cache=getattr(args, "expert_cache", "off"),
     )
     if req_ctx is None and info["max_ctx"] > 0 and cur_plan.max_ctx > info["max_ctx"]:
         old_c_mib = qplan.cache_vram_mib(cur_plan.max_ctx, kv_mode=cur_plan.kv_mode, loop_passes=cur_plan.loop_passes)
@@ -506,6 +507,11 @@ def open_stack(args, *, warm: bool = True):
         host_value = cur_plan.to_env().get(host_key)
         if host_value is not None:
             engine_env[host_key] = host_value
+    cache_key = "YSKN_Q4_EXPERT_CACHE_SLOTS"
+    if cache_key not in os.environ:
+        cache_value = cur_plan.to_env().get(cache_key)
+        if cache_value is not None:
+            engine_env[cache_key] = cache_value
     host_n = cur_plan.host_expert_layers
     host_mib = cur_plan.host_expert_mib
     tried_host_layers = []
