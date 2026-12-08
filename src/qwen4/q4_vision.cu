@@ -26,10 +26,12 @@
 #include "q4_vision.hpp"
 #endif
 #include "q4_h2d_stage.hpp"
+#include "q4_utf8_path.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -86,7 +88,14 @@ struct VisMmap {
   bool open(const std::string& path, std::string* err) {
     close();
 #ifdef _WIN32
-    hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    std::wstring wpath;
+    try {
+      wpath = yskn_q4_path::utf8_to_wide(path);
+    } catch (const std::exception& ex) {
+      if (err) *err = std::string("Invalid UTF-8 path: ") + ex.what();
+      return false;
+    }
+    hFile = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
       if (err) *err = "Cannot open file: " + path;
@@ -99,7 +108,7 @@ struct VisMmap {
       return false;
     }
     size = static_cast<size_t>(li.QuadPart);
-    hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!hMap) {
       close();
       if (err) *err = "CreateFileMapping failed: " + path;
@@ -1627,6 +1636,16 @@ static bool validate_grid(int grid_t, int grid_h, int grid_w, std::string* err) 
     if (err) *err = "Invalid grid_thw (grid_h and grid_w must be positive even integers)";
     return false;
   }
+  const int64_t hw64 = static_cast<int64_t>(grid_h) * static_cast<int64_t>(grid_w);
+  if (hw64 <= 0 || hw64 > std::numeric_limits<int>::max() / static_cast<int64_t>(grid_t)) {
+    if (err) *err = "Invalid grid_thw (patch count overflows 32-bit int)";
+    return false;
+  }
+  const size_t s_uz = static_cast<size_t>(hw64 * static_cast<int64_t>(grid_t));
+  if (s_uz > std::numeric_limits<size_t>::max() / (static_cast<size_t>(kVisPatchDim) * sizeof(float))) {
+    if (err) *err = "Invalid grid_thw (patch byte size overflow)";
+    return false;
+  }
   return true;
 }
 
@@ -1695,12 +1714,18 @@ bool Qwen4VisionEngine::encode_rgb_u8(const uint8_t* rgb_frames_u8, int n_frames
   const int grid_t = (n_frames + 1) / 2;
   const int grid_h = height_px / kVisPatch;
   const int grid_w = width_px / kVisPatch;
-  const int S = grid_t * grid_h * grid_w;
+  if (!validate_grid(grid_t, grid_h, grid_w, err)) return false;
+  const int S = static_cast<int>(static_cast<int64_t>(grid_t) * static_cast<int64_t>(grid_h) * static_cast<int64_t>(grid_w));
   if (!impl_->ensure_scratch(S, err)) return false;
 
   const u8* d_rgb = rgb_frames_u8;
   if (!is_device_input) {
-    const size_t nbytes = (size_t)n_frames * height_px * width_px * 3;
+    const uint64_t hw_px = static_cast<uint64_t>(height_px) * static_cast<uint64_t>(width_px);
+    if (hw_px > std::numeric_limits<size_t>::max() / (static_cast<uint64_t>(n_frames) * 3ull)) {
+      if (err) *err = "encode_rgb_u8 frame byte count overflow";
+      return false;
+    }
+    const size_t nbytes = static_cast<size_t>(hw_px * static_cast<uint64_t>(n_frames) * 3ull);
     if (!impl_->ensure_rgb_buf(nbytes, err)) return false;
     cudaError_t ce = cudaMemcpyAsync(impl_->d_rgb_u8, rgb_frames_u8, nbytes, cudaMemcpyHostToDevice, stream);
     if (ce != cudaSuccess) {

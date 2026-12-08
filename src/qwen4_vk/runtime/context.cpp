@@ -121,8 +121,10 @@ DeviceCaps read_caps(VkInstance instance, VkPhysicalDevice pd) {
   c.subgroup_size = p11.subgroupSize;
   c.min_subgroup_size = p13.minSubgroupSize;
   c.max_subgroup_size = p13.maxSubgroupSize;
+  c.max_compute_wg_subgroups = p13.maxComputeWorkgroupSubgroups;
   c.subgroup_ops = p11.subgroupSupportedOperations;
   c.subgroup_stages = p11.subgroupSupportedStages;
+  c.required_subgroup_size_stages = p13.requiredSubgroupSizeStages;
   c.timestamp_period = l.timestampPeriod;
   c.dot4x8_packed_signed_accelerated = p13.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
   c.dot4x8_packed_mixed_accelerated = p13.integerDotProduct4x8BitPackedMixedSignednessAccelerated == VK_TRUE;
@@ -160,7 +162,12 @@ DeviceCaps read_caps(VkInstance instance, VkPhysicalDevice pd) {
   for (const auto& e : ext) c.device_extensions.emplace_back(e.extensionName);
   std::sort(c.device_extensions.begin(), c.device_extensions.end());
 
-  if ((c.shader_float16 || c.shader_int8) && f.f12.vulkanMemoryModel && c.subgroup_size == 32 &&
+  const bool can_wave32 =
+      (c.subgroup_size == 32u) ||
+      (c.subgroup_size_control &&
+       (c.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+       c.min_subgroup_size <= 32u && 32u <= c.max_subgroup_size);
+  if ((c.shader_float16 || c.shader_int8) && f.f12.vulkanMemoryModel && can_wave32 &&
       std::binary_search(c.device_extensions.begin(), c.device_extensions.end(),
                          std::string(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))) {
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix{};

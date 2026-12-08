@@ -77,6 +77,7 @@ class Q4SteerEngine {
   }
   int count() const noexcept { return static_cast<int>(entries_.size()); }
   size_t vram_bytes() const noexcept { return total_vram_bytes_; }
+  uint64_t steer_hash() const noexcept { return steer_hash_; }
 
   void apply_attn(int layer, float* d_y, int T, cudaStream_t stream) const;
   void apply_ffn(int layer, float* d_y, int T, cudaStream_t stream) const;
@@ -114,6 +115,7 @@ class Q4SteerEngine {
 
   struct LoadedEntry {
     Q4SteerSpec spec;
+    uint64_t entry_hash = 0;
     std::vector<GpuAlloc> gpu_allocs;
     std::vector<LayerSlice> attn_slices;  // [L]
     std::vector<LayerSlice> ffn_slices;   // [L]
@@ -127,6 +129,7 @@ class Q4SteerEngine {
   int num_layers_ = 0;
   bool any_active_ = false;
   size_t total_vram_bytes_ = 0;
+  uint64_t steer_hash_ = 0;
 
   std::vector<std::unique_ptr<LoadedEntry>> entries_;
   Q4SteerLayerOp* d_all_ops_ = nullptr;

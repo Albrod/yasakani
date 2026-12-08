@@ -16,21 +16,11 @@ namespace yskn_q4_vk {
 namespace {
 
 inline size_t align64(size_t v) noexcept {
-  return (v + 63u) & ~size_t(63u);
+  return q4_vk_align64(v);
 }
 
 inline uint8_t* alloc_aligned64(size_t bytes) {
-  void* ptr = nullptr;
-  const size_t sz = align64(std::max<size_t>(64u, bytes));
-#if defined(_WIN32)
-  ptr = _aligned_malloc(sz, 64u);
-  if (!ptr) return nullptr;
-#else
-  if (posix_memalign(&ptr, 64u, sz) != 0) {
-    return nullptr;
-  }
-#endif
-  return static_cast<uint8_t*>(ptr);
+  return q4_vk_aligned_alloc64(bytes);
 }
 
 }  // namespace
@@ -381,6 +371,282 @@ void EngineQwen4Vk::restore_state(const Q4VkStateSnapshot& snap) {
   std::string why;
   if (!hybrid_.load_host_state(snap.hybrid_state.data(), snap.hybrid_state.size(), snap.pos, &why)) {
     throw std::runtime_error("EngineQwen4Vk::restore_state: " + why);
+  }
+}
+
+// ===================================================================================================================
+// ConvCache v3 Full Conversation State Serialization (`yskn_q4_state_*`, `q4_state_blob.hpp`)
+// ===================================================================================================================
+
+yskn_q4::Q4StateConfig EngineQwen4Vk::state_config() const {
+  yskn_q4::Q4StateConfig c;
+  c.n_gdn = n_gdn_total_;
+  c.n_qsa = n_qsa_total_;
+  c.H = H_;
+  c.V = V_;
+  c.max_ctx = max_ctx_;
+  c.kv_rotg4 = use_rotg4_ ? 1 : 0;
+  c.ple_mode = ple_mode();
+  c.has_ple_conv = (ple_layer_idx_ >= 0 &&
+                    static_cast<size_t>(ple_layer_idx_) < model_.layers.size() &&
+                    model_.layers[static_cast<size_t>(ple_layer_idx_)].ple_conv_st.valid())
+                       ? 1
+                       : 0;
+  c.has_draft = dflash_ ? 1 : 0;
+  c.tap_mode = dflash_tap_mode_;
+  c.hybrid_on = hybrid_.enabled() ? 1 : 0;
+  if (loop_ && loop_->on()) {
+    const auto& lcfg = loop_->config();
+    c.loop_passes = lcfg.num_passes;
+    c.loop_core_start = lcfg.core_start;
+    c.loop_core_end = lcfg.core_end;
+    c.loop_think_only = lcfg.cd_think_only ? 1 : 0;
+    std::memcpy(&c.loop_omega_bits, &lcfg.cd_omega, sizeof(float));
+  }
+  c.steer_hash = steer_ ? steer_->steer_hash() : 0ULL;
+  return c;
+}
+
+uint64_t EngineQwen4Vk::state_bytes() const {
+  if (pos_ < 1) {
+    throw yskn_q4::Q4StateBadCall("state_bytes: the engine holds no conversation (position 0)");
+  }
+  return yskn_q4::q4_state_blob_bytes(state_config(), pos_);
+}
+
+template <class F>
+void EngineQwen4Vk::state_segments(F&& f) const {
+  const size_t P = static_cast<size_t>(pos_ > 0 ? pos_ : 0);
+  const size_t M = static_cast<size_t>(max_ctx_);
+  const yskn_q4::Q4StateConfig cfg = state_config();
+
+  auto emit_sub = [&](const VkBufSlice& base, size_t off, size_t bytes) {
+    if (bytes == 0) return;
+    if (base.valid() && off + bytes <= base.size) {
+      f(base.sub(off, bytes), bytes);
+    } else {
+      f(VkBufSlice{}, bytes);
+    }
+  };
+
+  if (n_gdn_total_ > 0) {
+    const size_t s_tot = static_cast<size_t>(n_gdn_total_) * static_cast<size_t>(yskn_q4::kQ4GdnSBytes);
+    const size_t c_tot = static_cast<size_t>(n_gdn_total_) * static_cast<size_t>(yskn_q4::kQ4GdnConvBytes);
+    if (model_.gdn_S_pool.valid() && model_.gdn_S_pool.size >= s_tot) {
+      f(model_.gdn_S_pool.sub(0u, s_tot), s_tot);
+    } else {
+      for (const auto& lw : model_.layers) {
+        if (!lw.is_qsa) emit_sub(lw.gdn_S, 0u, static_cast<size_t>(yskn_q4::kQ4GdnSBytes));
+      }
+      for (const auto& pass_slots : model_.loop_slots) {
+        for (const auto& sl : pass_slots) {
+          if (!sl.is_qsa) emit_sub(sl.gdn_S, 0u, static_cast<size_t>(yskn_q4::kQ4GdnSBytes));
+        }
+      }
+    }
+    if (model_.gdn_conv_pool.valid() && model_.gdn_conv_pool.size >= c_tot) {
+      f(model_.gdn_conv_pool.sub(0u, c_tot), c_tot);
+    } else {
+      for (const auto& lw : model_.layers) {
+        if (!lw.is_qsa) emit_sub(lw.gdn_conv_st, 0u, static_cast<size_t>(yskn_q4::kQ4GdnConvBytes));
+      }
+      for (const auto& pass_slots : model_.loop_slots) {
+        for (const auto& sl : pass_slots) {
+          if (!sl.is_qsa) emit_sub(sl.gdn_conv_st, 0u, static_cast<size_t>(yskn_q4::kQ4GdnConvBytes));
+        }
+      }
+    }
+  }
+
+  if (cfg.has_ple_conv) {
+    emit_sub(model_.layers[static_cast<size_t>(ple_layer_idx_)].ple_conv_st,
+             0u, static_cast<size_t>(yskn_q4::kQ4PleConvBytes));
+  }
+  emit_sub(model_.scratch.ple_ctx2, 0u, 2u * sizeof(int32_t));
+
+  auto qsa_segs = [&](const Q4VkRotG4Layer& rotg4,
+                      const VkBufSlice& k_bf16, const VkBufSlice& v_bf16,
+                      const VkBufSlice& idx_kp_fp8, const VkBufSlice& idx_kp_sc,
+                      const VkBufSlice& idx_tail_k, const VkBufSlice& idx_tail_pos0, const VkBufSlice& idx_tail_len) {
+    if (use_rotg4_) {
+      for (size_t h = 0; h < 2u; ++h) emit_sub(rotg4.kp, (h * M) * 128u, P * 128u);
+      for (size_t h = 0; h < 2u; ++h) emit_sub(rotg4.vp, (h * M) * 128u, P * 128u);
+      for (size_t h = 0; h < 2u; ++h) emit_sub(rotg4.ks, (h * M) * 8u, P * 8u);
+      for (size_t h = 0; h < 2u; ++h) emit_sub(rotg4.vs, (h * M) * 8u, P * 8u);
+      emit_sub(rotg4.ksink, 0u, static_cast<size_t>(yskn_q4::kQ4SinkBytes));
+      emit_sub(rotg4.vsink, 0u, static_cast<size_t>(yskn_q4::kQ4SinkBytes));
+      emit_sub(rotg4.kring, 0u, static_cast<size_t>(yskn_q4::kQ4RingBytes));
+      emit_sub(rotg4.vring, 0u, static_cast<size_t>(yskn_q4::kQ4RingBytes));
+      emit_sub(rotg4.rtag, 0u, static_cast<size_t>(yskn_q4::kQ4RtagBytes));
+    } else {
+      for (size_t h = 0; h < 2u; ++h) emit_sub(k_bf16, (h * M) * 256u * 2u, P * 256u * 2u);
+      for (size_t h = 0; h < 2u; ++h) emit_sub(v_bf16, (h * M) * 256u * 2u, P * 256u * 2u);
+    }
+    emit_sub(idx_kp_fp8, 0u, (P / 4u) * 128u);
+    emit_sub(idx_kp_sc, 0u, (P / 4u) * 4u);
+    emit_sub(idx_tail_k, 0u, 128u * 4u);
+    emit_sub(idx_tail_pos0, 0u, 4u);
+    emit_sub(idx_tail_len, 0u, 4u);
+  };
+
+  for (const auto& lw : model_.layers) {
+    if (!lw.is_qsa) continue;
+    qsa_segs(lw.rotg4, lw.k_bf16, lw.v_bf16, lw.idx_kp_fp8, lw.idx_kp_sc,
+             lw.idx_tail_k, lw.idx_tail_pos0, lw.idx_tail_len);
+  }
+  for (const auto& pass_slots : model_.loop_slots) {
+    for (const auto& sl : pass_slots) {
+      if (!sl.is_qsa) continue;
+      qsa_segs(sl.rotg4, sl.k_bf16, sl.v_bf16, sl.idx_kp_fp8, sl.idx_kp_sc,
+               sl.idx_tail_k, sl.idx_tail_pos0, sl.idx_tail_len);
+    }
+  }
+}
+
+uint64_t EngineQwen4Vk::state_save(void* host, uint64_t cap) {
+  if (pos_ < 1) {
+    throw yskn_q4::Q4StateBadCall("state_save: the engine holds no conversation (position 0)");
+  }
+  if (rope_delta_ != 0) {
+    throw yskn_q4::Q4StateBadCall("state_save: multimodal (3D MRoPE) state is not saved");
+  }
+  const yskn_q4::Q4StateConfig cfg = state_config();
+  const uint64_t need = yskn_q4::q4_state_blob_bytes(cfg, pos_);
+  const uint64_t host_n = yskn_q4::q4_state_host_bytes(cfg, pos_);
+  if (!host || cap < need) {
+    throw yskn_q4::Q4StateBadCall("state_save: the buffer needs " + std::to_string(need) + " bytes");
+  }
+  if (hybrid_.enabled() && hybrid_.history_size() != pos_) {
+    throw yskn_q4::Q4StateBadCall("state_save: the lookup history (" + std::to_string(hybrid_.history_size()) +
+                                  " tokens) is not the conversation (" + std::to_string(pos_) + ")");
+  }
+
+  if (ctx_) ctx_->wait_idle();
+  if (logits_dirty_) {
+    materialize_dirty_logits();
+  }
+
+  uint8_t* const base = static_cast<uint8_t*>(host);
+  uint8_t* w = base + sizeof(yskn_q4::Q4StateHeader);
+
+  state_segments([&](const VkBufSlice& sl, size_t bytes) {
+    if (bytes == 0) return;
+    if (sl.valid()) {
+      read_slice(sl, w, bytes);
+    } else {
+      std::memset(w, 0, bytes);
+    }
+    w += bytes;
+  });
+
+  if (dflash_) {
+    const size_t dfl_bytes = Q4VkDFlash2::kv_snapshot_bytes();
+    dflash_->save_kv_snapshot(w);
+    w += dfl_bytes;
+  }
+  if (loop_ && loop_->on()) {
+    const int32_t ts = loop_->get_think_state();
+    std::memcpy(w, &ts, sizeof(int32_t));
+    w += sizeof(int32_t);
+  }
+  const size_t logits_bytes = static_cast<size_t>(V_) * sizeof(float);
+  if (model_.scratch.logits.valid()) {
+    read_slice(model_.scratch.logits, w, logits_bytes);
+  } else {
+    std::memset(w, 0, logits_bytes);
+  }
+  w += logits_bytes;
+
+  if (static_cast<uint64_t>(w - base) + host_n != need) {
+    throw std::runtime_error("state_save: internal size mismatch");
+  }
+  if (!hybrid_.save_host_state(w, static_cast<size_t>(host_n), pos_)) {
+    throw std::runtime_error("state_save: lookup state not saved");
+  }
+  const uint32_t crc = yskn_q4::q4_crc32c(
+      0, base + sizeof(yskn_q4::Q4StateHeader), static_cast<size_t>(need - sizeof(yskn_q4::Q4StateHeader)));
+  const int32_t dkv = dflash_ ? dflash_->kv_pos() : 0;
+  const yskn_q4::Q4StateHeader hd = yskn_q4::q4_state_make_header(
+      cfg, instance_id_, pos_, rope_delta_, dkv, ple_ctx2_h_[0], ple_ctx2_h_[1], crc);
+  std::memcpy(base, &hd, sizeof(hd));
+  return need;
+}
+
+void EngineQwen4Vk::state_restore(const void* host, uint64_t n) {
+  const yskn_q4::Q4StateConfig cfg = state_config();
+  yskn_q4::Q4StateHeader hd{};
+  std::string why;
+  if (!yskn_q4::q4_state_check(host, n, cfg, instance_id_, &hd, &why)) {
+    throw yskn_q4::Q4StateRefused("state_restore: " + why);
+  }
+  if (!dflash_ && hd.draft_kv_pos != 0) {
+    throw yskn_q4::Q4StateRefused("state_restore: drafter position without a drafter");
+  }
+  yskn_q4::HybridSpecController hy = hybrid_.fresh_like();
+  const uint8_t* host_sec = static_cast<const uint8_t*>(host) + yskn_q4::q4_state_host_offset(hd);
+  if (!hy.load_host_state(host_sec, hd.host_bytes, hd.pos, &why)) {
+    throw yskn_q4::Q4StateRefused("state_restore: " + why);
+  }
+
+  if (ctx_) ctx_->wait_idle();
+  const int32_t old_pos = pos_;
+  pos_ = hd.pos;
+  const uint8_t* r = static_cast<const uint8_t*>(host) + sizeof(yskn_q4::Q4StateHeader);
+
+  try {
+    state_segments([&](const VkBufSlice& sl, size_t bytes) {
+      if (bytes == 0) return;
+      if (sl.valid()) {
+        write_slice(sl, r, bytes);
+      }
+      r += bytes;
+    });
+
+    if (dflash_) {
+      const size_t dfl_bytes = Q4VkDFlash2::kv_snapshot_bytes();
+      dflash_->restore_kv_snapshot(r, hd.draft_kv_pos);
+      r += dfl_bytes;
+    }
+    if (loop_ && loop_->on()) {
+      int32_t ts = 0;
+      std::memcpy(&ts, r, sizeof(int32_t));
+      loop_->set_think_state(ts);
+      r += sizeof(int32_t);
+    }
+    const size_t logits_bytes = static_cast<size_t>(V_) * sizeof(float);
+    if (model_.scratch.logits.valid()) {
+      write_slice(model_.scratch.logits, r, logits_bytes);
+    }
+    const float* saved_logits = reinterpret_cast<const float*>(r);
+    last_tok_out_ = argmax_unmasked_host(saved_logits);
+    if (model_.scratch.tok_out.valid()) {
+      write_slice(model_.scratch.tok_out, &last_tok_out_, sizeof(int32_t));
+    }
+    r += logits_bytes;
+
+    if (static_cast<uint64_t>(r - static_cast<const uint8_t*>(host)) + hd.host_bytes != n) {
+      throw std::runtime_error("state_restore: internal size mismatch");
+    }
+  } catch (...) {
+    pos_ = old_pos;
+    try { reset(); } catch (...) {}
+    throw;
+  }
+
+  rope_delta_ = 0;
+  ple_ctx2_h_[0] = hd.ple_ctx2_0;
+  ple_ctx2_h_[1] = hd.ple_ctx2_1;
+  if (model_.scratch.ple_ctx2.valid()) {
+    write_slice(model_.scratch.ple_ctx2, ple_ctx2_h_, sizeof(ple_ctx2_h_));
+  }
+  logits_dirty_ = false;
+  last_logits_slot_ = 0;
+  cancel_flag_.store(false, std::memory_order_relaxed);
+  hybrid_ = std::move(hy);
+
+  reset_kv_prefix_hash();
+  if (hybrid_.enabled() && static_cast<int32_t>(hybrid_.history_tokens().size()) == pos_ && pos_ > 0) {
+    record_kv_prefix_tokens(0, hybrid_.history_tokens().data(), pos_);
   }
 }
 

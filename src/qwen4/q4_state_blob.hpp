@@ -51,6 +51,7 @@ struct Q4StateConfig {
   int32_t loop_core_start = 0, loop_core_end = 0;  // the repeated layers [start, end)
   int32_t loop_think_only = 0;
   int32_t loop_omega_bits = 0;  // the bits of the LoopCD omega (float); it can change after the load
+  uint64_t steer_hash = 0;      // 64-bit FNV-1a over active steer specs/tensors (0 when no steer is active)
 };
 
 #pragma pack(push, 1)
@@ -67,7 +68,7 @@ struct Q4StateHeader {
   int32_t draft_kv_pos;   // drafter ring position (0..pos)
   int32_t ple_ctx2_0, ple_ctx2_1;  // host mirror of the PLE context (the last two tokens)
   uint32_t crc_payload;   // CRC32C of the payload (device part + host section)
-  int32_t reserved0, reserved1;    // 0
+  uint64_t steer_hash;    // 0 when no steer active (backward-compatible with reserved0/1 == 0)
   int32_t hybrid_on;      // v2: Q4StateConfig::hybrid_on
   uint32_t host_bytes;    // v2: bytes of the host section (the last ones of the blob)
   int32_t loop_passes, loop_core_start, loop_core_end, loop_think_only, loop_omega_bits;  // v3: Q4StateConfig
@@ -75,6 +76,51 @@ struct Q4StateHeader {
 };
 #pragma pack(pop)
 static_assert(sizeof(Q4StateHeader) == 136, "Q4StateHeader layout");
+static_assert(offsetof(Q4StateHeader, steer_hash) == 96, "Q4StateHeader steer_hash offset");
+
+// ---- Deterministic 64-bit FNV-1a helpers (`steer_hash` & checkpoint prefix hash) ------------------------------------------
+inline constexpr uint64_t kQ4Fnv1aOffset = 14695981039346656037ULL;
+inline constexpr uint64_t kQ4Fnv1aPrime  = 1099511628211ULL;
+
+inline uint64_t q4_fnv1a_bytes(uint64_t h, const void* data, size_t n) noexcept {
+  const auto* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < n; ++i) {
+    h ^= static_cast<uint64_t>(p[i]);
+    h *= kQ4Fnv1aPrime;
+  }
+  return h;
+}
+
+inline uint64_t q4_fnv1a_u32(uint64_t h, uint32_t v) noexcept {
+  const uint8_t b[4] = {
+      static_cast<uint8_t>(v & 0xFFu),
+      static_cast<uint8_t>((v >> 8) & 0xFFu),
+      static_cast<uint8_t>((v >> 16) & 0xFFu),
+      static_cast<uint8_t>((v >> 24) & 0xFFu),
+  };
+  return q4_fnv1a_bytes(h, b, 4);
+}
+
+inline uint64_t q4_fnv1a_u64(uint64_t h, uint64_t v) noexcept {
+  h = q4_fnv1a_u32(h, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+  return q4_fnv1a_u32(h, static_cast<uint32_t>(v >> 32));
+}
+
+inline uint64_t q4_fnv1a_f32(uint64_t h, float v) noexcept {
+  if (v == 0.0f) v = 0.0f;  // canonicalize -0.0f -> +0.0f
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return q4_fnv1a_u32(h, bits);
+}
+
+inline uint64_t q4_fnv1a_str(uint64_t h, const std::string& s) noexcept {
+  h = q4_fnv1a_u64(h, static_cast<uint64_t>(s.size()));
+  return s.empty() ? h : q4_fnv1a_bytes(h, s.data(), s.size());
+}
+
+inline uint64_t q4_finalize_nonzero_hash(uint64_t h) noexcept {
+  return (h == 0) ? 1ULL : h;
+}
 
 // ---- CRC32C (Castagnoli, reflected 0x82F63B78; crc32c("123456789") = 0xE3069283) --------------------------------------------
 namespace detail {
@@ -179,6 +225,79 @@ inline uint64_t q4_state_payload_bytes(const Q4StateConfig& c, int32_t pos) {
   return n + uint64_t(c.V) * 4;
 }
 
+// Device byte size of a lightweight non-KV recurrent checkpoint slot:
+// equals `q4_state_payload_bytes(c, 0)` because the main 10-layer QSA Full-Attention KV cache
+// (`kp/vp/ks/vs`, `k_bf16/v_bf16`, `idx_kp_fp8/idx_kp_sc`) is strictly append-only over `[0..pos)`
+// and stays untouched in VRAM across rewinds.
+inline uint64_t q4_ckpt_device_bytes(const Q4StateConfig& c) {
+  return q4_state_payload_bytes(c, 0);
+}
+
+inline constexpr int32_t kQ4CkptPromptRingSlots = 3;
+inline constexpr int32_t kQ4CkptTotalSlots      = 4;
+inline constexpr int32_t kQ4CkptMaxReplayTokens = 4096;
+inline constexpr int32_t kQ4CkptRollingStride   = 128;
+inline constexpr int32_t kQ4CkptPromptTailGuard = 8;
+
+// Compute the pre-checkpoint prefix length `n_pre` for a public `prefill` of `n_tokens` tokens
+// (`0` when `n_tokens <= 1`). Capturing the prompt-boundary checkpoint at
+// `start_pos + n_pre = end_pos - min(n_tokens - 1, 8)` places `slot.pos` safely BEFORE trailing
+// `<|im_start|>assistant\n<think>\n` chat-template tokens so next-turn `<think></think>` re-encoding
+// (`lcp = end_pos - 1` or `end_pos - 2`) always satisfies `slot.pos <= lcp` and replays `<= 7` tokens.
+inline int32_t q4_ckpt_prefill_split_pre(int32_t n_tokens) noexcept {
+  if (n_tokens <= 1) return 0;
+  const int32_t n_tail = (n_tokens - 1 < kQ4CkptPromptTailGuard) ? (n_tokens - 1) : kQ4CkptPromptTailGuard;
+  return n_tokens - n_tail;
+}
+
+struct Q4CheckpointSlotMeta {
+  bool     valid           = false;
+  int32_t  pos             = 0;
+  int32_t  draft_kv_pos    = 0;
+  int32_t  ple_ctx2_0      = 0;
+  int32_t  ple_ctx2_1      = 0;
+  uint64_t steer_hash      = 0;
+  int32_t  loop_passes     = 1;
+  int32_t  loop_omega_bits = 0;
+  uint64_t prefix_hash     = 0;
+};
+
+// Pick the valid checkpoint slot with the largest `slot.pos <= new_pos` whose configuration
+// and live prefix hash match, and whose replay distance `(new_pos - slot.pos)` is within
+// `max_replay` and covered by `[history_base_pos .. history_end_pos)`.
+// Returns slot index in `[0, n_slots)` or `-1` if no slot can reach `new_pos`.
+template <class PrefixHashFn>
+inline int q4_select_checkpoint_slot(const Q4CheckpointSlotMeta* slots,
+                                     int n_slots,
+                                     int32_t new_pos,
+                                     int32_t max_replay,
+                                     int32_t history_base_pos,
+                                     int32_t history_end_pos,
+                                     uint64_t cur_steer_hash,
+                                     int32_t cur_loop_passes,
+                                     int32_t cur_loop_omega_bits,
+                                     PrefixHashFn&& prefix_hash_ok) {
+  if (!slots || n_slots <= 0 || new_pos <= 0) return -1;
+  int best_idx = -1;
+  int32_t best_pos = -1;
+  for (int i = 0; i < n_slots; ++i) {
+    const Q4CheckpointSlotMeta& s = slots[i];
+    if (!s.valid || s.pos <= 0 || s.pos > new_pos) continue;
+    if (s.steer_hash != cur_steer_hash) continue;
+    if (s.loop_passes != cur_loop_passes) continue;
+    if (s.loop_omega_bits != cur_loop_omega_bits) continue;
+    const int32_t gap = new_pos - s.pos;
+    if (gap > max_replay) continue;
+    if (gap > 0 && (s.pos < history_base_pos || new_pos > history_end_pos)) continue;
+    if (!prefix_hash_ok(s.pos, s.prefix_hash)) continue;
+    if (s.pos > best_pos) {
+      best_pos = s.pos;
+      best_idx = i;
+    }
+  }
+  return best_idx;
+}
+
 // the host section: the hybrid lookup controller (fixed part + the token history when the lookup is on)
 constexpr uint64_t kQ4HostFixedBytes = 744;
 inline uint64_t q4_state_host_bytes(const Q4StateConfig& c, int32_t pos) {
@@ -209,6 +328,7 @@ inline Q4StateHeader q4_state_make_header(const Q4StateConfig& c, uint64_t insta
   h.pos = pos; h.rope_delta = rope_delta; h.draft_kv_pos = draft_kv_pos;
   h.ple_ctx2_0 = ple_ctx2_0; h.ple_ctx2_1 = ple_ctx2_1;
   h.crc_payload = crc_payload;
+  h.steer_hash = c.steer_hash;
   h.crc_header = 0;
   h.crc_header = q4_crc32c(0, &h, sizeof h);
   return h;
@@ -244,12 +364,13 @@ inline bool q4_state_check(const void* blob, uint64_t n, const Q4StateConfig& c,
                          : (h.loop_core_start < 0 || h.loop_core_end <= h.loop_core_start))
     return no("bad saved loop settings");
   if (h.loop_omega_bits != c.loop_omega_bits) return no("saved with another loop omega");
+  if (h.steer_hash != c.steer_hash) return no("saved with other steering settings");
   if (h.instance_id != instance_id) return no("saved by another load of the model");
   if (h.pos < 1 || h.pos > c.max_ctx) return no("bad saved position " + std::to_string(h.pos));
   if (h.rope_delta != 0) return no("multimodal state is not restored");
   if (h.draft_kv_pos < 0 || h.draft_kv_pos > h.pos) return no("bad saved drafter position");
   if (h.ple_ctx2_0 < 0 || h.ple_ctx2_0 >= c.V || h.ple_ctx2_1 < 0 || h.ple_ctx2_1 >= c.V) return no("bad saved PLE context");
-  if (h.reserved0 != 0 || h.reserved1 != 0 || h.reserved2 != 0) return no("bad saved state header (reserved fields)");
+  if (h.reserved2 != 0) return no("bad saved state header (reserved fields)");
   if (h.host_bytes != q4_state_host_bytes(c, h.pos)) return no("bad saved state host section size");
   const uint64_t need = q4_state_blob_bytes(c, h.pos);
   if (h.total_bytes != need || n != need)

@@ -41,8 +41,10 @@ struct DeviceCaps {
   uint32_t max_compute_shared_memory = 0, max_compute_wg_invocations = 0;
   uint32_t max_compute_wg_size[3] = {0, 0, 0}, max_compute_wg_count[3] = {0, 0, 0};
   uint32_t subgroup_size = 0, min_subgroup_size = 0, max_subgroup_size = 0;
+  uint32_t max_compute_wg_subgroups = 0;
   VkSubgroupFeatureFlags subgroup_ops = 0;
   VkShaderStageFlags subgroup_stages = 0;
+  VkShaderStageFlags required_subgroup_size_stages = 0;
   float timestamp_period = 0.0f;
   uint32_t timestamp_valid_bits = 0;
 

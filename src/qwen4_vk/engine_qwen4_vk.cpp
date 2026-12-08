@@ -6,10 +6,13 @@
 #include "engine_qwen4_vk.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <random>
 #include <stdexcept>
 
 namespace yskn_q4_vk {
@@ -37,6 +40,13 @@ EngineQwen4Vk::EngineQwen4Vk(const std::string& yq4_path, const std::string& ple
     : max_ctx_(max_ctx), use_rotg4_(use_rotg4) {
   if (max_ctx_ <= 0) {
     throw std::invalid_argument("EngineQwen4Vk: max_ctx must be positive");
+  }
+  {
+    std::random_device rd;
+    instance_id_ = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^
+                   static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) *
+                       0x9E3779B97F4A7C15ULL;
+    if (instance_id_ == 0ULL) instance_id_ = 1ULL;
   }
 
   if (const char* tm = std::getenv("Q4_DFLASH_TAP")) {
@@ -385,29 +395,25 @@ int32_t EngineQwen4Vk::resolve_unmasked_greedy_last_tok(int32_t gpu_tok) {
   return argmax_unmasked_host(h_spec_logits_.data());
 }
 
-void EngineQwen4Vk::compute_slot_logits_to_host(int slot, float* h_out) {
+void EngineQwen4Vk::compute_slot_logits_to_host(int slot, float* h_out, bool apply_suppress) {
   auto& sc = model_.scratch;
   const size_t row_bytes = static_cast<size_t>(V_) * sizeof(float);
   if (sc.logits_8.valid() && static_cast<size_t>(slot + 1) * row_bytes <= sc.logits_8.size) {
     const VkBufSlice row = sc.logits_8.sub(static_cast<size_t>(slot) * row_bytes, row_bytes);
     read_slice(row, h_out, row_bytes);
-    apply_suppress_host(h_out);
+    if (apply_suppress) apply_suppress_host(h_out);
     return;
   }
-  // Fallback: compute 1-row lm_head from saved ver_x8[slot] (or sc.x[slot]).
+  // Fallback: compute 1-row lm_head from saved ver_x8[slot] (or sc.x[slot]) without mutating sc.logits in-place.
   const VkBufSlice x_base = sc.ver_x8.valid() ? sc.ver_x8 : sc.x;
   const size_t x_row_bytes = static_cast<size_t>(H_) * sizeof(float);
   const VkBufSlice x_row = slice_sub_checked(x_base, static_cast<size_t>(slot) * x_row_bytes, x_row_bytes);
   cb_->begin();
   q4_vk_lm_head_logits(*cb_, *ps_, model_.lm_head, x_row, sc.logits, 1, sc);
-  cb_->barrier_compute_to_compute();
-  if (suppress_active_) {
-    q4_vk_apply_suppress_mask(*cb_, *ps_, sc.logits, sc.suppress_bits, 1, V_);
-  }
   cb_->barrier_compute_to_host();
   cb_->submit_and_wait();
   read_slice(sc.logits, h_out, row_bytes);
-  apply_suppress_host(h_out);
+  if (apply_suppress) apply_suppress_host(h_out);
 }
 
 void EngineQwen4Vk::materialize_dirty_logits() {
@@ -418,22 +424,15 @@ void EngineQwen4Vk::materialize_dirty_logits() {
   if (sc.logits_8.valid() && static_cast<size_t>(last_logits_slot_ + 1) * row_bytes <= sc.logits_8.size) {
     const VkBufSlice src_row = sc.logits_8.sub(static_cast<size_t>(last_logits_slot_) * row_bytes, row_bytes);
     cb_->copy(src_row, sc.logits, row_bytes);
-    cb_->barrier_transfer_to_compute();
-    if (suppress_active_) {
-      q4_vk_apply_suppress_mask(*cb_, *ps_, sc.logits, sc.suppress_bits, 1, V_);
-    }
+    cb_->barrier_transfer_to_host();
   } else {
     const VkBufSlice x_base = sc.ver_x8.valid() ? sc.ver_x8 : sc.x;
     const size_t x_row_bytes = static_cast<size_t>(H_) * sizeof(float);
     const VkBufSlice x_row = slice_sub_checked(
         x_base, static_cast<size_t>(last_logits_slot_) * x_row_bytes, x_row_bytes);
     q4_vk_lm_head_logits(*cb_, *ps_, model_.lm_head, x_row, sc.logits, 1, sc);
-    cb_->barrier_compute_to_compute();
-    if (suppress_active_) {
-      q4_vk_apply_suppress_mask(*cb_, *ps_, sc.logits, sc.suppress_bits, 1, V_);
-    }
+    cb_->barrier_compute_to_host();
   }
-  cb_->barrier_compute_to_host();
   cb_->submit_and_wait();
   logits_dirty_ = false;
 }
@@ -942,10 +941,8 @@ void EngineQwen4Vk::forward_tokens(
       }
       q4_vk_lm_head_logits(*cb_, *ps_, model_.lm_head, sc.x, sc.logits_8, T, sc);
       cb_->barrier_compute_to_compute();
-      if (suppress_active_) {
-        q4_vk_apply_suppress_mask(*cb_, *ps_, sc.logits_8, sc.suppress_bits, T, V_);
-        cb_->barrier_compute_to_compute();
-      }
+      // Do NOT overwrite sc.logits_8 in-place with -INFINITY: q4_vk_argmax_batch honors
+      // sc.suppress_bits directly, keeping raw unmasked logits intact for save_state()/verify_nll().
       q4_vk_argmax_batch(*cb_, *ps_, sc.logits_8, sc.suppress_bits, suppress_active_,
                          sc.arg_val, sc.arg_idx, sc.tok_out, T, V_);
     } else {
@@ -967,10 +964,8 @@ void EngineQwen4Vk::forward_tokens(
       cb_->barrier_compute_to_compute();
       q4_vk_lm_head_logits(*cb_, *ps_, model_.lm_head, sc.x, sc.logits, 1, sc);
       cb_->barrier_compute_to_compute();
-      if (suppress_active_) {
-        q4_vk_apply_suppress_mask(*cb_, *ps_, sc.logits, sc.suppress_bits, 1, V_);
-        cb_->barrier_compute_to_compute();
-      }
+      // Keep sc.logits clean (unmasked) for save_state()/state_save(); argmax_batch applies
+      // sc.suppress_bits on the fly and get_logits() masks the host copy.
       q4_vk_argmax_batch(*cb_, *ps_, sc.logits, sc.suppress_bits, suppress_active_,
                          sc.arg_val, sc.arg_idx, sc.tok_out, 1, V_);
     }
@@ -1435,6 +1430,315 @@ void EngineQwen4Vk::get_logits(std::vector<float>& out) {
   out.resize(static_cast<size_t>(V_));
   read_slice(model_.scratch.logits, out.data(), static_cast<size_t>(V_) * sizeof(float));
   apply_suppress_host(out.data());
+}
+
+void EngineQwen4Vk::commit_verify_tokens(const int32_t* ids_batch, int n_commit, int pos0) {
+  auto& sc = model_.scratch;
+  const int32_t nc = static_cast<int32_t>(n_commit);
+  write_slice(sc.n_commit, &nc, sizeof(int32_t));
+
+  const VkDeviceSize qkvz8_stride = static_cast<VkDeviceSize>(kVerifyM) * kGdnConvCh * sizeof(float);
+  const VkDeviceSize q8_stride = static_cast<VkDeviceSize>(kVerifyM) * 2048u * sizeof(float);
+  const VkDeviceSize k8_stride = static_cast<VkDeviceSize>(kVerifyM) * 2048u * sizeof(float);
+  const VkDeviceSize v8_stride = static_cast<VkDeviceSize>(kVerifyM) * 4096u * sizeof(float);
+  const VkDeviceSize b8_stride = static_cast<VkDeviceSize>(kVerifyM) * kGdnVHeads * sizeof(float);
+  const VkDeviceSize g8_stride = static_cast<VkDeviceSize>(kVerifyM) * kGdnVHeads * sizeof(float);
+
+  cb_->begin();
+  cb_->barrier_host_to_compute();
+
+  auto commit_gdn_slot = [&](int gdn_idx, const VkBufSlice& conv_st, const VkBufSlice& S_st) {
+    const size_t gi = static_cast<size_t>(gdn_idx);
+    q4_vk_gdn_commit_layer(*cb_, *ps_,
+                           slice_sub_checked(sc.ver_gdn_qkvz8, gi * qkvz8_stride, qkvz8_stride),
+                           slice_sub_checked(sc.ver_gdn_q8, gi * q8_stride, q8_stride),
+                           slice_sub_checked(sc.ver_gdn_k8, gi * k8_stride, k8_stride),
+                           slice_sub_checked(sc.ver_gdn_v8, gi * v8_stride, v8_stride),
+                           slice_sub_checked(sc.ver_gdn_b8, gi * b8_stride, b8_stride),
+                           slice_sub_checked(sc.ver_gdn_g8, gi * g8_stride, g8_stride),
+                           conv_st, S_st, nc);
+  };
+
+  for (const auto& lw : model_.layers) {
+    if (!lw.is_qsa) {
+      commit_gdn_slot(lw.gdn_idx, lw.gdn_conv_st, lw.gdn_S);
+    } else if (lw.qsa_idx >= 0 && static_cast<size_t>(lw.qsa_idx) < sc.ver_qsa.size()) {
+      q4_vk_qsa_verify_restore(*cb_, *ps_, lw.rotg4,
+                               lw.idx_tail_k, lw.idx_tail_pos0, lw.idx_tail_len,
+                               sc.ver_qsa[static_cast<size_t>(lw.qsa_idx)], pos0, nc);
+    }
+  }
+  for (const auto& pass_slots : model_.loop_slots) {
+    for (const auto& sl : pass_slots) {
+      if (!sl.is_qsa) {
+        commit_gdn_slot(sl.gdn_slot_idx, sl.gdn_conv_st, sl.gdn_S);
+      } else if (sl.qsa_slot_idx >= 0 && static_cast<size_t>(sl.qsa_slot_idx) < sc.ver_qsa.size()) {
+        q4_vk_qsa_verify_restore(*cb_, *ps_, sl.rotg4,
+                                 sl.idx_tail_k, sl.idx_tail_pos0, sl.idx_tail_len,
+                                 sc.ver_qsa[static_cast<size_t>(sl.qsa_slot_idx)], pos0, nc);
+      }
+    }
+  }
+  if (ple_layer_idx_ >= 0 && model_.layers[static_cast<size_t>(ple_layer_idx_)].ple_conv_st.valid()) {
+    const VkBufSlice gvn8 = sc.ver_ple_gvn8.valid() ? sc.ver_ple_gvn8 : sc.ple_gvn;
+    q4_vk_ple_commit_conv(*cb_, *ps_, model_.layers[static_cast<size_t>(ple_layer_idx_)].ple_conv_st, gvn8, nc);
+  }
+  if (loop_ && loop_->on()) {
+    loop_->commit_think_mask(*cb_, nc);
+  }
+  if (dflash_) {
+    cb_->barrier_compute_to_compute();
+    dflash_->commit_kv(*cb_, nc, pos0);
+  }
+  cb_->barrier_compute_to_host();
+  cb_->submit_and_wait();
+  if (dflash_) {
+    dflash_->set_kv_pos(pos0 + nc);
+  }
+
+  update_ple_ctx2_host(ids_batch, n_commit);
+  hybrid_.append_tokens(ids_batch, n_commit);
+  record_kv_prefix_tokens(pos0, ids_batch, n_commit);
+  pos_ = pos0 + n_commit;
+}
+
+void EngineQwen4Vk::verify_batch_logits(
+    const int32_t* tokens, int32_t n,
+    float* logits_out, int32_t* argmax_out, float* top1_val_out) {
+  if (!tokens || n < 1 || n > kVerifyM) {
+    throw std::invalid_argument("EngineQwen4Vk::verify_batch_logits requires 1 <= n <= 8 and non-null tokens");
+  }
+  if (!logits_out && !argmax_out && !top1_val_out) {
+    throw std::invalid_argument("EngineQwen4Vk::verify_batch_logits requires at least one non-null output buffer");
+  }
+  for (int32_t i = 0; i < n; ++i) {
+    if (tokens[i] < 0 || tokens[i] >= V_) {
+      throw std::invalid_argument("EngineQwen4Vk::verify_batch_logits token ID out of range: " +
+                                  std::to_string(tokens[i]));
+    }
+  }
+  if (pos_ + n > max_ctx_) {
+    throw std::runtime_error("EngineQwen4Vk::verify_batch_logits exceeds max_ctx");
+  }
+  if (cancel_flag_.load(std::memory_order_relaxed)) {
+    throw std::runtime_error("EngineQwen4Vk::verify_batch_logits cancelled");
+  }
+
+  auto scan_row_top1 = [&](const float* row, int32_t& out_id, float& out_val) {
+    int32_t best_id = -1;
+    float best_val = 0.0f;
+    const bool check_mask = suppress_active_ && static_cast<int>(suppress_mask_.size()) >= V_;
+    for (int v = 0; v < V_; ++v) {
+      if (check_mask && suppress_mask_[static_cast<size_t>(v)]) continue;
+      const float x = row[v];
+      if (!std::isfinite(x)) continue;
+      if (best_id < 0 || x > best_val) {
+        best_id = static_cast<int32_t>(v);
+        best_val = x;
+      }
+    }
+    if (best_id < 0) {
+      best_id = argmax_unmasked_host(row);
+      best_val = (best_id >= 0 && best_id < V_) ? row[best_id] : std::numeric_limits<float>::quiet_NaN();
+    }
+    out_id = best_id;
+    out_val = best_val;
+  };
+
+  if (pos_ + kVerifyM <= max_ctx_ && (!(loop_ && loop_->on()) || loop_max_tokens_ >= kVerifyM)) {
+    ensure_verify_buffers();
+    auto& sc = model_.scratch;
+    int32_t ids8[kVerifyM] = {};
+    for (int i = 0; i < n; ++i) ids8[i] = tokens[i];
+    for (int i = n; i < kVerifyM; ++i) ids8[i] = tokens[n - 1];
+
+    const int pos0 = pos_;
+    write_slice(sc.ids, ids8, sizeof(ids8));
+    write_slice(sc.pos0, &pos0, sizeof(int32_t));
+    gather_ple_for_tokens(ids8, kVerifyM);
+
+    cb_->begin();
+    cb_->barrier_host_to_compute();
+    forward_tokens(kVerifyM, pos0, /*need_logits=*/true, nullptr, -1, /*verify_m8=*/true);
+    cb_->barrier_compute_to_host();
+    cb_->submit_and_wait();
+
+    int32_t last_best_id = 0;
+    if (logits_out || top1_val_out || suppress_active_) {
+      if (!logits_out) h_spec_logits_.resize(static_cast<size_t>(V_));
+      for (int k = 0; k < n; ++k) {
+        float* row = logits_out ? (logits_out + static_cast<size_t>(k) * static_cast<size_t>(V_))
+                                : h_spec_logits_.data();
+        compute_slot_logits_to_host(k, row, /*apply_suppress=*/true);
+        int32_t best_id = 0;
+        float best_val = 0.0f;
+        scan_row_top1(row, best_id, best_val);
+        if (argmax_out) argmax_out[k] = best_id;
+        if (top1_val_out) top1_val_out[k] = best_val;
+        last_best_id = best_id;
+      }
+    } else {
+      int32_t ver_toks[kVerifyM] = {};
+      read_slice(sc.tok_out, ver_toks, sizeof(ver_toks));
+      for (int k = 0; k < n; ++k) {
+        if (argmax_out) argmax_out[k] = ver_toks[k];
+        last_best_id = ver_toks[k];
+      }
+    }
+
+    commit_verify_tokens(ids8, n, pos0);
+    logits_dirty_ = true;
+    last_logits_slot_ = n - 1;
+    last_tok_out_ = last_best_id;
+    return;
+  }
+
+  if (!logits_out && top1_val_out) h_spec_logits_.resize(static_cast<size_t>(V_));
+  for (int k = 0; k < n; ++k) {
+    const int32_t nxt = decode_one(tokens[k], /*use_graph=*/false, /*update_draft=*/true);
+    if (logits_out || top1_val_out) {
+      if (logits_dirty_) materialize_dirty_logits();
+      float* row = logits_out ? (logits_out + static_cast<size_t>(k) * static_cast<size_t>(V_))
+                              : h_spec_logits_.data();
+      read_slice(model_.scratch.logits, row, static_cast<size_t>(V_) * sizeof(float));
+      apply_suppress_host(row);
+      int32_t best_id = 0;
+      float best_val = 0.0f;
+      scan_row_top1(row, best_id, best_val);
+      if (argmax_out) argmax_out[k] = best_id;
+      if (top1_val_out) top1_val_out[k] = best_val;
+    } else if (argmax_out) {
+      argmax_out[k] = nxt;
+    }
+  }
+}
+
+void EngineQwen4Vk::verify_nll(
+    const int32_t* tokens, int32_t n_tokens, int32_t eval_start,
+    float* nll_out, int32_t* argmax_out, float* margin_out,
+    int32_t* nonfinite_out) {
+  if (!tokens || n_tokens < 2 || eval_start < 0 || eval_start >= n_tokens - 1) {
+    throw std::invalid_argument("EngineQwen4Vk::verify_nll requires n_tokens >= 2 and 0 <= eval_start < n_tokens - 1");
+  }
+  if (!nll_out && !argmax_out && !margin_out && !nonfinite_out) {
+    throw std::invalid_argument("EngineQwen4Vk::verify_nll requires at least one non-null output buffer");
+  }
+  for (int32_t i = 0; i < n_tokens; ++i) {
+    if (tokens[i] < 0 || tokens[i] >= V_) {
+      throw std::invalid_argument("EngineQwen4Vk::verify_nll token ID out of range: " + std::to_string(tokens[i]));
+    }
+  }
+  const int32_t n_feed = n_tokens - 1;
+  if (pos_ + n_feed > max_ctx_) {
+    throw std::runtime_error("EngineQwen4Vk::verify_nll exceeds max_ctx");
+  }
+  if (cancel_flag_.load(std::memory_order_relaxed)) {
+    throw std::runtime_error("EngineQwen4Vk::verify_nll cancelled");
+  }
+
+  if (eval_start > 0) {
+    std::vector<int32_t> prefix(tokens, tokens + eval_start);
+    (void)prefill(prefix, nullptr);
+  }
+
+  h_spec_logits_.resize(static_cast<size_t>(V_));
+  const int32_t n_eval = n_tokens - eval_start - 1;
+  int64_t total_nonfinite = 0;
+
+  auto eval_row = [&](const float* logits, int32_t target, int32_t out_i) {
+    double top1_val = -std::numeric_limits<double>::infinity();
+    double top2_val = -std::numeric_limits<double>::infinity();
+    int32_t top1_id = 0;
+    int64_t row_nf = 0;
+    for (int v = 0; v < V_; ++v) {
+      const float xf = logits[v];
+      if (!std::isfinite(xf)) {
+        ++row_nf;
+        continue;
+      }
+      const double x = static_cast<double>(xf);
+      if (x > top1_val) {
+        top2_val = top1_val;
+        top1_val = x;
+        top1_id = static_cast<int32_t>(v);
+      } else if (x > top2_val) {
+        top2_val = x;
+      }
+    }
+    if (row_nf > 0) {
+      const int64_t cap = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+      total_nonfinite = std::min<int64_t>(cap, total_nonfinite + row_nf);
+      if (nll_out) nll_out[out_i] = std::numeric_limits<float>::quiet_NaN();
+      if (argmax_out) argmax_out[out_i] = top1_id;
+      if (margin_out) margin_out[out_i] = std::numeric_limits<float>::quiet_NaN();
+      return;
+    }
+    if (nll_out) {
+      double sum_exp = 0.0;
+      for (int v = 0; v < V_; ++v) {
+        sum_exp += std::exp(static_cast<double>(logits[v]) - top1_val);
+      }
+      const double lse = top1_val + std::log(sum_exp);
+      double nll = lse - static_cast<double>(logits[target]);
+      if (nll < 0.0 && nll > -1e-6) nll = 0.0;
+      nll_out[out_i] = static_cast<float>(nll);
+    }
+    if (argmax_out) argmax_out[out_i] = top1_id;
+    if (margin_out) {
+      margin_out[out_i] = (V_ >= 2 && std::isfinite(top2_val))
+                              ? static_cast<float>(top1_val - top2_val)
+                              : 0.0f;
+    }
+  };
+
+  int32_t done = 0;
+  while (done < n_eval) {
+    if (cancel_flag_.load(std::memory_order_relaxed)) {
+      throw std::runtime_error("EngineQwen4Vk::verify_nll cancelled");
+    }
+    const int chunk = std::min<int>(kVerifyM, n_eval - done);
+    const int32_t* chunk_toks = tokens + eval_start + done;
+
+    if (pos_ + kVerifyM <= max_ctx_ && (!(loop_ && loop_->on()) || loop_max_tokens_ >= kVerifyM)) {
+      ensure_verify_buffers();
+      auto& sc = model_.scratch;
+      int32_t ids8[kVerifyM] = {};
+      for (int i = 0; i < chunk; ++i) ids8[i] = chunk_toks[i];
+      for (int i = chunk; i < kVerifyM; ++i) ids8[i] = chunk_toks[chunk - 1];
+
+      const int pos0 = pos_;
+      write_slice(sc.ids, ids8, sizeof(ids8));
+      write_slice(sc.pos0, &pos0, sizeof(int32_t));
+      gather_ple_for_tokens(ids8, kVerifyM);
+
+      cb_->begin();
+      cb_->barrier_host_to_compute();
+      forward_tokens(kVerifyM, pos0, /*need_logits=*/true, nullptr, -1, /*verify_m8=*/true);
+      cb_->barrier_compute_to_host();
+      cb_->submit_and_wait();
+
+      for (int k = 0; k < chunk; ++k) {
+        compute_slot_logits_to_host(k, h_spec_logits_.data(), /*apply_suppress=*/false);
+        eval_row(h_spec_logits_.data(), tokens[eval_start + done + k + 1], done + k);
+      }
+      commit_verify_tokens(ids8, chunk, pos0);
+      logits_dirty_ = true;
+      last_logits_slot_ = chunk - 1;
+      last_tok_out_ = argmax_unmasked_host(h_spec_logits_.data());
+    } else {
+      for (int k = 0; k < chunk; ++k) {
+        (void)decode_one(chunk_toks[k], /*use_graph=*/false, /*update_draft=*/true);
+        if (logits_dirty_) materialize_dirty_logits();
+        read_slice(model_.scratch.logits, h_spec_logits_.data(), static_cast<size_t>(V_) * sizeof(float));
+        eval_row(h_spec_logits_.data(), tokens[eval_start + done + k + 1], done + k);
+      }
+    }
+    done += chunk;
+  }
+
+  if (nonfinite_out) {
+    *nonfinite_out = static_cast<int32_t>(total_nonfinite);
+  }
 }
 
 }  // namespace yskn_q4_vk

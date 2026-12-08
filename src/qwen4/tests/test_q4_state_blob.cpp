@@ -2,11 +2,14 @@
 // Host-only tests of the saved conversation state blob of the Qwen4 engine (q4_state_blob.hpp): CRC32C, the header, the
 // payload size and the checks state_restore runs before it writes anything.  No CUDA: c++ -std=c++17 -O2 -I src/qwen4.
 #include "q4_state_blob.hpp"
+#include "q4_utf8_path.hpp"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -170,7 +173,8 @@ int main() {
     CHECK(refused(patch([](Q4StateHeader& h) { h.draft_kv_pos = 5000; }), c, 42, "drafter ahead of the target"));
     CHECK(refused(patch([](Q4StateHeader& h) { h.draft_kv_pos = -1; }), c, 42, "drafter position < 0"));
     CHECK(refused(patch([](Q4StateHeader& h) { h.ple_ctx2_1 = 248320; }), c, 42, "PLE context token out of the vocabulary"));
-    CHECK(refused(patch([](Q4StateHeader& h) { h.reserved1 = 1; }), c, 42, "reserved field"));
+    CHECK(refused(patch([](Q4StateHeader& h) { h.reserved2 = 1; }), c, 42, "reserved field"));
+    CHECK(refused(patch([](Q4StateHeader& h) { h.steer_hash = 1ULL << 32; }), c, 42, "unexpected steer_hash when unsteered"));
     // v2: a v1 blob (no host section) is refused by its version, before anything else is read
     {
       std::string why;
@@ -278,6 +282,150 @@ int main() {
       auto b = good; b[flag] ^= 1;
       CHECK(refused(b, c, 42, "think flag bit"));
     }
+  }
+  // ---- Bug C-1: deterministic 64-bit FNV-1a steer_hash backward compatibility & mismatch refusal ----
+  {
+    // Canonical -0.0f == +0.0f and non-zero finalization
+    const uint64_t h_pos0 = q4_fnv1a_f32(kQ4Fnv1aOffset, +0.0f);
+    const uint64_t h_neg0 = q4_fnv1a_f32(kQ4Fnv1aOffset, -0.0f);
+    CHECK(h_pos0 == h_neg0);
+    CHECK(q4_finalize_nonzero_hash(0ULL) == 1ULL);
+
+    Q4StateConfig c_base = cfg_p2();
+    CHECK(c_base.steer_hash == 0ULL);
+    const auto b_unsteered = make_blob(c_base, 42, 1024);
+    Q4StateHeader hu{};
+    std::memcpy(&hu, b_unsteered.data(), sizeof hu);
+    CHECK(hu.steer_hash == 0ULL);
+
+    Q4StateConfig c_st1 = c_base;
+    c_st1.steer_hash = q4_finalize_nonzero_hash(q4_fnv1a_f32(q4_fnv1a_str(kQ4Fnv1aOffset, "pack_a.safetensors"), 0.75f));
+    Q4StateConfig c_st2 = c_base;
+    c_st2.steer_hash = q4_finalize_nonzero_hash(q4_fnv1a_f32(q4_fnv1a_str(kQ4Fnv1aOffset, "pack_a.safetensors"), 1.25f));
+    CHECK(c_st1.steer_hash != 0ULL && c_st2.steer_hash != 0ULL && c_st1.steer_hash != c_st2.steer_hash);
+
+    const auto b_st1 = make_blob(c_st1, 42, 1024);
+    CHECK(!refused(b_st1, c_st1, 42, "matching steer_hash"));
+    CHECK(refused(b_st1, c_base, 42, "steered blob into unsteered engine"));
+    CHECK(refused(b_unsteered, c_st1, 42, "unsteered blob into steered engine"));
+    CHECK(refused(b_st1, c_st2, 42, "different steer scale"));
+    std::string why;
+    CHECK(!q4_state_check(b_st1.data(), b_st1.size(), c_st2, 42, nullptr, &why) &&
+          why.find("steering") != std::string::npos);
+  }
+  // ---- Lightweight 4-slot non-KV recurrent checkpoint ring (`q4_ckpt_device_bytes` & `q4_select_checkpoint_slot`) ----
+  {
+    const Q4StateConfig c = cfg_p2(/*rotg4=*/true, /*draft=*/true);
+    // Exact compact non-KV device bytes: 88,476,760 B (84.38 MiB), independent of conversation length!
+    CHECK(q4_ckpt_device_bytes(c) == 88476760ULL);
+    CHECK(q4_ckpt_device_bytes(c) == by_hand(c, 0));
+    CHECK(q4_ckpt_device_bytes(cfg_loop(2)) == by_hand(cfg_loop(2), 0));
+
+    // Simulate 3 prompt-boundary ring slots (1000, 2400, 4800) + 1 rolling pre-commit slot (5056)
+    Q4CheckpointSlotMeta slots[kQ4CkptTotalSlots];
+    auto make_slot = [](int32_t pos, uint64_t ph, uint64_t sh = 0, int32_t lp = 1, int32_t om = 0) {
+      Q4CheckpointSlotMeta m{};
+      m.valid = true;
+      m.pos = pos;
+      m.draft_kv_pos = pos;
+      m.steer_hash = sh;
+      m.loop_passes = lp;
+      m.loop_omega_bits = om;
+      m.prefix_hash = ph;
+      return m;
+    };
+    slots[0] = make_slot(1000, 0x1111ULL);
+    slots[1] = make_slot(2400, 0x2222ULL);
+    slots[2] = make_slot(4800, 0x3333ULL);
+    slots[3] = make_slot(5056, 0x4444ULL);
+
+    auto live_ph_ok = [](int32_t pos, uint64_t ph) {
+      if (pos == 1000) return ph == 0x1111ULL;
+      if (pos == 2400) return ph == 0x2222ULL;
+      if (pos == 4800) return ph == 0x3333ULL;
+      if (pos == 5056) return ph == 0x4444ULL;
+      return false;
+    };
+
+    // 1. Exact prompt-boundary hit (e.g. `<think>...` stripped back to prompt end 4800): 0 replay tokens!
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
+    // 2. `<think>\n` matched 2 tokens past prompt end (4802): picks slot 2 (4800) for 2-token replay!
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4802, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
+    // 3. DFlash2 S9_ROLLBACK_SYNC mid-burst rewind to 5080: picks rolling slot 3 (5056) for 24-token replay!
+    CHECK(q4_select_checkpoint_slot(slots, 4, 5080, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 3);
+    // 4. OpenCode compaction.prune editing Turn 2 back to 2450: picks ring slot 1 (2400) for 50-token replay!
+    CHECK(q4_select_checkpoint_slot(slots, 4, 2450, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 1);
+    // 5. Cross-conversation switch sharing only 300-token system prompt (< oldest slot 1000): returns -1 -> ConvCache!
+    CHECK(q4_select_checkpoint_slot(slots, 4, 300, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == -1);
+    // 6. Replay distance exceeding kQ4CkptMaxReplayTokens (4096): rejected (-1), exact boundary 1000+4096=5096 accepted!
+    Q4CheckpointSlotMeta single = make_slot(1000, 0x1111ULL);
+    CHECK(q4_select_checkpoint_slot(&single, 1, 5096, kQ4CkptMaxReplayTokens, 0, 6000, 0ULL, 1, 0, live_ph_ok) == 0);
+    CHECK(q4_select_checkpoint_slot(&single, 1, 5097, kQ4CkptMaxReplayTokens, 0, 6000, 0ULL, 1, 0, live_ph_ok) == -1);
+    // 7. Changing steer_hash or loop_omega_bits invalidates slots cleanly
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, kQ4CkptMaxReplayTokens, 0, 5100, 0x99ULL, 1, 0, live_ph_ok) == -1);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 123, live_ph_ok) == -1);
+    // 8. Overwritten branch prefix_hash mismatch rejects stale higher slot and falls back to valid ancestor slot
+    slots[3].prefix_hash = 0xDEADULL;  // stale branch at 5056
+    CHECK(q4_select_checkpoint_slot(slots, 4, 5080, kQ4CkptMaxReplayTokens, 0, 5100, 0ULL, 1, 0, live_ph_ok) == 2);
+    // 9. History base pos guard (e.g. after state_restore with hybrid_on=0 at base_pos=4800)
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4800, kQ4CkptMaxReplayTokens, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == 2);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 4820, kQ4CkptMaxReplayTokens, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == 2);
+    CHECK(q4_select_checkpoint_slot(slots, 4, 2410, kQ4CkptMaxReplayTokens, 4800, 4850, 0ULL, 1, 0, live_ph_ok) == -1);
+
+    // 10. OpenCode `<think>\n` -> `<think></think>\n` boundary (`lcp = end_pos - 1` or `end_pos - 2` on Turn 2!):
+    //     Public `prefill(N)` splits at `n_pre = q4_ckpt_prefill_split_pre(N) = N - 8` (`slot.pos = end_pos - 8`),
+    //     so `lcp = end_pos - 1` hits `slot.pos = end_pos - 8` with `replay = 7 <= 4096` even on Turn 2!
+    {
+      const int32_t end_pos = 2048;
+      const int32_t n_pre = q4_ckpt_prefill_split_pre(end_pos);
+      CHECK(n_pre == end_pos - kQ4CkptPromptTailGuard);
+      CHECK(end_pos - n_pre == 8);
+      CHECK(q4_ckpt_prefill_split_pre(5) == 1);  // short prompt (N <= 8) still leaves slot at pos=1 < end_pos
+      CHECK(q4_ckpt_prefill_split_pre(1) == 0);
+
+      Q4CheckpointSlotMeta turn1_slots[kQ4CkptTotalSlots]{};
+      turn1_slots[0] = make_slot(n_pre, 0xABCDULL);  // slot.pos == 2040 == end_pos - 8
+      auto turn1_ph_ok = [n_pre](int32_t pos, uint64_t ph) { return pos == n_pre && ph == 0xABCDULL; };
+
+      const int32_t lcp_minus1 = end_pos - 1;  // 2047 (`</think>` vs `\n` right after `<think>`)
+      const int32_t lcp_minus2 = end_pos - 2;  // 2046 (`<think>` completely stripped)
+      const int idx1 = q4_select_checkpoint_slot(
+          turn1_slots, 4, lcp_minus1, kQ4CkptMaxReplayTokens, 0, end_pos + 64, 0ULL, 1, 0, turn1_ph_ok);
+      const int idx2 = q4_select_checkpoint_slot(
+          turn1_slots, 4, lcp_minus2, kQ4CkptMaxReplayTokens, 0, end_pos + 64, 0ULL, 1, 0, turn1_ph_ok);
+      CHECK(idx1 == 0 && (lcp_minus1 - turn1_slots[idx1].pos) == 7);
+      CHECK(idx2 == 0 && (lcp_minus2 - turn1_slots[idx2].pos) == 6);
+    }
+  }
+  // ---- Bug C-15: UTF-8 Japanese / non-ASCII file path helper round-trip ----
+  {
+    namespace fs = std::filesystem;
+    const fs::path base_tmp = fs::temp_directory_path();
+    const std::string base_utf8 = yskn_q4_path::fs_path_to_utf8(base_tmp);
+    // UTF-8 bytes for "yskn_q4_日本語パス検証_073"
+    const std::string sub_utf8 =
+        base_utf8 + "/yskn_q4_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x83\x91\xE3\x82\xB9\xE6\xA4\x9C\xE8\xA8\xBC_073";
+    const std::string file_utf8 = sub_utf8 + "/\xE3\x83\xA2\xE3\x83\x87\xE3\x83\xAB.safetensors";
+    const fs::path dir_p = yskn_q4_path::fs_path_from_utf8(sub_utf8);
+    const fs::path file_p = yskn_q4_path::fs_path_from_utf8(file_utf8);
+    std::error_code ec;
+    fs::create_directories(dir_p, ec);
+    {
+      std::ofstream ofs(file_p, std::ios::binary);
+      CHECK(static_cast<bool>(ofs));
+      ofs.write("YQ4UTF8!", 8);
+    }
+    std::FILE* fp = yskn_q4_path::fopen_rb(file_utf8);
+    CHECK(fp != nullptr);
+    if (fp) {
+      char buf[9] = {};
+      CHECK(std::fread(buf, 1, 8, fp) == 8);
+      CHECK(std::memcmp(buf, "YQ4UTF8!", 8) == 0);
+      std::fclose(fp);
+    }
+    const std::string rt_utf8 = yskn_q4_path::fs_path_to_utf8(file_p);
+    CHECK(rt_utf8.find("\xE3\x83\xA2\xE3\x83\x87\xE3\x83\xAB.safetensors") != std::string::npos);
+    fs::remove_all(dir_p, ec);
   }
   // ---- CRC cost (measured, not asserted): the blob of P2 at 32K with drafter ----
   {

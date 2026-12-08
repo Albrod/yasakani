@@ -34,6 +34,14 @@
     yskn_q4_steer_reset_stats;
     yskn_q4_steer_test_apply;
     yskn_q4_set_suppress;
+    yskn_q4_verify_nll;
+    yskn_q4_verify_batch_logits;
+    yskn_q4_state_version;
+    yskn_q4_state_bytes;
+    yskn_q4_state_save;
+    yskn_q4_state_restore;
+    yskn_q4_host_pinned;
+    yskn_q4_host_pinned_free;
   local:
     *;
 };

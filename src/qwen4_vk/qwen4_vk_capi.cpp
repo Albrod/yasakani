@@ -2,7 +2,7 @@
 // Copyright (c) 2026 the YASAKANI authors
 //
 // Native Vulkan Qwen4-35B-A3B C99 ABI Implementation (`libyskn_qwen4.so`).
-// Exports all 34 `YSKN_Q4_API` symbols matching `include/yskn_qwen4_abi.h` and `runtime/yskn_qwen4.map`.
+// Exports all 42 `YSKN_Q4_API` symbols matching `include/yskn_qwen4_abi.h` and `runtime/yskn_qwen4.map`.
 // Zero CUDA/HIP dependencies.
 #include "../../include/yskn_qwen4_abi.h"
 #include "engine_qwen4_vk.hpp"
@@ -585,6 +585,134 @@ YSKN_Q4_API int32_t yskn_q4_set_suppress(yskn_q4_engine* e, const int32_t* ids, 
   } catch (const std::exception& ex) {
     return map_exception(ex);
   }
+}
+
+// ---- Teacher-Forced NLL & Batched Logits Verification ----
+
+YSKN_Q4_API int32_t yskn_q4_verify_nll(yskn_q4_engine* eng,
+                                       const int32_t* tokens,
+                                       int32_t n_tokens,
+                                       int32_t eval_start,
+                                       float* nll_out,
+                                       int32_t* argmax_out,
+                                       float* margin_out,
+                                       int32_t* nonfinite_out) {
+  clear_err();
+  if (!eng || !eng->eng || !tokens || n_tokens < 2 || eval_start < 0 || eval_start >= n_tokens - 1) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_verify_nll arguments");
+  }
+  if (!nll_out && !argmax_out && !margin_out && !nonfinite_out) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "yskn_q4_verify_nll requires at least one non-null output buffer");
+  }
+  try {
+    eng->eng->clear_cancel();
+    eng->eng->verify_nll(tokens, n_tokens, eval_start, nll_out, argmax_out, margin_out, nonfinite_out);
+    return YSKN_Q4_OK;
+  } catch (const std::invalid_argument& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_verify_batch_logits(yskn_q4_engine* eng,
+                                                const int32_t* tokens,
+                                                int32_t n,
+                                                float* logits_out,
+                                                int32_t* argmax_out,
+                                                float* top1_val_out) {
+  clear_err();
+  if (!eng || !eng->eng || !tokens || n < 1 || n > 8) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_verify_batch_logits arguments");
+  }
+  if (!logits_out && !argmax_out && !top1_val_out) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG,
+                   "yskn_q4_verify_batch_logits requires at least one non-null output buffer");
+  }
+  try {
+    eng->eng->clear_cancel();
+    eng->eng->verify_batch_logits(tokens, n, logits_out, argmax_out, top1_val_out);
+    return YSKN_Q4_OK;
+  } catch (const std::invalid_argument& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+// ---- Saved Conversation State (`ConvCache v3`, `q4_state_blob.hpp`) ----
+
+YSKN_Q4_API int32_t yskn_q4_state_version(void) {
+  return static_cast<int32_t>(yskn_q4::kQ4StateVersion);
+}
+
+YSKN_Q4_API int32_t yskn_q4_state_bytes(const yskn_q4_engine* e, uint64_t* out_n) {
+  clear_err();
+  if (!e || !e->eng || !out_n) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_state_bytes arguments");
+  }
+  try {
+    *out_n = e->eng->state_bytes();
+    return YSKN_Q4_OK;
+  } catch (const yskn_q4::Q4StateBadCall& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_state_save(yskn_q4_engine* e, void* host, uint64_t cap, uint64_t* out_n) {
+  clear_err();
+  if (!e || !e->eng || !host || !out_n) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_state_save arguments");
+  }
+  try {
+    *out_n = e->eng->state_save(host, cap);
+    return YSKN_Q4_OK;
+  } catch (const yskn_q4::Q4StateBadCall& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_state_restore(yskn_q4_engine* e, const void* host, uint64_t n) {
+  clear_err();
+  if (!e || !e->eng || !host) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_state_restore arguments");
+  }
+  try {
+    e->eng->clear_cancel();
+    e->eng->state_restore(host, n);
+    return YSKN_Q4_OK;
+  } catch (const yskn_q4::Q4StateRefused& ex) {
+    return set_err(YSKN_Q4_ERR_FORMAT, ex.what());
+  } catch (const yskn_q4::Q4StateBadCall& ex) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, ex.what());
+  } catch (const std::exception& ex) {
+    const int32_t rc = map_exception(ex);
+    return rc == YSKN_Q4_ERR_FORMAT ? YSKN_Q4_ERR_INTERNAL : rc;
+  }
+}
+
+YSKN_Q4_API int32_t yskn_q4_host_pinned(uint64_t bytes, void** out) {
+  clear_err();
+  if (!out) {
+    return set_err(YSKN_Q4_ERR_INVALID_ARG, "yskn_q4_host_pinned: no output");
+  }
+  *out = nullptr;
+  uint8_t* p = yskn_q4_vk::q4_vk_aligned_alloc64(static_cast<size_t>(bytes));
+  if (!p) {
+    return set_err(YSKN_Q4_ERR_OOM_HOST, "yskn_q4_host_pinned: out of host memory");
+  }
+  *out = p;
+  return YSKN_Q4_OK;
+}
+
+YSKN_Q4_API int32_t yskn_q4_host_pinned_free(void* p) {
+  clear_err();
+  yskn_q4_vk::q4_vk_aligned_free64(p);
+  return YSKN_Q4_OK;
 }
 
 

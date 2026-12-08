@@ -5142,26 +5142,50 @@ __global__ void __launch_bounds__(256, 4) k_linear_fp8_wmma_prefill_hip(
   }
 }
 
+struct Q4Fp8CacheKey {
+  int dev = 0;
+  const void* ptr = nullptr;
+  bool operator==(const Q4Fp8CacheKey& o) const noexcept { return dev == o.dev && ptr == o.ptr; }
+};
+
+struct Q4Fp8CacheKeyHash {
+  size_t operator()(const Q4Fp8CacheKey& k) const noexcept {
+    return std::hash<const void*>{}(k.ptr) ^
+           (static_cast<size_t>(static_cast<uint32_t>(k.dev)) * 0x9E3779B97F4A7C15ULL);
+  }
+};
+
 struct Q4Fp8WeightCacheEntry {
   uint8_t* w_fp8 = nullptr;
   float*   w_sc  = nullptr;
   const void* scale_ptr = nullptr;
   int N = 0;
   int K = 0;
+  int dev = 0;
+};
+
+struct Q4Fp8DevScratch {
+  uint8_t* x_buf = nullptr;
+  float*   xsc_buf = nullptr;
+  size_t   x_cap = 0;
+  size_t   xsc_cap = 0;
 };
 
 static std::mutex g_fp8_cache_mu;
-static std::unordered_map<const void*, Q4Fp8WeightCacheEntry> g_fp8_w_cache;
-static uint8_t* g_fp8_x_buf = nullptr;
-static float*   g_fp8_xsc_buf = nullptr;
-static size_t   g_fp8_x_cap = 0;
-static size_t   g_fp8_xsc_cap = 0;
+static std::unordered_map<Q4Fp8CacheKey, Q4Fp8WeightCacheEntry, Q4Fp8CacheKeyHash> g_fp8_w_cache;
+static std::unordered_map<int, Q4Fp8DevScratch> g_fp8_dev_scratch;
 
 static bool q4_get_or_build_fp8_weight(const Q4Weight& w, cudaStream_t s,
                                        const uint8_t*& w_fp8_out, const float*& w_sc_out) {
   if (!q4_rdna4_fp8_enabled()) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
   std::lock_guard<std::mutex> lk(g_fp8_cache_mu);
-  auto it = g_fp8_w_cache.find(w.data);
+  const Q4Fp8CacheKey key{dev, w.data};
+  auto it = g_fp8_w_cache.find(key);
   if (it != g_fp8_w_cache.end() && it->second.scale_ptr == w.scale &&
       it->second.N == w.rows && it->second.K == w.cols) {
     w_fp8_out = it->second.w_fp8;
@@ -5173,48 +5197,76 @@ static bool q4_get_or_build_fp8_weight(const Q4Weight& w, cudaStream_t s,
   size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
       free_b < w_bytes + sc_bytes + (512ull << 20)) {
+    (void)cudaGetLastError();
     return false;
   }
   uint8_t* wf = nullptr;
   float*   ws = nullptr;
   if (cudaMalloc(&wf, w_bytes) != cudaSuccess || cudaMalloc(&ws, sc_bytes) != cudaSuccess) {
-    if (wf) cudaFree(wf);
-    if (ws) cudaFree(ws);
+    (void)cudaGetLastError();
+    if (wf) (void)cudaFree(wf);
+    if (ws) (void)cudaFree(ws);
     return false;
   }
   if (it != g_fp8_w_cache.end()) {
-    if (it->second.w_fp8) cudaFree(it->second.w_fp8);
-    if (it->second.w_sc)  cudaFree(it->second.w_sc);
+    (void)cudaStreamSynchronize(s);
+    if (it->second.w_fp8) (void)cudaFree(it->second.w_fp8);
+    if (it->second.w_sc)  (void)cudaFree(it->second.w_sc);
   }
   k_q8_to_fp8_preperm_hip<__half><<<w.rows, 128, 0, s>>>(
       static_cast<const uint32_t*>(w.data), static_cast<const __half*>(w.scale), wf, ws, w.cols);
-  g_fp8_w_cache[w.data] = Q4Fp8WeightCacheEntry{wf, ws, w.scale, w.rows, w.cols};
+  g_fp8_w_cache[key] = Q4Fp8WeightCacheEntry{wf, ws, w.scale, w.rows, w.cols, dev};
   w_fp8_out = wf;
   w_sc_out  = ws;
   return true;
 }
 
-static bool q4_ensure_fp8_x_scratch(int T, int K, uint8_t*& x_fp8_out, float*& x_sc_out) {
+static bool q4_ensure_fp8_x_scratch(int T, int K, cudaStream_t s,
+                                    uint8_t*& x_fp8_out, float*& x_sc_out) {
   if (!q4_rdna4_fp8_enabled()) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
   std::lock_guard<std::mutex> lk(g_fp8_cache_mu);
+  Q4Fp8DevScratch& sc = g_fp8_dev_scratch[dev];
   const size_t need_x  = size_t(T) * K;
   const size_t need_sc = size_t(T) * sizeof(float);
-  if (need_x > g_fp8_x_cap) {
+  bool synced = false;
+  if (need_x > sc.x_cap) {
     uint8_t* nb = nullptr;
-    if (cudaMalloc(&nb, need_x) != cudaSuccess) return false;
-    if (g_fp8_x_buf) cudaFree(g_fp8_x_buf);
-    g_fp8_x_buf = nb;
-    g_fp8_x_cap = need_x;
+    if (cudaMalloc(&nb, need_x) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (sc.x_buf) {
+      if (!synced) {
+        (void)cudaStreamSynchronize(s);
+        synced = true;
+      }
+      (void)cudaFree(sc.x_buf);
+    }
+    sc.x_buf = nb;
+    sc.x_cap = need_x;
   }
-  if (need_sc > g_fp8_xsc_cap) {
+  if (need_sc > sc.xsc_cap) {
     float* ns = nullptr;
-    if (cudaMalloc(&ns, need_sc) != cudaSuccess) return false;
-    if (g_fp8_xsc_buf) cudaFree(g_fp8_xsc_buf);
-    g_fp8_xsc_buf = ns;
-    g_fp8_xsc_cap = need_sc;
+    if (cudaMalloc(&ns, need_sc) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (sc.xsc_buf) {
+      if (!synced) {
+        (void)cudaStreamSynchronize(s);
+      }
+      (void)cudaFree(sc.xsc_buf);
+    }
+    sc.xsc_buf = ns;
+    sc.xsc_cap = need_sc;
   }
-  x_fp8_out = g_fp8_x_buf;
-  x_sc_out  = g_fp8_xsc_buf;
+  x_fp8_out = sc.x_buf;
+  x_sc_out  = sc.xsc_buf;
   return true;
 }
 
@@ -8341,7 +8393,7 @@ void launch_q4_linear_q8_prepped(const Q4Weight& w, const int32_t* qx, const flo
     uint8_t*       x_fp8 = nullptr;
     float*         x_sc  = nullptr;
     if (q4_get_or_build_fp8_weight(w, s, w_fp8, w_sc) &&
-        q4_ensure_fp8_x_scratch(T, w.cols, x_fp8, x_sc)) {
+        q4_ensure_fp8_x_scratch(T, w.cols, s, x_fp8, x_sc)) {
       k_q8_to_fp8_preperm_hip<float><<<T, 128, 0, s>>>(
           reinterpret_cast<const uint32_t*>(qx), xsc, x_fp8, x_sc, w.cols);
       const dim3 g((w.rows + 127) / 128, (T + 127) / 128);
@@ -8396,23 +8448,69 @@ bool q4_rdna4_fp8_enabled() {
 
 void q4_fp8_cache_release_ptrs(const void* const* ptrs, size_t count, bool free_scratch) {
   std::lock_guard<std::mutex> lk(g_fp8_cache_mu);
+  int prev_dev = -1;
+  if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    prev_dev = -1;
+  }
+  int active_dev = prev_dev;
+  auto switch_dev = [&](int target_dev) {
+    if (target_dev >= 0 && target_dev != active_dev) {
+      if (cudaSetDevice(target_dev) == cudaSuccess) {
+        active_dev = target_dev;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+  };
+  struct RestoreDevGuard {
+    int prev;
+    int& cur;
+    ~RestoreDevGuard() {
+      if (prev >= 0 && cur != prev) {
+        if (cudaSetDevice(prev) != cudaSuccess) (void)cudaGetLastError();
+      }
+    }
+  } restore_guard{prev_dev, active_dev};
+
   if (free_scratch) {
     for (auto& kv : g_fp8_w_cache) {
-      if (kv.second.w_fp8) cudaFree(kv.second.w_fp8);
-      if (kv.second.w_sc)  cudaFree(kv.second.w_sc);
+      switch_dev(kv.second.dev);
+      if (kv.second.w_fp8) (void)cudaFree(kv.second.w_fp8);
+      if (kv.second.w_sc)  (void)cudaFree(kv.second.w_sc);
     }
     g_fp8_w_cache.clear();
-    if (g_fp8_x_buf)   { cudaFree(g_fp8_x_buf);   g_fp8_x_buf = nullptr;   g_fp8_x_cap = 0; }
-    if (g_fp8_xsc_buf) { cudaFree(g_fp8_xsc_buf); g_fp8_xsc_buf = nullptr; g_fp8_xsc_cap = 0; }
+    for (auto& kv : g_fp8_dev_scratch) {
+      switch_dev(kv.first);
+      if (kv.second.x_buf)   (void)cudaFree(kv.second.x_buf);
+      if (kv.second.xsc_buf) (void)cudaFree(kv.second.xsc_buf);
+    }
+    g_fp8_dev_scratch.clear();
     return;
   }
   if (!ptrs || count == 0) return;
-  for (size_t i = 0; i < count; ++i) {
-    auto it = g_fp8_w_cache.find(ptrs[i]);
-    if (it != g_fp8_w_cache.end()) {
-      if (it->second.w_fp8) cudaFree(it->second.w_fp8);
-      if (it->second.w_sc)  cudaFree(it->second.w_sc);
-      g_fp8_w_cache.erase(it);
+  if (prev_dev >= 0) {
+    for (size_t i = 0; i < count; ++i) {
+      auto it = g_fp8_w_cache.find(Q4Fp8CacheKey{prev_dev, ptrs[i]});
+      if (it != g_fp8_w_cache.end()) {
+        switch_dev(it->second.dev);
+        if (it->second.w_fp8) (void)cudaFree(it->second.w_fp8);
+        if (it->second.w_sc)  (void)cudaFree(it->second.w_sc);
+        g_fp8_w_cache.erase(it);
+      }
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      for (auto it = g_fp8_w_cache.begin(); it != g_fp8_w_cache.end();) {
+        if (it->first.ptr == ptrs[i]) {
+          switch_dev(it->second.dev);
+          if (it->second.w_fp8) (void)cudaFree(it->second.w_fp8);
+          if (it->second.w_sc)  (void)cudaFree(it->second.w_sc);
+          it = g_fp8_w_cache.erase(it);
+        } else {
+          ++it;
+        }
+      }
     }
   }
 }

@@ -5,6 +5,7 @@
 // Host spec/file parsing matches `src/qwen4/q4_steer.cu` bit-for-bit; GPU execution dispatches
 // `shaders/steer/steer_subblock` (erasure-only) or `shaders/steer/steer_cast` (CAST/hybrid).
 #include "q4_vk_steer.hpp"
+#include "../qwen4/q4_state_blob.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -471,6 +472,7 @@ struct Q4VkSteerEngine::Impl {
 
   struct LoadedEntry {
     Q4VkSteerSpec spec;
+    uint64_t entry_hash = 0;
     std::vector<std::unique_ptr<yskn_vk::rt::Buffer>> gpu_bufs;
     std::vector<LayerOp> attn_slices;  // [L]
     std::vector<LayerOp> ffn_slices;   // [L]
@@ -480,6 +482,7 @@ struct Q4VkSteerEngine::Impl {
   int num_layers = 0;
   bool any_active = false;
   size_t total_vram_bytes = 0;
+  uint64_t steer_hash = 0;
 
   std::vector<std::unique_ptr<LoadedEntry>> entries;
   std::vector<std::vector<LayerOp>> attn_ops;  // [L]
@@ -522,6 +525,16 @@ struct Q4VkSteerEngine::Impl {
       for (const auto& b : e->gpu_bufs) tot += static_cast<size_t>(b->alloc_bytes());
     }
     total_vram_bytes = tot;
+    if (entries.empty()) {
+      steer_hash = 0;
+    } else {
+      uint64_t h = yskn_q4::kQ4Fnv1aOffset;
+      h = yskn_q4::q4_fnv1a_u64(h, static_cast<uint64_t>(entries.size()));
+      for (const auto& e : entries) {
+        h = yskn_q4::q4_fnv1a_u64(h, e->entry_hash);
+      }
+      steer_hash = yskn_q4::q4_finalize_nonzero_hash(h);
+    }
   }
 
   void apply_ops(yskn_vk::rt::CommandBatch& cb, const std::vector<std::vector<LayerOp>>& table,
@@ -597,6 +610,7 @@ void Q4VkSteerEngine::clear() noexcept {
   impl_->stats_buf.reset();
   impl_->any_active = false;
   impl_->total_vram_bytes = 0;
+  impl_->steer_hash = 0;
   impl_->hidden_size = 0;
   impl_->num_layers = 0;
 }
@@ -939,6 +953,23 @@ void Q4VkSteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int
 
   impl_->hidden_size = D;
   impl_->num_layers = L;
+  {
+    uint64_t eh = yskn_q4::kQ4Fnv1aOffset;
+    eh = yskn_q4::q4_fnv1a_str(eh, spec.path);
+    eh = yskn_q4::q4_fnv1a_f32(eh, spec.scale);
+    eh = yskn_q4::q4_fnv1a_u32(eh, spec.has_attn ? 1u : 0u);
+    eh = yskn_q4::q4_fnv1a_f32(eh, spec.has_attn ? spec.attn : 0.0f);
+    eh = yskn_q4::q4_fnv1a_u32(eh, spec.has_ffn ? 1u : 0u);
+    eh = yskn_q4::q4_fnv1a_f32(eh, spec.has_ffn ? spec.ffn : 0.0f);
+    eh = yskn_q4::q4_fnv1a_u32(eh, spec.has_norm ? (spec.preserve_norm ? 2u : 1u) : 0u);
+    eh = yskn_q4::q4_fnv1a_u32(eh, spec.has_alpha ? 1u : 0u);
+    eh = yskn_q4::q4_fnv1a_f32(eh, spec.has_alpha ? spec.alpha : 0.0f);
+    eh = yskn_q4::q4_fnv1a_u32(eh, spec.has_tau_shift ? 1u : 0u);
+    eh = yskn_q4::q4_fnv1a_f32(eh, spec.has_tau_shift ? spec.tau_shift : 0.0f);
+    eh = yskn_q4::q4_fnv1a_u64(eh, static_cast<uint64_t>(mf.size));
+    eh = yskn_q4::q4_fnv1a_u32(eh, yskn_q4::q4_crc32c(0, mf.base, mf.size));
+    entry->entry_hash = yskn_q4::q4_finalize_nonzero_hash(eh);
+  }
   impl_->entries.push_back(std::move(entry));
   impl_->rebuild_tables();
 }
@@ -956,6 +987,8 @@ bool Q4VkSteerEngine::has_ffn(int layer) const noexcept {
 int Q4VkSteerEngine::count() const noexcept { return static_cast<int>(impl_->entries.size()); }
 
 size_t Q4VkSteerEngine::vram_bytes() const noexcept { return impl_->total_vram_bytes; }
+
+uint64_t Q4VkSteerEngine::steer_hash() const noexcept { return impl_->steer_hash; }
 
 void Q4VkSteerEngine::apply_attn(yskn_vk::rt::CommandBatch& cb, int layer, const VkBufSlice& y_inout, int T) const {
   impl_->apply_ops(cb, impl_->attn_ops, layer, y_inout, T);

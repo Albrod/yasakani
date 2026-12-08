@@ -8,6 +8,7 @@
 //   - AMD ROCm HIP gfx1100/gfx1201 (RDNA 3/4 Wave32, LDS <= 64 KiB) via `src/hip/compat/`
 //   - Pure-CPU host parsing (`-DYSKN_Q4_LOOP_HOST_ONLY`) for zero-GPU unit tests
 #include "q4_loop.hpp"
+#include "q4_utf8_path.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -110,7 +111,7 @@ struct SafeTensorReader {
   json hdr;
 
   explicit SafeTensorReader(const std::string& path) {
-    fp = std::fopen(path.c_str(), "rb");
+    fp = yskn_q4_path::fopen_rb(path);
     if (!fp) throw std::runtime_error("q4_loop: cannot open adapter file: " + path);
     uint64_t hlen = 0;
     if (std::fread(&hlen, sizeof(uint64_t), 1, fp) != 1 || hlen == 0 || hlen > (64ull << 20)) {
@@ -243,8 +244,8 @@ struct SafeTensorReader {
 std::string resolve_ckpt_file(const std::string& input_path) {
   namespace fs = std::filesystem;
   if (input_path.empty()) throw std::runtime_error("q4_loop: empty checkpoint path");
-  const fs::path p(input_path);
-  if (fs::is_regular_file(p)) return p.string();
+  const fs::path p = yskn_q4_path::fs_path_from_utf8(input_path);
+  if (fs::is_regular_file(p)) return yskn_q4_path::fs_path_to_utf8(p);
   if (fs::is_directory(p)) {
     const char* cands[] = {
         "ckpt_best.safetensors",
@@ -254,7 +255,7 @@ std::string resolve_ckpt_file(const std::string& input_path) {
     };
     for (const char* c : cands) {
       const fs::path cand = p / c;
-      if (fs::is_regular_file(cand)) return cand.string();
+      if (fs::is_regular_file(cand)) return yskn_q4_path::fs_path_to_utf8(cand);
     }
     std::vector<fs::path> found;
     for (const auto& ent : fs::directory_iterator(p)) {
@@ -262,7 +263,7 @@ std::string resolve_ckpt_file(const std::string& input_path) {
         found.push_back(ent.path());
       }
     }
-    if (found.size() == 1) return found[0].string();
+    if (found.size() == 1) return yskn_q4_path::fs_path_to_utf8(found[0]);
     throw std::runtime_error("q4_loop: no unambiguous .safetensors file in directory: " + input_path);
   }
   throw std::runtime_error("q4_loop: checkpoint path not found: " + input_path);
@@ -293,14 +294,14 @@ void q4_loop_parse_host(const Q4LoopLoadOptions& opt, Q4LoopHostBundle& out) {
   json meta;
   bool has_meta = false;
   {
-    std::filesystem::path jp(cfg.resolved_ckpt_path);
+    std::filesystem::path jp = yskn_q4_path::fs_path_from_utf8(cfg.resolved_ckpt_path);
     jp.replace_extension(".json");
     if (std::filesystem::is_regular_file(jp)) {
       std::ifstream jf(jp);
       if (jf) {
         meta = json::parse(jf);
         has_meta = true;
-        cfg.resolved_meta_path = jp.string();
+        cfg.resolved_meta_path = yskn_q4_path::fs_path_to_utf8(jp);
       }
     }
   }

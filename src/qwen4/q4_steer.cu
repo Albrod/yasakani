@@ -3,6 +3,7 @@
 // Universal stackable subblock directional steering for Qwen4-35B-A3B (`steer_v1`, `steer_v2` CAST & raw `.f32`).
 #include "q4_steer.hpp"
 #include "q4_format.hpp"
+#include "q4_state_blob.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -756,6 +757,7 @@ void Q4SteerEngine::clear() noexcept {
   ffn_cnt_.clear();
   any_active_ = false;
   total_vram_bytes_ = 0;
+  steer_hash_ = 0;
   hidden_size_ = 0;
   num_layers_ = 0;
 }
@@ -892,6 +894,23 @@ void Q4SteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int n
 
   auto entry = std::make_unique<LoadedEntry>();
   entry->spec = spec;
+  {
+    uint64_t eh = kQ4Fnv1aOffset;
+    eh = q4_fnv1a_str(eh, spec.path);
+    eh = q4_fnv1a_f32(eh, spec.scale);
+    eh = q4_fnv1a_u32(eh, spec.has_attn ? 1u : 0u);
+    eh = q4_fnv1a_f32(eh, spec.has_attn ? spec.attn : 0.0f);
+    eh = q4_fnv1a_u32(eh, spec.has_ffn ? 1u : 0u);
+    eh = q4_fnv1a_f32(eh, spec.has_ffn ? spec.ffn : 0.0f);
+    eh = q4_fnv1a_u32(eh, spec.has_norm ? (spec.preserve_norm ? 2u : 1u) : 0u);
+    eh = q4_fnv1a_u32(eh, spec.has_alpha ? 1u : 0u);
+    eh = q4_fnv1a_f32(eh, spec.has_alpha ? spec.alpha : 0.0f);
+    eh = q4_fnv1a_u32(eh, spec.has_tau_shift ? 1u : 0u);
+    eh = q4_fnv1a_f32(eh, spec.has_tau_shift ? spec.tau_shift : 0.0f);
+    eh = q4_fnv1a_u64(eh, static_cast<uint64_t>(mf.size));
+    eh = q4_fnv1a_u32(eh, q4_crc32c(0, mf.base, mf.size));
+    entry->entry_hash = q4_finalize_nonzero_hash(eh);
+  }
   entry->attn_slices.resize(static_cast<size_t>(L));
   entry->ffn_slices.resize(static_cast<size_t>(L));
 
@@ -1092,9 +1111,23 @@ void Q4SteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int n
   entries_.push_back(std::move(entry));
   guard.committed = true;
 
+  auto recompute_steer_hash = [&]() noexcept {
+    if (entries_.empty()) {
+      steer_hash_ = 0;
+      return;
+    }
+    uint64_t h = kQ4Fnv1aOffset;
+    h = q4_fnv1a_u64(h, static_cast<uint64_t>(entries_.size()));
+    for (const auto& e : entries_) {
+      h = q4_fnv1a_u64(h, e->entry_hash);
+    }
+    steer_hash_ = q4_finalize_nonzero_hash(h);
+  };
+
   try {
     rebuild_device_table(stream);
     steer_cuda_chk(cudaStreamSynchronize(stream), "steer upload sync");
+    recompute_steer_hash();
   } catch (...) {
     // Roll back failed entry addition cleanly.
     auto popped = std::move(entries_.back());
@@ -1110,6 +1143,7 @@ void Q4SteerEngine::add_spec(const std::string& raw_spec, int hidden_size, int n
     } else {
       rebuild_device_table(stream);
     }
+    recompute_steer_hash();
     throw;
   }
 }

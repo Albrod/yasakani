@@ -398,6 +398,14 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
                    uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) * 0x9E3779B97F4A7C15ull;
     if (instance_id_ == 0) instance_id_ = 1;
   }
+  struct CtorCleanupGuard {
+    EngineQwen4* self = nullptr;
+    bool committed = false;
+    ~CtorCleanupGuard() noexcept {
+      if (!committed && self) self->release_resources();
+    }
+  } ctor_guard{this, false};
+  reset_token_history(0);
   ck(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "streamCreate");
   ck(cudaStreamCreateWithFlags(&st_ple_, cudaStreamNonBlocking), "streamCreate PLE");
   ck(cudaEventCreateWithFlags(&ev_ple_start_, cudaEventDisableTiming), "ev_ple_start");
@@ -1023,14 +1031,31 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
   std::fflush(stdout);
 #if defined(YSKN_HIP_RDNA4)
   g_q4_live_engines_rdna4.fetch_add(1, std::memory_order_relaxed);
+  rdna4_counted_ = true;
 #endif
+  ctor_guard.committed = true;
 }
 
 EngineQwen4::~EngineQwen4() {
   if (hybrid_.debug_log() && hybrid_.stats().total_rounds > 0) {
     hybrid_.print_stats(stderr);
   }
+  release_resources();
+}
+
+void EngineQwen4::release_resources() noexcept {
+  // Unconditionally drain in-flight kernels/DMAs on both CUDA and HIP BEFORE destroying graphs
+  // or freeing any device/pinned buffers (prevents ~EngineQwen4() stream race!).
+  if (st_) {
+    (void)cudaStreamSynchronize(st_);
+  }
+  if (st_ple_) {
+    (void)cudaStreamSynchronize(st_ple_);
+  }
+  ple_stage_busy_ = false;
+
   destroy_graph();
+  free_ckpt_slots();
   steer_.clear();
   loop_.free_all();
   vision_.reset();
@@ -1041,33 +1066,101 @@ EngineQwen4::~EngineQwen4() {
   dt_ws_.free_all();
   moe_turbo_ws_.free_all();
   moe_lnord_ws_.free_all();
-  q4_gdn_chunk_destroy(gdn_wy_);
-  gdn_wy_ = nullptr;
-  if (h_spec_logits_) cudaFreeHost(h_spec_logits_);
-  if (h_ver_pin_) cudaFreeHost(h_ver_pin_);
-  if (h_ple_stage_f32_) cudaFreeHost(h_ple_stage_f32_);
-  if (h_ple_stage_h_) cudaFreeHost(h_ple_stage_h_);
-  if (h_ple_pinned_) cudaFreeHost(h_ple_pinned_);
+  if (gdn_wy_) {
+    q4_gdn_chunk_destroy(gdn_wy_);
+    gdn_wy_ = nullptr;
+  }
+  if (h_spec_logits_) {
+    (void)cudaFreeHost(h_spec_logits_);
+    h_spec_logits_ = nullptr;
+  }
+  if (h_ver_pin_) {
+    (void)cudaFreeHost(h_ver_pin_);
+    h_ver_pin_ = nullptr;
+  }
+  if (h_ple_stage_f32_) {
+    (void)cudaFreeHost(h_ple_stage_f32_);
+    h_ple_stage_f32_ = nullptr;
+  }
+  if (h_ple_stage_h_) {
+    (void)cudaFreeHost(h_ple_stage_h_);
+    h_ple_stage_h_ = nullptr;
+  }
+  if (h_ple_pinned_) {
+    (void)cudaFreeHost(h_ple_pinned_);
+    h_ple_pinned_ = nullptr;
+  }
   ple_mmap_.close();
 #if defined(YSKN_HIP_RDNA4)
-  if (st_) cudaStreamSynchronize(st_);
-  if (st_ple_) cudaStreamSynchronize(st_ple_);
-  const bool free_fp8_scratch = (g_q4_live_engines_rdna4.fetch_sub(1, std::memory_order_acq_rel) <= 1);
+  bool free_fp8_scratch = false;
+  if (rdna4_counted_) {
+    free_fp8_scratch = (g_q4_live_engines_rdna4.fetch_sub(1, std::memory_order_acq_rel) <= 1);
+    rdna4_counted_ = false;
+  } else {
+    free_fp8_scratch = (g_q4_live_engines_rdna4.load(std::memory_order_acquire) <= 0);
+  }
   q4_fp8_cache_release_ptrs(gpu_allocs_.data(), gpu_allocs_.size(), free_fp8_scratch);
-  if (d_qsa_predec_k_) cudaFree(d_qsa_predec_k_);
-  if (d_qsa_predec_v_) cudaFree(d_qsa_predec_v_);
-  if (d_qsa_predec_mask_) cudaFree(d_qsa_predec_mask_);
+  if (d_qsa_predec_k_) {
+    (void)cudaFree(d_qsa_predec_k_);
+    d_qsa_predec_k_ = nullptr;
+  }
+  if (d_qsa_predec_v_) {
+    (void)cudaFree(d_qsa_predec_v_);
+    d_qsa_predec_v_ = nullptr;
+  }
+  if (d_qsa_predec_mask_) {
+    (void)cudaFree(d_qsa_predec_mask_);
+    d_qsa_predec_mask_ = nullptr;
+  }
 #endif
-  for (void* p : gpu_allocs_) cudaFree(p);
+  for (void* p : gpu_allocs_) {
+    if (p) (void)cudaFree(p);
+  }
+  gpu_allocs_.clear();
 #if defined(YSKN_HIP_RDNA4)
-  if (ev_pf_chunk_[0]) cudaEventDestroy(ev_pf_chunk_[0]);
-  if (ev_pf_chunk_[1]) cudaEventDestroy(ev_pf_chunk_[1]);
+  if (ev_pf_chunk_[0]) {
+    (void)cudaEventDestroy(ev_pf_chunk_[0]);
+    ev_pf_chunk_[0] = nullptr;
+  }
+  if (ev_pf_chunk_[1]) {
+    (void)cudaEventDestroy(ev_pf_chunk_[1]);
+    ev_pf_chunk_[1] = nullptr;
+  }
 #endif
-  if (ev_ple_stage_done_) cudaEventDestroy(ev_ple_stage_done_);
-  if (ev_ple_start_) cudaEventDestroy(ev_ple_start_);
-  if (ev_ple_done_) cudaEventDestroy(ev_ple_done_);
-  if (st_ple_) cudaStreamDestroy(st_ple_);
-  if (st_) cudaStreamDestroy(st_);
+  if (ev_ple_stage_done_) {
+    (void)cudaEventDestroy(ev_ple_stage_done_);
+    ev_ple_stage_done_ = nullptr;
+  }
+  if (ev_ple_start_) {
+    (void)cudaEventDestroy(ev_ple_start_);
+    ev_ple_start_ = nullptr;
+  }
+  if (ev_ple_done_) {
+    (void)cudaEventDestroy(ev_ple_done_);
+    ev_ple_done_ = nullptr;
+  }
+  if (st_ple_) {
+    (void)cudaStreamDestroy(st_ple_);
+    st_ple_ = nullptr;
+  }
+  if (st_) {
+    (void)cudaStreamDestroy(st_);
+    st_ = nullptr;
+  }
+}
+
+void EngineQwen4::sync_streams_quiescent() {
+  if (st_ple_) ck(cudaStreamSynchronize(st_ple_), "sync st_ple");
+  if (st_) ck(cudaStreamSynchronize(st_), "sync st");
+  ple_stage_busy_ = false;
+}
+
+void EngineQwen4::set_dflash_tap_mode(int mode) {
+  if (mode == dflash_tap_mode_) return;
+  sync_streams_quiescent();
+  destroy_graph();
+  dflash_tap_mode_ = mode;
+  invalidate_checkpoints();
 }
 
 void EngineQwen4::set_loop_omega(float omega) {
@@ -1079,11 +1172,13 @@ void EngineQwen4::set_loop_omega(float omega) {
     throw std::runtime_error("EngineQwen4::set_loop_omega: loop adapter is not active");
   }
   if (omega == loop_.cfg.cd_omega) return;
+  sync_streams_quiescent();
   destroy_graph();
   if (omega != 0.0f) {
     q4_loop_ensure_cd_buffers(loop_);
   }
   loop_.cfg.cd_omega = omega;
+  invalidate_checkpoints();
 }
 
 void EngineQwen4::destroy_graph() {
@@ -1233,6 +1328,7 @@ void EngineQwen4::commit_verify_tokens(const int32_t* ids_batch, int n_commit, i
     ple_ctx2_h_[1] = ids_batch[0];
   }
   hybrid_.append_tokens(ids_batch, n_commit);
+  append_committed_tokens(ids_batch, n_commit);
   pos_ = pos0 + n_commit;
 }
 
@@ -1293,7 +1389,9 @@ void EngineQwen4::ensure_commit_graph_m16() {
 #endif
 
 void EngineQwen4::load_dflash2(const std::string& yskn_path) {
+  sync_streams_quiescent();
   destroy_graph();
+  invalidate_checkpoints();
   ensure_verify_buffers();
   dflash_ = std::make_unique<Q4DFlash2>();
   dflash_->init(yskn_path, to_dflash_weight(embed_), st_, kTmax);
@@ -1301,6 +1399,7 @@ void EngineQwen4::load_dflash2(const std::string& yskn_path) {
   if (head_screen_.ready()) dflash_->set_head_screen(&head_screen_);
 #endif
   ck(cudaStreamSynchronize(nullptr), "load_dflash2 legacy stream sync");
+  if (st_) ck(cudaStreamSynchronize(st_), "load_dflash2 stream sync");
   std::printf("[EngineQwen4] DFlash2 loaded: %s (%.2f GiB VRAM, mode=%s, block=8, tap_mode=%d)\n",
               yskn_path.c_str(), double(dflash_->vram_bytes()) / (1024.0 * 1024.0 * 1024.0),
               dflash_->config().mode.c_str(), dflash_tap_mode_);
@@ -1322,16 +1421,22 @@ void EngineQwen4::load_vision(const std::string& yskn_path) {
 }
 
 void EngineQwen4::add_steer(const std::string& steer_spec) {
+  sync_streams_quiescent();
   destroy_graph();
   steer_.add_spec(steer_spec, H_, L_, st_);
+  invalidate_checkpoints();
   std::printf("[EngineQwen4] Steer #%d loaded (%zu KiB VRAM active)\n",
               steer_.count(), steer_.vram_bytes() / 1024u);
   std::fflush(stdout);
 }
 
 void EngineQwen4::clear_steer() {
-  if (steer_.has_any()) destroy_graph();
+  if (steer_.count() > 0 || steer_.has_any()) {
+    sync_streams_quiescent();
+    destroy_graph();
+  }
   steer_.clear();
+  invalidate_checkpoints();
 }
 
 void EngineQwen4::set_suppress(const int32_t* ids, int n) {
@@ -1418,12 +1523,22 @@ void EngineQwen4::unload_vision() {
 int EngineQwen4::encode_image_patches(const float* patches_f32, int grid_t, int grid_h, int grid_w,
                                       uint16_t* out_embeds_bf16, int max_out_toks) {
   if (!has_vision()) throw std::runtime_error("Vision tower not loaded; call load_vision() first");
-  if ((grid_h % kVisMerge) != 0 || (grid_w % kVisMerge) != 0) {
-    throw std::runtime_error("Invalid vision grid_h/grid_w (must be multiples of 2)");
+  if (grid_t <= 0 || grid_h <= 0 || grid_w <= 0 ||
+      (grid_h % kVisMerge) != 0 || (grid_w % kVisMerge) != 0) {
+    throw std::runtime_error("Invalid vision grid_t/grid_h/grid_w (grid_h/grid_w must be positive multiples of 2)");
   }
-  const int n_toks = (grid_t * grid_h * grid_w) / (kVisMerge * kVisMerge);
-  if (n_toks <= 0 || n_toks > max_out_toks) {
+  const int64_t hw64 = static_cast<int64_t>(grid_h) * static_cast<int64_t>(grid_w);
+  if (hw64 <= 0 || hw64 > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(grid_t)) {
+    throw std::runtime_error("encode_image_patches: grid_t * grid_h * grid_w overflow");
+  }
+  const int64_t merge2 = static_cast<int64_t>(kVisMerge) * static_cast<int64_t>(kVisMerge);
+  const int64_t n_toks64 = (static_cast<int64_t>(grid_t) * hw64) / merge2;
+  if (n_toks64 <= 0 || max_out_toks <= 0 || n_toks64 > static_cast<int64_t>(max_out_toks)) {
     throw std::runtime_error("encode_image_patches: output tokens exceed max_out_toks");
+  }
+  const int n_toks = static_cast<int>(n_toks64);
+  if (static_cast<size_t>(n_toks) > std::numeric_limits<size_t>::max() / (static_cast<size_t>(kVisOutDim) * sizeof(uint16_t))) {
+    throw std::runtime_error("encode_image_patches: output byte count overflow");
   }
   const size_t nbytes = size_t(n_toks) * kVisOutDim * sizeof(uint16_t);
   uint16_t* d_out = nullptr;
@@ -1444,15 +1559,24 @@ int EngineQwen4::encode_image_patches(const float* patches_f32, int grid_t, int 
 int EngineQwen4::encode_rgb_u8(const uint8_t* rgb_u8, int n_frames, int height_px, int width_px,
                                uint16_t* out_embeds_bf16, int max_out_toks) {
   if (!has_vision()) throw std::runtime_error("Vision tower not loaded; call load_vision() first");
-  if (n_frames <= 0 || (height_px % 32) != 0 || (width_px % 32) != 0) {
+  if (n_frames <= 0 || height_px <= 0 || width_px <= 0 || (height_px % 32) != 0 || (width_px % 32) != 0) {
     throw std::runtime_error("encode_rgb_u8: height_px and width_px must be positive multiples of 32");
   }
   const int grid_t = (n_frames + 1) / 2;
   const int grid_h = height_px / kVisPatch;
   const int grid_w = width_px / kVisPatch;
-  const int n_toks = (grid_t * grid_h * grid_w) / (kVisMerge * kVisMerge);
-  if (n_toks <= 0 || n_toks > max_out_toks) {
+  const int64_t hw64 = static_cast<int64_t>(grid_h) * static_cast<int64_t>(grid_w);
+  if (grid_t <= 0 || hw64 <= 0 || hw64 > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(grid_t)) {
+    throw std::runtime_error("encode_rgb_u8: grid_t * grid_h * grid_w overflow");
+  }
+  const int64_t merge2 = static_cast<int64_t>(kVisMerge) * static_cast<int64_t>(kVisMerge);
+  const int64_t n_toks64 = (static_cast<int64_t>(grid_t) * hw64) / merge2;
+  if (n_toks64 <= 0 || max_out_toks <= 0 || n_toks64 > static_cast<int64_t>(max_out_toks)) {
     throw std::runtime_error("encode_rgb_u8: output tokens exceed max_out_toks");
+  }
+  const int n_toks = static_cast<int>(n_toks64);
+  if (static_cast<size_t>(n_toks) > std::numeric_limits<size_t>::max() / (static_cast<size_t>(kVisOutDim) * sizeof(uint16_t))) {
+    throw std::runtime_error("encode_rgb_u8: output byte count overflow");
   }
   const size_t nbytes = size_t(n_toks) * kVisOutDim * sizeof(uint16_t);
   uint16_t* d_out = nullptr;
@@ -1511,6 +1635,8 @@ void EngineQwen4::reset() {
   }
   if (dflash_) dflash_->reset();
   hybrid_.reset();
+  invalidate_checkpoints();
+  reset_token_history(0);
   ck(cudaStreamSynchronize(st_), "reset sync");
   if (st_ple_) ck(cudaStreamSynchronize(st_ple_), "reset ple sync");
   ple_stage_busy_ = false;
@@ -3088,7 +3214,22 @@ void EngineQwen4::forward_tokens(int T, bool need_logits, std::vector<LayerCheck
 }
 
 int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk) {
-  const int N = int(ids.size());
+  const int N = static_cast<int>(ids.size());
+  if (pos_ + N > max_ctx_) {
+    throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
+  }
+  if (rope_delta_ == 0 && pos_ > 0 && N > 0) {
+    // Capture pre-turn boundary before appending Turn K tokens without altering chunk boundaries.
+    capture_prompt_boundary_checkpoint();
+  }
+  return prefill_internal(ids.data(), N, out_chk, /*capture_prompt_ckpt=*/(rope_delta_ == 0));
+}
+
+int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk,
+                                      bool capture_prompt_ckpt) {
+  if (N < 0 || (N > 0 && !ids)) {
+    throw std::invalid_argument("EngineQwen4::prefill invalid ids");
+  }
   if (pos_ + N > max_ctx_) {
     throw std::runtime_error("EngineQwen4::prefill exceeds max_ctx");
   }
@@ -3112,6 +3253,7 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
     }
   };
   int off = 0;
+  int appended_off = 0;
 #if defined(YSKN_HIP_RDNA4)
   int pf_chunk_idx = 0;
 #endif
@@ -3127,7 +3269,7 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
     cap = std::min(cap, loop_chunk_cap);
     const int T = std::min(cap, N - off);
     const bool is_last = (off + T == N);
-    ck(cudaMemcpyAsync(d_ids_, ids.data() + off, T * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill ids");
+    ck(cudaMemcpyAsync(d_ids_, ids + off, T * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill ids");
 #if defined(YSKN_HIP_RDNA4)
     if (!ple_is_mmap_) {
       Q4DFlash2::set_int_async(d_pos0_, pos_, st_);
@@ -3136,7 +3278,7 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
     {
       ck(cudaMemcpyAsync(d_pos0_, &pos_, sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill pos0");
     }
-    if (ple_is_mmap_) stage_ple_mmap_async(ids.data() + off, T);
+    if (ple_is_mmap_) stage_ple_mmap_async(ids + off, T);
     forward_tokens(T, is_last, is_last ? out_chk : nullptr);
     ck(cudaGetLastError(), "prefill forward_tokens");
     if (dflash_) {
@@ -3178,18 +3320,32 @@ int32_t EngineQwen4::prefill(const std::vector<int32_t>& ids, std::vector<LayerC
         ple_stage_busy_ = false;
         check_prefill_cancel();
       }
+      if (capture_prompt_ckpt && (N - off) <= cap) {
+        ck(cudaStreamSynchronize(st_), "prefill penultimate ckpt sync");
+        ple_stage_busy_ = false;
+        hybrid_.append_tokens(ids + appended_off, off - appended_off);
+        append_committed_tokens(ids + appended_off, off - appended_off);
+        appended_off = off;
+        capture_prompt_boundary_checkpoint();
+      }
     }
   }
   int32_t next_tok = 0;
   logits_dirty_ = false;
   ck(cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "prefill tok_out");
   // Overlap CPU N-gram index build behind GPU completion of final prefill chunk (0 ms TTFT overhead, zero chunk jitter!)
-  hybrid_.append_tokens(ids.data(), N);
+  if (appended_off < N) {
+    hybrid_.append_tokens(ids + appended_off, N - appended_off);
+    append_committed_tokens(ids + appended_off, N - appended_off);
+  }
   ck(cudaStreamSynchronize(st_), "prefill sync");
   ple_stage_busy_ = false;
   check_prefill_cancel();
   next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   if (do_pf_prof) g_pf_prof.finish_and_print(N, st_);
+  if (capture_prompt_ckpt && N > 0) {
+    capture_prompt_boundary_checkpoint();
+  }
   return next_tok;
 }
 
@@ -3330,6 +3486,8 @@ int32_t EngineQwen4::prefill_multimodal(
   ck(cudaStreamSynchronize(st_), "mm sync");
   ple_stage_busy_ = false;
   check_mm_cancel();
+  invalidate_checkpoints();
+  reset_token_history(pos_);
   next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   return next_tok;
 }
@@ -3338,6 +3496,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
   if (pos_ + 1 > max_ctx_) {
     throw std::runtime_error("EngineQwen4::decode_one exceeds max_ctx");
   }
+  maybe_capture_rolling_checkpoint();
   const bool sparse_now = (pos_ + 1 > 2051);
   const int cur_groups = (pos_ + 1) / 4;
   const int max_groups_alloc = (max_ctx_ + 3) / 4;
@@ -3373,6 +3532,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
   ple_ctx2_h_[0] = ple_ctx2_h_[1];
   ple_ctx2_h_[1] = tok_id;
   hybrid_.append_token(tok_id);
+  append_committed_tokens(&tok_id, 1);
   pos_ += 1;
   int32_t next_tok = 0;
 #if defined(YSKN_HIP_RDNA4)
@@ -3428,6 +3588,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   }
 
   ensure_verify_buffers();
+  maybe_capture_rolling_checkpoint();
   const int pos0 = pos_;
 #if defined(YSKN_HIP_RDNA4)
   const bool can_m16 = (pos0 + 16 <= max_ctx_) && (!loop_.on || loop_.max_tokens >= 16);
@@ -3948,6 +4109,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     ple_ctx2_h_[1] = verify_ids[0];
   }
   hybrid_.append_tokens(verify_ids, n_commit);
+  append_committed_tokens(verify_ids, n_commit);
 
   pos_ = pos0 + n_commit;
   logits_dirty_ = true;
@@ -4028,6 +4190,7 @@ void EngineQwen4::verify_batch_logits(
 
   if (pos_ + 8 <= max_ctx_ && (!loop_.on || loop_.max_tokens >= 8)) {
     ensure_verify_buffers();
+    maybe_capture_rolling_checkpoint();
     int32_t ids8[8];
     for (int i = 0; i < n; ++i) ids8[i] = tokens[i];
     for (int i = n; i < 8; ++i) ids8[i] = tokens[n - 1];
@@ -5138,6 +5301,7 @@ Q4StateConfig EngineQwen4::state_config() const {
     c.loop_think_only = loop_.cfg.cd_think_only ? 1 : 0;
     std::memcpy(&c.loop_omega_bits, &loop_.cfg.cd_omega, sizeof(float));
   }
+  c.steer_hash = steer_.steer_hash();
   return c;
 }
 
@@ -5274,6 +5438,366 @@ void EngineQwen4::state_restore(const void* host, uint64_t n) {
   last_logits_slot_ = 0;
   if (dflash_) dflash_->set_kv_pos(hd.draft_kv_pos);
   hybrid_ = std::move(hy);
+  invalidate_checkpoints();
+  if (hybrid_.enabled() && static_cast<int32_t>(hybrid_.history_tokens().size()) == pos_) {
+    reset_token_history(0);
+    const auto& htoks = hybrid_.history_tokens();
+    if (!htoks.empty()) {
+      append_committed_tokens(htoks.data(), static_cast<int>(htoks.size()));
+    }
+  } else {
+    reset_token_history(pos_);
+  }
+  capture_prompt_boundary_checkpoint();
+}
+
+// ---- lightweight 4-slot host-pinned non-KV recurrent checkpoint ring (`yskn_q4_truncate`) -------------------------------------
+template <class F>
+void EngineQwen4::ckpt_segments(F&& f) const {
+  if (n_gdn_total_ > 0) {
+    f(d_gdn_S_pool_, size_t(n_gdn_total_) * kQ4GdnSBytes);
+    f(d_gdn_conv_pool_, size_t(n_gdn_total_) * kQ4GdnConvBytes);
+  }
+  if (state_config().has_ple_conv) f(layers_[ple_layer_idx_].ple_conv_st, kQ4PleConvBytes);
+  f(d_ple_ctx2_, 2 * sizeof(int32_t));
+  auto qsa_non_kv = [&](const Q4RotG4Layer& rotg4, float* idx_tail_k, int32_t* idx_tail_pos0, int32_t* idx_tail_len) {
+    if (rotg4.enabled) {
+      f(rotg4.ksink, kQ4SinkBytes);
+      f(rotg4.vsink, kQ4SinkBytes);
+      f(rotg4.kring, kQ4RingBytes);
+      f(rotg4.vring, kQ4RingBytes);
+      f(rotg4.rtag, kQ4RtagBytes);
+    }
+    f(idx_tail_k, 128 * 4);
+    f(idx_tail_pos0, 4);
+    f(idx_tail_len, 4);
+  };
+  for (const auto& lw : layers_) {
+    if (!lw.is_qsa) continue;
+    qsa_non_kv(lw.rotg4, lw.idx_tail_k, lw.idx_tail_pos0, lw.idx_tail_len);
+  }
+  for (const auto& pass_slots : loop_slots_) {
+    for (const auto& sl : pass_slots) {
+      if (!sl.is_qsa) continue;
+      qsa_non_kv(sl.rotg4, sl.idx_tail_k, sl.idx_tail_pos0, sl.idx_tail_len);
+    }
+  }
+  if (dflash_) {
+    for (int l = 0; l < Q4DFlash2::kLayers; ++l) {
+      f(dflash_->ring_k(l), Q4DFlash2::kRingBytes);
+      f(dflash_->ring_v(l), Q4DFlash2::kRingBytes);
+    }
+  }
+  if (loop_.on) f(loop_.d_think_state, sizeof(int32_t));
+  f(d_logits_, size_t(V_) * sizeof(float));
+}
+
+bool EngineQwen4::ensure_ckpt_slot_buf(RecurrentCheckpointSlot& slot, size_t need_bytes) noexcept {
+  if (need_bytes == 0) return false;
+  if (slot.host_buf && slot.host_cap >= need_bytes) return true;
+  if (slot.host_buf) {
+    if (slot.host_pinned) {
+      (void)cudaFreeHost(slot.host_buf);
+    } else {
+      std::free(slot.host_buf);
+    }
+    slot.host_buf = nullptr;
+    slot.host_cap = 0;
+    slot.host_pinned = false;
+  }
+  void* p = nullptr;
+  if (cudaHostAlloc(&p, need_bytes, cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
+    slot.host_buf = static_cast<uint8_t*>(p);
+    slot.host_cap = need_bytes;
+    slot.host_pinned = true;
+    return true;
+  }
+  (void)cudaGetLastError();  // clear sticky error on host-pinned OOM and fall back to pageable malloc
+  p = std::malloc(need_bytes);
+  if (!p) return false;
+  slot.host_buf = static_cast<uint8_t*>(p);
+  slot.host_cap = need_bytes;
+  slot.host_pinned = false;
+  return true;
+}
+
+void EngineQwen4::free_ckpt_slots() noexcept {
+  for (auto& slot : ckpt_slots_) {
+    slot.meta = Q4CheckpointSlotMeta{};
+    slot.hybrid_blob.clear();
+    slot.hybrid_blob.shrink_to_fit();
+    if (slot.host_buf) {
+      if (slot.host_pinned) {
+        (void)cudaFreeHost(slot.host_buf);
+      } else {
+        std::free(slot.host_buf);
+      }
+      slot.host_buf = nullptr;
+      slot.host_cap = 0;
+      slot.host_pinned = false;
+    }
+  }
+  ckpt_ring_cursor_ = 0;
+}
+
+void EngineQwen4::invalidate_checkpoints() noexcept {
+  for (auto& slot : ckpt_slots_) {
+    slot.meta.valid = false;
+  }
+  ckpt_ring_cursor_ = 0;
+}
+
+void EngineQwen4::reset_token_history(int32_t base_pos) {
+  ++prefix_branch_epoch_;
+  fed_history_base_pos_ = (base_pos >= 0) ? base_pos : 0;
+  fed_history_.clear();
+  prefix_hashes_.clear();
+  uint64_t seed = kQ4Fnv1aOffset;
+  seed = q4_fnv1a_u64(seed, instance_id_);
+  seed = q4_fnv1a_u64(seed, prefix_branch_epoch_);
+  seed = q4_fnv1a_u32(seed, static_cast<uint32_t>(fed_history_base_pos_));
+  prefix_hashes_.push_back(seed);
+}
+
+void EngineQwen4::append_committed_tokens(const int32_t* ids, int count) {
+  if (!ids || count <= 0) return;
+  if (prefix_hashes_.empty()) {
+    reset_token_history(pos_);
+  }
+  const size_t next_sz = fed_history_.size() + static_cast<size_t>(count);
+  fed_history_.reserve(next_sz);
+  prefix_hashes_.reserve(next_sz + 1u);
+  uint64_t h = prefix_hashes_.back();
+  for (int i = 0; i < count; ++i) {
+    fed_history_.push_back(ids[i]);
+    h = q4_fnv1a_u32(h, static_cast<uint32_t>(ids[i]));
+    prefix_hashes_.push_back(h);
+  }
+}
+
+uint64_t EngineQwen4::current_prefix_hash_at(int32_t pos) const noexcept {
+  if (pos < fed_history_base_pos_) return 0;
+  const size_t idx = static_cast<size_t>(pos - fed_history_base_pos_);
+  if (idx >= prefix_hashes_.size()) return 0;
+  return prefix_hashes_[idx];
+}
+
+bool EngineQwen4::prefix_hash_matches(int32_t pos, uint64_t expected) const noexcept {
+  if (expected == 0 || pos < fed_history_base_pos_) return false;
+  const size_t idx = static_cast<size_t>(pos - fed_history_base_pos_);
+  return idx < prefix_hashes_.size() && prefix_hashes_[idx] == expected;
+}
+
+bool EngineQwen4::capture_checkpoint_to_slot(int slot_idx) noexcept {
+  if (slot_idx < 0 || slot_idx >= kQ4CkptTotalSlots || pos_ <= 0 || rope_delta_ != 0) {
+    return false;
+  }
+  RecurrentCheckpointSlot& slot = ckpt_slots_[static_cast<size_t>(slot_idx)];
+  try {
+    const uint64_t ph = current_prefix_hash_at(pos_);
+    if (ph == 0) return false;
+    if (hybrid_.enabled() && hybrid_.history_size() != pos_) return false;
+
+    sync_streams_quiescent();
+    materialize_logits();
+    ck(cudaStreamSynchronize(st_), "ckpt materialize sync");
+
+    const Q4StateConfig cfg = state_config();
+    const uint64_t dev_bytes64 = q4_ckpt_device_bytes(cfg);
+    if (dev_bytes64 == 0 || dev_bytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+      return false;
+    }
+    const size_t dev_bytes = static_cast<size_t>(dev_bytes64);
+    if (!ensure_ckpt_slot_buf(slot, dev_bytes)) {
+      slot.meta.valid = false;
+      return false;
+    }
+
+    uint8_t* w = slot.host_buf;
+    cudaError_t ce = cudaSuccess;
+    ckpt_segments([&](const void* d, size_t bytes) {
+      if (bytes && ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(w, d, bytes, cudaMemcpyDeviceToHost, st_);
+      }
+      w += bytes;
+    });
+    const cudaError_t se = cudaStreamSynchronize(st_);
+    if (ce == cudaSuccess) ce = se;
+    if (ce == cudaSuccess) ce = cudaGetLastError();
+    if (ce != cudaSuccess || static_cast<size_t>(w - slot.host_buf) != dev_bytes) {
+      slot.meta.valid = false;
+      return false;
+    }
+
+    const size_t hy_bytes = hybrid_.host_state_bytes(pos_);
+    slot.hybrid_blob.resize(hy_bytes);
+    if (!hybrid_.save_host_state(slot.hybrid_blob.data(), hy_bytes, pos_)) {
+      slot.meta.valid = false;
+      return false;
+    }
+
+    slot.meta.valid = true;
+    slot.meta.pos = pos_;
+    slot.meta.draft_kv_pos = dflash_ ? dflash_->kv_pos() : 0;
+    slot.meta.ple_ctx2_0 = ple_ctx2_h_[0];
+    slot.meta.ple_ctx2_1 = ple_ctx2_h_[1];
+    slot.meta.steer_hash = cfg.steer_hash;
+    slot.meta.loop_passes = cfg.loop_passes;
+    slot.meta.loop_omega_bits = cfg.loop_omega_bits;
+    slot.meta.prefix_hash = ph;
+    return true;
+  } catch (...) {
+    slot.meta.valid = false;
+    return false;
+  }
+}
+
+void EngineQwen4::capture_prompt_boundary_checkpoint() noexcept {
+  if (pos_ <= 0 || rope_delta_ != 0) return;
+  const uint64_t ph = current_prefix_hash_at(pos_);
+  if (ph == 0) return;
+  const Q4StateConfig cfg = state_config();
+  for (int i = 0; i < kQ4CkptPromptRingSlots; ++i) {
+    const Q4CheckpointSlotMeta& m = ckpt_slots_[static_cast<size_t>(i)].meta;
+    if (m.valid && m.pos == pos_ && m.prefix_hash == ph &&
+        m.steer_hash == cfg.steer_hash &&
+        m.loop_passes == cfg.loop_passes &&
+        m.loop_omega_bits == cfg.loop_omega_bits) {
+      return;
+    }
+  }
+  const int slot_idx = ckpt_ring_cursor_;
+  if (capture_checkpoint_to_slot(slot_idx)) {
+    ckpt_ring_cursor_ = (ckpt_ring_cursor_ + 1) % kQ4CkptPromptRingSlots;
+  }
+}
+
+void EngineQwen4::maybe_capture_rolling_checkpoint() noexcept {
+  if (pos_ <= 0 || rope_delta_ != 0) return;
+  const Q4StateConfig cfg = state_config();
+  int32_t best_pos = 0;
+  for (int i = 0; i < kQ4CkptTotalSlots; ++i) {
+    const Q4CheckpointSlotMeta& m = ckpt_slots_[static_cast<size_t>(i)].meta;
+    if (!m.valid || m.pos <= 0 || m.pos > pos_) continue;
+    if (m.steer_hash != cfg.steer_hash || m.loop_passes != cfg.loop_passes || m.loop_omega_bits != cfg.loop_omega_bits) {
+      continue;
+    }
+    if (!prefix_hash_matches(m.pos, m.prefix_hash)) continue;
+    if (m.pos > best_pos) best_pos = m.pos;
+  }
+  if (best_pos <= 0 || (pos_ - best_pos) >= kQ4CkptRollingStride) {
+    (void)capture_checkpoint_to_slot(kQ4CkptPromptRingSlots);
+  }
+}
+
+bool EngineQwen4::truncate(int32_t new_pos) {
+  if (new_pos < 0 || new_pos > pos_) {
+    throw std::invalid_argument("EngineQwen4::truncate: new_pos out of range");
+  }
+  if (new_pos == pos_) {
+    hybrid_.truncate(new_pos);
+    return true;
+  }
+  if (new_pos == 0) {
+    reset();
+    return true;
+  }
+  if (rope_delta_ != 0) {
+    return false;
+  }
+
+  const Q4StateConfig cfg = state_config();
+  const int32_t hist_end_pos = fed_history_base_pos_ + static_cast<int32_t>(fed_history_.size());
+  Q4CheckpointSlotMeta metas[kQ4CkptTotalSlots];
+  for (int i = 0; i < kQ4CkptTotalSlots; ++i) {
+    metas[i] = ckpt_slots_[static_cast<size_t>(i)].meta;
+  }
+  const int best_idx = q4_select_checkpoint_slot(
+      metas, kQ4CkptTotalSlots, new_pos, kQ4CkptMaxReplayTokens,
+      fed_history_base_pos_, hist_end_pos,
+      cfg.steer_hash, cfg.loop_passes, cfg.loop_omega_bits,
+      [&](int32_t p, uint64_t ph) { return prefix_hash_matches(p, ph); });
+  if (best_idx < 0) {
+    if (new_pos <= kQ4CkptMaxReplayTokens && fed_history_base_pos_ == 0 && new_pos <= hist_end_pos) {
+      std::vector<int32_t> replay_from_zero(
+          fed_history_.begin(), fed_history_.begin() + static_cast<ptrdiff_t>(new_pos));
+      reset();
+      (void)prefill_internal(replay_from_zero.data(), new_pos, nullptr, /*capture_prompt_ckpt=*/true);
+      return true;
+    }
+    return false;
+  }
+
+  const RecurrentCheckpointSlot& slot = ckpt_slots_[static_cast<size_t>(best_idx)];
+  const int32_t slot_pos = slot.meta.pos;
+  const int32_t replay_len = new_pos - slot_pos;
+  const size_t dev_bytes = static_cast<size_t>(q4_ckpt_device_bytes(cfg));
+  if (!slot.host_buf || slot.host_cap < dev_bytes) {
+    return false;
+  }
+
+  std::vector<int32_t> replay_ids;
+  if (replay_len > 0) {
+    if (slot_pos < fed_history_base_pos_ || new_pos > hist_end_pos) {
+      return false;
+    }
+    const size_t rel0 = static_cast<size_t>(slot_pos - fed_history_base_pos_);
+    const size_t rel1 = static_cast<size_t>(new_pos - fed_history_base_pos_);
+    replay_ids.assign(fed_history_.begin() + static_cast<ptrdiff_t>(rel0),
+                      fed_history_.begin() + static_cast<ptrdiff_t>(rel1));
+  }
+
+  HybridSpecController hy = hybrid_.fresh_like();
+  std::string why;
+  if (!hy.load_host_state(slot.hybrid_blob.data(), slot.hybrid_blob.size(), slot_pos, &why)) {
+    return false;
+  }
+
+  sync_streams_quiescent();
+  const uint8_t* r = slot.host_buf;
+  cudaError_t ce = cudaSuccess;
+  ckpt_segments([&](void* d, size_t bytes) {
+    if (bytes && ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(d, r, bytes, cudaMemcpyHostToDevice, st_);
+    }
+    r += bytes;
+  });
+  const cudaError_t se = cudaStreamSynchronize(st_);
+  if (ce == cudaSuccess) ce = se;
+  if (ce == cudaSuccess) ce = cudaGetLastError();
+  const bool size_ok = (static_cast<size_t>(r - slot.host_buf) == dev_bytes);
+  if (ce != cudaSuccess || !size_ok) {
+    try { reset(); } catch (...) {}
+    if (ce != cudaSuccess) {
+      throw std::runtime_error(std::string("truncate CUDA restore failed: ") + cudaGetErrorString(ce) + " (engine reset)");
+    }
+    throw std::runtime_error("truncate: internal checkpoint size mismatch (engine reset)");
+  }
+
+  pos_ = slot_pos;
+  rope_delta_ = 0;
+  ple_ctx2_h_[0] = slot.meta.ple_ctx2_0;
+  ple_ctx2_h_[1] = slot.meta.ple_ctx2_1;
+  logits_dirty_ = false;
+  last_logits_slot_ = 0;
+  if (dflash_) dflash_->set_kv_pos(slot.meta.draft_kv_pos);
+  hybrid_ = std::move(hy);
+
+  // Rewind live token history & prefix hashes to `slot_pos` before optional replay,
+  // and drop any checkpoint slots beyond `new_pos` whose main QSA KV range will be overwritten.
+  const size_t keep_rel = static_cast<size_t>(slot_pos - fed_history_base_pos_);
+  fed_history_.resize(keep_rel);
+  prefix_hashes_.resize(keep_rel + 1u);
+  for (auto& s : ckpt_slots_) {
+    if (s.meta.valid && s.meta.pos > new_pos) {
+      s.meta.valid = false;
+    }
+  }
+
+  if (replay_len > 0) {
+    (void)prefill_internal(replay_ids.data(), replay_len, nullptr, /*capture_prompt_ckpt=*/false);
+  }
+  return true;
 }
 
 }  // namespace yskn_q4

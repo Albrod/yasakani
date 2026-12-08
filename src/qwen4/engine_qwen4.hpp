@@ -563,6 +563,7 @@ class HybridSpecController {
   int min_hist() const noexcept { return min_hist_; }
   bool debug_log() const noexcept { return debug_log_; }
   int history_size() const noexcept { return lookup_.size(); }
+  const std::vector<int32_t>& history_tokens() const noexcept { return lookup_.tokens(); }
   const HybridLookupStats& stats() const noexcept { return stats_; }
 
   // ---- saved host state (part of the saved conversation state; little-endian, fixed layout) ----
@@ -1597,7 +1598,7 @@ class EngineQwen4 {
   EngineQwen4& operator=(const EngineQwen4&) = delete;
 
   void load_dflash2(const std::string& yskn_path);
-  void set_dflash_tap_mode(int mode) { destroy_graph(); dflash_tap_mode_ = mode; }
+  void set_dflash_tap_mode(int mode);
 
   // On-demand Vision Tower (0 GiB VRAM in text-only mode!) + 3D MRoPE Multimodal Prefill
   void load_vision(const std::string& yskn_path);
@@ -1623,6 +1624,7 @@ class EngineQwen4 {
 
   void reset();
   void truncate_history(int new_pos);
+  bool truncate(int32_t new_pos);
   int32_t prefill(const std::vector<int32_t>& ids, std::vector<LayerChecksum>* out_chk = nullptr);
   int32_t decode_one(int32_t tok_id, bool use_graph = true, bool update_draft = true);
   SpecRoundResult decode_speculative_round(
@@ -1762,9 +1764,31 @@ class EngineQwen4 {
   void ensure_commit_graph_m16();
 #endif
   void destroy_graph();
+  void release_resources() noexcept;
+  void sync_streams_quiescent();
+  int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk, bool capture_prompt_ckpt);
   void stage_ple_mmap_async(const int32_t* ids, int T);
   void materialize_logits();
   template <class F> void state_segments(F&& f) const;
+  template <class F> void ckpt_segments(F&& f) const;
+
+  struct RecurrentCheckpointSlot {
+    Q4CheckpointSlotMeta meta{};
+    uint8_t* host_buf = nullptr;
+    size_t host_cap = 0;
+    bool host_pinned = false;
+    std::vector<uint8_t> hybrid_blob;
+  };
+  bool ensure_ckpt_slot_buf(RecurrentCheckpointSlot& slot, size_t need_bytes) noexcept;
+  void free_ckpt_slots() noexcept;
+  void invalidate_checkpoints() noexcept;
+  void reset_token_history(int32_t base_pos);
+  void append_committed_tokens(const int32_t* ids, int count);
+  uint64_t current_prefix_hash_at(int32_t pos) const noexcept;
+  bool prefix_hash_matches(int32_t pos, uint64_t expected) const noexcept;
+  bool capture_checkpoint_to_slot(int slot_idx) noexcept;
+  void capture_prompt_boundary_checkpoint() noexcept;
+  void maybe_capture_rolling_checkpoint() noexcept;
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
@@ -1953,6 +1977,15 @@ class EngineQwen4 {
 #endif
 
   cudaGraphExec_t commit_graph_ = nullptr;  // single device-parameterized parallel (target || dflash_kv) DAG!
+
+  bool rdna4_counted_ = false;
+  // 4-slot lightweight host-pinned non-KV recurrent checkpoint ring (slots 0..2: prompt boundaries; slot 3: rolling/pre-commit)
+  std::array<RecurrentCheckpointSlot, kQ4CkptTotalSlots> ckpt_slots_{};
+  int ckpt_ring_cursor_ = 0;
+  int32_t fed_history_base_pos_ = 0;
+  std::vector<int32_t> fed_history_;
+  std::vector<uint64_t> prefix_hashes_;
+  uint64_t prefix_branch_epoch_ = 1;
 };
 
 }  // namespace yskn_q4

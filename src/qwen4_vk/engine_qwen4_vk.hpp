@@ -10,18 +10,49 @@
 #endif
 
 #include "../qwen4/engine_qwen4.hpp"
+#include "../qwen4/q4_state_blob.hpp"
 #include "../qwen4/q4_vision.hpp"
 #include "q4_vk_types.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace yskn_q4_vk {
+
+inline size_t q4_vk_align64(size_t v) noexcept {
+  return (v + 63u) & ~size_t(63u);
+}
+
+inline uint8_t* q4_vk_aligned_alloc64(size_t bytes) noexcept {
+  void* ptr = nullptr;
+  const size_t sz = q4_vk_align64(std::max<size_t>(64u, bytes));
+#if defined(_WIN32)
+  ptr = _aligned_malloc(sz, 64u);
+#else
+  if (posix_memalign(&ptr, 64u, sz) != 0) {
+    ptr = nullptr;
+  }
+#endif
+  return static_cast<uint8_t*>(ptr);
+}
+
+inline void q4_vk_aligned_free64(void* ptr) noexcept {
+  if (!ptr) return;
+#if defined(_WIN32)
+  _aligned_free(ptr);
+#else
+  std::free(ptr);
+#endif
+}
 
 struct LayerChecksum {
   int layer = 0;
@@ -82,7 +113,7 @@ struct Q4VkStateSnapshot {
   Q4VkStateSnapshot() = default;
   ~Q4VkStateSnapshot() {
     if (host_buf) {
-      std::free(host_buf);
+      q4_vk_aligned_free64(host_buf);
       host_buf = nullptr;
     }
   }
@@ -134,6 +165,19 @@ class EngineQwen4Vk {
       const int32_t* stop_ids, int n_stop_ids,
       int32_t* out_tokens, int max_out, bool use_graph = true);
   void get_logits(std::vector<float>& out);
+  void verify_nll(const int32_t* tokens, int32_t n_tokens, int32_t eval_start,
+                  float* nll_out, int32_t* argmax_out, float* margin_out,
+                  int32_t* nonfinite_out);
+  void verify_batch_logits(const int32_t* tokens, int32_t n,
+                           float* logits_out, int32_t* argmax_out,
+                           float* top1_val_out);
+
+  // Saved conversation state (`ConvCache v3`, `q4_state_blob.hpp`)
+  yskn_q4::Q4StateConfig state_config() const;
+  uint64_t state_bytes() const;
+  uint64_t state_save(void* host, uint64_t cap);
+  void state_restore(const void* host, uint64_t n);
+  uint64_t instance_id() const noexcept { return instance_id_; }
 
   const yskn_q4::HybridLookupStats& hybrid_lookup_stats() const noexcept { return hybrid_.stats(); }
   void print_hybrid_lookup_stats() const { hybrid_.print_stats(stdout); }
@@ -197,7 +241,9 @@ class EngineQwen4Vk {
   void apply_suppress_host(float* logits) const noexcept;
   int32_t argmax_unmasked_host(const float* logits) const noexcept;
   int32_t resolve_unmasked_greedy_last_tok(int32_t gpu_tok);
-  void compute_slot_logits_to_host(int slot, float* h_out);
+  void compute_slot_logits_to_host(int slot, float* h_out, bool apply_suppress = true);
+  void commit_verify_tokens(const int32_t* ids_batch, int n_commit, int pos0);
+  template <class F> void state_segments(F&& f) const;
 
   void reset_kv_prefix_hash();
   void record_kv_prefix_tokens(int pos0, const int32_t* ids, int count, uint64_t salt = 0);
@@ -273,7 +319,8 @@ class EngineQwen4Vk {
   std::vector<uint32_t> suppress_words_;
   bool suppress_active_ = false;
 
-  // Prefix KV validity guard for state snapshots
+  // Prefix KV validity guard for state snapshots & per-load ConvCache instance ID
+  uint64_t instance_id_ = 0;
   uint64_t kv_write_nonce_ = 1;
   std::vector<uint64_t> kv_prefix_hash_{0x9E3779B97F4A7C15ULL};
 };

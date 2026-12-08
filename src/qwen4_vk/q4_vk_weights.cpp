@@ -529,6 +529,23 @@ void q4_vk_alloc_scratch(yskn_vk::rt::Context& ctx, Q4VkModelWeights& m, int max
     return;  // idempotent
   }
 
+  // Preserve active suppression mask and PLE context across scratch arena reallocations.
+  const bool prev_suppress_active = m.scratch.suppress_active;
+  std::vector<uint32_t> prev_suppress_words;
+  if (m.scratch.suppress_bits.valid() && m.scratch.suppress_bits.mapped() &&
+      m.scratch.suppress_bits.size >= static_cast<size_t>(kSuppressWords) * sizeof(uint32_t)) {
+    const size_t sb_bytes = static_cast<size_t>(kSuppressWords) * sizeof(uint32_t);
+    m.scratch.suppress_bits.buffer->invalidate(m.scratch.suppress_bits.offset, sb_bytes);
+    prev_suppress_words.resize(static_cast<size_t>(kSuppressWords));
+    std::memcpy(prev_suppress_words.data(), m.scratch.suppress_bits.mapped(), sb_bytes);
+  }
+  int32_t prev_ple_ctx2[2] = {kPleEosDefault, kPleEosDefault};
+  if (m.scratch.ple_ctx2.valid() && m.scratch.ple_ctx2.mapped() &&
+      m.scratch.ple_ctx2.size >= sizeof(prev_ple_ctx2)) {
+    m.scratch.ple_ctx2.buffer->invalidate(m.scratch.ple_ctx2.offset, sizeof(prev_ple_ctx2));
+    std::memcpy(prev_ple_ctx2, m.scratch.ple_ctx2.mapped(), sizeof(prev_ple_ctx2));
+  }
+
   m.cfg.max_tokens = max_tokens;
   if (!m.host_arena) {
     m.host_arena = std::make_unique<yskn_vk::rt::Arena>(
@@ -574,12 +591,19 @@ void q4_vk_alloc_scratch(yskn_vk::rt::Context& ctx, Q4VkModelWeights& m, int max
   sc.mrope_pos3 = ha(3u * T * sizeof(int32_t));
   sc.vis_pos_idx = ha(T * sizeof(int32_t));
   sc.suppress_bits = ha(static_cast<size_t>(kSuppressWords) * sizeof(uint32_t));
+  sc.suppress_active = prev_suppress_active;
   if (sc.suppress_bits.mapped()) {
-    std::memset(sc.suppress_bits.mapped(), 0, static_cast<size_t>(kSuppressWords) * sizeof(uint32_t));
+    const size_t sb_bytes = static_cast<size_t>(kSuppressWords) * sizeof(uint32_t);
+    if (!prev_suppress_words.empty()) {
+      std::memcpy(sc.suppress_bits.mapped(), prev_suppress_words.data(), sb_bytes);
+    } else {
+      std::memset(sc.suppress_bits.mapped(), 0, sb_bytes);
+    }
+    sc.suppress_bits.buffer->flush(sc.suppress_bits.offset, sc.suppress_bits.size);
   }
   if (sc.ple_ctx2.mapped()) {
-    int32_t init_ctx[2] = {kPleEosDefault, kPleEosDefault};
-    std::memcpy(sc.ple_ctx2.mapped(), init_ctx, sizeof(init_ctx));
+    std::memcpy(sc.ple_ctx2.mapped(), prev_ple_ctx2, sizeof(prev_ple_ctx2));
+    sc.ple_ctx2.buffer->flush(sc.ple_ctx2.offset, sc.ple_ctx2.size);
   }
 
   // Device compute scratch

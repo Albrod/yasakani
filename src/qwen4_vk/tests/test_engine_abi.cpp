@@ -692,6 +692,9 @@ bool Q4VkSteerEngine::has_attn(int layer) const noexcept { return impl_->count >
 bool Q4VkSteerEngine::has_ffn(int layer) const noexcept { return impl_->count > 0 && layer == 0; }
 int Q4VkSteerEngine::count() const noexcept { return impl_->count; }
 size_t Q4VkSteerEngine::vram_bytes() const noexcept { return static_cast<size_t>(impl_->count) * 4096u; }
+uint64_t Q4VkSteerEngine::steer_hash() const noexcept {
+  return impl_->count > 0 ? (0xA5A5A5A500000000ULL | static_cast<uint64_t>(impl_->count)) : 0ULL;
+}
 void Q4VkSteerEngine::apply_attn(yskn_vk::rt::CommandBatch&, int, const VkBufSlice& y_inout, int T) const {
   ++g_mock.steer_attn_calls;
   impl_->total += static_cast<uint64_t>(T);
@@ -786,8 +789,8 @@ void Q4VkLoopEngine::apply_cd_hidden(yskn_vk::rt::CommandBatch&, const VkBufSlic
 namespace {
 
 void test_all_36_abi_symbols_and_build_info() {
-  // Compile-time + link-time verification that all 36 `YSKN_Q4_API` symbols exist with exact C99 types.
-  const void* syms[34] = {
+  // Compile-time + link-time verification that all 42 `YSKN_Q4_API` symbols exist with exact C99 types.
+  const void* syms[42] = {
       reinterpret_cast<const void*>(&yskn_q4_create),
       reinterpret_cast<const void*>(&yskn_q4_free),
       reinterpret_cast<const void*>(&yskn_q4_reset),
@@ -822,8 +825,17 @@ void test_all_36_abi_symbols_and_build_info() {
       reinterpret_cast<const void*>(&yskn_q4_steer_reset_stats),
       reinterpret_cast<const void*>(&yskn_q4_steer_test_apply),
       reinterpret_cast<const void*>(&yskn_q4_set_suppress),
+      reinterpret_cast<const void*>(&yskn_q4_verify_nll),
+      reinterpret_cast<const void*>(&yskn_q4_verify_batch_logits),
+      reinterpret_cast<const void*>(&yskn_q4_state_version),
+      reinterpret_cast<const void*>(&yskn_q4_state_bytes),
+      reinterpret_cast<const void*>(&yskn_q4_state_save),
+      reinterpret_cast<const void*>(&yskn_q4_state_restore),
+      reinterpret_cast<const void*>(&yskn_q4_host_pinned),
+      reinterpret_cast<const void*>(&yskn_q4_host_pinned_free),
   };
-  for (int i = 0; i < 34; ++i) CHECK(syms[i] != nullptr);
+  for (int i = 0; i < 42; ++i) CHECK(syms[i] != nullptr);
+  CHECK(yskn_q4_state_version() == 3);
 
   const std::string bi = yskn_q4_build_info();
   CHECK(bi == yskn_q4_vk::kQ4VkBuildInfo);
@@ -972,7 +984,32 @@ void test_core_engine_state_suppress_spec_steer_multimodal() {
   CHECK(yskn_q4_get_logits(e, masked_logits.data(), g_mock.mock_vocab) == YSKN_Q4_OK);
   CHECK(std::isinf(masked_logits[static_cast<size_t>(unmasked_tok)]) &&
         masked_logits[static_cast<size_t>(unmasked_tok)] < 0.0f);
+  // Bug C-5 regression check: clearing suppress restores finite raw logits without re-running forward!
   CHECK(yskn_q4_set_suppress(e, nullptr, 0) == YSKN_Q4_OK);  // clear
+  std::vector<float> restored_raw_logits(static_cast<size_t>(g_mock.mock_vocab));
+  CHECK(yskn_q4_get_logits(e, restored_raw_logits.data(), g_mock.mock_vocab) == YSKN_Q4_OK);
+  CHECK(std::isfinite(restored_raw_logits[static_cast<size_t>(unmasked_tok)]));
+
+  // ConvCache v3 C API (`yskn_q4_state_*` & `yskn_q4_host_pinned*`) + Bug C-1 steer_hash rejection
+  {
+    uint64_t sb = 0;
+    CHECK(yskn_q4_state_bytes(e, &sb) == YSKN_Q4_OK && sb > sizeof(yskn_q4::Q4StateHeader));
+    void* pin = nullptr;
+    CHECK(yskn_q4_host_pinned(sb, &pin) == YSKN_Q4_OK && pin != nullptr);
+    uint64_t written = 0;
+    CHECK(yskn_q4_state_save(e, pin, sb, &written) == YSKN_Q4_OK && written == sb);
+    int32_t adv_tok = -1;
+    CHECK(yskn_q4_step(e, masked_tok, 1, &adv_tok) == YSKN_Q4_OK);
+    CHECK(yskn_q4_position(e) == 6);
+    // Changing steering invalidates saved state (YSKN_Q4_ERR_FORMAT)
+    CHECK(yskn_q4_add_steer(e, "pack1.steer.safetensors:scale=1.0") == YSKN_Q4_OK);
+    CHECK(yskn_q4_state_restore(e, pin, written) == YSKN_Q4_ERR_FORMAT);
+    CHECK(yskn_q4_clear_steer(e) == YSKN_Q4_OK);
+    // Matching steering restores cleanly back to pos == 5
+    CHECK(yskn_q4_state_restore(e, pin, written) == YSKN_Q4_OK);
+    CHECK(yskn_q4_position(e) == 5);
+    CHECK(yskn_q4_host_pinned_free(pin) == YSKN_Q4_OK);
+  }
 
   // 5. Speculative step_draft (greedy + stop_ids + stochastic spec_sample determinism)
   int32_t out_toks[8] = {};

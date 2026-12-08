@@ -11,6 +11,7 @@
 #include "q4_quant_dev.cuh"
 #include "q4_dense_turbo.cuh"
 #include "q4_h2d_stage.hpp"
+#include "q4_utf8_path.hpp"
 #ifndef Q4_IS_HIP
 #if defined(__HIP_PLATFORM_AMD__) || defined(YSKN_HIP) || defined(__HIPCC__)
 #define Q4_IS_HIP 1
@@ -165,7 +166,8 @@ struct MmapYqd2 {
   void open(const std::string& path) {
     close();
 #ifdef _WIN32
-    hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    const std::wstring wpath = yskn_q4_path::utf8_to_wide(path);
+    hFile = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) throw std::runtime_error("Q4DFlash2: cannot open " + path);
     LARGE_INTEGER li{};
@@ -174,7 +176,7 @@ struct MmapYqd2 {
       throw std::runtime_error("Q4DFlash2: empty file " + path);
     }
     size = static_cast<size_t>(li.QuadPart);
-    hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!hMap) {
       close();
       throw std::runtime_error("Q4DFlash2: CreateFileMapping failed " + path);

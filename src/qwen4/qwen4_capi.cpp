@@ -300,11 +300,17 @@ YSKN_Q4_API int32_t yskn_q4_truncate(yskn_q4_engine* e, int32_t new_pos) {
   if (new_pos == 0) {
     return yskn_q4_reset(e);
   }
-  if (new_pos == e->eng->position()) {
-    e->eng->truncate_history(new_pos);
-    return YSKN_Q4_OK;
+  try {
+    cudaSetDevice(e->device);
+    e->eng->clear_cancel();
+    if (e->eng->truncate(new_pos)) {
+      return YSKN_Q4_OK;
+    }
+    return set_err(YSKN_Q4_ERR_UNSUPPORTED,
+                   "No matching recurrent checkpoint within replay window for yskn_q4_truncate");
+  } catch (const std::exception& ex) {
+    return map_exception(ex);
   }
-  return set_err(YSKN_Q4_ERR_UNSUPPORTED, "Snapshot truncate to arbitrary pos not enabled (use new_pos=0 for reset)");
 }
 
 YSKN_Q4_API int32_t yskn_q4_set_sampling(yskn_q4_engine* e,
@@ -742,9 +748,26 @@ YSKN_Q4_API int32_t yskn_q4_steer_test_apply(const char* const* specs,
       layer < 0 || layer >= L || (site != 0 && site != 1)) {
     return set_err(YSKN_Q4_ERR_INVALID_ARG, "Invalid yskn_q4_steer_test_apply arguments");
   }
+  struct ScopedDevRestore {
+    int prev_dev = -1;
+    ScopedDevRestore() noexcept {
+      if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        prev_dev = -1;
+      }
+    }
+    ~ScopedDevRestore() noexcept {
+      if (prev_dev >= 0) {
+        if (cudaSetDevice(prev_dev) != cudaSuccess) (void)cudaGetLastError();
+      }
+    }
+  };
+
   float* d_y = nullptr;
   try {
-    cudaSetDevice(0);
+    ScopedDevRestore dev_guard;
+    cudaError_t dev_ce = cudaSetDevice(0);
+    if (dev_ce != cudaSuccess) throw std::runtime_error(cudaGetErrorString(dev_ce));
     yskn_q4::Q4SteerEngine eng;
     for (int32_t i = 0; i < n_specs; ++i) {
       if (!specs[i] || !specs[i][0]) return set_err(YSKN_Q4_ERR_INVALID_ARG, "Empty steer spec");

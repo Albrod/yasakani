@@ -112,12 +112,32 @@ Pipeline::Pipeline(Context& ctx, const std::string& name, const uint32_t* spirv,
     smi.codeSize = word_count * 4;
     smi.pCode = spirv;
     YV_VK(vkCreateShaderModule(ctx.device(), &smi, nullptr, &module_));
+    const uint64_t wg_invocations =
+        static_cast<uint64_t>(info_.local_size[0]) *
+        static_cast<uint64_t>(info_.local_size[1]) *
+        static_cast<uint64_t>(info_.local_size[2]);
+    const bool want_req_sg32 =
+        l.subgroup_size_control &&
+        (l.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+        l.min_subgroup_size <= 32u && 32u <= l.max_subgroup_size &&
+        (l.max_compute_wg_subgroups == 0u ||
+         wg_invocations <= static_cast<uint64_t>(l.max_compute_wg_subgroups) * 32ull);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rssi{};
+    rssi.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    rssi.requiredSubgroupSize = 32u;
+
     VkComputePipelineCreateInfo cpi{};
     cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpi.stage.module = module_;
     cpi.stage.pName = "main";
+    if (want_req_sg32) {
+      cpi.stage.pNext = &rssi;
+      if (l.compute_full_subgroups && (info_.local_size[0] % 32u) == 0u) {
+        cpi.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+      }
+    }
     cpi.layout = layout_;
     YV_VK(vkCreateComputePipelines(ctx.device(), VK_NULL_HANDLE, 1, &cpi, nullptr, &pipeline_));
   } catch (...) {
