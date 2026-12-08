@@ -68,6 +68,16 @@ class OptionSpec:
     cmd_errors: Mapping[str, str] = field(default_factory=dict)
 
 
+def parse_vram_budget_mib(value: Any) -> int:
+    """Parse the Qwen4 CLI/environment ceiling without truncating non-integers."""
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not (value == 0 or 2048 <= value <= 1048576)):
+        raise ValueError("--vram-budget-mib (or YASAKANI_VRAM_BUDGET_MIB) must be an integer 0 or 2048..1048576")
+    return value
+
+
 def _common_spec(flag: str, attr: str, default: Any = None) -> OptionSpec:
     return OptionSpec(flag=flag, attr=attr, families=ALL_FAMILIES, commands=ALL_COMMANDS, default=default)
 
@@ -206,6 +216,8 @@ SUPPORTED_OPTIONS: Dict[str, OptionSpec] = {
                                "Qwen4 LNORD expert host RAM option only", default="off", neutral_values=(None, "off")),
     "expert_cache": _opt("--expert-cache", "expert_cache", _F_Q4, ENGINE_COMMANDS,
                          "Qwen4 LNORD expert VRAM cache option only", default="off", neutral_values=(None, "off")),
+    "vram_budget_mib": _opt("--vram-budget-mib", "vram_budget_mib", _F_Q4, _C_Q4,
+                            "Qwen4 VRAM planning budget only", default=None, neutral_values=(None, 0)),
     "ple_mode": _opt("--ple-mode", "ple_mode", _F_Q4, _C_Q4, "Qwen4 Layer-1 PLE host RAM tier option only"),
     "kv_mode": _opt("--kv-mode", "kv_mode", _F_Q4, _C_Q4, "Qwen4 QSA KV cache representation option only"),
     "dflash2": _opt("--dflash2", "dflash2", _F_Q4, _C_Q4, "Qwen4 DFlash2 sidecar option only"),

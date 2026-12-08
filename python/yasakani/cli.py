@@ -230,6 +230,13 @@ def _add_engine_args(sp: argparse.ArgumentParser) -> None:
     _add_qwen4_args(sp, host_experts=True)
 
 
+def _vram_budget_mib_arg(value: str) -> int:
+    try:
+        return cli_common.parse_vram_budget_mib(value)
+    except ValueError as ex:
+        raise argparse.ArgumentTypeError(str(ex)) from ex
+
+
 def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) -> None:
     g = sp.add_argument_group("Qwen4-35B-A3B (model folders with architecture qwen4_moe; other models do not use these)")
     if host_experts:
@@ -242,6 +249,9 @@ def _add_qwen4_args(sp: argparse.ArgumentParser, *, host_experts: bool = False) 
                             "auto: 2 more layers in host RAM, their VRAM holds the cache (same VRAM); S: slots (16..65536, "
                             "covered by more host layers under --host-expert-layers auto); off (default). "
                             "YSKN_Q4_EXPERT_CACHE_SLOTS takes precedence")
+    g.add_argument("--vram-budget-mib", type=_vram_budget_mib_arg, default=None, metavar="M",
+                   help="plan Qwen4 with at most M MiB free VRAM (0 disables; 2048..1048576). "
+                        "Default: $YASAKANI_VRAM_BUDGET_MIB or 0; the CLI option takes precedence")
     g.add_argument("--ple-mode", choices=("auto", "fp8_pinned", "q4_pinned", "mmap", "vram"), default=None,
                    help="Layer-1 20.5B PLE N-gram table Host RAM / VRAM tier: auto (default: fp8_pinned on >=32 GB RAM, "
                         "q4_pinned on 16-32 GB, else mmap), fp8_pinned (19.07 GiB), q4_pinned (9.83 GiB), mmap, or vram.  "

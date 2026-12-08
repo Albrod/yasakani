@@ -354,6 +354,13 @@ Qwen4-35B-A3B folders:
   note each time. A load that runs out of VRAM now frees what it had reserved before it reports the error, so the
   retry starts from the same free memory.
 
+`--vram-budget-mib M` caps Qwen4 planning free VRAM at `min(nvidia-smi free, M)`; it also applies to `info` and its idle estimate.
+Use `YASAKANI_VRAM_BUDGET_MIB` as a default; the CLI wins, including `0` to disable (otherwise use 2048..1048576 MiB).
+For example, `M=10240` on a 12288 MiB card leaves at least 2048 MiB outside the model's planning budget, for comparable runs.
+When the ceiling actually caps measured free VRAM, a constant 512 MiB nvidia-smi/CUDA gap is subtracted inside it (`YASAKANI_VRAM_BUDGET_GAP_MIB=0..4096` overrides).
+Without capping, the measured gap is retained; the note reports free VRAM, `capped=yes|no`, and the gap source. This limits planning, not CUDA allocations.
+`YASAKANI_VRAM_BUDGET_STRICT=1` with an active budget rejects uncapped runs and load OOMs without changing N; otherwise retries only offload more layers, never expand the cap.
+
 The host RAM is checked before loading: the expert codes plus the pinned PLE table plus 2,048 MiB must be available, or the command stops
 and says how much it needs. In the 12 GB tier a layer takes 192 or 224 MiB of host RAM (the last 4: 896 MiB; all 40: 8,448 MiB), freed when the model is closed.
 `YSKN_Q4_HOST_EXPERT_LAYERS=N` sets N directly and wins over the option (no `auto`, no retry). With layers in host RAM `--draft auto`
