@@ -16,7 +16,7 @@ OOM = "failed to initialize Qwen4 engine: CUDA error in cudaMalloc: out of memor
 
 class HostExpertRetryTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.weights = self.root / "p4.yskn"

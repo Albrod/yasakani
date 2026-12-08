@@ -1036,7 +1036,7 @@ def plan_qwen4(
         notes.append("note: GPU VRAM could not be queried; using conservative default context.")
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
     else:
-        # R1 rule 5: keep the original selection/error policy. In particular, do
+        # Keep the original selection/error policy. In particular, do
         # not invent a new context if the original selector cannot fit min_ctx.
         prof, chosen_ctx, w_mib, vram_notes = _choose_profile_and_ctx(
             float(vram_free_mib),
@@ -1254,8 +1254,8 @@ def plan_qwen4_auto_draft(
     if eff_free is None and eff_total is not None:
         eff_free = int(round(eff_total * 0.94))
 
-    # The auto-drafter cushion is not a measurement of free VRAM. R1 uses the
-    # real free budget, while profile/context selection keeps the original one.
+    # The auto-drafter cushion is not a measurement of free VRAM. Host experts use
+    # the real free budget, while profile/context selection keeps the original one.
     common_kw["_host_expert_free_mib"] = eff_free
     df_label = draft_name or drafter
     vision_on = (

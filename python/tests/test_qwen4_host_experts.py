@@ -1,4 +1,4 @@
-"""CPU-only R1 phase 2 contract tests (stdlib unittest)."""
+"""CPU-only contract tests for --host-expert-layers (stdlib unittest)."""
 import json
 import os
 from pathlib import Path
@@ -27,7 +27,7 @@ def write_weights(path, *, lnord=True):
 
 class HostExpertPlanTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.weights = Path(tmp.name) / "p4.yskn"
         self.header = write_weights(self.weights)
@@ -247,7 +247,7 @@ class HostExpertPlanTests(unittest.TestCase):
             drafter="dflash2_q8",
         )
         # The original policy's 512 MiB cushion selects the drafter/context only;
-        # R1's formula uses the actual free MiB, not that reduced budget.
+        # The host-expert formula uses the actual free MiB, not that reduced budget.
         with mock.patch.object(qplan, "estimate_total_vram_mib", return_value=(11240, 11284)):
             plan = qplan.plan_qwen4_auto_draft(**options)
         self.assertEqual(plan.drafter, "dflash2_q8")
