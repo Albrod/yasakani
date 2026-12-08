@@ -17,7 +17,7 @@ NEED_8K = (11630, 11674)
 
 class ExpertCachePlanTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.weights = Path(tmp.name) / "p4.yskn"
         write_weights(self.weights)
@@ -160,7 +160,7 @@ class ExpertCacheStackTests(unittest.TestCase):
     """The engine is created with the planned YSKN_Q4_EXPERT_CACHE_SLOTS, and the process environment is restored."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.weights = self.root / "p4.yskn"
