@@ -232,9 +232,9 @@ def _add_engine_args(sp: argparse.ArgumentParser) -> None:
 
 def _add_qwen4_args(sp: argparse.ArgumentParser) -> None:
     g = sp.add_argument_group("Qwen4-35B-A3B (model folders with architecture qwen4_moe; other models do not use these)")
-    g.add_argument("--ple-mode", choices=("auto", "fp8_pinned", "q4_pinned", "mmap"), default=None,
-                   help="Layer-1 20.5B PLE N-gram table Host RAM tier: auto (default: fp8_pinned on >=32 GB RAM, "
-                        "q4_pinned on 16-32 GB, else mmap), fp8_pinned (19.07 GiB), q4_pinned (9.83 GiB), or mmap.  "
+    g.add_argument("--ple-mode", choices=("auto", "fp8_pinned", "q4_pinned", "mmap", "vram"), default=None,
+                   help="Layer-1 20.5B PLE N-gram table Host RAM / VRAM tier: auto (default: fp8_pinned on >=32 GB RAM, "
+                        "q4_pinned on 16-32 GB, else mmap), fp8_pinned (19.07 GiB), q4_pinned (9.83 GiB), mmap, or vram.  "
                         "Default: $YASAKANI_Q4_PLE_MODE or auto")
     g.add_argument("--kv-mode", choices=("rotg4", "bf16"), default=None,
                    help="QSA full-attention KV cache representation: rotg4 (default, 5,760 B/tok with FP8 Indexer) "
@@ -761,11 +761,27 @@ def _turn_settings(args) -> dict:
                 max_wait=_seconds_option(getattr(args, "max_wait", None), "YASAKANI_MAX_WAIT", "--max-wait"))
 
 
+AUTO_CONV_CACHE_MIN_AVAIL_RAM_MIB: int = 12 * 1024
+AUTO_CONV_CACHE_DEFAULT_MIB: int = 1024
+
+
+def _auto_conv_cache_mib(host_ram=None) -> int:
+    """Default automatic conversation cache size (1024 MiB when >= 12 GiB Host RAM is available, else 0)."""
+    if host_ram is None:
+        from .resource_plan import detect_host_ram_os
+        host_ram = detect_host_ram_os()
+    if host_ram is not None and int(getattr(host_ram, "available_mib", 0)) >= AUTO_CONV_CACHE_MIN_AVAIL_RAM_MIB:
+        return AUTO_CONV_CACHE_DEFAULT_MIB
+    return 0
+
+
 def _conv_cache_mib(args) -> int:
     """--conv-cache-mib (or $YASAKANI_CONV_CACHE_MIB): the pinned host memory of the conversation cache of the scheduler (0: off)."""
     raw = getattr(args, "conv_cache_mib", None)
     if raw is None:
         raw = (os.environ.get("YASAKANI_CONV_CACHE_MIB") or "").strip() or "0"
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        return _auto_conv_cache_mib()
     try:
         mib = int(raw)
     except (TypeError, ValueError):
@@ -773,6 +789,23 @@ def _conv_cache_mib(args) -> int:
     if mib < 0:
         raise YasakaniError("--conv-cache-mib (or YASAKANI_CONV_CACHE_MIB) must be 0 (off) or MiB of host memory, not %r" % raw)
     return mib
+
+
+def _resolve_serve_conv_cache_mib(args, *, host_ram=None) -> Tuple[int, bool]:
+    """Resolve ``(conv_cache_mib, explicit)`` for ``yasakani serve``.
+
+    Explicit ``--conv-cache-mib 0`` / ``YASAKANI_CONV_CACHE_MIB=0`` keeps ``ConvCache`` disabled ``(0, True)``.
+    When unset (or ``auto``), auto-enables ``1024`` MiB ``(1024, False)`` on hosts with >= 12 GiB available RAM.
+    """
+    raw = getattr(args, "conv_cache_mib", None)
+    if raw is None:
+        env_raw = (os.environ.get("YASAKANI_CONV_CACHE_MIB") or "").strip()
+        if not env_raw or env_raw.lower() == "auto":
+            return _auto_conv_cache_mib(host_ram=host_ram), False
+        return _conv_cache_mib(args), True
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        return _auto_conv_cache_mib(host_ram=host_ram), False
+    return _conv_cache_mib(args), True
 
 
 def _turn_line(sched) -> str:
@@ -900,7 +933,10 @@ def _start_parallel(args, pack, eng, fmt, *, check: bool = True):
         args.parallel_planned = 1
         return None
     turn = _turn_settings(args)
-    turn["save_mib"] = _conv_cache_mib(args)
+    if getattr(args, "cmd", None) == "serve":
+        turn["save_mib"], _ = _resolve_serve_conv_cache_mib(args)
+    else:
+        turn["save_mib"] = _conv_cache_mib(args)
     try:
         sched = Scheduler(eng, m, rows=getattr(args, "parallel_rows", 16), max_queue=getattr(args, "max_queue", DEFAULT_MAX_QUEUE),
                           reuse=not getattr(args, "no_slot_reuse", False), **turn)
@@ -1055,7 +1091,7 @@ def cmd_serve(args) -> int:
         raise YasakaniError("--max-queue must be 1 or more")
     default_seed = _serve_default_seed(args)
     _turn_settings(args)                         # a wrong value stops here, before the model loads
-    conv_mib = _conv_cache_mib(args)             # likewise
+    conv_mib, conv_explicit = _resolve_serve_conv_cache_mib(args)  # likewise
     cfg = ServerConfig(host=args.host, port=args.port, api_key=args.api_key, default_max_tokens=args.default_max_tokens,
                        max_tokens_cap=args.max_tokens_cap, prefix_cache_mb=prefix_cache_mb, default_seed=default_seed)
 
@@ -1067,8 +1103,16 @@ def cmd_serve(args) -> int:
             state.sched = sched
         else:
             pack, eng, fmt, runner = _open_stack(args, warm=not args.no_warmup)
-        if sched is None and _conv_cache_unused_note(conv_mib):
-            _say(_conv_cache_unused_note(conv_mib))
+        if sched is None and conv_mib > 0:
+            from .conv_cache import contract_missing
+            if not contract_missing(eng) and bool(getattr(eng, "supports_state", False)):
+                note = _setup_conv_cache(eng, conv_mib)
+                if note:
+                    _say(note)
+            elif conv_explicit:
+                note = _setup_conv_cache(eng, conv_mib) if not contract_missing(eng) else _conv_cache_unused_note(conv_mib)
+                if note:
+                    _say(note)
         cur_cfg.model_id = pack.model_id
         li = getattr(args, "loop_info", None) or {}
         cur_cfg.loop_passes = int(li.get("passes", 1))

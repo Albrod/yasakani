@@ -115,8 +115,8 @@ class ResponseStoreTests(unittest.TestCase):
         self.assertLessEqual(len(store), 16)
 
     def test_byte_limits_oversized_rejection_and_history_pruning(self):
-        self.assertEqual(DEFAULT_STORE_MAX_BYTES, 16 * 1024 * 1024)
-        self.assertEqual(DEFAULT_STORE_ENTRY_BYTES, 4 * 1024 * 1024)
+        self.assertEqual(DEFAULT_STORE_MAX_BYTES, 128 * 1024 * 1024)
+        self.assertEqual(DEFAULT_STORE_ENTRY_BYTES, 40 * 1024 * 1024)
 
         store = ResponseStore(max_entries=16, max_bytes=450, max_entry_bytes=220)
         self.assertTrue(

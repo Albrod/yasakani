@@ -181,9 +181,10 @@ def clean_messages(messages, *, images: bool = False, tool_ids: bool = False, vi
         if vision_parts:
             _check_vision_parts(msg, i, images, vision_problem)
         else:
-            allowed_img_roles = ("user", "tool") if tool_ids else ("user",)
+            allow_tool_img = bool(images or tool_ids)
+            allowed_img_roles = ("user", "tool") if allow_tool_img else ("user",)
             if role not in allowed_img_roles and isinstance(msg["content"], list) and any(p["type"] == "image_url" for p in msg["content"]):
-                raise RequestError("messages[%d]: images are supported only in %s messages" % (i, "user and tool" if tool_ids else "user"))
+                raise RequestError("messages[%d]: images are supported only in %s messages" % (i, "user and tool" if allow_tool_img else "user"))
         if role == "assistant":
             if tool_ids and isinstance(m.get("name"), str) and m["name"]:
                 msg["name"] = m["name"]

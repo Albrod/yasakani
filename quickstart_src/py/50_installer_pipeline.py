@@ -390,8 +390,10 @@ def write_yasakani_env_file(envfile, dll, mdir, vdir, model, env, *, pin=None, l
     if is_linux():
         with open(envfile, "w", encoding="utf-8", newline="\n") as f:
             f.write("#!/usr/bin/env bash\n# Source this in a shell, then run: yasakani chat   (or serve, bench, info ...)\n")
-            f.write('export YASAKANI_DLL="%s"\nexport YASAKANI_MODEL_DIR="%s"\nexport PATH="%s:$PATH"\n'
-                    % (dll, mdir, venv_bin_dir(vdir)))
+            if dll and not os.path.basename(dll).startswith(("libyskn_qwen4", "yskn_qwen4")) and (not q4_env or os.path.isfile(dll)):
+                f.write('export YASAKANI_DLL="%s"\n' % dll)
+            f.write('export YASAKANI_MODEL_DIR="%s"\nexport PATH="%s:$PATH"\n'
+                    % (mdir, venv_bin_dir(vdir)))
             if q4_env:
                 if env.get("YASAKANI_QWEN4_DLL"):
                     f.write('export YASAKANI_QWEN4_DLL="%s"\n' % env["YASAKANI_QWEN4_DLL"])
@@ -556,13 +558,14 @@ class InstallerPipeline:
         self._check_cancel()
         self.sink.on_step(1, 6, "s_engine")
         self.sink.on_progress("engine", 0, 0, percent=5.0, message="Checking engine...")
+        q4_only_so = None
         if req.is_linux or is_linux():
             dll = find_linux_engine_lib(home, qs_dir, prefer_hip=prefer_hip)
             pkg_dir = find_linux_package_dir(home, qs_dir)
             if not os.path.isfile(dll):
                 q4_so = find_qwen4_engine_lib(home, qs_dir=qs_dir, prefer_hip=prefer_hip) if is_qwen4_model_key(model) else None
                 if q4_so and os.path.isfile(q4_so):
-                    dll = q4_so
+                    q4_only_so = q4_so
                 else:
                     raise RuntimeError(ui.t("linux_engine_missing", p=dll))
         else:
@@ -636,8 +639,13 @@ class InstallerPipeline:
             self._save()
 
         env = dict(dl_env)
-        env["YASAKANI_DLL"] = dll
+        if not (req.is_linux or is_linux()) or os.path.isfile(dll):
+            env["YASAKANI_DLL"] = dll
+        elif os.path.basename(env.get("YASAKANI_DLL") or "").startswith(("libyskn_qwen4", "yskn_qwen4")):
+            env.pop("YASAKANI_DLL", None)
         env["YASAKANI_MODEL_DIR"] = mdir
+        if q4_only_so and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+            env["YASAKANI_QWEN4_DLL"] = q4_only_so
         if req.pin:
             env["CUDA_VISIBLE_DEVICES"] = req.pin
 

@@ -299,6 +299,13 @@ class OutputStream:
             return out + self._reason_occ.flush()
         return tail
 
+    def flush_reasoning(self) -> List[Tuple[str, str]]:
+        """Flush pending UTF-8 / OpenCC reasoning state before bridge notices or stage transitions."""
+        if not self.in_reasoning:
+            return []
+        tail = self._flush_reason()
+        return [("reasoning", tail)] if tail else []
+
     def _answer_text(self, text: str, *, final: bool = False) -> str:
         if self._lead:
             text = text.lstrip("\n")

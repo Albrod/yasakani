@@ -45,7 +45,7 @@ from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
 
-from . import anthropic, clairic, grammar, responses, steer, systemone
+from . import anthropic, api_common, clairic, grammar, responses, steer, systemone
 from ._native import YasakaniError
 from .api_common import SamplingAndLimits, SingleToolGate, make_tool_call_id, parse_sampling_and_limits
 from .chat import (IMAGE_PART_TYPES, REASONING_EFFORT_ALIASES, ChatParams, ChatRunner, RequestError, Usage, clean_messages,
@@ -415,16 +415,16 @@ def parse_chat_request(body: dict, cfg: ServerConfig, images: bool = False, *,
         parallel_tool_calls=True if parallel_tc is None else parallel_tc)
 
 
-def seeded_tool_call_id(seed: int, index: int = 0) -> str:
+def seeded_tool_call_id(seed: int, index: int = 0, *, turn_salt: Optional[int] = None) -> str:
     """Deterministic tool-call ID derived from ``seed`` and call ``index``."""
-    return make_tool_call_id("call_", seed, index)
+    return make_tool_call_id("call_", seed, index, turn_salt=turn_salt)
 
 
 def tool_call_json(call: dict, index: Optional[int] = None, *, seed: Optional[int] = None,
-                   call_index: Optional[int] = None) -> dict:
+                   call_index: Optional[int] = None, turn_salt: Optional[int] = None) -> dict:
     """{"name", "arguments"} from the chat runner -> an OpenAI tool call (the arguments as a JSON string)."""
     slot = call_index if call_index is not None else (0 if index is None else index)
-    call_id = make_tool_call_id("call_", seed, slot)
+    call_id = make_tool_call_id("call_", seed, slot, turn_salt=turn_salt)
     d = dict(id=call_id, type="function",
              function=dict(name=call["name"], arguments=json.dumps(call["arguments"], ensure_ascii=False)))
     return d if index is None else dict(index=index, **d)
@@ -1153,6 +1153,7 @@ def make_handler(state: ApiState):
                         pass
 
             single_tool_gate = SingleToolGate(enabled=not params.parallel_tool_calls, on_limit=cancel_active)
+            req_turn_salt = api_common.message_turn_salt(params.messages)
 
             class _ChatResponder:
                 def __init__(self, handler, gate: SingleToolGate):
@@ -1197,7 +1198,7 @@ def make_handler(state: ApiState):
                         return
                     self.start()
                     if kind == "tool_call":
-                        self._chunk(delta={"tool_calls": [tool_call_json(item, self.n_calls, seed=params.seed)]})
+                        self._chunk(delta={"tool_calls": [tool_call_json(item, self.n_calls, seed=params.seed, turn_salt=req_turn_salt)]})
                         self.n_calls += 1
                         self._gate.after_tool_call()
                     else:
@@ -1226,7 +1227,10 @@ def make_handler(state: ApiState):
                         if self.parts["reasoning"]:
                             msg["reasoning_content"] = "".join(self.parts["reasoning"])
                         if self.parts["tool_call"]:
-                            msg["tool_calls"] = [tool_call_json(c, seed=params.seed, call_index=i) for i, c in enumerate(self.parts["tool_call"])]
+                            msg["tool_calls"] = [
+                                tool_call_json(c, seed=params.seed, call_index=i, turn_salt=req_turn_salt)
+                                for i, c in enumerate(self.parts["tool_call"])
+                            ]
                             if not msg["content"]:
                                 msg["content"] = None
                         self.handler._json(200, dict(id=self.cid, object="chat.completion", created=self.created, model=cfg.model_id,
@@ -1250,6 +1254,7 @@ def make_handler(state: ApiState):
                     model=cfg.model_id,
                     prompt_tokens=len(prepared[0]) if prepared is not None else 0,
                     seed=params.seed,
+                    turn_salt=req_turn_salt,
                     omitted_thinking=bool(anthropic_opts.get("omitted_thinking")),
                     single_tool_gate=single_tool_gate,
                     write_lock=write_lock,
@@ -1287,7 +1292,7 @@ def make_handler(state: ApiState):
 
             try:
                 if responder.stream:
-                    if eng is None:
+                    if eng is None and not getattr(responder, "defer_message_start", False):
                         responder.start()
 
                     def emit(kind, item):
@@ -1296,6 +1301,16 @@ def make_handler(state: ApiState):
                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                             trigger_cancel()
                             raise
+
+                    if hasattr(responder, "on_prefill"):
+                        def _emit_on_prefill(pt: int, ct: int) -> None:
+                            try:
+                                responder.on_prefill(pt, ct)
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                trigger_cancel()
+                                raise
+
+                        emit.on_prefill = _emit_on_prefill  # type: ignore[attr-defined]
 
                     def _keepalive_tick(stop_ev: threading.Event) -> Optional[float]:
                         ka_iv = float(SSE_KEEPALIVE_INTERVAL_S)

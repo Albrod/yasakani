@@ -115,8 +115,13 @@ def vision_mib(args, pack: ink.Ink2Pack) -> float:
 
 
 def draft_options(args):
-    """(mode, depth) of --draft / --draft-depth, else $YASAKANI_DRAFT / $YASAKANI_DRAFT_DEPTH; a wrong value fails here."""
-    return ink.draft_mode_of(getattr(args, "draft", None)), ink.draft_depth_of(getattr(args, "draft_depth", None))
+    """(mode, depth) of --draft / --no-draft / --draft-depth, else $YASAKANI_DRAFT / $YASAKANI_DRAFT_DEPTH; a wrong value fails here."""
+    raw_draft = getattr(args, "draft", None)
+    if getattr(args, "no_draft", False):
+        if raw_draft is not None and str(raw_draft).strip().lower() not in ("", "off"):
+            raise YasakaniError("cannot combine --no-draft with --draft %s" % raw_draft)
+        raw_draft = "off"
+    return ink.draft_mode_of(raw_draft), ink.draft_depth_of(getattr(args, "draft_depth", None))
 
 
 def open_stack(args, warm: bool = True, images: bool = False, image_option: bool = False):
@@ -641,11 +646,13 @@ def cmd_chat(args) -> int:
 
 # ---- serve ------------------------------------------------------------------------------------------------------------------------
 def cmd_serve(args) -> int:
-    from .cli import _serve_default_seed
+    from .cli import _conv_cache_unused_note, _resolve_serve_conv_cache_mib, _serve_default_seed, _setup_conv_cache
+    from .conv_cache import contract_missing
     from .server import ServerConfig
     refuse_unsupported(args)
     default_seed = _serve_default_seed(args)
     _, prefix_cache_mb = cli_common.validate_serve_args(args)
+    conv_mib, conv_explicit = _resolve_serve_conv_cache_mib(args)
     args.ink2_images = True
     vision_options(args)                         # wrong image options fail before the server starts
     pack = ink.Ink2Pack.load(args.model_dir_path)
@@ -661,6 +668,15 @@ def cmd_serve(args) -> int:
     def _setup(_state, cur_cfg, base: str):
         _pack, eng, _fmt, runner = open_stack(args, warm=not args.no_warmup, images=True)
         cur_cfg.vision_problem = getattr(eng, "vision_problem", "") or ""
+        if conv_mib > 0:
+            if not contract_missing(eng) and bool(getattr(eng, "supports_state", False)):
+                note = _setup_conv_cache(eng, conv_mib)
+                if note:
+                    _say(note)
+            elif conv_explicit:
+                note = _setup_conv_cache(eng, conv_mib) if not contract_missing(eng) else _conv_cache_unused_note(conv_mib)
+                if note:
+                    _say(note)
         ready = [
             "ready: OpenAI-compatible API at %s/v1   (model id %r%s; one request at a time, text, tool calls%s)"
             % (base, cur_cfg.model_id, ", API key required" if cur_cfg.api_key else "",

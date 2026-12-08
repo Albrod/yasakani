@@ -10,6 +10,7 @@ state machine that supports both ``batch_poll`` (Engine / ScheduledEngine) and
 from __future__ import annotations
 
 from enum import IntEnum
+import dataclasses
 import threading
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
@@ -47,6 +48,53 @@ class TurnState(IntEnum):
     S10_FLUSH = 10                  # stream.flush -> stopf.flush -> toolf.flush + fallback check
     S11_FINALIZE = 11               # Usage finalization + finally: vision unload + end_logits() cleanup
     S12_DONE = 12                   # terminal state: return Usage
+
+
+def _extract_forced_tool_name(tool_choice: Any) -> Optional[str]:
+    if isinstance(tool_choice, dict):
+        if tool_choice.get("type") == "function" and isinstance(tool_choice.get("function"), dict):
+            nm = tool_choice["function"].get("name")
+            if isinstance(nm, str) and nm:
+                return nm
+            raise RequestError("tool_choice of the type function needs function.name (a non-empty string)")
+        if tool_choice.get("type") in ("tool", "function") and isinstance(tool_choice.get("name"), str) and tool_choice["name"]:
+            return tool_choice["name"]
+    return None
+
+
+def _normalize_tool_choice_params(params: ChatParams) -> ChatParams:
+    """Normalize dict ``tool_choice`` (e.g. ``{"type": "function", "function": {"name": ...}}``) on direct ``ChatParams``."""
+    tc: Any = getattr(params, "tool_choice", None)
+    if tc is None or tc in ("auto", "required"):
+        return params
+    if tc == "none" or (isinstance(tc, dict) and tc.get("type") == "none"):
+        return dataclasses.replace(params, tools=None, tool_choice=None)
+    forced = _extract_forced_tool_name(tc)
+    if forced is not None:
+        if not params.tools:
+            raise RequestError(f"tool_choice {forced!r} needs tools")
+        matched = [t for t in params.tools if ((t.get("function") or t).get("name") == forced)]
+        if not matched:
+            raise RequestError(f"tool_choice names a function that is not in tools: {forced!r}")
+        return dataclasses.replace(params, tools=matched, tool_choice="required")
+    if isinstance(tc, dict) and tc.get("type") in ("any", "required"):
+        if not params.tools:
+            raise RequestError("tool_choice 'required' needs tools")
+        return dataclasses.replace(params, tool_choice="required")
+    return params
+
+
+def _call_prefill_logits(
+    adapter: EngineAdapter,
+    prompt_ids: np.ndarray,
+    *,
+    reset: bool = True,
+    visual: Any = None,
+) -> np.ndarray:
+    try:
+        return adapter.prefill_logits(prompt_ids, reset=reset, visual=visual)
+    except TypeError:
+        return adapter.prefill_logits(prompt_ids, reset=reset)
 
 
 def _note_parallel(usage: Usage, res: BatchGenResult) -> None:
@@ -187,11 +235,13 @@ class TurnOrchestrator:
 
     def prepare(self, params: ChatParams) -> PreparedTurn:
         """Prepare messages, tools, thinking controls, and vision payloads via the active dialect."""
-        return self.dialect.prepare_turn(params, vision=self.vision, max_ctx=self.adapter.max_ctx)
+        norm_params = _normalize_tool_choice_params(params)
+        return self.dialect.prepare_turn(norm_params, vision=self.vision, max_ctx=self.adapter.max_ctx)
 
     def prepare_checked(self, params: ChatParams) -> PreparedTurn:
         """Run :meth:`prepare` and enforce context length & output room bounds."""
-        prepared = self.prepare(params)
+        norm_params = _normalize_tool_choice_params(params)
+        prepared = self.prepare(norm_params)
         max_ctx = int(self.adapter.max_ctx)
         n_prompt = int(len(prepared.prompt_ids))
         usable = max_ctx - self.context_margin
@@ -397,6 +447,31 @@ class TurnOrchestrator:
                             raise
 
         # ---- Turn-local state shared across S0..S12 ----
+        params = _normalize_tool_choice_params(params)
+        orig_emit = emit
+        on_prefill_cb = getattr(orig_emit, "on_prefill", None)
+        prefill_notified = [False]
+        emitted_content_parts: List[str] = []
+        emitted_tool_calls: List[dict] = []
+
+        def _notify_prefill(pt: int, ct: int) -> None:
+            if prefill_notified[0]:
+                return
+            prefill_notified[0] = True
+            if callable(on_prefill_cb):
+                pt_clamped = max(0, int(pt))
+                ct_clamped = min(max(0, int(ct)), pt_clamped)
+                on_prefill_cb(pt_clamped, ct_clamped)
+
+        def _tracked_emit(kind: str, payload: Any) -> None:
+            if kind == "content" and isinstance(payload, str):
+                emitted_content_parts.append(payload)
+            elif kind == "tool_call" and isinstance(payload, dict):
+                emitted_tool_calls.append(payload)
+            orig_emit(kind, payload)
+
+        emit = _tracked_emit
+
         usage = Usage()
         max_new = max(1, int(params.max_tokens))
         seed = params.seed if params.seed is not None else self.next_seed()
@@ -628,10 +703,11 @@ class TurnOrchestrator:
                     usage.prefill_ms += pre_ms
                     if usage.prompt_ms == 0.0:
                         usage.prompt_ms = pre_ms
-                        usage.cached_tokens = int(pre_res.cached_tokens)
+                        usage.cached_tokens = min(max(0, int(pre_res.cached_tokens)), usage.prompt_tokens)
                         usage.snap_mode = int(pre_res.snap_mode)
                     if pre_res.vision_stats:
                         usage.vision = dict(pre_res.vision_stats)
+                    _notify_prefill(usage.prompt_tokens, usage.cached_tokens)
                     t_gen0 = self.clock()
 
                     if init_constraint is not None and init_constraint.forced_ids:
@@ -718,6 +794,9 @@ class TurnOrchestrator:
                         th_dec_box: List[TokenDecision] = [TokenDecision(TokenAction.CONTINUE)]
 
                         def on_th_tokens(ids_chunk: np.ndarray) -> None:
+                            live_ct = getattr(getattr(adapter, "raw_engine", None), "_live_cached_tokens", None)
+                            if isinstance(live_ct, int):
+                                _notify_prefill(usage.prompt_tokens, live_ct)
                             arr = np.asarray(ids_chunk, dtype=np.int32).ravel()
                             # Stop before anything past think_end_id
                             if think_end_id >= 0:
@@ -739,8 +818,9 @@ class TurnOrchestrator:
                             adapter.clear_cancel()
                         elif r1.finish == "cancelled" or self._is_cancelled(adapter, cancel_cb):
                             cancelled = True
-                        usage.cached_tokens = r1.cached_tokens
+                        usage.cached_tokens = min(max(0, int(r1.cached_tokens)), usage.prompt_tokens)
                         usage.snap_mode = r1.snap_mode
+                        _notify_prefill(usage.prompt_tokens, usage.cached_tokens)
                         usage.passes += r1.passes
                         usage.prefill_ms += r1.prefill_ms
                         if usage.prompt_ms == 0.0:
@@ -801,6 +881,9 @@ class TurnOrchestrator:
                         internal_cancel_s1 = [False]
 
                         def on_tok_s1(ids_chunk: np.ndarray) -> None:
+                            live_ct = getattr(getattr(adapter, "raw_engine", None), "_live_cached_tokens", None)
+                            if isinstance(live_ct, int):
+                                _notify_prefill(usage.prompt_tokens, live_ct)
                             d = pipeline.consume_batch(ids_chunk)
                             dec_last[0] = d
                             if cur_state == TurnState.S3_THINK_FREE and (
@@ -819,7 +902,9 @@ class TurnOrchestrator:
                         out_ids = np.asarray(r1.ids, dtype=np.int32).ravel()
                         dec_fin = pipeline.consume_batch(out_ids)
                         finish = r1.finish
-                        usage.cached_tokens, usage.snap_mode = r1.cached_tokens, r1.snap_mode
+                        usage.cached_tokens = min(max(0, int(r1.cached_tokens)), usage.prompt_tokens)
+                        usage.snap_mode = r1.snap_mode
+                        _notify_prefill(usage.prompt_tokens, usage.cached_tokens)
                         usage.passes, usage.prefill_ms, usage.gen_ms = r1.passes, r1.prefill_ms, r1.gen_ms
                         usage.prompt_ms = r1.prefill_ms
                         usage.draft_n, usage.draft_n_accepted = r1.draft_n, r1.draft_n_accepted
@@ -1270,6 +1355,7 @@ class TurnOrchestrator:
                     pending_bridge_action = None
                     pending_bridge_hit = None
                     loop_cut_reasoning = True
+                    pipeline.flush_reasoning()
 
                     strategy = self.dialect.bridge_strategy
                     if strategy == "none":
@@ -1423,12 +1509,30 @@ class TurnOrchestrator:
 
                     adapter.clear_cancel()
                     t0 = self.clock()
-                    logits = adapter.prefill_logits(constrained_prefix, reset=True)
+                    logits = _call_prefill_logits(
+                        adapter,
+                        constrained_prefix,
+                        reset=bool(is_batch),
+                        visual=prep.visual,
+                    )
                     logits_active = True
                     pre_ms = (self.clock() - t0) * 1000.0
                     usage.prefill_ms += pre_ms
                     if not had_think_stage and usage.prompt_ms == 0.0:
                         usage.prompt_ms = pre_ms
+                    if not had_think_stage:
+                        last_pre = getattr(adapter, "_last_prefill_res", None)
+                        if last_pre is not None:
+                            usage.cached_tokens = min(max(0, int(last_pre.cached_tokens)), usage.prompt_tokens)
+                            usage.snap_mode = int(last_pre.snap_mode)
+                            if last_pre.vision_stats and usage.vision is None:
+                                usage.vision = dict(last_pre.vision_stats)
+                        else:
+                            live_ct = getattr(getattr(adapter, "raw_engine", None), "_live_cached_tokens", None)
+                            if isinstance(live_ct, int):
+                                usage.cached_tokens = min(max(0, int(live_ct)), usage.prompt_tokens)
+                                usage.snap_mode = 1 if usage.cached_tokens > 0 else 0
+                        _notify_prefill(usage.prompt_tokens, usage.cached_tokens)
 
                     # Gemma 4 step-0 think_start opportunity (when enable_thinking=True starts outside <|channel>)
                     first_tok: Optional[int] = None
@@ -1470,6 +1574,8 @@ class TurnOrchestrator:
                                 continue
                             first_tok = tok0
 
+                    if pipeline is not None:
+                        pipeline.flush_reasoning()
                     ans_stream = self.dialect.create_output_stream(
                         prep, params, eos_ids=eos_ids, force_answer_mode=True
                     )
@@ -1639,7 +1745,12 @@ class TurnOrchestrator:
 
                     adapter.clear_cancel()
                     t0 = self.clock()
-                    logits = adapter.prefill_logits(fb_seq, reset=True)
+                    logits = _call_prefill_logits(
+                        adapter,
+                        fb_seq,
+                        reset=bool(is_batch),
+                        visual=prep.visual,
+                    )
                     logits_active = True
                     pre_ms = (self.clock() - t0) * 1000.0
                     # For batch_poll C stubs returning dummy all-zero logits, keep buffered plain text.
@@ -1734,12 +1845,16 @@ class TurnOrchestrator:
                         pipeline.buffered_answer.clear()
                         usage.tool_calls = fb_pipe.tool_calls
                         fallback_succeeded = True
+                        fb_committed_ids = np.concatenate(
+                            [fb_seq[int(prompt.size) :], fb_pipe.generated_ids]
+                        ).astype(np.int32)
                         usage.completion_tokens = max(
                             fb_prior_gen + len(forced_open_ids) + fb_pipe.gen_len,
                             usage.reasoning_tokens,
                         )
                         finish = "tool_calls"
                     else:
+                        fb_committed_ids = None
                         pipeline.flush_buffered_answer()
                     transition(TurnState.S11_FINALIZE)
                     continue
@@ -1749,8 +1864,10 @@ class TurnOrchestrator:
                 # =====================================================================
                 if cur_state == TurnState.S11_FINALIZE:
                     if pipeline is not None and stream is not None and prep is not None:
+                        committed_gen_ids: Optional[np.ndarray] = None
                         if fallback_succeeded:
                             usage.finish = "tool_calls"
+                            committed_gen_ids = locals().get("fb_committed_ids")
                         elif constrained_mode_ran:
                             usage.completion_tokens = prior_gen_tokens + constrained_gen_len
                             usage.finish = "stop" if (finish == "stop" or stop_filter.hit) else "length"
@@ -1758,6 +1875,28 @@ class TurnOrchestrator:
                                 usage.finish = "tool_calls"
                             elif stop_filter.hit:
                                 usage.stop_sequence = stop_filter.hit_sequence
+                            c_gen = pipeline.generated_ids
+                            if not is_batch and stop_filter.hit:
+                                commit_fn = getattr(self.dialect, "committed_prefix_tokens", None)
+                                if callable(commit_fn):
+                                    n_c_keep = int(
+                                        commit_fn(
+                                            c_gen,
+                                            False,
+                                            eos_ids,
+                                            stops=params.stop,
+                                            tools=None,
+                                            single_tool_only=False,
+                                            kept_content_len=sum(len(s) for s in emitted_content_parts),
+                                        )
+                                    )
+                                    c_gen = c_gen[:n_c_keep]
+                                    target_c_pos = int(constrained_prefix.size) + n_c_keep
+                                    if adapter.fed_len > target_c_pos:
+                                        adapter.truncate(target_c_pos)
+                            committed_gen_ids = np.concatenate(
+                                [constrained_prefix[int(prompt.size) :], c_gen]
+                            ).astype(np.int32)
                         else:
                             out_ids = pipeline.generated_ids
                             if is_batch and stop_filter.hit and stage2_extra_tokens == 0:
@@ -1766,6 +1905,37 @@ class TurnOrchestrator:
                                 )
                             else:
                                 n_out = int(out_ids.size)
+
+                            n_committed = int(out_ids.size)
+                            if not is_batch and (stop_filter.hit or pipeline.single_tool_stop):
+                                commit_fn = getattr(self.dialect, "committed_prefix_tokens", None)
+                                if callable(commit_fn):
+                                    n_committed = int(
+                                        commit_fn(
+                                            out_ids,
+                                            prep.in_reasoning,
+                                            eos_ids,
+                                            stops=params.stop if stop_filter.hit else (),
+                                            tools=params.tools,
+                                            single_tool_only=bool(pipeline.single_tool_stop),
+                                            kept_content_len=(
+                                                sum(len(s) for s in emitted_content_parts)
+                                                if stop_filter.hit
+                                                else None
+                                            ),
+                                        )
+                                    )
+                                elif stop_filter.hit:
+                                    n_committed = int(
+                                        self.dialect.stop_prefix_tokens(
+                                            out_ids, prep.in_reasoning, eos_ids, params.stop
+                                        )
+                                    )
+                                target_pos = int(prompt.size) + n_committed
+                                if adapter.fed_len > target_pos:
+                                    adapter.truncate(target_pos)
+                            committed_gen_ids = out_ids[:n_committed]
+
                             if usage.reasoning_tokens == 0:
                                 usage.reasoning_tokens = _stream_reasoning_tokens(stream, n_out)
                             extra_toks = stage2_extra_tokens or int((usage.loop_guard or {}).get("extra_tokens", 0))
@@ -1780,6 +1950,16 @@ class TurnOrchestrator:
                             elif stop_filter.hit and usage.finish == "stop":
                                 usage.stop_sequence = stop_filter.hit_sequence
 
+                        if not cancelled and committed_gen_ids is not None:
+                            rec_fn = getattr(self.dialect, "record_committed_turn", None)
+                            if callable(rec_fn):
+                                rec_fn(
+                                    prep=prep,
+                                    gen_ids=committed_gen_ids,
+                                    content="".join(emitted_content_parts),
+                                    tool_calls=emitted_tool_calls,
+                                )
+
                         tel = self.draft_policy.telemetry(usage.completion_tokens, usage.passes)
                         if tel is not None:
                             usage.spec = tel
@@ -1788,6 +1968,7 @@ class TurnOrchestrator:
                         usage.completion_tokens = 0
                         usage.finish = "stop"
 
+                    usage.cached_tokens = min(max(0, int(usage.cached_tokens)), max(0, int(usage.prompt_tokens)))
                     cleanup_resources()
                     transition(TurnState.S12_DONE)
                     continue

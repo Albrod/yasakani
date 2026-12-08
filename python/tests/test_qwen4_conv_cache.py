@@ -295,8 +295,8 @@ class TestQwen4ConvCache(unittest.TestCase):
             eng.read_prompt(P)
             eng.read_prompt(B)                                 # P saved
             eng.read_prompt(X)                                 # P restored and grown to X; B saved
-            eng.read_prompt(P + [77])                          # X saved while P (the candidate) is protected
-            self.assertEqual([len(t) for t in cache.saved_tokens() if tuple(t[:5]) == tuple(P)], [5, 8])
+            eng.read_prompt(P + [77])                          # X saved while P (the candidate) is protected (and promoted to MRU)
+            self.assertEqual(sorted(len(t) for t in cache.saved_tokens() if tuple(t[:5]) == tuple(P)), [5, 8])
             nxt, cached = eng.read_prompt(X + [1])
             self.assertEqual((nxt, cached), (_alone(X + [1]), 8))
 

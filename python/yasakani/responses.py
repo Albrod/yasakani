@@ -18,12 +18,12 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .api_common import SingleToolGate, make_tool_call_id, parse_sampling_and_limits
+from .api_common import SingleToolGate, make_tool_call_id, message_turn_salt, parse_sampling_and_limits
 from .chat import ChatParams, RequestError, Usage
 
 DEFAULT_STORE_ENTRIES = 256
-DEFAULT_STORE_MAX_BYTES = 16 * 1024 * 1024
-DEFAULT_STORE_ENTRY_BYTES = 4 * 1024 * 1024
+DEFAULT_STORE_MAX_BYTES = 128 * 1024 * 1024
+DEFAULT_STORE_ENTRY_BYTES = 40 * 1024 * 1024
 _REASONING_EFFORTS = ("none", "off", "minimal", "low", "medium", "high", "xhigh")
 _REASONING_SUMMARIES = ("auto", "concise", "detailed")
 _TEXT_PART_TYPES = ("input_text", "output_text", "text")
@@ -90,6 +90,11 @@ class ResponseStore:
         hist_bytes = json.dumps(pruned_history, ensure_ascii=False).encode("utf-8")
         entry_bytes = len(resp_bytes) + len(hist_bytes)
         if len(hist_bytes) > self.max_entry_bytes or entry_bytes > self.max_entry_bytes or entry_bytes > self.max_bytes:
+            compacted, changed = _compact_data_image_history(pruned_history)
+            if changed:
+                hist_bytes = json.dumps(compacted, ensure_ascii=False).encode("utf-8")
+                entry_bytes = len(resp_bytes) + len(hist_bytes)
+        if len(hist_bytes) > self.max_entry_bytes or entry_bytes > self.max_entry_bytes or entry_bytes > self.max_bytes:
             return False
         with self._lock:
             old = self._entries.get(rid)
@@ -139,6 +144,7 @@ class ResponsesContext:
     seed: Optional[int]
     temperature: float
     top_p: float
+    turn_salt: int = 0
 
 
 def parse_response_id(path: str) -> Optional[str]:
@@ -152,9 +158,9 @@ def parse_response_id(path: str) -> Optional[str]:
     return rid
 
 
-def make_call_id(seed: Optional[int], index: int) -> str:
+def make_call_id(seed: Optional[int], index: int, *, turn_salt: Optional[int] = None) -> str:
     """Return a deterministic ``call_<sha256>`` when ``seed`` is fixed, else random ``call_<uuid>``."""
-    return make_tool_call_id("call_", seed, index)
+    return make_tool_call_id("call_", seed, index, turn_salt=turn_salt)
 
 
 def _extract_text(value: Any, allowed_types: Tuple[str, ...] = _TEXT_PART_TYPES) -> str:
@@ -275,6 +281,47 @@ def _sanitize_history_item(item: dict) -> Optional[dict]:
         _, clean_c = _convert_and_sanitize_content(raw_out)
         return {"type": "function_call_output", "call_id": call_id, "output": clean_c}
     raise RequestError("unsupported input item type %r" % (kind,))
+
+
+def _compact_data_image_parts(content: Any) -> Tuple[Any, bool]:
+    if not isinstance(content, list):
+        return content, False
+    out: List[dict] = []
+    changed = False
+    for p in content:
+        if isinstance(p, dict) and p.get("type") in _IMAGE_PART_TYPES:
+            raw_url = p.get("image_url")
+            url_s = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
+            if isinstance(url_s, str) and url_s.startswith("data:image/"):
+                out.append({"type": "input_text", "text": "[image]"})
+                changed = True
+                continue
+        out.append(p)
+    return (out if changed else content), changed
+
+
+def _compact_data_image_history(history_items: Sequence[dict]) -> Tuple[List[dict], bool]:
+    """Strip bulky ``data:image/...;base64`` payloads when an entry exceeds ``max_entry_bytes``."""
+    out: List[dict] = []
+    any_changed = False
+    for item in history_items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type", "message")
+        if kind == "message":
+            comp_c, ch = _compact_data_image_parts(item.get("content"))
+            if ch:
+                any_changed = True
+                out.append({**item, "content": comp_c})
+                continue
+        elif kind == "function_call_output":
+            comp_o, ch = _compact_data_image_parts(item.get("output"))
+            if ch:
+                any_changed = True
+                out.append({**item, "output": comp_o})
+                continue
+        out.append(item)
+    return out, any_changed
 
 
 def _prune_history_items(history_items: Sequence[dict]) -> List[dict]:
@@ -613,17 +660,21 @@ def parse_request(
 
     previous_id = body.get("previous_response_id")
     previous_items: List[dict] = []
+    prev_instructions: Optional[str] = None
     if previous_id is not None:
         if not isinstance(previous_id, str) or not previous_id:
             raise RequestError("previous_response_id must be a non-empty string")
         prev = store.get_with_history(previous_id)
         if prev is None:
             raise ResponseNotFoundError("previous response not found", code="previous_response_not_found")
-        _, previous_items = prev
+        prev_resp, previous_items = prev
+        if isinstance(prev_resp.get("instructions"), str):
+            prev_instructions = prev_resp["instructions"]
 
     new_items = canonical_input(body.get("input"))
     combined_items = [*previous_items, *new_items]
-    instructions = body.get("instructions")
+    raw_instructions = body.get("instructions")
+    instructions = prev_instructions if ("instructions" not in body or raw_instructions is None) else raw_instructions
     messages, clean_items = _normalize_input_with_history(instructions, combined_items)
 
     chat_tools, tools_echo = _translate_tools(body.get("tools"))
@@ -676,6 +727,7 @@ def parse_request(
         seed=params.seed,
         temperature=params.temperature,
         top_p=params.top_p,
+        turn_salt=message_turn_salt(params.messages),
     )
     return params, ctx
 
@@ -925,7 +977,7 @@ class ResponsesResponder:
             self._close_active_locked("completed")
             idx = len(self._output)
             item_id = self._item_id("fc", idx)
-            call_id = make_call_id(self._ctx.seed, self._call_idx)
+            call_id = make_call_id(self._ctx.seed, self._call_idx, turn_salt=self._ctx.turn_salt)
             self._call_idx += 1
             name = item["name"]
             args_str = json.dumps(item["arguments"], ensure_ascii=False)

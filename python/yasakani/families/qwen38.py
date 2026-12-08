@@ -297,7 +297,8 @@ class LibYsknEngineAdapter:
             stats=dict(getattr(r, "stats", None) or {}),
         )
 
-    def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True) -> np.ndarray:
+    def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True, visual: Any = None) -> np.ndarray:
+        _ = visual
         return self._engine.prefill_logits(prompt_ids, reset=reset)
 
     def step_logits(self, token_id: int) -> np.ndarray:

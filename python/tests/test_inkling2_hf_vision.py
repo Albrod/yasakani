@@ -116,12 +116,16 @@ class Inkling2VisionSplitTests(unittest.TestCase):
         self.assertEqual(msgs[0]["content"][1]["type"], "image_url")
 
     def test_split_images_default_keeps_qwen_marker_behavior(self):
-        msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:1"}}]}]
+        msgs = [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:1"}}]},
+            {"role": "tool", "content": [{"type": "image_url", "image_url": {"url": "data:2"}}]},
+        ]
         out, sources = split_images(msgs)
-        self.assertEqual(sources, ["data:1"])
+        self.assertEqual(sources, ["data:1", "data:2"])
         self.assertEqual(out[0]["content"], [{"type": "text", "text": MARKER}])
+        self.assertEqual(out[1]["content"], [{"type": "text", "text": MARKER}])
         with self.assertRaises(RequestError):
-            split_images([{"role": "tool", "content": [{"type": "image_url", "image_url": {"url": "data:1"}}]}])
+            split_images([{"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "data:1"}}]}])
 
     def test_split_images_rejects_assistant_and_too_many(self):
         with self.assertRaises(RequestError):

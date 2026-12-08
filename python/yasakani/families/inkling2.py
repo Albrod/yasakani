@@ -171,6 +171,7 @@ class Inkling2BlockStream:
         pin_names: Sequence[str] = (),
         allow_malformed_fallback: Optional[bool] = None,
         opencc: Any = None,
+        convert_answer: bool = True,
     ) -> None:
         self.fmt = fmt
         self.stream_mode: Literal["pack", "hf"] = mode
@@ -225,10 +226,17 @@ class Inkling2BlockStream:
             from ..opencc_filter import OpenCCStreamFilter
 
             self._reason_occ: Any = OpenCCStreamFilter(conv)
-            self._content_occ: Any = OpenCCStreamFilter(conv)
+            self._content_occ: Any = OpenCCStreamFilter(conv) if convert_answer else None
         else:
             self._reason_occ = None
             self._content_occ = None
+
+    def flush_reasoning(self) -> List[Tuple[str, Any]]:
+        """Flush pending UTF-8 / OpenCC reasoning state before bridge notices or stage transitions."""
+        out: List[Tuple[str, Any]] = []
+        if self.mode == "reasoning":
+            self._emit_text(out, "reasoning", self.dec.flush(), final=True)
+        return out
 
     @property
     def n(self) -> int:
@@ -540,6 +548,19 @@ class Ink2WinEngineAdapter:
     def visual_context(self, visual: Any) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
+    @staticmethod
+    def _prompt_input(prompt_ids: np.ndarray, visual: Any) -> Any:
+        ids_list = [int(x) for x in np.asarray(prompt_ids, dtype=np.int32).ravel().tolist()]
+        if isinstance(visual, PromptIds) and getattr(visual, "images", None):
+            if len(ids_list) >= len(visual) and ids_list[: len(visual)] == list(visual):
+                if len(ids_list) == len(visual):
+                    return visual
+                ext = PromptIds(ids_list)
+                ext.images = visual.images
+                ext.image_tokens = visual.image_tokens
+                return ext
+        return ids_list
+
     def prefill(
         self,
         prompt_ids: np.ndarray,
@@ -547,16 +568,18 @@ class Ink2WinEngineAdapter:
         visual: Any = None,
         want_logits: bool = False,
     ) -> PrefillResult:
-        inp: Any = visual if isinstance(visual, PromptIds) else prompt_ids.tolist()
+        inp: Any = self._prompt_input(prompt_ids, visual)
         logits, cached = self._engine.read_prompt(inp)
         vstats = dict(getattr(self._engine, "last_vision", None) or {}) if getattr(inp, "images", None) else None
-        return PrefillResult(
+        res = PrefillResult(
             first_token=None,
             first_logits=logits,
             cached_tokens=int(cached),
             snap_mode=1 if int(cached) > 0 else 0,
             vision_stats=vstats,
         )
+        self._last_prefill_res = res
+        return res
 
     def step_token(
         self,
@@ -614,10 +637,19 @@ class Ink2WinEngineAdapter:
     ) -> BatchGenResult:
         raise NotImplementedError("Ink2WinEngineAdapter runs in token_step execution mode")
 
-    def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True) -> np.ndarray:
-        if reset:
+    def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True, visual: Any = None) -> np.ndarray:
+        if reset and visual is None:
             self._engine.reset()
-        logits, _ = self._engine.read_prompt(prompt_ids.tolist())
+        inp: Any = self._prompt_input(prompt_ids, visual)
+        logits, cached = self._engine.read_prompt(inp)
+        vstats = dict(getattr(self._engine, "last_vision", None) or {}) if getattr(inp, "images", None) else None
+        self._last_prefill_res = PrefillResult(
+            first_token=None,
+            first_logits=logits,
+            cached_tokens=int(cached),
+            snap_mode=1 if int(cached) > 0 else 0,
+            vision_stats=vstats,
+        )
         return logits
 
     def step_logits(self, token_id: int) -> np.ndarray:
@@ -1018,12 +1050,28 @@ class Inkling2Dialect:
                     legacy_tuple=(ids_list, bool(in_answer)),
                 )
             call: Optional[str] = None
-            if params.tool_choice == "required":
-                call = params.tools[0]["function"]["name"] if len(params.tools) == 1 else ""
+            offered_tools = list(params.tools)
+            tc_raw: Any = params.tool_choice
+            forced_name: Optional[str] = None
+            if isinstance(tc_raw, dict):
+                if tc_raw.get("type") == "function" and isinstance(tc_raw.get("function"), dict):
+                    fn_nm = tc_raw["function"].get("name")
+                    if isinstance(fn_nm, str) and fn_nm:
+                        forced_name = fn_nm
+                elif tc_raw.get("type") in ("tool", "function") and isinstance(tc_raw.get("name"), str) and tc_raw["name"]:
+                    forced_name = tc_raw["name"]
+            if forced_name is not None:
+                matched = [t for t in offered_tools if ((t.get("function") or t).get("name") == forced_name)]
+                if not matched:
+                    raise RequestError(f"tool_choice names a function that is not in tools: {forced_name!r}")
+                offered_tools = matched
+                call = forced_name
+            elif tc_raw == "required" or (isinstance(tc_raw, dict) and tc_raw.get("type") in ("any", "required")):
+                call = offered_tools[0]["function"]["name"] if len(offered_tools) == 1 else ""
             ids_list, start_mode, ban_first = self.fmt.tool_prompt(
-                clean_msgs, params.tools, params.template_kwargs, call
+                clean_msgs, offered_tools, params.template_kwargs, call
             )
-            trie = self.fmt.name_trie(params.tools) if call == "" else None
+            trie = self.fmt.name_trie(offered_tools) if call == "" else None
             plan = {"call": call, "ban_first": ban_first, "trie": trie}
             arr = np.ascontiguousarray(np.asarray(ids_list, dtype=np.int32).ravel())
             return PreparedTurn(
@@ -1047,6 +1095,9 @@ class Inkling2Dialect:
         force_answer_mode: bool = False,
         strip_g4_header: Optional[bool] = None,
     ) -> Inkling2BlockStream:
+        from ..opencc_filter import should_convert_answer
+
+        conv_ans = should_convert_answer(params)
         if self.mode == "hf":
             return Inkling2BlockStream(
                 self.fmt,
@@ -1054,6 +1105,7 @@ class Inkling2Dialect:
                 hidden_ids=eos_ids,
                 tools=bool(params.tools),
                 start="content" if force_answer_mode else "head",
+                convert_answer=conv_ans,
             )
         plan = prepared.tool_plan
         if plan is None:
@@ -1064,6 +1116,7 @@ class Inkling2Dialect:
                 hidden_ids=eos_ids,
                 tools=False,
                 start=start,
+                convert_answer=conv_ans,
             )
         pin_names = [t["function"]["name"] for t in (params.tools or ())] if plan.get("call") is not None else ()
         return Inkling2BlockStream(
@@ -1074,6 +1127,7 @@ class Inkling2Dialect:
             start="content" if force_answer_mode else prepared.start_mode,
             call_name=plan.get("call") or "",
             pin_names=pin_names,
+            convert_answer=conv_ans,
         )
 
     def create_tool_filter(self, params: ChatParams) -> Optional[Any]:

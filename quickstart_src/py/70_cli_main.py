@@ -297,6 +297,7 @@ def main(argv=None):
     # 3. engine
     ui.step(3, n, "s_engine")
     edir = os.path.join(home, "engine")
+    q4_only_so = None
     if is_linux():
         dll = find_linux_engine_lib(home, qs_dir, prefer_hip=is_rocm)
         pkg_dir = find_linux_package_dir(home, qs_dir)
@@ -305,7 +306,7 @@ def main(argv=None):
         elif is_qwen4_model_dir(mdir) or is_qwen4_model_key(model):
             q4_so = find_qwen4_engine_lib(home, qs_dir=qs_dir, prefer_hip=is_rocm)
             if q4_so and os.path.isfile(q4_so):
-                dll = q4_so
+                q4_only_so = q4_so
                 ui.say("engine_have")
             else:
                 ui.say("linux_engine_missing", p=dll)
@@ -374,9 +375,14 @@ def main(argv=None):
         save_state(state_path, st)
 
     env = prepare_download_env(os.environ, storage_dir)
-    env["YASAKANI_DLL"] = dll
+    if not is_linux() or os.path.isfile(dll):
+        env["YASAKANI_DLL"] = dll
+    elif os.path.basename(env.get("YASAKANI_DLL") or "").startswith(("libyskn_qwen4", "yskn_qwen4")):
+        env.pop("YASAKANI_DLL", None)
     env["YASAKANI_MODEL_DIR"] = mdir
-    if (is_qwen4_model_dir(mdir) or is_qwen4_model_key(model)) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+    if q4_only_so and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
+        env["YASAKANI_QWEN4_DLL"] = q4_only_so
+    elif (is_qwen4_model_dir(mdir) or is_qwen4_model_key(model)) and not (env.get("YASAKANI_QWEN4_DLL") or "").strip():
         q4_lib = find_qwen4_engine_lib(home, dll=dll, qs_dir=qs_dir, environ=env, prefer_hip=is_rocm)
         if q4_lib:
             env["YASAKANI_QWEN4_DLL"] = q4_lib

@@ -43,11 +43,13 @@ PLE_AUTO: int = 0
 PLE_FP8_PINNED: int = 1
 PLE_Q4_PINNED: int = 2
 PLE_MMAP: int = 3
+PLE_VRAM: int = 4
 PLE_MODE_NAMES: Dict[int, str] = {
     PLE_AUTO: "auto",
     PLE_FP8_PINNED: "fp8_pinned",
     PLE_Q4_PINNED: "q4_pinned",
     PLE_MMAP: "mmap",
+    PLE_VRAM: "vram",
 }
 
 # Qwen4 KV mode codes & exact per-token byte counts
@@ -74,6 +76,10 @@ QWEN4_PLE_Q4_GIB: float = float(_Q4_PROJ["PLE_Q4_GIB"])
 QWEN4_PLE_MMAP_RESIDENT_GIB: float = float(_Q4_PROJ["PLE_MMAP_RESIDENT_GIB"])
 QWEN4_PLE_FP8_MIN_AVAIL_GIB: float = float(_Q4_PROJ["PLE_FP8_MIN_AVAIL_GIB"])
 QWEN4_PLE_Q4_MIN_AVAIL_GIB: float = float(_Q4_PROJ["PLE_Q4_MIN_AVAIL_GIB"])
+QWEN4_PLE_TOTAL_ROWS: int = int(_Q4_PROJ["PLE_TOTAL_ROWS"])
+QWEN4_PLE_DIM: int = int(_Q4_PROJ["PLE_DIM"])
+QWEN4_PLE_FP8_BYTES: int = QWEN4_PLE_TOTAL_ROWS * QWEN4_PLE_DIM
+QWEN4_PLE_Q4_BYTES: int = QWEN4_PLE_TOTAL_ROWS * (QWEN4_PLE_DIM // 2 + 2)
 
 
 def _is_arm64_machine(machine: str) -> bool:
@@ -210,7 +216,7 @@ class PlanRequest:
     loop_count: int = 1
     draft_policy: Literal["auto", "on", "off"] = "auto"
     prefill_mode: Literal["auto", "new", "old"] = "auto"
-    ple_mode: Literal["auto", "fp8_pinned", "q4_pinned", "mmap"] = "auto"
+    ple_mode: Literal["auto", "fp8_pinned", "q4_pinned", "mmap", "vram"] = "auto"
     kv_mode: Literal["auto", "rotg4", "bf16", "kv5", "kv8"] = "auto"
     fast_mode: Literal["auto", "on", "off"] = "auto"
     vision_mode: Literal["auto", "on", "off"] = "auto"
@@ -221,10 +227,10 @@ class PlanRequest:
 
 @dataclass(frozen=True)
 class PleTierPlan:
-    """Selected Host RAM / NVMe storage tier for the Qwen4 Layer-1 PLE N-gram table."""
+    """Selected Host RAM / NVMe / GPU VRAM storage tier for the Qwen4 Layer-1 PLE N-gram table."""
 
-    mode_code: int                       # 1=fp8_pinned, 2=q4_pinned, 3=mmap
-    mode_name: Literal["fp8_pinned", "q4_pinned", "mmap"]
+    mode_code: int                       # 1=fp8_pinned, 2=q4_pinned, 3=mmap, 4=vram
+    mode_name: Literal["fp8_pinned", "q4_pinned", "mmap", "vram"]
     file_suffix: Literal[".ple8", ".ple4"]
     host_ram_gib: float
     pinned: bool
@@ -372,8 +378,8 @@ def solve_ple_tier(
     )
     if req in ("nvme", "nvme_mmap"):
         req = "mmap"
-    if req not in ("auto", "fp8_pinned", "q4_pinned", "mmap"):
-        raise ValueError(f"unsupported ple_mode={requested_mode!r}; expected auto, fp8_pinned, q4_pinned, or mmap")
+    if req not in ("auto", "fp8_pinned", "q4_pinned", "mmap", "vram"):
+        raise ValueError(f"unsupported ple_mode={requested_mode!r}; expected auto, fp8_pinned, q4_pinned, mmap, or vram")
 
     notes: List[str] = []
     avail_gib = (avail_ram_mib / 1024.0) if avail_ram_mib is not None else None
@@ -382,7 +388,21 @@ def solve_ple_tier(
     has_ple8 = available_ple_files is None or any(str(f).endswith(".ple8") for f in available_ple_files)
     has_ple4 = available_ple_files is None or any(str(f).endswith(".ple4") for f in available_ple_files)
 
-    def _make(name: Literal["fp8_pinned", "q4_pinned", "mmap"]) -> PleTierPlan:
+    def _make(name: Literal["fp8_pinned", "q4_pinned", "mmap", "vram"]) -> PleTierPlan:
+        if name == "vram":
+            v_suffix: Literal[".ple8", ".ple4"] = ".ple4" if (has_ple4 and not has_ple8) else ".ple8"
+            v_gib = QWEN4_PLE_Q4_GIB if v_suffix == ".ple4" else QWEN4_PLE_FP8_GIB
+            notes.append(
+                f"PLE GPU VRAM: vram ({v_gib:.2f} GiB resident GPU VRAM from {v_suffix}; 0 GiB Host RAM)."
+            )
+            return PleTierPlan(
+                mode_code=PLE_VRAM,
+                mode_name="vram",
+                file_suffix=v_suffix,
+                host_ram_gib=0.0,
+                pinned=False,
+                notes=tuple(notes),
+            )
         if name == "fp8_pinned":
             if avail_gib is not None and avail_gib < QWEN4_PLE_FP8_MIN_AVAIL_GIB:
                 notes.append(
@@ -732,7 +752,22 @@ def qwen4_runtime_and_margin_mib(
     return int(_Q4_PROJ["RUNTIME_OVERHEAD_MIB"]), int(_Q4_PROJ["VRAM_MARGIN_MIB"]), False
 
 
-def qwen4_addon_vram_mib(*, drafter: str = "off", vision: bool | str = False) -> float:
+def qwen4_ple_vram_mib(*, ple_mode: int | str = "auto", ple_file_suffix: str = ".ple8") -> float:
+    """Resident GPU VRAM footprint in MiB when Qwen4 Layer-1 PLE runs in ``ple_mode='vram'`` (0.0 otherwise)."""
+    is_vram = ple_mode == PLE_VRAM or (isinstance(ple_mode, str) and ple_mode.strip().lower() == "vram")
+    if not is_vram:
+        return 0.0
+    nbytes = QWEN4_PLE_Q4_BYTES if str(ple_file_suffix).strip().lower().endswith(".ple4") else QWEN4_PLE_FP8_BYTES
+    return float(nbytes) / MIB
+
+
+def qwen4_addon_vram_mib(
+    *,
+    drafter: str = "off",
+    vision: bool | str = False,
+    ple_mode: int | str = "auto",
+    ple_file_suffix: str = ".ple8",
+) -> float:
     df_map = _Q4_PROJ["DFLASH2_VRAM_GIB"]
     vis_map = _Q4_PROJ["VISION_VRAM_GIB"]
     d_key = (drafter or "off").strip().lower()
@@ -765,7 +800,8 @@ def qwen4_addon_vram_mib(*, drafter: str = "off", vision: bool | str = False) ->
             v_gib = 0.0
         else:
             raise ValueError(f"unsupported vision option {vision!r}")
-    return (d_gib + v_gib) * 1024.0
+    ple_mib = qwen4_ple_vram_mib(ple_mode=ple_mode, ple_file_suffix=ple_file_suffix)
+    return (d_gib + v_gib) * 1024.0 + ple_mib
 
 
 def qwen4_memory_profile(
@@ -780,6 +816,8 @@ def qwen4_memory_profile(
     snap_to_tiers: bool = True,
     loop_passes: int = 1,
     auto_draft_cushion_mib: float = 0.0,
+    ple_mode: int | str = "auto",
+    ple_file_suffix: str = ".ple8",
 ) -> MemoryProfile:
     """Build a :class:`MemoryProfile` for Qwen4-35B-A3B matching exact measured VRAM terms."""
     lp = qwen4_normalize_loop_passes(loop_passes)
@@ -788,12 +826,18 @@ def qwen4_memory_profile(
     if not is_rotg4 and kv_mode not in (KV_BF16, "bf16"):
         raise ValueError(f"unsupported kv_mode={kv_mode!r}")
     sidecar_mib = QWEN4_ROTG4_SIDECAR_MIB if is_rotg4 else 0.0
-    addon_mib = qwen4_addon_vram_mib(drafter=drafter, vision=vision)
+    addon_mib = qwen4_addon_vram_mib(
+        drafter=drafter,
+        vision=vision,
+        ple_mode=ple_mode,
+        ple_file_suffix=ple_file_suffix,
+    )
     loop_fix_mib = qwen4_loop_fixed_vram_mib(lp)
     base_kv = QWEN4_ROTG4_TOTAL_BYTES_PER_TOK if is_rotg4 else QWEN4_BF16_TOTAL_BYTES_PER_TOK
     extra_kv = QWEN4_LOOP_ROTG4_EXTRA_BYTES_PER_TOK if is_rotg4 else QWEN4_LOOP_BF16_EXTRA_BYTES_PER_TOK
     # Preserve exact MiB precision for float weights_mib + float sidecar/addon/loop fixed MiB
     fixed_extra_mib = float(weights_mib) + sidecar_mib + addon_mib + loop_fix_mib
+    is_ple_vram = ple_mode == PLE_VRAM or (isinstance(ple_mode, str) and ple_mode.strip().lower() == "vram")
     return MemoryProfile(
         family="qwen4",
         sharded_weights_bytes=0,
@@ -808,7 +852,7 @@ def qwen4_memory_profile(
         min_ctx=QWEN4_MIN_CONTEXT,
         ctx_step=QWEN4_CONTEXT_STEP,
         ctx_tiers=QWEN4_CONTEXT_TIERS if snap_to_tiers else (),
-        ple_required=True,
+        ple_required=not is_ple_vram,
         allow_cap_below_min=False,
     )
 
@@ -1431,6 +1475,8 @@ class ResourcePlanner:
                     max_ctx_cap=cap_ctx,
                     loop_passes=lp,
                     auto_draft_cushion_mib=cushion,
+                    ple_mode=ple.mode_name,
+                    ple_file_suffix=ple.file_suffix,
                 )
                 rows, raw_tok = _evaluate_ranks(topology, prof, loop_count=lp)
                 snapped = snap_context(raw_tok, prof, cap_ctx)
@@ -1561,6 +1607,7 @@ __all__ = [
     "PLE_FP8_PINNED",
     "PLE_Q4_PINNED",
     "PLE_MMAP",
+    "PLE_VRAM",
     "PLE_MODE_NAMES",
     "KV_ROTG4",
     "KV_BF16",
@@ -1582,6 +1629,7 @@ __all__ = [
     "qwen4_loop_fixed_vram_mib",
     "qwen4_kv_bytes_per_token",
     "qwen4_runtime_and_margin_mib",
+    "qwen4_ple_vram_mib",
     "qwen4_addon_vram_mib",
     "qwen4_memory_profile",
     "device_info_from_gpu_info",

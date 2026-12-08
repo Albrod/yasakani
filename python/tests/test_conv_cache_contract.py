@@ -98,7 +98,7 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(got.tokens, A)
         self.assertEqual(got.last_pred, 7)
         self.assertEqual(eng.held, A)                             # A is back in the engine
-        self.assertEqual(cache.saved_tokens(), [A, B])            # B was saved before A came back
+        self.assertEqual(cache.saved_tokens(), [B, A])            # B was saved, then A moved to MRU on restore
         self.assertEqual((cache.stats["saves"], cache.stats["restores"]), (2, 1))
 
     def test_switch_without_a_held_conversation_only_looks(self):

@@ -523,6 +523,53 @@ def build_hardware_info(gpu=None, cuda=None, home=None, lang="en", baseline_used
     }
 
 
+def _model_installed_in_storage(storage_dir, key):
+    if not storage_dir or not isinstance(key, str):
+        return False
+    mdir_key = os.path.join(storage_dir, "models", key)
+    if os.path.isfile(os.path.join(mdir_key, "yasakani.json")):
+        return True
+    if is_qwen4_model_key(key):
+        w_path, _ = qwen4_installed_weights(mdir_key, key)
+        if w_path:
+            q4_info = inspect_qwen4_folder(mdir_key)
+            if q4_info and (q4_info.get("ple4") or q4_info.get("ple8")) and q4_info.get("has_tokenizer"):
+                return True
+    return False
+
+
+def _scan_installed_models(storage_dir, total_mib=None):
+    if not storage_dir:
+        return ()
+    return tuple(
+        key for key in MODEL_ORDER
+        if _model_installed_in_storage(storage_dir, key)
+        and model_fits_vram(key, total_mib=total_mib)
+    )
+
+
+def _refresh_session_installed(session, storage_dir, total_mib=None, *, replace=False):
+    if session is None or not storage_dir:
+        return
+    disk_inst = _scan_installed_models(storage_dir, total_mib=total_mib)
+    if replace or getattr(session, "_storage_synced_dir", None) == storage_dir:
+        session.installed = disk_inst
+        session._storage_synced_dir = storage_dir
+        if not session.available:
+            session.available = tuple(compatible_models(
+                model_fits_vram("quality", total_mib=total_mib),
+                speed_fits=model_fits_vram("speed", total_mib=total_mib),
+                max32_fits=model_fits_vram("max", total_mib=total_mib),
+                total_mib=total_mib,
+            ))
+    elif disk_inst:
+        merged = set(session.installed) | set(disk_inst)
+        session.installed = (
+            tuple(m for m in MODEL_ORDER if m in merged)
+            + tuple(m for m in session.installed if m not in MODEL_ORDER)
+        )
+
+
 def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
     """All models in MODEL_ORDER with fit, unfit_reason, shared_note, net_download_gib, context estimate, and status."""
     g = dict(gpu or {})
@@ -578,7 +625,7 @@ def build_setup_models(home=None, gpu=None, st=None, session=None, ram=None):
             )
         else:
             has_dir = has_manifest
-        inst = bool(key in sess_inst or (downloaded.get(key) and has_dir) or has_dir)
+        inst = bool((key in sess_inst and home is None) or (downloaded.get(key) and has_dir) or has_dir)
         size_gb = float(MODEL_FILE_GB.get(key) or info.get("get_gb") or max(1, info["need_gb"] - 1))
         shared_note = ""
         shared_note_ja = ""
@@ -774,6 +821,7 @@ class SetupManager:
             if live.get("used_mib") is not None and not server_active:
                 self.gpu["used"] = live["used_mib"]
                 self.baseline_used_mib = live["used_mib"]
+        _refresh_session_installed(session, self.storage_dir, total_mib=self.gpu.get("total"), replace=False)
         st_payload = self.state(session=session)
         st_payload["ok"] = True
         return st_payload
@@ -787,6 +835,7 @@ class SetupManager:
         if not ok_s:
             return 400, res
         self.storage_dir = res["storage_dir"]
+        _refresh_session_installed(session, self.storage_dir, total_mib=self.gpu.get("total"), replace=True)
         full_state = self.state(session=session)
         res["state"] = full_state
         return 200, res
@@ -1600,6 +1649,7 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                 code = 200 if ok_s else 400
                 if ok_s:
                     conf["storage_dir"] = payload["storage_dir"]
+                    _refresh_session_installed(session, payload["storage_dir"], replace=True)
             self._send(code, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
 
         def _setup_switch_cancel(self):
@@ -1721,11 +1771,18 @@ def make_web_handler(page, conf, engine_port, web_port, update=None, control=Non
                                        "invalid_request_error", close=True)
                 if name == session.model and not want_upgrade_v2 and (want_loop is None or want_loop == session.loop_passes):
                     return self._error(409, "that model is in use already", "conflict", close=True)
+                if setup is not None:
+                    _refresh_session_installed(session, setup.storage_dir, total_mib=setup.gpu.get("total"), replace=False)
+                elif conf.get("storage_dir"):
+                    _refresh_session_installed(session, conf.get("storage_dir"), replace=False)
                 drawer_allowed = False
-                if setup is not None and (session.model == "custom" or want_upgrade_v2):
-                    has_local = os.path.isfile(os.path.join(setup.storage_dir, "models", name, "yasakani.json"))
+                if setup is not None:
+                    has_local = _model_installed_in_storage(setup.storage_dir, name)
                     fits_gpu = model_fits_vram(name, total_mib=setup.gpu.get("total"))
-                    drawer_allowed = bool(fits_gpu and (has_local or want_dl or want_upgrade_v2))
+                    if fits_gpu and has_local:
+                        drawer_allowed = True
+                    elif (session.model == "custom" or want_upgrade_v2) and fits_gpu and (want_dl or want_upgrade_v2):
+                        drawer_allowed = True
                 if (name != session.model and name not in session.installed
                         and not ((want_dl or want_upgrade_v2) and name in session.available)
                         and not drawer_allowed):

@@ -362,6 +362,13 @@ class TokenPipeline:
 
         return TokenDecision(TokenAction.CONTINUE)
 
+    def flush_reasoning(self) -> None:
+        """Flush pending UTF-8 / OpenCC reasoning state before loop-guard notices or constrained answer transition."""
+        fn = getattr(self.stream, "flush_reasoning", None)
+        if callable(fn):
+            for kind, payload in fn():
+                self._emit_or_buf(kind, payload)
+
     def flush(self) -> None:
         """Flush ``stream -> stop_filter -> tool_filter`` in canonical order (``S10_FLUSH``)."""
         if not self.single_tool_stop and not self.stop_triggered:

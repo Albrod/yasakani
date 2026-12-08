@@ -99,6 +99,11 @@ class ConvCache:
             b.free()
         self._saved, self._pool = [], []
 
+    def invalidate(self) -> None:
+        """Drop all saved conversation entries (returning buffers to the free pool) when active engine state changes."""
+        for s in list(self._saved):
+            self._drop(s, to_pool=True)
+
     def _drop(self, s: SavedConversation, *, to_pool: bool = True) -> None:
         self._saved.remove(s)
         self.stats["dropped"] += 1
@@ -119,7 +124,14 @@ class ConvCache:
         return best
 
     # ---- save ----------------------------------------------------------------------------------------------------------
-    def _buffer(self, eng: Any, need: int, protect: Optional[SavedConversation]) -> Optional[Any]:
+    def _buffer(
+        self,
+        eng: Any,
+        need: int,
+        protect: Optional[SavedConversation],
+        *,
+        prefer_victims: Sequence[SavedConversation] = (),
+    ) -> Optional[Any]:
         """A buffer of at least ``need`` bytes within the limit, or None (the save is skipped)."""
         for b in self._pool:
             if b.cap >= need:
@@ -128,11 +140,27 @@ class ConvCache:
         cap = -(-need // self.grain) * self.grain
         if cap > self.limit:
             return None
+        protected_bytes = sum(s.buf.cap for s in self._saved if s is protect)
+        can_reuse_existing = any(s is not protect and s.buf.cap >= need for s in self._saved)
+        if not can_reuse_existing and protected_bytes + cap > self.limit:
+            return None
+        prefer_set = {id(s) for s in prefer_victims if s is not protect}
         while self.used_bytes() + cap > self.limit:
+            # Reuse a covered prefix buffer first if it already satisfies `need`.
+            pref_reuse = next(
+                (s for s in self._saved if id(s) in prefer_set and s is not protect and s.buf.cap >= need),
+                None,
+            )
+            if pref_reuse is not None:
+                self._saved.remove(pref_reuse)
+                self.stats["dropped"] += 1
+                return pref_reuse.buf
             if self._pool:                                  # free buffers too small for this save go first
                 self._pool.pop(0).free()
                 continue
-            victim = next((s for s in self._saved if s is not protect), None)
+            victim = next((s for s in self._saved if id(s) in prefer_set and s is not protect), None)
+            if victim is None:
+                victim = next((s for s in self._saved if s is not protect), None)
             if victim is None:
                 return None
             if victim.buf.cap >= need:                      # its buffer serves this save
@@ -148,14 +176,15 @@ class ConvCache:
         tokens = tuple(int(t) for t in tokens)
         if len(tokens) < self.min_tokens or self.limit <= 0:
             return False
-        for s in list(self._saved):                         # versions this save covers (or repeats)
-            if s is not protect and len(s.tokens) <= len(tokens) and tokens[:len(s.tokens)] == s.tokens:
-                self._drop(s)
+        covered = [
+            s for s in self._saved
+            if s is not protect and len(s.tokens) <= len(tokens) and tokens[:len(s.tokens)] == s.tokens
+        ]
         t0 = time.perf_counter()
         buf = None
         try:
             need = eng.state_bytes()
-            buf = self._buffer(eng, need, protect)
+            buf = self._buffer(eng, need, protect, prefer_victims=covered)
             if buf is None:
                 self.stats["skipped_full"] += 1
                 return False
@@ -167,6 +196,9 @@ class ConvCache:
             if buf is not None:
                 self._pool.append(buf)
             return False
+        for s in covered:
+            if s in self._saved:
+                self._drop(s)
         self._saved.append(SavedConversation(tokens, buf, int(n), last_pred))
         self.stats["saves"] += 1
         self.stats["save_s"] += time.perf_counter() - t0
@@ -184,6 +216,9 @@ class ConvCache:
             if s in self._saved:
                 self._drop(s, to_pool=False)
             return False
+        if s in self._saved:
+            self._saved.remove(s)
+            self._saved.append(s)
         self.stats["restores"] += 1
         self.stats["tokens_avoided"] += len(s.tokens)
         self.stats["restore_s"] += time.perf_counter() - t0

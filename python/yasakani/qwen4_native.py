@@ -1023,6 +1023,7 @@ class Qwen4Engine:
             )
         with self._lock:
             self._need_open()
+            prev_ids = self._suppress_ids
             if not uniq:
                 if self.supports_suppress and self._suppress_ids:
                     rc = int(self._f["yskn_q4_set_suppress"](self._handle, C.POINTER(C.c_int32)(), 0))
@@ -1031,6 +1032,8 @@ class Qwen4Engine:
                 self._suppress_set = frozenset()
                 self._suppress_arr = None
                 self._last_pred = None
+                if prev_ids:
+                    self._invalidate_conv_cache_locked()
                 return 0
             if not self.supports_suppress:
                 raise Qwen4Error(
@@ -1043,6 +1046,8 @@ class Qwen4Engine:
             self._suppress_set = frozenset(uniq)
             self._suppress_arr = arr.astype(np.intp, copy=False)
             self._last_pred = None
+            if self._suppress_ids != prev_ids:
+                self._invalidate_conv_cache_locked()
             return len(self._suppress_ids)
 
     def loop_info(self) -> Tuple[int, float]:
@@ -1059,6 +1064,15 @@ class Qwen4Engine:
             self._check(rc, "yskn_q4_loop_info")
             return (int(passes.value), float(omega.value))
 
+    def _invalidate_conv_cache_locked(self) -> None:
+        cache = getattr(self, "_conv_cache", None)
+        if cache is not None:
+            inv = getattr(cache, "invalidate", None)
+            if callable(inv):
+                inv()
+            elif hasattr(cache, "close"):
+                cache.close()
+
     def set_loop_omega(self, omega: float) -> None:
         """Dynamically update LoopCD-Hidden extrapolation weight ``omega`` in ``[-1.0, 1.0]``."""
         om = float(omega)
@@ -1070,6 +1084,8 @@ class Qwen4Engine:
                 raise Qwen4Error("loaded yskn_qwen4 library does not export yskn_q4_set_loop_omega")
             rc = int(self._f["yskn_q4_set_loop_omega"](self._handle, C.c_float(om)))
             self._check(rc, "yskn_q4_set_loop_omega")
+            self._reset_locked()
+            self._invalidate_conv_cache_locked()
 
     @property
     def vision_path(self) -> Optional[str]:
@@ -1413,6 +1429,7 @@ class Qwen4Engine:
             self._cached_steer_count = 0
             self._cached_cast_stats = (0, 0)
             self._reset_locked()
+            self._invalidate_conv_cache_locked()
 
     def add_steer(self, spec: str) -> int:
         if not spec:
@@ -1424,6 +1441,7 @@ class Qwen4Engine:
             rc = int(self._f["yskn_q4_add_steer"](self._handle, str(spec).encode("utf-8")))
             self._check(rc, "yskn_q4_add_steer")
             self._reset_locked()
+            self._invalidate_conv_cache_locked()
             cnt = max(0, int(self._f["yskn_q4_steer_count"](self._handle)))
             self._cached_steer_count = cnt
             return cnt
@@ -1604,16 +1622,19 @@ class Qwen4Engine:
             return None
         k = len(cand.tokens)
         if k == len(ids):
-            if self._last_pred is None:                     # saved without its next token: read it again
-                return None
+            if self._last_pred is None or (self._suppress_set and int(self._last_pred) in self._suppress_set):
+                lg = self.get_logits(copy=False)
+                self._last_pred = int(np.argmax(lg))
             cache.stats["exact_hits"] += 1
             return int(self._last_pred), k
         return self.prefill(ids[k:]), k
 
     def truncate(self, pos: int) -> bool:
-        """Roll engine KV/GDN state back to ``pos`` tokens (or reset if native truncate is unavailable).
+        """Roll engine KV/GDN state back to ``pos`` tokens when supported by ``yskn_q4_truncate``.
 
-        Returns True when the prefix up to ``pos`` was preserved in place, False when the engine fell back to a full reset.
+        Returns True when the prefix up to ``pos`` was preserved in place, or False (leaving live
+        ``_fed_ids`` intact instead of wiping the session cache!) when ``yskn_q4_truncate`` is
+        unavailable or unsupported.
         """
         target = max(0, int(pos))
         with self._lock:
@@ -1626,10 +1647,11 @@ class Qwen4Engine:
             if "yskn_q4_truncate" in self._f:
                 rc = int(self._f["yskn_q4_truncate"](self._handle, target))
                 if rc == STATUS_OK:
-                    self._fed_ids = self._fed_ids[:target]
+                    del self._fed_ids[target:]
                     self._last_pred = None
+                    if hasattr(self, "_last_logits"):
+                        setattr(self, "_last_logits", None)
                     return True
-            self.reset()
             return False
 
     def get_logits(self, *, copy: bool = True) -> np.ndarray:
@@ -1673,20 +1695,33 @@ class Qwen4Engine:
                 nxt = self.prefill(ids[lcp:])
                 return nxt, lcp
 
+            target_pos = (lcp if lcp < len(ids) else lcp - 1) if lcp > 0 else 0
+            cache = self.conv_cache
+            cache_saved_current = False
+            if cache is not None:
+                cand = cache.find(ids)
+                if cand is not None and len(cand.tokens) > target_pos:
+                    got = self._read_prompt_cached(ids)
+                    if got is not None:
+                        return got
+                    cache_saved_current = True
+                elif fed and (len(fed) - target_pos) >= cache.min_tokens:
+                    # Save the outgoing conversation BEFORE `yskn_q4_truncate` overwrites its suffix!
+                    cache.save(self, fed, self._last_pred, protect=cand)
+                    cache_saved_current = True
+
             # Case 3: Shorter common prefix — try optional native snapshot rollback (`yskn_q4_truncate`)
-            if lcp > 0 and "yskn_q4_truncate" in self._f:
-                target_pos = lcp if lcp < len(ids) else lcp - 1
-                if target_pos > 0:
-                    rc = int(self._f["yskn_q4_truncate"](self._handle, int(target_pos)))
-                    if rc == STATUS_OK:
-                        self._fed_ids = self._fed_ids[:target_pos]
-                        self._last_pred = None
-                        nxt = self.prefill(ids[target_pos:])
-                        return nxt, target_pos
+            if target_pos > 0 and "yskn_q4_truncate" in self._f:
+                rc = int(self._f["yskn_q4_truncate"](self._handle, int(target_pos)))
+                if rc == STATUS_OK:
+                    self._fed_ids = self._fed_ids[:target_pos]
+                    self._last_pred = None
+                    nxt = self.prefill(ids[target_pos:])
+                    return nxt, target_pos
 
             # Case 4: Full reset + fresh prefill (with the conversation cache: save the conversation held now and continue a
             # saved one when there is one for this prompt)
-            if self.conv_cache is not None:
+            if cache is not None and not cache_saved_current:
                 got = self._read_prompt_cached(ids)
                 if got is not None:
                     return got

@@ -31,8 +31,9 @@ def find_linux_engine_lib(home, qs_dir=None, environ=None, prefer_hip=None):
     env = os.environ if environ is None else environ
     hip_first = _is_rocm_env(env) if prefer_hip is None else bool(prefer_hip)
     cands = []
-    if env.get("YASAKANI_DLL"):
-        cands.append(env["YASAKANI_DLL"])
+    env_dll = (env.get("YASAKANI_DLL") or "").strip()
+    if env_dll and not os.path.basename(env_dll).startswith(("libyskn_qwen4", "yskn_qwen4")):
+        cands.append(env_dll)
     cands.append(os.path.join(home, "engine", "libyskn.so"))
     cands.append(os.path.join(home, "libyskn.so"))
     base = qs_dir or os.path.dirname(os.path.abspath(__file__))
@@ -117,6 +118,13 @@ def find_qwen4_engine_lib(home=None, dll=None, qs_dir=None, environ=None, plat=N
 def resolve_command_dll(mdir, dll, home=None, qs_dir=None, environ=None, plat=None):
     """DLL/SO path to pass via --dll for ``mdir`` (None omits --dll so the package resolves YASAKANI_QWEN4_DLL itself)."""
     if not is_qwen4_model_dir(mdir):
+        if is_linux(plat) and dll and (
+            os.path.basename(dll).startswith(("libyskn_qwen4", "yskn_qwen4"))
+            or (not os.path.isfile(dll) and home)
+        ):
+            found = find_linux_engine_lib(home or "", qs_dir=qs_dir, environ=environ)
+            if found and os.path.isfile(found):
+                return found
         return dll
     env = os.environ if environ is None else environ
     if (env.get("YASAKANI_QWEN4_DLL") or "").strip():

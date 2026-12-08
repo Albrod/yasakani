@@ -90,7 +90,7 @@ class Gemma4Dialect(Qwen38Dialect):
         return np.asarray(fmt.encode("\n<channel|>"), dtype=np.int32)
 
     def prepare_turn(self, params: ChatParams, *, vision: Any = None, max_ctx: int = 0) -> PreparedTurn:
-        turn = Qwen38Dialect.prepare_turn(self, params, vision=None, max_ctx=max_ctx)
+        turn = Qwen38Dialect.prepare_turn(self, params, vision=vision, max_ctx=max_ctx)
         g4_can_think = (
             not bool(turn.in_reasoning)
             and bool(params.template_kwargs.get("enable_thinking"))
@@ -105,6 +105,32 @@ class Gemma4Dialect(Qwen38Dialect):
             tool_plan=turn.tool_plan,
             legacy_tuple=turn.legacy_tuple,
         )
+
+    def normalize_prepared(self, prepared: Any, params: ChatParams) -> PreparedTurn:
+        if isinstance(prepared, PreparedTurn):
+            return prepared
+        if isinstance(prepared, tuple) and len(prepared) == 2:
+            ids_raw, flag = prepared
+            arr = np.ascontiguousarray(np.asarray(ids_raw, dtype=np.int32).ravel())
+            vis = getattr(prepared, "visual", None)
+            if vis is None:
+                imgs = getattr(prepared, "images", None)
+                if imgs:
+                    vis = tuple(imgs)
+            in_r = bool(flag)
+            g4_can_think = (
+                not in_r
+                and bool(params.template_kwargs.get("enable_thinking"))
+                and self.think_start_id >= 0
+            )
+            return PreparedTurn(
+                prompt_ids=arr,
+                in_reasoning=in_r,
+                g4_can_think=g4_can_think,
+                visual=vis,
+                legacy_tuple=prepared,
+            )
+        raise TypeError(f"unsupported Gemma 4 prepared prompt type: {type(prepared).__name__}")
 
     def create_tool_filter(self, params: ChatParams) -> Optional[ToolCallFilter]:
         return ToolCallFilter(params.tools, is_gemma4=True) if params.tools else None

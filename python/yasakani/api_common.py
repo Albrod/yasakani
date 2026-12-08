@@ -123,12 +123,30 @@ def parse_sampling_and_limits(
     )
 
 
-def make_tool_call_id(prefix: str, seed: Optional[int], index: int) -> str:
+def make_tool_call_id(
+    prefix: str,
+    seed: Optional[int],
+    index: int,
+    *,
+    turn_salt: Optional[int] = None,
+) -> str:
     """Return a deterministic ``<prefix><sha256[:16]>`` when ``seed`` is set, else random ``<prefix><uuid[:24]>``."""
     if seed is not None:
-        digest = hashlib.sha256(f"{int(seed)}:{int(index)}".encode("utf-8")).hexdigest()[:16]
+        if turn_salt:
+            raw = f"{int(seed)}:{int(turn_salt)}:{int(index)}"
+        else:
+            raw = f"{int(seed)}:{int(index)}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
         return f"{prefix}{digest}"
     return f"{prefix}{uuid.uuid4().hex[:24]}"
+
+
+def message_turn_salt(messages: Any) -> int:
+    """Return a deterministic non-zero turn salt on multi-turn histories (0 on Turn 1 for backward compatibility)."""
+    if not isinstance(messages, (list, tuple)):
+        return 0
+    has_prior_assistant = any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
+    return len(messages) if has_prior_assistant else 0
 
 
 class SingleToolGate:

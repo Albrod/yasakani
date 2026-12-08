@@ -83,6 +83,8 @@ class Qwen4EngineAdapter:
         self._sup_cache_ref: Any = None
         self._sup_set_cache: FrozenSet[int] = frozenset()
         self._sup_arr_cache: Optional[np.ndarray] = None
+        self._active_visual: Any = None
+        self._last_prefill_res: Optional[PrefillResult] = None
 
     @property
     def raw_engine(self) -> Any:
@@ -256,13 +258,15 @@ class Qwen4EngineAdapter:
                     prompt_ids, vis_embeds, image_grids_thw=grids, mm_sig=mm_sig
                 )
         lg = eng.get_logits(copy=True) if want_logits else None
-        return PrefillResult(
+        res = PrefillResult(
             first_token=int(greedy_first),
             first_logits=lg,
             cached_tokens=int(cached),
             snap_mode=1 if int(cached) > 0 else 0,
             vision_stats=vision_stats,
         )
+        self._last_prefill_res = res
+        return res
 
     def step_token(
         self,
@@ -301,7 +305,6 @@ class Qwen4EngineAdapter:
         fn = getattr(self._engine, "truncate", None)
         if callable(fn):
             return bool(fn(int(pos)))
-        self._engine.reset()
         return False
 
     def generate_batch(
@@ -314,7 +317,12 @@ class Qwen4EngineAdapter:
     ) -> BatchGenResult:
         raise NotImplementedError("Qwen4EngineAdapter runs in token_step execution mode")
 
-    def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True) -> np.ndarray:
+    def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True, visual: Any = None) -> np.ndarray:
+        eff_vis = visual if visual is not None else self._active_visual
+        if eff_vis is not None or not callable(getattr(self._engine, "prefill_logits", None)):
+            res = self.prefill(prompt_ids, visual=eff_vis, want_logits=True)
+            assert res.first_logits is not None
+            return res.first_logits
         return self._engine.prefill_logits(prompt_ids, reset=reset)
 
     def step_logits(self, token_id: int) -> np.ndarray:
@@ -358,6 +366,24 @@ class Qwen4Dialect:
         self.digit_ids: np.ndarray = np.asarray(self.fmt.digit_ids, dtype=np.int32)
         self._mask_cache: Any = None
         self._mask_cache_lock = threading.Lock()
+        self._live_fed_ids_fn: Optional[Callable[[], Sequence[int]]] = None
+
+    @property
+    def committed_turn_cache(self) -> Any:
+        return getattr(self.tok, "committed_turn_cache", None)
+
+    def set_live_fed_ids_provider(self, fn: Optional[Callable[[], Sequence[int]]]) -> None:
+        self._live_fed_ids_fn = fn
+
+    def _get_live_fed_ids(self) -> Optional[Sequence[int]]:
+        fn = self._live_fed_ids_fn
+        if callable(fn):
+            try:
+                fed = fn()
+                return fed if fed else None
+            except Exception:
+                return None
+        return None
 
     def prepare_turn(self, params: ChatParams, *, vision: Any = None, max_ctx: int = 0) -> PreparedTurn:
         kw = dict(getattr(params, "template_kwargs", None) or {})
@@ -395,6 +421,9 @@ class Qwen4Dialect:
         try:
             eff_norm = self.fmt.normalize_effort(raw_effort)
             eff = Qwen4ChatEncoder.normalize_thinking_controls(enable_thinking, eff_norm)
+            enc_kw: Dict[str, Any] = {}
+            if getattr(self.fmt.encoder, "_committed_turns", None) is not None:
+                enc_kw["live_fed_ids"] = self._get_live_fed_ids()
             segs = self.fmt.encoder.encode(
                 norm_messages,
                 tools=params.tools,
@@ -402,6 +431,7 @@ class Qwen4Dialect:
                 enable_thinking=enable_thinking,
                 reasoning_effort=eff_norm,
                 preserve_thinking=preserve_thinking,
+                **enc_kw,
             )
             ordered_images: List[Qwen4PreparedImage] = []
             if not prepared_images:
@@ -410,6 +440,9 @@ class Qwen4Dialect:
                 ids_list: List[int] = []
                 seq_idx = 0
                 for s in segs:
+                    if s.token_ids is not None:
+                        ids_list.extend(s.token_ids)
+                        continue
                     if not s.text:
                         continue
                     if s.allow_special and s.tag.endswith("/image"):
@@ -509,9 +542,23 @@ class Qwen4Dialect:
     def required_tool_grammar(
         self,
         tools: Sequence[dict],
-        tool_choice: Optional[str],
+        tool_choice: Any,
     ) -> Tuple[Any, Tuple[int, ...], Tuple[int, ...]]:
-        gram = Qwen4XmlToolGrammar(tools, gmod=grammar)
+        forced_name: Optional[str] = None
+        if isinstance(tool_choice, dict):
+            if tool_choice.get("type") == "function" and isinstance(tool_choice.get("function"), dict):
+                nm = tool_choice["function"].get("name")
+                if isinstance(nm, str) and nm:
+                    forced_name = nm
+            elif tool_choice.get("type") in ("tool", "function") and isinstance(tool_choice.get("name"), str) and tool_choice["name"]:
+                forced_name = tool_choice["name"]
+        eff_tools: Sequence[dict] = tools
+        if forced_name is not None:
+            matched = [t for t in tools if ((t.get("function") or t).get("name") == forced_name)]
+            if not matched:
+                raise RequestError(f"tool_choice names a function that is not in tools: {forced_name!r}")
+            eff_tools = matched
+        gram = Qwen4XmlToolGrammar(eff_tools, gmod=grammar)
         return gram, (self.tool_call_open_id,), (self.tool_call_close_id,)
 
     def parse_relaxed_tool_call(self, inner_text: str, tools: Sequence[dict]) -> Optional[Dict[str, Any]]:
@@ -574,6 +621,80 @@ class Qwen4Dialect:
                     if sf.hit:
                         return i + 1
         return int(arr.size)
+
+    def committed_prefix_tokens(
+        self,
+        ids: np.ndarray,
+        in_reasoning: bool,
+        eos_ids: Tuple[int, ...],
+        *,
+        stops: Sequence[str] = (),
+        tools: Optional[Sequence[dict]] = None,
+        single_tool_only: bool = False,
+        kept_content_len: Optional[int] = None,
+    ) -> int:
+        """Compute exact generated prefix length matching the final returned assistant response."""
+        arr = np.asarray(ids, dtype=np.int32).ravel()
+        n = int(arr.size)
+        if n == 0:
+            return 0
+        limit = n
+        if single_tool_only and tools:
+            st_tc = Qwen4OutputStream(self.tok, in_reasoning, tools=tools, hidden_ids=eos_ids)
+            for i in range(n):
+                st_tc.feed_token(int(arr[i]))
+                if st_tc.tool_calls >= 1:
+                    limit = min(limit, i + 1)
+                    break
+        if stops and kept_content_len is not None:
+            st_c = Qwen4OutputStream(self.tok, in_reasoning, tools=tools, hidden_ids=eos_ids)
+            cum_len = 0
+            for i in range(limit):
+                for kind, payload in st_c.feed_token(int(arr[i])):
+                    if kind == "content" and isinstance(payload, str):
+                        cum_len += len(payload)
+                if cum_len > kept_content_len:
+                    limit = min(limit, i)
+                    break
+        return limit
+
+    def record_committed_turn(
+        self,
+        *,
+        prep: PreparedTurn,
+        gen_ids: Sequence[int] | np.ndarray,
+        content: str,
+        tool_calls: Sequence[dict],
+    ) -> None:
+        cache = getattr(self.tok, "committed_turn_cache", None)
+        if cache is None:
+            return
+        raw_ids = [int(x) for x in np.asarray(gen_ids, dtype=np.int32).ravel().tolist()]
+        eos_set = set(int(x) for x in self.eos_ids)
+        while raw_ids and raw_ids[-1] in eos_set:
+            raw_ids.pop()
+        asst_open = self.tok.tokenize_segment("<|im_start|>assistant\n", allow_special=True)
+        asst_close = self.tok.tokenize_segment("<|im_end|>\n", allow_special=True)
+        if prep.in_reasoning:
+            if self.think_end_id not in raw_ids:
+                return
+            close_idx = raw_ids.index(self.think_end_id)
+            reason_ids = raw_ids[:close_idx]
+            post_ids = raw_ids[close_idx + 1 :]
+            raw_reason = self.tok.decode(reason_ids) if reason_ids else ""
+            ids_with = [*asst_open, self.think_start_id, *raw_ids, *asst_close]
+            ids_without = [*asst_open, self.think_start_id, self.think_end_id, *post_ids, *asst_close]
+        else:
+            raw_reason = ""
+            ids_with = [*asst_open, self.think_start_id, self.think_end_id, *raw_ids, *asst_close]
+            ids_without = list(ids_with)
+        cache.record(
+            content,
+            tool_calls,
+            ids_with_think=ids_with,
+            ids_without_think=ids_without,
+            raw_reasoning_text=raw_reason,
+        )
 
 
 # ---- Declarative ModelSpec hooks ------------------------------------------------------------------------------------

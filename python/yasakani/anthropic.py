@@ -9,7 +9,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import grammar
-from .api_common import SingleToolGate, make_tool_call_id, parse_sampling_and_limits
+from .api_common import SingleToolGate, make_tool_call_id, message_turn_salt, parse_sampling_and_limits
 from .chat import (
     REASONING_EFFORT_ALIASES,
     ChatParams,
@@ -43,15 +43,16 @@ def error_payload(status: int, message: str) -> dict:
     return {"type": "error", "error": {"type": error_type_for_status(status), "message": message}}
 
 
-def tool_use_id(seed: Optional[int], index: int) -> str:
+def tool_use_id(seed: Optional[int], index: int, *, turn_salt: Optional[int] = None) -> str:
     """Return a deterministic ``toolu_`` ID when ``seed`` is set, else a random UUID-derived ID."""
-    return make_tool_call_id("toolu_", seed, index)
+    return make_tool_call_id("toolu_", seed, index, turn_salt=turn_salt)
 
 
 def usage_payload(prompt_tokens: int, output_tokens: int, cached_tokens: int) -> dict:
     """Format token accounting in Anthropic's ``usage`` layout (uncached input + cache_read)."""
-    cached = max(0, int(cached_tokens))
-    uncached = max(0, int(prompt_tokens) - cached)
+    pt = max(0, int(prompt_tokens))
+    cached = min(max(0, int(cached_tokens)), pt)
+    uncached = pt - cached
     return {
         "input_tokens": uncached,
         "cache_read_input_tokens": cached,
@@ -501,6 +502,8 @@ def _tool_args_dict(item: dict) -> dict:
 class AnthropicResponder:
     """Unified stream / non-stream Responder for Anthropic Messages API (``/v1/messages``)."""
 
+    defer_message_start: bool = True
+
     def __init__(
         self,
         handler: Any = None,
@@ -509,7 +512,9 @@ class AnthropicResponder:
         msg_id: Optional[str] = None,
         model: str = "",
         prompt_tokens: int = 0,
+        cached_tokens: int = 0,
         seed: Optional[int] = None,
+        turn_salt: Optional[int] = None,
         omitted_thinking: bool = False,
         single_tool_gate: Optional[SingleToolGate] = None,
         disable_parallel_tool_use: bool = False,
@@ -522,7 +527,9 @@ class AnthropicResponder:
         self._msg_id = msg_id or ("msg_" + uuid.uuid4().hex[:24])
         self._model = model
         self._prompt_tokens = max(0, int(prompt_tokens))
+        self._cached_tokens = min(max(0, int(cached_tokens)), self._prompt_tokens)
         self._seed = seed
+        self._turn_salt = turn_salt
         self._omitted_thinking = bool(omitted_thinking)
         self._gate = (
             single_tool_gate
@@ -566,10 +573,20 @@ class AnthropicResponder:
                     "content": [],
                     "stop_reason": None,
                     "stop_sequence": None,
-                    "usage": usage_payload(self._prompt_tokens, 0, 0),
+                    "usage": usage_payload(self._prompt_tokens, 0, self._cached_tokens),
                 }
             },
         )
+
+    def on_prefill(self, prompt_tokens: int, cached_tokens: int) -> None:
+        """Record true post-prefill prompt & cached token counts and emit deferred SSE ``message_start``."""
+        pt = max(0, int(prompt_tokens))
+        with self._write_lock:
+            if pt > 0:
+                self._prompt_tokens = pt
+            self._cached_tokens = min(max(0, int(cached_tokens)), self._prompt_tokens)
+            if self.stream and self._handler is not None:
+                self._start_locked()
 
     def start(self) -> None:
         with self._write_lock:
@@ -613,7 +630,7 @@ class AnthropicResponder:
             self._close_open_locked()
             idx = self._next_index
             self._next_index += 1
-            tid = tool_use_id(self._seed, self._tool_idx)
+            tid = tool_use_id(self._seed, self._tool_idx, turn_salt=self._turn_salt)
             self._tool_idx += 1
             name = item["name"]
             args = _tool_args_dict(item)
@@ -645,7 +662,7 @@ class AnthropicResponder:
             else:
                 self._blocks.append({"type": "text", "text": text})
         elif kind == "tool_call":
-            tid = tool_use_id(self._seed, self._tool_idx)
+            tid = tool_use_id(self._seed, self._tool_idx, turn_salt=self._turn_salt)
             self._tool_idx += 1
             self._blocks.append(
                 {
@@ -689,6 +706,10 @@ class AnthropicResponder:
     def finish(self, usage: Usage) -> None:
         if self.stream:
             with self._write_lock:
+                if not self._started:
+                    if usage.prompt_tokens > 0:
+                        self._prompt_tokens = max(0, int(usage.prompt_tokens))
+                    self._cached_tokens = min(max(0, int(usage.cached_tokens)), self._prompt_tokens)
                 self._start_locked()
                 self._close_open_locked()
                 stop_reason, stop_seq = stop_reason_and_sequence(
@@ -714,3 +735,6 @@ class AnthropicResponder:
             self._write_sse_locked("error", {"error": error_payload(code, msg)["error"]})
             self._handler.wfile.flush()
         self._handler.close_connection = True
+
+
+AnthropicStreamResponder = AnthropicResponder

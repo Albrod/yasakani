@@ -319,6 +319,20 @@ class _Stream:
                          draft_n=self.drafted, draft_n_accepted=self.accepted)
 
 
+MIN_LCP_AFFINITY = 16
+
+
+def _lcp_len(prompt: Sequence[int], tokens: Sequence[int]) -> int:
+    """Length of the longest common prefix between ``prompt`` and ``tokens``."""
+    lim = min(len(prompt), len(tokens))
+    if lim <= 0 or prompt[0] != tokens[0]:
+        return 0
+    k = 0
+    while k < lim and prompt[k] == tokens[k]:
+        k += 1
+    return k
+
+
 def _extends(prompt: Sequence[int], tokens: List[int]) -> bool:
     """The prompt continues these tokens (the carrier would read it as a continuation of them).  The last token is looked at first:
     another conversation with the same long beginning (a system prompt) is told apart without comparing all of it (this runs in every
@@ -639,18 +653,19 @@ class Scheduler:
 
     def _claim_for(self, stage: Stage, view: "_View") -> Optional[_Held]:
         """The stream a new request claims when it is submitted, as the next turn of a closed request: a stream kept for that turn
-        (:func:`_kept_closed`) that no other request has claimed and that the prompt continues (the longest; of streams with the same
-        tokens, two conversations alike, the one whose request closed first: its keep runs out first, the other stays kept for the
-        other conversation's turn).  A request submitted before that answer ended claims nothing later: it is not the next turn."""
+        (:func:`_kept_closed`) that no other request has claimed and that the prompt continues (or shares an LCP >= 16 tokens when
+        strict continuation misses; strict continuation wins first, then longest LCP, then earliest close)."""
         if stage.kind != "gen" or stage.later:
             return None
         best, key = None, None
         for h in [self._carrier] + [s.held for s in self._slots if s.stream is None]:
-            if (h is not None and not h.visual and not view.is_open(h.owner) and _claim_live(h) is None and view.kept(h)
-                    and _extends(stage.prompt, h.tokens)):
-                k = (len(h.tokens), -float(getattr(h.owner, "_t_closed", 0.0)))
-                if best is None or k > key:
-                    best, key = h, k
+            if h is not None and not h.visual and not view.is_open(h.owner) and _claim_live(h) is None and view.kept(h):
+                ext = _extends(stage.prompt, h.tokens)
+                lcp = len(h.tokens) if ext else _lcp_len(stage.prompt, h.tokens)
+                if ext or lcp >= MIN_LCP_AFFINITY:
+                    k = (1 if ext else 0, lcp, -float(getattr(h.owner, "_t_closed", 0.0)))
+                    if best is None or k > key:
+                        best, key = h, k
         return best
 
     def _claimed(self, stage: Stage) -> Optional[_Held]:
@@ -900,6 +915,18 @@ class Scheduler:
             src = None
             if not on_carrier:
                 src = self._slot_of(owner) or (None if self._excl is not None else self._continued(st, owner, view))
+                if src is None and self._excl is None and self.reuse:
+                    has_strict_saved = any(_extends(st.prompt, sv.held.tokens) for sv in self._saved)
+                    if not has_strict_saved:
+                        c_lcp = (
+                            _lcp_len(st.prompt, c.tokens)
+                            if (c is not None and not c.visual and not view.is_open(c.owner) and _free_for(c, st, view))
+                            else 0
+                        )
+                        lcp_slot, s_lcp = self._lcp_continued(st, owner, view)
+                        saved_lcp = max((_lcp_len(st.prompt, sv.held.tokens) for sv in self._saved), default=0)
+                        if s_lcp >= MIN_LCP_AFFINITY and s_lcp > c_lcp and s_lcp >= saved_lcp:
+                            src = lcp_slot
         if self._excl is not None:
             return on_carrier, src, None
         spares = self._spares(() if src is None else (src.idx,), view)
@@ -966,6 +993,25 @@ class Scheduler:
                     and _extends(st.prompt, h.tokens) and (best is None or len(h.tokens) > len(best.held.tokens)):
                 best = s
         return best
+
+    def _lcp_continued(self, st: Stage, owner, view: "_View") -> Tuple[Optional[_Slot], int]:
+        """Fallback LCP prefix-length affinity (>= 16 tokens) across eligible idle slots when strict ``_extends`` misses."""
+        best_slot: Optional[_Slot] = None
+        best_key: Optional[Tuple[int, float]] = None
+        for s in self._slots:
+            h = s.held
+            if (
+                s.stream is None
+                and h is not None
+                and not h.visual
+                and (h.owner is owner or (not view.is_open(h.owner) and _free_for(h, st, view)))
+            ):
+                lcp = _lcp_len(st.prompt, h.tokens)
+                if lcp >= MIN_LCP_AFFINITY:
+                    k = (lcp, -float(s.used))
+                    if best_key is None or k > best_key:
+                        best_slot, best_key = s, k
+        return best_slot, (best_key[0] if best_key is not None else 0)
 
     @staticmethod
     def _reserved(s: _Slot, now: float) -> bool:
@@ -1066,6 +1112,15 @@ class Scheduler:
             sv = self._saved_for(st)                         # the conversation cache: a saved stream the prompt continues
             if sv is None:
                 self.perf["save_misses"] += 1
+        prev_carrier = self._carrier
+        keep_carrier_prefix = bool(
+            not on_carrier
+            and src is None
+            and self.reuse
+            and prev_carrier is not None
+            and not prev_carrier.visual
+            and _lcp_len(st.prompt, prev_carrier.tokens) >= MIN_LCP_AFFINITY
+        )
         self._keep = sv                                      # looked up before anything is saved: no save below may drop it
         try:
             if not on_carrier and self._carrier is not None:
@@ -1076,14 +1131,17 @@ class Scheduler:
                     self._took(t, dest.idx)
                 if self._restore(r, sv):
                     src = r                                  # read as the continuation of the restored stream, as from a slot
+                    keep_carrier_prefix = False
         finally:
             self._keep = None
         if src is not None:                                  # the request's stream comes back to the carrier: read as alone
+            if src.held is not None and not _extends(st.prompt, src.held.tokens):
+                self._evict(src)                             # partial LCP reuse: save the full stream to save_mib before truncating
             self.engine.ms_unload(src.idx, src.held.tokens)
             src.held = None
             self.perf["unloads"] += 1
-        elif not on_carrier:
-            self.engine.live_drop()                          # never continue the stream of another request by chance
+        elif not on_carrier and not keep_carrier_prefix:
+            self.engine.live_drop()                          # never continue the stream of another request without >=16 LCP affinity
         self._carrier = None
         self.engine.set_sampling(st.sampling or _engine_normalize_sampling(self.engine, Sampling()))
         self.perf["reads"] += 1
@@ -1092,6 +1150,7 @@ class Scheduler:
             return self._run_alone(x, x.seq, st.max_new, frontier=False, first=True)
         t_call = time.perf_counter()
         r = self.engine.generate(x.seq, 1, stop_ids=st.stop_ids)
+        t.live_cached_tokens = int(r.cached_tokens)          # type: ignore[attr-defined]
         x.read_result(r, t_call)
         x.passes += r.passes
         x.push([int(v) for v in r.ids])
@@ -1181,11 +1240,18 @@ class Scheduler:
         self._log("save", s.idx, len(toks))
 
     def _saved_for(self, st: Stage) -> Optional[_Saved]:
-        """The saved stream the stage's prompt continues (the longest), or None."""
+        """The saved stream the stage's prompt continues (strict continuation first, else longest LCP >= 16 tokens), or None."""
         best = None
         for sv in self._saved:
             if _extends(st.prompt, sv.held.tokens) and (best is None or len(sv.held.tokens) > len(best.held.tokens)):
                 best = sv
+        if best is not None:
+            return best
+        best_lcp = 0
+        for sv in self._saved:
+            lcp = _lcp_len(st.prompt, sv.held.tokens)
+            if lcp >= MIN_LCP_AFFINITY and lcp > best_lcp:
+                best, best_lcp = sv, lcp
         return best
 
     def _restore(self, r: _Slot, sv: _Saved) -> bool:
@@ -1768,6 +1834,9 @@ class ScheduledEngine:
                     else:
                         error = val
                 if grew and on_tokens is not None and failure is None:
+                    live_ct = getattr(t, "live_cached_tokens", None)
+                    if isinstance(live_ct, int):
+                        self._live_cached_tokens = live_ct
                     try:
                         on_tokens(buf[:n])
                     except BaseException as ex:              # noqa: BLE001  (a consumer that fails stops the request)
@@ -2025,3 +2094,6 @@ def consistency_check(sched: Scheduler, prompts: Sequence[Sequence[int]], *, max
     res = compare_runs(alone, together)
     res.seconds = time.perf_counter() - t0
     return res
+
+
+SlotScheduler = Scheduler

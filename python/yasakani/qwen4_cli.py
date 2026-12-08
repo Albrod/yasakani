@@ -49,8 +49,8 @@ def ple_mode(args) -> str:
     if raw is None:
         raw = (os.environ.get("YASAKANI_Q4_PLE_MODE") or "").strip() or "auto"
     val = str(raw).strip().lower()
-    if val not in ("auto", "fp8_pinned", "q4_pinned", "mmap"):
-        raise YasakaniError("--ple-mode (or YASAKANI_Q4_PLE_MODE) must be one of auto, fp8_pinned, q4_pinned, mmap (got %r)" % raw)
+    if val not in ("auto", "fp8_pinned", "q4_pinned", "mmap", "vram"):
+        raise YasakaniError("--ple-mode (or YASAKANI_Q4_PLE_MODE) must be one of auto, fp8_pinned, q4_pinned, mmap, vram (got %r)" % raw)
     return val
 
 
@@ -759,7 +759,7 @@ def cmd_serve(args) -> int:
     c = h.cli_mod
     cli_common.validate_family_options("qwen4", "serve", args, say=h.say)
     _, prefix_cache_mb = cli_common.validate_serve_args(args)
-    conv_cache_mib = c._conv_cache_mib(args)
+    conv_cache_mib, conv_explicit = c._resolve_serve_conv_cache_mib(args)
     if c._parallel_count(None, env=True) >= 2:
         h.say("note: --parallel is not supported for Qwen4-35B-A3B yet: serving one request at a time")
 
@@ -783,7 +783,7 @@ def cmd_serve(args) -> int:
         cur_cfg.steer_specs = tuple(getattr(args, "steer_specs", ()) or ())
         li = getattr(args, "loop_info", None) or {}
         note = setup_conv_cache(eng, conv_cache_mib, loop_passes=int(li.get("passes", 1)))
-        if note:
+        if note and (conv_explicit or getattr(eng, "conv_cache", None) is not None):
             h.say(note)
         qrun.configure_server_config(
             cur_cfg,

@@ -29,9 +29,11 @@ import copy
 import json
 import os
 import re
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Protocol, Tuple, TypeAlias, runtime_checkable
 
 import numpy as np
@@ -72,6 +74,9 @@ __all__ = [
     "EOS_IDS",
     "QWEN4_EFFORT_ALIASES",
     "EncodeSegment",
+    "CommittedAssistantTurn",
+    "Qwen4CommittedTurnCache",
+    "make_committed_turn_key",
     "TokenizerProtocol",
     "Qwen4Tokenizer",
     "Qwen4ChatEncoder",
@@ -203,11 +208,161 @@ class EncodeSegment:
     trainable: bool = False
     tag: str = ""
     image_idx: Optional[int] = None
+    token_ids: Optional[Tuple[int, ...]] = None
 
     def __repr__(self) -> str:
         flag = "S" if self.allow_special else "."
         tr = "T" if self.trainable else "."
         return f"Seg[{flag}{tr} {self.tag}]{self.text!r}"
+
+
+@dataclass(frozen=True)
+class CommittedAssistantTurn:
+    """Exact committed token IDs for a recently generated Qwen4 assistant turn."""
+
+    ids_with_think: Tuple[int, ...]
+    ids_without_think: Tuple[int, ...]
+    raw_reasoning_text: str = ""
+
+
+def _canonical_tool_args_json(arguments: Any) -> str:
+    if arguments is None:
+        return "{}"
+    if isinstance(arguments, str):
+        s = arguments.strip()
+        if not s:
+            return "{}"
+        try:
+            parsed = json.loads(s)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return s
+        return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    try:
+        return json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(arguments)
+
+
+def make_committed_turn_key(
+    content: Any,
+    tool_calls: Any,
+) -> Optional[Tuple[str, Tuple[Tuple[str, str], ...]]]:
+    """Build canonical lookup key ``(normalized_content, canonical_tool_calls_tuple)`` for an assistant turn."""
+    if content is None:
+        norm_text = ""
+    elif isinstance(content, str):
+        norm_text = content.strip()
+    elif isinstance(content, list):
+        parts: List[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                ptype = part.get("type")
+                if ptype in ("image", "image_url", "video", "video_url", "audio", "audio_url"):
+                    return None
+                if ptype in (None, "text"):
+                    parts.append(str(part.get("text", "")))
+                else:
+                    return None
+            else:
+                return None
+        norm_text = "".join(parts).strip()
+    else:
+        return None
+
+    canon_calls: List[Tuple[str, str]] = []
+    if tool_calls:
+        if not isinstance(tool_calls, (list, tuple)):
+            return None
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                return None
+            fn = tc.get("function")
+            if isinstance(fn, dict):
+                name = str(fn.get("name", "") or "")
+                raw_args = fn.get("arguments")
+            else:
+                name = str(tc.get("name", "") or "")
+                raw_args = tc.get("arguments")
+            canon_calls.append((name, _canonical_tool_args_json(raw_args)))
+
+    if not norm_text and not canon_calls:
+        return None
+    return (norm_text, tuple(canon_calls))
+
+
+class Qwen4CommittedTurnCache:
+    """Thread-safe 16-entry LRU side-table of recently generated Qwen4 assistant turns.
+
+    Preserves exact ``<think>...</think>`` and ``<tool_call>`` token IDs across Turn N+1
+    even when OpenAI-compatible clients (such as OpenCode ``@ai-sdk/openai-compatible``)
+    drop ``reasoning_content`` or reformat JSON tool-call arguments.
+    """
+
+    def __init__(self, maxsize: int = 16):
+        self.maxsize = max(1, int(maxsize))
+        self._lock = threading.RLock()
+        self._entries: "OrderedDict[Tuple[str, Tuple[Tuple[str, str], ...]], CommittedAssistantTurn]" = OrderedDict()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def record(
+        self,
+        content: Any,
+        tool_calls: Any,
+        *,
+        ids_with_think: Sequence[int],
+        ids_without_think: Sequence[int],
+        raw_reasoning_text: str = "",
+    ) -> bool:
+        key = make_committed_turn_key(content, tool_calls)
+        if key is None:
+            return False
+        w_tup = tuple(int(x) for x in ids_with_think)
+        wo_tup = tuple(int(x) for x in ids_without_think)
+        if not w_tup or not wo_tup:
+            return False
+        entry = CommittedAssistantTurn(
+            ids_with_think=w_tup,
+            ids_without_think=wo_tup,
+            raw_reasoning_text=str(raw_reasoning_text or ""),
+        )
+        with self._lock:
+            if key in self._entries:
+                self._entries.pop(key)
+            self._entries[key] = entry
+            while len(self._entries) > self.maxsize:
+                self._entries.popitem(last=False)
+        return True
+
+    def lookup(self, content: Any, tool_calls: Any) -> Optional[CommittedAssistantTurn]:
+        key = make_committed_turn_key(content, tool_calls)
+        if key is None:
+            return None
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+            return entry
+
+
+def _matches_live_prefix(live: Sequence[int], offset: int, cand: Tuple[int, ...]) -> bool:
+    if offset < 0 or offset >= len(live) or not cand:
+        return False
+    overlap = min(len(live) - offset, len(cand))
+    if overlap < 4:
+        return False
+    for k in range(overlap):
+        if int(live[offset + k]) != int(cand[k]):
+            return False
+    return True
 
 
 # ---- Official-parity Qwen4ChatEncoder -------------------------------------------------------------------------------
@@ -317,9 +472,20 @@ class Qwen4ChatEncoder:
         enable_thinking: bool | None = None,
         reasoning_effort: ReasoningEffortType = None,
         preserve_thinking: bool | None = True,
+        live_fed_ids: Sequence[int] | None = None,
     ) -> list[EncodeSegment]:
         eff = self.normalize_thinking_controls(enable_thinking, reasoning_effort)
-        msgs = self.normalize_messages(messages, preserve_thinking=preserve_thinking)
+        raw_list = list(messages)
+        orig_asst_meta: list[tuple[bool, str]] = [
+            (
+                idx < len(raw_list) - 1,
+                self._reasoning_to_text(m.get("reasoning_content", m.get("reasoning"))),
+            )
+            for idx, m in enumerate(raw_list)
+            if isinstance(m, dict) and m.get("role") == "assistant"
+        ]
+        msgs = self.normalize_messages(raw_list, preserve_thinking=preserve_thinking)
+        eff_preserve = True if preserve_thinking is None else bool(preserve_thinking)
 
         segs: list[EncodeSegment] = []
         tools_norm = self._normalize_tools(tools)
@@ -336,6 +502,13 @@ class Qwen4ChatEncoder:
                 msgs.insert(0, {"role": "system", "content": self.DEFAULT_TOOL_SYSTEM})
                 tools_target = 0
 
+        last_user = next(
+            (idx for idx in range(len(msgs) - 1, -1, -1) if msgs[idx].get("role") == "user"),
+            -1,
+        )
+        turn_cache: Optional[Qwen4CommittedTurnCache] = getattr(self.tok, "committed_turn_cache", None)
+        asst_seen = 0
+
         for i, m in enumerate(msgs):
             role = m.get("role")
             if role == "system":
@@ -343,7 +516,45 @@ class Qwen4ChatEncoder:
             elif role == "user":
                 self._render_user(segs, m)
             elif role == "assistant":
-                self._render_assistant(segs, m)
+                is_hist, orig_reason = (
+                    orig_asst_meta[asst_seen] if asst_seen < len(orig_asst_meta) else (i < len(msgs) - 1, "")
+                )
+                asst_seen += 1
+                substituted = False
+                if is_hist and turn_cache is not None and len(turn_cache) > 0:
+                    entry = turn_cache.lookup(m.get("content"), m.get("tool_calls"))
+                    if entry is not None:
+                        orig_r_strip = orig_reason.strip()
+                        if not orig_r_strip or orig_r_strip == entry.raw_reasoning_text.strip():
+                            keeps_think = eff_preserve or (i > last_user)
+                            chosen_ids: Optional[Tuple[int, ...]] = None
+                            if live_fed_ids and not any(
+                                s.allow_special and s.tag.endswith("/image") for s in segs
+                            ):
+                                cur_offset = len(self.to_tokens(segs))
+                                if _matches_live_prefix(live_fed_ids, cur_offset, entry.ids_with_think):
+                                    chosen_ids = entry.ids_with_think
+                                elif _matches_live_prefix(live_fed_ids, cur_offset, entry.ids_without_think):
+                                    chosen_ids = entry.ids_without_think
+                            if chosen_ids is None:
+                                chosen_ids = (
+                                    entry.ids_with_think
+                                    if (keeps_think and entry.ids_with_think)
+                                    else entry.ids_without_think
+                                )
+                            if chosen_ids:
+                                segs.append(
+                                    EncodeSegment(
+                                        text=self.tok.decode(chosen_ids),
+                                        allow_special=True,
+                                        trainable=True,
+                                        tag="asst/committed",
+                                        token_ids=chosen_ids,
+                                    )
+                                )
+                                substituted = True
+                if not substituted:
+                    self._render_assistant(segs, m)
             elif role == "tool":
                 self._render_tool(segs, m)
             else:
@@ -364,7 +575,9 @@ class Qwen4ChatEncoder:
     def to_tokens(self, segments: Sequence[EncodeSegment]) -> list[int]:
         ids: list[int] = []
         for s in segments:
-            if s.text:
+            if s.token_ids is not None:
+                ids.extend(s.token_ids)
+            elif s.text:
                 ids.extend(self.tok.tokenize_segment(s.text, allow_special=s.allow_special))
         return ids
 
@@ -372,9 +585,12 @@ class Qwen4ChatEncoder:
         ids: list[int] = []
         labels: list[int] = []
         for s in segments:
-            if not s.text:
+            if s.token_ids is not None:
+                toks = list(s.token_ids)
+            elif s.text:
+                toks = self.tok.tokenize_segment(s.text, allow_special=s.allow_special)
+            else:
                 continue
-            toks = self.tok.tokenize_segment(s.text, allow_special=s.allow_special)
             ids.extend(toks)
             labels.extend(toks if s.trainable else [IGNORE_INDEX] * len(toks))
         return ids, labels
@@ -427,29 +643,46 @@ class Qwen4ChatEncoder:
         content_block: list[EncodeSegment] = []
         self._render_content(content_block, content, "asst/content", trainable=True)
 
-        for segment in content_block:
-            if not segment.text:
-                continue
-            if segment.allow_special:
-                break
-            segment.text = segment.text.lstrip()
-            if segment.text:
-                break
-        for segment in reversed(content_block):
-            if not segment.text:
-                continue
-            if segment.allow_special:
-                break
-            segment.text = segment.text.rstrip()
-            if segment.text:
-                break
+        has_non_ws_content = any(
+            s.allow_special or (s.text and s.text.strip()) for s in content_block
+        )
+        if not has_non_ws_content:
+            content_block.clear()
+        else:
+            for segment in content_block:
+                if not segment.text:
+                    continue
+                if segment.allow_special:
+                    break
+                # Preserve leading '\n' emitted right after </think> while stripping leading spaces/tabs.
+                segment.text = segment.text.lstrip(" \t")
+                if segment.text:
+                    break
+            for segment in reversed(content_block):
+                if not segment.text:
+                    continue
+                if segment.allow_special:
+                    break
+                segment.text = segment.text.rstrip()
+                if segment.text:
+                    if tool_calls:
+                        # Append "\n\n" onto the final text segment so BPE PAT_STR merges trailing punctuation + "\n\n"
+                        # (e.g. ".\n\n" -> token 382) identically to model generation.
+                        segment.text = segment.text + "\n\n"
+                    break
+            if tool_calls and content_block and content_block[-1].allow_special:
+                content_block.append(EncodeSegment("\n\n", False, True, "asst/sep"))
 
         self._sp(segs, THINK_O, "asst/think", trainable=True)
-        self._dt(segs, self._reasoning_to_text(reasoning).strip(), "asst/think", trainable=True)
+        r_text = self._reasoning_to_text(reasoning)
+        if r_text and r_text.strip():
+            self._dt(segs, r_text, "asst/think", trainable=True)
         self._sp(segs, THINK_C, "asst/think", trainable=True)
 
         if content_block:
             segs.extend(content_block)
+        elif tool_calls:
+            self._dt(segs, "\n", "asst/sep", trainable=True)
         for tc in tool_calls:
             segs.extend(self._tool_call_segments(tc, trainable=True))
 
@@ -763,6 +996,7 @@ class Qwen4Tokenizer:
         self.all_special_ids_set: set[int] = set(self.special_tokens.values())
         self._single_token_texts: list[str] | None = None
         self.opencc: Any = None
+        self.committed_turn_cache = Qwen4CommittedTurnCache(maxsize=16)
 
     @classmethod
     def from_dir(cls, folder: str | os.PathLike[str]) -> "Qwen4Tokenizer":
@@ -1171,6 +1405,8 @@ def parse_assistant_response_ids(
 
     first = next((i for i in range(start, len(ids)) if ids[i] == controls[TOOL_CALL_O]), len(ids))
     prefix = decode(start, first)
+    if first < len(ids):
+        prefix = prefix.rstrip("\r\n")
     result: dict[str, Any] = {
         "reasoning_content": reasoning,
         "content": prefix or None,
@@ -1305,11 +1541,14 @@ class Qwen4OutputStream:
             if not text.strip():
                 self._pending_ws += text
                 return
-            if self._pending_ws:
-                events.append(("content", self._pending_ws + text))
-                self._pending_ws = ""
-            else:
-                events.append(("content", text))
+            combined = self._pending_ws + text
+            self._pending_ws = ""
+            core = combined.rstrip("\r\n")
+            tail_nl = combined[len(core):]
+            if core:
+                events.append(("content", core))
+            if tail_nl:
+                self._pending_ws = tail_nl
         else:
             events.append(("content", text))
 
@@ -1421,6 +1660,14 @@ class Qwen4OutputStream:
             events.extend(self.flush())
         return events
 
+    def flush_reasoning(self) -> list[tuple[str, Any]]:
+        """Flush pending UTF-8 / OpenCC reasoning bytes before emitting bridge notices or stage transitions."""
+        events: list[tuple[str, Any]] = []
+        if self.in_reasoning:
+            tail = self._reason_dec.flush()
+            self._emit_reason_text(tail, events, final=True)
+        return events
+
     def flush(self) -> list[tuple[str, Any]]:
         events: list[tuple[str, Any]] = []
         if self.in_reasoning:
@@ -1460,7 +1707,8 @@ class Qwen4ChatFormatter:
         self.think_end = self.tok.special_tokens.get(THINK_C, THINK_CLOSE_ID)
         self.tool_call_open = self.tok.special_tokens.get(TOOL_CALL_O, TOOL_CALL_OPEN_ID)
         self.tool_call_close = self.tok.special_tokens.get(TOOL_CALL_C, TOOL_CALL_CLOSE_ID)
-        self.eos_ids = EOS_IDS
+        eot = self.tok.special_tokens.get(ENDOFTEXT, EOS_IDS[-1])
+        self.eos_ids = (self.im_end, eot) if self.im_end != eot else (self.im_end,)
         self.digit_ids = np.array(
             [self.tok.tokenize_segment(str(i), allow_special=False)[0] for i in range(10)],
             dtype=np.int32,
@@ -1473,6 +1721,10 @@ class Qwen4ChatFormatter:
     @opencc.setter
     def opencc(self, value: Any) -> None:
         self.tok.opencc = value
+
+    @property
+    def committed_turn_cache(self) -> Qwen4CommittedTurnCache:
+        return self.tok.committed_turn_cache
 
     @property
     def vocab_size(self) -> int:

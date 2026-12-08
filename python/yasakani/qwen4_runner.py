@@ -1326,13 +1326,19 @@ def _make_qwen4_adapter_and_dialect(engine: Any, formatter: Any, vision: Any):
             )
 
     class _Qwen4RunnerAdapter(Qwen4EngineAdapter):
-        def __init__(self, eng: Any, *, vision: Any = None) -> None:
+        def __init__(self, eng: Any, *, vision: Any = None, default_eos_ids: Tuple[int, ...] = EOS_IDS) -> None:
             super().__init__(eng, vision=vision)
+            self._default_eos_ids: Tuple[int, ...] = tuple(int(x) for x in default_eos_ids) if default_eos_ids else EOS_IDS
             self._active_visual: Any = None
             self._last_prefill_res: Any = None
 
+        @property
+        def eos_ids(self) -> Tuple[int, ...]:
+            raw = getattr(self._engine, "eos_ids", None)
+            return tuple(int(x) for x in raw) if raw else self._default_eos_ids
+
         def wrap_peer(self, peer_engine: Any) -> "_Qwen4RunnerAdapter":
-            peer = _Qwen4RunnerAdapter(peer_engine, vision=self._vision)
+            peer = _Qwen4RunnerAdapter(peer_engine, vision=self._vision, default_eos_ids=self._default_eos_ids)
             peer._active_visual = self._active_visual
             return peer
 
@@ -1341,8 +1347,9 @@ def _make_qwen4_adapter_and_dialect(engine: Any, formatter: Any, vision: Any):
             arr = super().suppressed_array
             return None if arr is None else arr.view(_SuppressedArray)
 
-        def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True) -> np.ndarray:
-            res = self.prefill(prompt_ids, visual=self._active_visual, want_logits=True)
+        def prefill_logits(self, prompt_ids: np.ndarray, *, reset: bool = True, visual: Any = None) -> np.ndarray:
+            eff_vis = visual if visual is not None else self._active_visual
+            res = self.prefill(prompt_ids, visual=eff_vis, want_logits=True)
             self._last_prefill_res = res
             assert res.first_logits is not None
             return res.first_logits
@@ -1351,7 +1358,8 @@ def _make_qwen4_adapter_and_dialect(engine: Any, formatter: Any, vision: Any):
             self._engine.step(int(token_id))
             return self._engine.get_logits(copy=True)
 
-    return _Qwen4RunnerAdapter(engine, vision=vision), _Qwen4RunnerDialect(formatter)
+    dialect = _Qwen4RunnerDialect(formatter)
+    return _Qwen4RunnerAdapter(engine, vision=vision, default_eos_ids=dialect.eos_ids), dialect
 
 
 def _coerce_chat_params(p: Any, *, max_tokens_override: Optional[int] = None) -> ChatParams:
@@ -1434,10 +1442,11 @@ class Qwen4Runner:
             self._vision = vision
 
         self._adapter, self._dialect = _make_qwen4_adapter_and_dialect(engine, formatter, self._vision)
+        self._dialect.set_live_fed_ids_provider(lambda: getattr(self.engine, "_fed_ids", ()))
         self.fmt = self._dialect.fmt
         self.tok = self._dialect.tok
         self.model_id = model_id
-        self.eos_ids = EOS_IDS
+        self.eos_ids = self._dialect.eos_ids
 
         # Module-level time lookup so unittest mock.patch on qwen4_runner.time.perf_counter works dynamically.
         clock_fn = lambda: time.perf_counter()
@@ -1500,6 +1509,10 @@ class Qwen4Runner:
     @property
     def vision(self) -> Any:
         return self._vision
+
+    @property
+    def committed_turn_cache(self) -> Any:
+        return getattr(self.tok, "committed_turn_cache", None)
 
     @vision.setter
     def vision(self, value: Any) -> None:
@@ -1675,10 +1688,11 @@ class Qwen4Runner:
             last_pre = active_adapter._last_prefill_res
             if last_pre is not None:
                 if usage.cached_tokens == 0 and last_pre.cached_tokens > 0:
-                    usage.cached_tokens = int(last_pre.cached_tokens)
+                    usage.cached_tokens = min(int(last_pre.cached_tokens), max(0, int(usage.prompt_tokens)))
                     usage.snap_mode = int(last_pre.snap_mode)
                 if usage.vision is None and last_pre.vision_stats:
                     usage.vision = dict(last_pre.vision_stats)
+            usage.cached_tokens = min(max(0, int(usage.cached_tokens)), max(0, int(usage.prompt_tokens)))
             return usage
         finally:
             active_adapter._active_visual = None

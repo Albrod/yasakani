@@ -263,8 +263,9 @@ class MessageRulesTests(unittest.TestCase):
         a = img("data:image/png;base64,AAAA")
         with self.assertRaisesRegex(RequestError, r"only text content is supported"):
             clean_messages([{"role": "user", "content": [a]}])
-        with self.assertRaisesRegex(RequestError, r"^messages\[0\]: images are supported only in user messages$"):
-            clean_messages([{"role": "tool", "content": [a]}], images=True)
+        with self.assertRaisesRegex(RequestError, r"^messages\[0\]: images are supported only in user and tool messages$"):
+            clean_messages([{"role": "assistant", "content": [a]}], images=True)
+        self.assertEqual(clean_messages([{"role": "tool", "content": [a]}], images=True)[0]["content"], [a])
         with self.assertRaisesRegex(RequestError, r"only text content is supported"):
             clean_messages([{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}], images=True)
         self.assertEqual(clean_messages([{"role": "user", "content": [a]}], images=True)[0]["content"], [a])

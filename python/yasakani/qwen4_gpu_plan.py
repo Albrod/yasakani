@@ -51,6 +51,7 @@ try:
         PLE_MODE_BY_NAME,
         PLE_MODE_NAMES,
         PLE_Q4_PINNED,
+        PLE_VRAM,
         QWEN4_CONTAINER_MAGICS,
         ROTG4_KV_BYTES_PER_TOK,
         ROTG4_TOTAL_BYTES_PER_TOK,
@@ -75,6 +76,7 @@ except ImportError:
         PLE_MODE_BY_NAME,
         PLE_MODE_NAMES,
         PLE_Q4_PINNED,
+        PLE_VRAM,
         QWEN4_CONTAINER_MAGICS,
         ROTG4_KV_BYTES_PER_TOK,
         ROTG4_TOTAL_BYTES_PER_TOK,
@@ -324,9 +326,20 @@ def cache_vram_gib(max_ctx: int, *, kv_mode: int | str = KV_ROTG4, loop_passes: 
     return cache_vram_mib(max_ctx, kv_mode=kv_mode, loop_passes=loop_passes) / 1024.0
 
 
-def addon_vram_mib(*, drafter: str = "off", vision: bool | str = False) -> float:
-    """Optional resident GPU VRAM for DFlash2 / Native MTP drafter and Vision Tower (Q8 = 0.59 GiB VRAM / 0.45 GiB disk)."""
-    return _rp_addon_vram_mib(drafter=drafter, vision=vision)
+def addon_vram_mib(
+    *,
+    drafter: str = "off",
+    vision: bool | str = False,
+    ple_mode: int | str = "auto",
+    ple_file_suffix: str = ".ple8",
+) -> float:
+    """Optional resident GPU VRAM for DFlash2 / Native MTP drafter, Vision Tower, and GPU-resident PLE (``ple_mode='vram'``)."""
+    return _rp_addon_vram_mib(
+        drafter=drafter,
+        vision=vision,
+        ple_mode=ple_mode,
+        ple_file_suffix=ple_file_suffix,
+    )
 
 
 def _runtime_and_margin_mib(
@@ -348,13 +361,20 @@ def estimate_total_vram_mib(
     total_vram_mib: Optional[int] = None,
     os_name: Optional[str] = None,
     loop_passes: int = 1,
+    ple_mode: int | str = "auto",
+    ple_file_suffix: str = ".ple8",
 ) -> Tuple[float, float]:
     """Return ``(allocated_vram_mib, required_free_vram_mib_with_margin)``."""
     overhead, margin, _ = _runtime_and_margin_mib(total_vram_mib, os_name=os_name)
     alloc = (
         float(weights_mib)
         + cache_vram_mib(max_ctx, kv_mode=kv_mode, loop_passes=loop_passes)
-        + addon_vram_mib(drafter=drafter, vision=vision)
+        + addon_vram_mib(
+            drafter=drafter,
+            vision=vision,
+            ple_mode=ple_mode,
+            ple_file_suffix=ple_file_suffix,
+        )
         + overhead
         + loop_fixed_vram_mib(loop_passes)
     )
@@ -373,6 +393,8 @@ def max_context_for_vram(
     max_ctx_cap: int = MAX_NATIVE_CTX,
     snap_to_tiers: bool = True,
     loop_passes: int = 1,
+    ple_mode: int | str = "auto",
+    ple_file_suffix: str = ".ple8",
 ) -> int:
     """Compute the largest context length (up to ``max_ctx_cap``) that fits ``free_vram_mib``.
 
@@ -392,6 +414,8 @@ def max_context_for_vram(
         max_ctx_cap=int(max_ctx_cap),
         snap_to_tiers=snap_to_tiers,
         loop_passes=loop_passes,
+        ple_mode=ple_mode,
+        ple_file_suffix=ple_file_suffix,
     )
     ctx, _ = _rp_vram_budget_fit(topo, prof, loop_count=normalize_loop_passes(loop_passes), cap_ctx=int(max_ctx_cap))
     return ctx
@@ -582,6 +606,8 @@ def _choose_profile_and_ctx(
     requested_ctx: Optional[int],
     min_ctx: int,
     loop_passes: int = 1,
+    ple_mode: int | str = "auto",
+    ple_file_suffix: str = ".ple8",
 ) -> Tuple[Qwen4WeightProfile, int, float, List[str]]:
     notes: List[str] = []
     loop_n = normalize_loop_passes(loop_passes)
@@ -593,6 +619,7 @@ def _choose_profile_and_ctx(
             alloc, req_free = estimate_total_vram_mib(
                 w_mib, requested_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+                ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
             if req_free > free_vram_mib:
                 notes.append(
@@ -603,11 +630,13 @@ def _choose_profile_and_ctx(
         ctx = max_context_for_vram(
             free_vram_mib, w_mib, kv_mode=kv_mode, drafter=drafter, vision=vision,
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+            ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
                 w_mib, min_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+                ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
             raise Qwen4PlanError(
                 f"Qwen4 weights ({w_mib / 1024:.2f} GiB, {prof.code}) do not fit in {free_vram_mib / 1024:.2f} GiB "
@@ -623,6 +652,7 @@ def _choose_profile_and_ctx(
             _, req_free = estimate_total_vram_mib(
                 w_mib, requested_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+                ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
             if req_free > free_vram_mib:
                 notes.append(
@@ -633,11 +663,13 @@ def _choose_profile_and_ctx(
         ctx = max_context_for_vram(
             free_vram_mib, w_mib, kv_mode=kv_mode, drafter=drafter, vision=vision,
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+            ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
         if ctx < min_ctx:
             _, need = estimate_total_vram_mib(
                 w_mib, min_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
                 total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+                ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
             )
             raise Qwen4PlanError(
                 f"profile {prof.code} ({prof.weights_gib:.2f} GiB) does not fit in {free_vram_mib / 1024:.2f} GiB "
@@ -652,6 +684,7 @@ def _choose_profile_and_ctx(
         ctx = max_context_for_vram(
             free_vram_mib, prof.weights_mib, kv_mode=kv_mode, drafter=drafter, vision=vision,
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+            ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
         if requested_ctx is not None:
             if ctx >= requested_ctx:
@@ -665,6 +698,7 @@ def _choose_profile_and_ctx(
         _, need = estimate_total_vram_mib(
             p4.weights_mib, need_ctx, kv_mode=kv_mode, drafter=drafter, vision=vision,
             total_vram_mib=total_vram_mib, os_name=os_name, loop_passes=loop_n,
+            ple_mode=ple_mode, ple_file_suffix=ple_file_suffix,
         )
         raise Qwen4PlanError(
             f"Qwen4-35B-A3B does not fit in {free_vram_mib / 1024:.2f} GiB free VRAM "
@@ -866,12 +900,19 @@ def plan_qwen4(
             requested_ctx=max_ctx,
             min_ctx=min_ctx,
             loop_passes=loop_n,
+            ple_mode=ple_plan.mode_name,
+            ple_file_suffix=ple_plan.file_suffix,
         )
         notes.extend(vram_notes)
         overhead_mib, _, tight = _runtime_and_margin_mib(vram_total_mib, os_name=os_name)
 
     c_mib = cache_vram_mib(chosen_ctx, kv_mode=kv_code, loop_passes=loop_n)
-    a_mib = addon_vram_mib(drafter=drafter, vision=resident_vision)
+    a_mib = addon_vram_mib(
+        drafter=drafter,
+        vision=resident_vision,
+        ple_mode=ple_plan.mode_name,
+        ple_file_suffix=ple_plan.file_suffix,
+    )
     loop_fix_mib = loop_fixed_vram_mib(loop_n)
     alloc_mib = w_mib + c_mib + a_mib + overhead_mib + loop_fix_mib
     fixed_state_total_mib = FIXED_GDN_PLE_MIB + (loop_n - 1) * LOOP_FIXED_STATE_PER_EXTRA_MIB
@@ -1030,6 +1071,8 @@ def plan_qwen4_auto_draft(
                     total_vram_mib=eff_total,
                     os_name=os_name,
                     loop_passes=plan.loop_passes,
+                    ple_mode=plan.ple.mode_name,
+                    ple_file_suffix=plan.ple.file_suffix,
                 )
                 if req_with_margin <= cushioned_free + 1e-6:
                     plan.vram_free_gib = round(float(eff_free) / 1024.0, 2)

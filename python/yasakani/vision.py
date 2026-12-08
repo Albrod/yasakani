@@ -177,7 +177,7 @@ def _ink2_part_source(part):
 
 def split_images(messages, *, is_inkling2: bool = False):
     sources, out = [], []
-    allowed_roles = ("user", "tool") if is_inkling2 else ("user",)
+    allowed_roles = ("user", "tool")
     kinds = INK2_IMAGE_PARTS if is_inkling2 else ("image_url",)
     for message in messages:
         content = message.get("content")
@@ -186,7 +186,7 @@ def split_images(messages, *, is_inkling2: bool = False):
             continue
         if message.get("role") not in allowed_roles:
             from .chat import RequestError
-            raise RequestError("images are supported only in %s messages" % ("user and tool" if is_inkling2 else "user"))
+            raise RequestError("images are supported only in user and tool messages")
         parts = []
         for part in content:
             if is_inkling2 and isinstance(part, dict) and part.get("type") in ("input_image", "image"):
