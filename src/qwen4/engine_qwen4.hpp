@@ -1841,6 +1841,7 @@ class EngineQwen4 {
   // YSKN_Q4_HOST_EXPERT_LAYERS=N: routed-expert codes (w13_lno / w2_lno) of the last N MoE layers live in pinned,
   // mapped host RAM (one cudaHostAlloc per tensor) and the kernels read them over PCIe (zero-copy).  0 = all in VRAM.
   int host_expert_layers_ = 0;
+  Q4XCache xcache_{};  // experimental VRAM expert cache (YSKN_Q4_EXPERT_CACHE_SLOTS), zero = off
   size_t host_expert_bytes_ = 0;
   // Owns the pinned blocks: a member's destructor also runs when the constructor throws half-way through the load.
   struct HostPinnedBlocks {

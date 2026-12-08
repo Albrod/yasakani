@@ -3366,7 +3366,8 @@ __device__ __forceinline__ void lno_tile_m1_body(
 template <int K_MOE, int K_SH, bool UsePDL>
 __global__ void __launch_bounds__(256, 3)
 k_q4_moe_lnord_w13_m1_1w(
-    const uint4* __restrict__ w13_lno, const uint16_t* __restrict__ w13_lut8, int lut_stride,
+    const uint4* __restrict__ w13_lno, const uint4* const* __restrict__ w13_eptr,
+    const uint16_t* __restrict__ w13_lut8, int lut_stride,
     const float* __restrict__ w13_tau,
     const uint4* __restrict__ sh_lno, const uint16_t* __restrict__ sh_lut8,
     const float* __restrict__ sh_tau,
@@ -3437,8 +3438,8 @@ k_q4_moe_lnord_w13_m1_1w(
     __syncthreads();
   }
   const size_t e_stride = 64ull * 4 * 2 * NU * 32;
-  const uint4* sp = w13_lno + static_cast<size_t>(e) * e_stride +
-                    (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
+  const uint4* e_base = (w13_eptr != nullptr) ? w13_eptr[e] : (w13_lno + static_cast<size_t>(e) * e_stride);
+  const uint4* sp = e_base + (static_cast<size_t>(tile) * 4 + g_beg) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<true>(sp + 32 * u);
@@ -3510,7 +3511,8 @@ k_q4_moe_lnord_swiglu_rot_m1(
 template <int K_MOE, int K_SH, bool UsePDL>
 __global__ void __launch_bounds__(256, 3)
 k_q4_moe_lnord_w2_m1_1w(
-    const uint4* __restrict__ w2_lno, const uint16_t* __restrict__ w2_lut8, int lut_stride,
+    const uint4* __restrict__ w2_lno, const uint4* const* __restrict__ w2_eptr,
+    const uint16_t* __restrict__ w2_lut8, int lut_stride,
     const float* __restrict__ w2_tau,
     const uint4* __restrict__ sh_lno, const uint16_t* __restrict__ sh_lut8,
     const float* __restrict__ sh_tau, const float* sh_g,
@@ -3565,7 +3567,8 @@ k_q4_moe_lnord_w2_m1_1w(
     reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut_src) + i);
   }
   const size_t e_stride = 128ull * 2 * NU * 32;
-  const uint4* sp = w2_lno + static_cast<size_t>(e) * e_stride + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
+  const uint4* e_base = (w2_eptr != nullptr) ? w2_eptr[e] : (w2_lno + static_cast<size_t>(e) * e_stride);
+  const uint4* sp = e_base + static_cast<size_t>(tile) * 2 * NU * 32 + lane;
   uint4 nx[NU];
   #pragma unroll
   for (int u = 0; u < NU; ++u) nx[u] = lno_ld_u4<true>(sp + 32 * u);
@@ -5289,11 +5292,11 @@ inline void launch_lnord_w13_m1_impl(
     LNO_SET_MAX_SMEM((k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true>));
     lb_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
                       k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, true>,
-                      W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+                      W.w13_lno, W.w13_eptr, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
                       sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
   } else {
     k_q4_moe_lnord_w13_m1_1w<K_W13, K_SH, false><<<ctas_1w, 256, 0, s>>>(
-        W.w13_lno, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
+        W.w13_lno, W.w13_eptr, W.w13_lut8, W.w13_lut_stride, W.w13_tau,
         sh_gu_lno, sh_gu_lut, sh_gu_tau, d_eid, ws.d_qx_in, ws.d_alpha_in, ws.d_gu_rot);
   }
 }
@@ -5320,11 +5323,11 @@ inline void launch_lnord_w2_m1_impl(
     LNO_SET_MAX_SMEM((k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true>));
     lb_launch_pdl<16>(dim3(ctas_1w), dim3(256), 0, s,
                       k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, true>,
-                      W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+                      W.w2_lno, W.w2_eptr, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
                       sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
   } else {
     k_q4_moe_lnord_w2_m1_1w<K_W2, K_SH, false><<<ctas_1w, 256, 0, s>>>(
-        W.w2_lno, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
+        W.w2_lno, W.w2_eptr, W.w2_lut8, W.w2_lut_stride, W.w2_tau,
         sh_dn_lno, sh_dn_lut, sh_dn_tau, sh_g, d_eid, d_ew, ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
   }
 }
@@ -5748,6 +5751,151 @@ void launch_q4_moe_lnord_fused9(
   } else {
     dispatch_lnord_fused_sh<0>(x, d_eid, d_ew, W, k_w13, k_w2, nullptr, hc_use, out_opt, T, K_top, pre_rotated_in, ws, s, pre_grouped);
   }
+}
+
+// ============================================================================================================
+// Experimental: VRAM expert cache for host-resident layers (see Q4XCache in q4_moe_lnord.cuh).
+// ============================================================================================================
+__global__ void __launch_bounds__(256) k_q4_xcache_resolve(Q4XCache c, int l, const uint32_t* __restrict__ eid) {
+  // One block. Router ids are distinct within a token (top-8 of 256 distinct indices); duplicates are still handled: a
+  // repeated key reuses the slot resolved for its first occurrence, so a key is published and filled at most once.
+  __shared__ int s_slot[8];
+  __shared__ int s_key[8];
+  __shared__ int s_first[8];
+  __shared__ unsigned long long s_now;
+  __shared__ int s_nmiss;
+  __shared__ unsigned long long s_rs[256];
+  __shared__ int s_rj[256];
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) {
+    s_now = ++c.clock[0];
+    s_nmiss = 0;
+  }
+  __syncthreads();
+  if (tid < 8) {
+    const int key = l * 256 + static_cast<int>(eid[tid] & 255u);
+    s_key[tid] = key;
+  }
+  __syncthreads();
+  if (tid < 8) {
+    int first = tid;
+    for (int k = 0; k < tid; ++k)
+      if (s_key[k] == s_key[tid]) { first = k; break; }
+    s_first[tid] = first;
+    const int sl = c.map[s_key[tid]];
+    if (sl >= 0 && first == tid) c.stamp[sl] = s_now;
+    s_slot[tid] = sl;
+  }
+  __syncthreads();
+  for (int i = 0; i < 8; ++i) {
+    // Uniform (shared). s_slot[i] is only written for i itself, after the reduction barriers, so every thread reads it here
+    // before any write. A duplicate key keeps -1 in the loop and takes its first occurrence's slot after the loop.
+    if (s_slot[i] >= 0 || s_first[i] != i) continue;
+    // Victim = least recently used slot, ties by index; slots touched by this call (stamp == now) are never candidates.
+    unsigned long long bs = ~0ull;
+    int bj = 0x7fffffff;
+    for (int j = tid; j < c.S; j += 256) {
+      const unsigned long long st = c.stamp[j];
+      if (st != s_now && (st < bs || (st == bs && j < bj))) { bs = st; bj = j; }
+    }
+    s_rs[tid] = bs;
+    s_rj[tid] = bj;
+    __syncthreads();
+    for (int w = 128; w > 0; w >>= 1) {
+      if (tid < w) {
+        const unsigned long long os = s_rs[tid + w];
+        const int oj = s_rj[tid + w];
+        if (os < s_rs[tid] || (os == s_rs[tid] && oj < s_rj[tid])) { s_rs[tid] = os; s_rj[tid] = oj; }
+      }
+      __syncthreads();
+    }
+    if (tid == 0) {
+      const int v = s_rj[0];  // S >= 16 > 8 slots of this call, so a candidate always exists
+      const int old = c.owner[v];
+      if (old >= 0) {
+        c.map[old] = -1;
+        const int ol = old >> 8, oe = old & 255;
+        c.eptr13[old] = c.base13[ol] + static_cast<size_t>(oe) * c.n13[ol];
+        c.eptr2[old] = c.base2[ol] + static_cast<size_t>(oe) * c.n2[ol];
+      }
+      const int key = s_key[i];
+      c.owner[v] = key;
+      c.map[key] = v;
+      c.stamp[v] = s_now;
+      s_slot[i] = v;
+      c.miss[1 + 2 * s_nmiss] = v;
+      c.miss[2 + 2 * s_nmiss] = key;
+      ++s_nmiss;
+    }
+    __syncthreads();
+  }
+  if (tid < 8 && s_first[tid] == tid) {  // one publication per distinct key
+    c.eptr13[s_key[tid]] = c.pool13 + static_cast<size_t>(s_slot[tid]) * c.slot13;
+    c.eptr2[s_key[tid]] = c.pool2 + static_cast<size_t>(s_slot[tid]) * c.slot2;
+  }
+  if (tid == 0) {
+    int uniq = 0;
+    for (int k = 0; k < 8; ++k) uniq += (s_first[k] == k);
+    c.miss[0] = s_nmiss;
+    c.stats[0] += static_cast<unsigned long long>(uniq - s_nmiss);
+    c.stats[1] += static_cast<unsigned long long>(s_nmiss);
+  }
+}
+
+// Debug (YSKN_Q4_EXPERT_CACHE_CHECK=1): count invariant violations into stats[2]; runs after resolve (fill only writes pools).
+__global__ void __launch_bounds__(256) k_q4_xcache_check(Q4XCache c) {
+  unsigned long long bad = 0;
+  const int nkeys = c.M * 256;
+  for (int v = static_cast<int>(threadIdx.x); v < c.S; v += 256) {
+    const int key = c.owner[v];
+    if (key < -1 || key >= nkeys) { ++bad; continue; }
+    if (key >= 0) {
+      if (c.map[key] != v) ++bad;
+      if (c.eptr13[key] != c.pool13 + static_cast<size_t>(v) * c.slot13) ++bad;
+      if (c.eptr2[key] != c.pool2 + static_cast<size_t>(v) * c.slot2) ++bad;
+    }
+  }
+  for (int key = static_cast<int>(threadIdx.x); key < nkeys; key += 256) {
+    const int v = c.map[key];
+    const int kl = key >> 8, ke = key & 255;
+    if (v < -1 || v >= c.S) { ++bad; continue; }
+    if (v >= 0) {
+      if (c.owner[v] != key) ++bad;
+    } else {
+      if (c.eptr13[key] != c.base13[kl] + static_cast<size_t>(ke) * c.n13[kl]) ++bad;
+      if (c.eptr2[key] != c.base2[kl] + static_cast<size_t>(ke) * c.n2[kl]) ++bad;
+    }
+  }
+  if (bad) atomicAdd(&c.stats[2], bad);
+}
+
+__global__ void __launch_bounds__(256) k_q4_xcache_fill(Q4XCache c, int l) {
+  const int n = c.miss[0];
+  if (n == 0) return;
+  const size_t a = c.n13[l], b = c.n2[l], per = a + b, total = per * static_cast<size_t>(n);
+  const uint4* __restrict__ src13 = c.base13[l];
+  const uint4* __restrict__ src2 = c.base2[l];
+  for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * 256) {
+    const int m = static_cast<int>(i / per);
+    const size_t r = i - static_cast<size_t>(m) * per;
+    const int v = c.miss[1 + 2 * m];
+    const int e = c.miss[2 + 2 * m] & 255;
+    if (r < a) {
+      c.pool13[static_cast<size_t>(v) * c.slot13 + r] = src13[static_cast<size_t>(e) * a + r];
+    } else {
+      c.pool2[static_cast<size_t>(v) * c.slot2 + (r - a)] = src2[static_cast<size_t>(e) * b + (r - a)];
+    }
+  }
+}
+
+// Plain launches on purpose, with no early completion trigger, so the kernel launched next (the T=1 w13 kernel, possibly as a
+// programmatic dependent launch) cannot start before the fill has finished. The T=1 w2 kernel reads its pointer table and
+// starts loading codes from the slot before its own dependency wait; it is launched after w13 and the kernel between them,
+// so it relies on this too. Do not add an early trigger to the fill.
+void launch_q4_xcache_resolve_fill(const Q4XCache& c, int l, const uint32_t* d_eid, cudaStream_t s) {
+  k_q4_xcache_resolve<<<1, 256, 0, s>>>(c, l, d_eid);
+  if (c.check) k_q4_xcache_check<<<1, 256, 0, s>>>(c);
+  k_q4_xcache_fill<<<112, 256, 0, s>>>(c, l);
 }
 
 }  // namespace yskn_q4
