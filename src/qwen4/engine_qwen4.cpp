@@ -918,6 +918,7 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
       lw.moe_lnord.E = 256;
       lw.moe_lnord.H = H_;
       lw.moe_lnord.I = 512;
+      lw.moe_lnord.experts_in_host = host_experts;
       lw.moe_lnord.w13_lno = static_cast<const uint4*>(host_experts ? up_host(p + "moe.w13.lno") : up_raw(p + "moe.w13.lno"));
       lw.moe_lnord.w13_lut8 = d_lnord_lut8_[ki13];
       lw.moe_lnord.w13_lut_stride = 0;

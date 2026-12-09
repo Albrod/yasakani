@@ -175,6 +175,9 @@ struct Q4MoeLnordWeights {
   // the cache when T > 1, so they see whatever decode left in the slots. nullptr = base pointer (default).
   const uint4* const* w13_eptr_mt = nullptr;
   const uint4* const* w2_eptr_mt  = nullptr;
+  // True when this layer's routed-expert codes live in pinned host RAM (YSKN_Q4_HOST_EXPERT_LAYERS). Lets the prefill pick
+  // a slicing that suits PCIe-bound reads (YSKN_Q4_PF_TILE64=host) without changing the result.
+  bool experts_in_host = false;
 
   // Shared H512 rotation signs (+1 / -1 as int8_t)
   const int8_t* sg_in_w13  = nullptr; // [H=2048] REQUIRED (input rotation shared by all 8 experts!)

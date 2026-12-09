@@ -67,6 +67,43 @@ inline bool lno_evict_m8_enabled() {
   return cached != 0;
 }
 
+// Tile64 is opt-in and CUDA SM80+ only; keep the legacy dispatch untouched otherwise.
+// YSKN_Q4_PF_TILE64 (read once): unset/0 = 32-pair slices (default); 1 = 64-pair slices on every layer; host = only on layers
+// whose experts are in host RAM (measured: faster there, slower on VRAM-resident layers of a 24 GB card). Any other value = off.
+enum class LnoTile64Mode { Off, All, Host };
+
+inline LnoTile64Mode lno_prefill_tile64_mode_env() {
+  static const LnoTile64Mode mode = [] {
+    const char* v = std::getenv("YSKN_Q4_PF_TILE64");
+    if (v && std::strcmp(v, "1") == 0) return LnoTile64Mode::All;
+    if (v && std::strcmp(v, "host") == 0) return LnoTile64Mode::Host;
+    return LnoTile64Mode::Off;
+  }();
+  return mode;
+}
+
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+template <int K, bool IsW2>
+__global__ void k_q4_moe_lnord_prefill_tile64(
+    const uint4* __restrict__, const uint4* const* __restrict__, const uint16_t* __restrict__, int, const float* __restrict__,
+    const float* __restrict__, int32_t* __restrict__, const int32_t* __restrict__, const int32_t* __restrict__,
+    const int32_t* __restrict__, const int32_t* __restrict__, const int8_t* __restrict__, const float* __restrict__,
+    float* __restrict__);
+#endif
+
+// Uses tile64 for this layer only if the mode asks for it and the loaded image really runs the SM80 body of the tile64 kernel
+// (q4_runtime_has_sm80 also rejects a PTX older than 8.0, where the body is compiled out).
+inline bool lno_prefill_use_tile64(bool experts_in_host) {
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+  const LnoTile64Mode mode = lno_prefill_tile64_mode_env();
+  if (mode == LnoTile64Mode::Off || (mode == LnoTile64Mode::Host && !experts_in_host)) return false;
+  return q4_runtime_has_sm80(k_q4_moe_lnord_prefill_tile64<8, false>);
+#else
+  (void)experts_in_host;
+  return false;
+#endif
+}
+
 // ---- Portable load / PDL / bit-op wrappers (zero PTX on Q4_NO_PTX; zero sm_90+ on Q4_FORCE_SM70) ----
 __device__ __forceinline__ float lb_warp_sum(float v) {
 #if Q4_NO_PTX || Q4_FORCE_SM70
@@ -608,6 +645,52 @@ k_lno_group_scan(const int32_t* __restrict__ d_cnt, int32_t* __restrict__ gcount
     slice_meta[3] = 0;
   }
 }
+
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+// Same prefix sums and metadata layout as the legacy scan, with never more slices.
+__global__ void __launch_bounds__(256)
+k_lno_group_scan_tile64(const int32_t* __restrict__ d_cnt, int32_t* __restrict__ gcount,
+                        int32_t* __restrict__ gexp, int32_t* __restrict__ goff, int32_t* __restrict__ d_wpos,
+                        int32_t* __restrict__ slice_meta, int32_t* __restrict__ slice_e,
+                        int32_t* __restrict__ slice_g0, int32_t* __restrict__ slice_ng) {
+  __shared__ int32_t s_poff[8], s_eoff[8], s_soff[8];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int32_t cnt = d_cnt[tid], act = (cnt > 0) ? 1 : 0;
+  const int32_t ns  = (cnt + 63) >> 6;
+  int32_t pin = cnt, ein = act, sin = ns;
+  #pragma unroll
+  for (int off = 1; off <= 16; off <<= 1) {
+    const int32_t up = __shfl_up_sync(0xffffffffu, pin, off);
+    const int32_t ue = __shfl_up_sync(0xffffffffu, ein, off);
+    const int32_t us = __shfl_up_sync(0xffffffffu, sin, off);
+    if (lane >= off) { pin += up; ein += ue; sin += us; }
+  }
+  if (lane == 31) { s_poff[warp] = pin; s_eoff[warp] = ein; s_soff[warp] = sin; }
+  __syncthreads();
+  int32_t pbase = 0, ebase = 0, sbase = 0;
+  #pragma unroll
+  for (int w = 0; w < 8; ++w) if (w < warp) { pbase += s_poff[w]; ebase += s_eoff[w]; sbase += s_soff[w]; }
+  const int32_t p0 = pbase + (pin - cnt), e0 = ebase + (ein - act), s0 = sbase + (sin - ns);
+  d_wpos[tid] = p0;
+  if (act) {
+    gexp[e0] = tid;
+    goff[e0] = p0;
+    for (int k = 0; k < ns; ++k) {
+      const int off = k * 64;
+      slice_e[s0 + k]  = tid;
+      slice_g0[s0 + k] = p0 + off;
+      slice_ng[s0 + k] = min(64, cnt - off);
+    }
+  }
+  if (tid == 255) {
+    const int32_t u = ebase + ein;
+    goff[u] = pbase + pin;
+    *gcount = u;
+    slice_meta[0] = sbase + sin;
+    slice_meta[1] = slice_meta[2] = slice_meta[3] = 0;
+  }
+}
+#endif
 
 #if defined(YSKN_HIP_RDNA4)
 // Hot-expert-first SLICE=64 / multi-slice (up to 256 pairs/task) grouping scan for RDNA 4 K=8 prefill.
@@ -2096,6 +2179,205 @@ k_q4_moe_lnord_prefill_w2(
 #endif
   }
 }
+
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+// Separate opt-in kernel: eight independent MMA blocks, with only one live B fragment.
+// Three-CTA launch bounds allow the extra accumulators without constraining the legacy kernels.
+template <int K, bool IsW2>
+__global__ void __launch_bounds__(128, 3)
+k_q4_moe_lnord_prefill_tile64(
+    const uint4* __restrict__ lno_all, const uint4* const* __restrict__ eptr,
+    const uint16_t* __restrict__ lut8_all, int lut_stride,
+    const float* __restrict__ tau_all, const float* __restrict__ ew,
+    int32_t* __restrict__ slice_meta,
+    const int32_t* __restrict__ slice_e,
+    const int32_t* __restrict__ slice_g0,
+    const int32_t* __restrict__ slice_ng,
+    const int32_t* __restrict__ gpairs,
+    const int8_t* __restrict__ qx, const float* __restrict__ alpha,
+    float* __restrict__ out) {
+#if Q4_HAS_SM80
+  constexpr int NU = K / 2;
+  constexpr int T_C = 12 - K;
+  constexpr unsigned TM = (1u << T_C) - 1u;
+  constexpr int N_DIM = IsW2 ? 2048 : 1024;
+  constexpr int X_DIM = IsW2 ? 512 : 2048;
+  constexpr int NTILES = N_DIM / 16;
+  constexpr int GROUPS = NTILES / 4;
+  constexpr int NB = 8;
+  constexpr int BI = X_DIM / 256;
+  constexpr size_t e_lno_stride = static_cast<size_t>(NTILES) * BI * NU * 32;
+
+  __shared__ __align__(16) uint16_t s_lut[4096];
+  __shared__ int32_t s_pair[64];
+  __shared__ int32_t s_row[IsW2 ? 1 : 64];
+  __shared__ float s_alpha[IsW2 ? 64 : 1];
+  __shared__ float s_ew[IsW2 ? 64 : 1];
+  __shared__ int32_t s_task;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gi = lane >> 2;
+  const int tig = lane & 3;
+  const int c0 = 2 * tig;
+  const int src = (lane & ~3) | ((tig + 3) & 3);
+  const int total_tasks = slice_meta[0] * GROUPS;
+  if (static_cast<int>(blockIdx.x) >= total_tasks) return;
+
+  int loaded_e = -1;
+  if (lut_stride == 0) {
+    for (int i = tid; i < 512; i += 128) {
+      reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut8_all) + i);
+    }
+    __syncthreads();
+  }
+  while (true) {
+    if (tid == 0) s_task = atomicAdd(&slice_meta[IsW2 ? 2 : 1], 1);
+    __syncthreads();
+    const int task = s_task;
+    if (task >= total_tasks) break;
+    const int sl = task / GROUPS;
+    const int tile = (task % GROUPS) * 4 + warp;
+    const int e = slice_e[sl];
+    const int g0 = slice_g0[sl];
+    const int ng = slice_ng[sl];
+    const int n_nb = (ng + 7) >> 3;
+
+    if (lut_stride != 0 && e != loaded_e) {
+      const uint16_t* lut_src = lut8_all + static_cast<size_t>(e) * lut_stride;
+      for (int i = tid; i < 512; i += 128) {
+        reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(lut_src) + i);
+      }
+      loaded_e = e;
+    }
+    if (tid < ng) {
+      const int pr = gpairs[g0 + tid];
+      s_pair[tid] = pr;
+      if constexpr (IsW2) {
+        s_alpha[tid] = lb_ldca_f32(alpha + pr);
+        s_ew[tid] = lb_ldca_f32(ew + pr);
+      } else {
+        s_row[tid] = pr >> 3;
+      }
+    }
+    __syncthreads();
+
+    const uint4* e_base = eptr ? eptr[e] : lno_all + static_cast<size_t>(e) * e_lno_stride;
+    const uint4* sp = e_base + static_cast<size_t>(tile) * BI * NU * 32 + lane;
+    uint4 nx[NU];
+    #pragma unroll
+    for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp + 32 * u);
+
+    int d[NB][4];
+    // W2 scales only once, after its full 512-wide integer reduction.
+    float pacc[IsW2 ? 1 : NB][4];
+    #pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+      d[nb][0] = d[nb][1] = d[nb][2] = d[nb][3] = 0;
+      if constexpr (!IsW2) pacc[nb][0] = pacc[nb][1] = pacc[nb][2] = pacc[nb][3] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int bi = 0; bi < BI; ++bi) {
+      unsigned w[4 * NU];
+      #pragma unroll
+      for (int u = 0; u < NU; ++u) {
+        w[4 * u + 0] = nx[u].x; w[4 * u + 1] = nx[u].y;
+        w[4 * u + 2] = nx[u].z; w[4 * u + 3] = nx[u].w;
+      }
+      if (bi + 1 < BI) {
+        const uint4* sp_nxt = sp + static_cast<size_t>(bi + 1) * (NU * 32);
+        #pragma unroll
+        for (int u = 0; u < NU; ++u) nx[u] = lno_ldcs_u4(sp_nxt + 32 * u);
+      }
+      const unsigned carry_e = (w[K - 1] >> (32 - T_C)) | ((w[2 * K - 1] >> (32 - T_C)) << T_C);
+      const unsigned nbv = __shfl_sync(0xffffffffu, carry_e, src);
+      const unsigned q0 = tig ? (nbv & TM) : 0u;
+      const unsigned q1 = tig ? (nbv >> T_C) : 0u;
+
+      #pragma unroll
+      for (int m = 0; m < 8; m += 2) {
+        unsigned A[4], A1[4];
+        lno_decode_a4<K>(w, q0, q1, m, s_lut, A);
+        lno_decode_a4<K>(w, q0, q1, m + 1, s_lut, A1);
+        #pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          if (nb < n_nb) {
+            const int p = 8 * nb + gi;
+            uint4 xb = make_uint4(0u, 0u, 0u, 0u);
+            if (p < ng) {
+              int row;
+              if constexpr (IsW2) row = s_pair[p];
+              else row = s_row[p];
+              const uint4* xp = reinterpret_cast<const uint4*>(
+                  qx + static_cast<size_t>(row) * X_DIM + bi * 256 + 64 * tig);
+              // Retain vector loads while keeping only one block's B fragment live.
+              xb = lb_ldca_u4(xp + (m >> 1));
+            }
+            lno_mma_s8(d[nb], A, make_uint2(xb.x, xb.y));
+            lno_mma_s8(d[nb], A1, make_uint2(xb.z, xb.w));
+          }
+        }
+      }
+      if constexpr (!IsW2) {
+        if ((bi & 1) == 1) {
+          const int grp = bi >> 1;
+          #pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            if (nb < n_nb) {
+              const int p0 = 8 * nb + c0, p1 = p0 + 1;
+              if (p0 < ng) {
+                const float a0 = lb_ldca_f32(alpha + static_cast<size_t>(s_row[p0]) * 4 + grp);
+                pacc[nb][0] = __fadd_rn(pacc[nb][0], __fmul_rn(a0, static_cast<float>(d[nb][0])));
+                pacc[nb][2] = __fadd_rn(pacc[nb][2], __fmul_rn(a0, static_cast<float>(d[nb][2])));
+              }
+              if (p1 < ng) {
+                const float a1 = lb_ldca_f32(alpha + static_cast<size_t>(s_row[p1]) * 4 + grp);
+                pacc[nb][1] = __fadd_rn(pacc[nb][1], __fmul_rn(a1, static_cast<float>(d[nb][1])));
+                pacc[nb][3] = __fadd_rn(pacc[nb][3], __fmul_rn(a1, static_cast<float>(d[nb][3])));
+              }
+              d[nb][0] = d[nb][1] = d[nb][2] = d[nb][3] = 0;
+            }
+          }
+        }
+      }
+    }
+    const float* tau_e = tau_all + static_cast<size_t>(e) * N_DIM;
+    const int n0 = tile * 16 + gi, n1 = n0 + 8;
+    const float t0 = __ldg(tau_e + n0), t1 = __ldg(tau_e + n1);
+    #pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+      if (nb < n_nb) {
+        const int p0 = 8 * nb + c0, p1 = p0 + 1;
+        if (p0 < ng) {
+          float* dst = out + static_cast<size_t>(s_pair[p0]) * N_DIM;
+          if constexpr (IsW2) {
+            const float a0 = s_alpha[p0], m0 = s_ew[p0];
+            dst[n0] = __fmul_rn(__fmul_rn(a0, static_cast<float>(d[nb][0])), __fmul_rn(t0, m0));
+            dst[n1] = __fmul_rn(__fmul_rn(a0, static_cast<float>(d[nb][2])), __fmul_rn(t1, m0));
+          } else {
+            dst[n0] = __fmul_rn(pacc[nb][0], t0);
+            dst[n1] = __fmul_rn(pacc[nb][2], t1);
+          }
+        }
+        if (p1 < ng) {
+          float* dst = out + static_cast<size_t>(s_pair[p1]) * N_DIM;
+          if constexpr (IsW2) {
+            const float a1 = s_alpha[p1], m1 = s_ew[p1];
+            dst[n0] = __fmul_rn(__fmul_rn(a1, static_cast<float>(d[nb][1])), __fmul_rn(t0, m1));
+            dst[n1] = __fmul_rn(__fmul_rn(a1, static_cast<float>(d[nb][3])), __fmul_rn(t1, m1));
+          } else {
+            dst[n0] = __fmul_rn(pacc[nb][1], t0);
+            dst[n1] = __fmul_rn(pacc[nb][3], t1);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+#endif  // Q4_HAS_SM80; host dispatch never selects this kernel on older GPUs.
+}
+#endif
 
 #if defined(YSKN_HIP_RDNA4)
 // RDNA 4 K=8 256-thr (8 warps = 8 tiles/CTA, GROUPS=8) SLICE=64 + hot-expert cached multi-slice W13 prefill.
@@ -5453,6 +5735,42 @@ inline void launch_lnord_w2_direct(
   }
 }
 
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+template <bool IsW2>
+inline void launch_lnord_prefill_tile64(
+    int k, const Q4MoeLnordWeights& W, const float* d_ew,
+    int32_t* slice_meta, const int32_t* slice_e, const int32_t* slice_g0, const int32_t* slice_ng,
+    Q4MoeLnordWorkspace& ws, cudaStream_t s) {
+  const uint4* lno = IsW2 ? W.w2_lno : W.w13_lno;
+  const uint4* const* eptr = IsW2 ? W.w2_eptr_mt : W.w13_eptr_mt;
+  const uint16_t* lut = IsW2 ? W.w2_lut8 : W.w13_lut8;
+  const int lut_stride = IsW2 ? W.w2_lut_stride : W.w13_lut_stride;
+  const float* tau = IsW2 ? W.w2_tau : W.w13_tau;
+  const int8_t* qx = IsW2 ? ws.d_qx_act : ws.d_qx_in;
+  const float* alpha = IsW2 ? ws.d_alpha_act : ws.d_alpha_in;
+  float* out = IsW2 ? ws.d_pair_out : ws.d_gu_rot;
+  switch (k) {
+    case 8:
+      k_q4_moe_lnord_prefill_tile64<8, IsW2><<<680, 128, 0, s>>>(
+          lno, eptr, lut, lut_stride, tau, d_ew, slice_meta, slice_e, slice_g0, slice_ng,
+          ws.d_gpairs, qx, alpha, out);
+      break;
+    case 6:
+      k_q4_moe_lnord_prefill_tile64<6, IsW2><<<680, 128, 0, s>>>(
+          lno, eptr, lut, lut_stride, tau, d_ew, slice_meta, slice_e, slice_g0, slice_ng,
+          ws.d_gpairs, qx, alpha, out);
+      break;
+    case 4:
+      k_q4_moe_lnord_prefill_tile64<4, IsW2><<<680, 128, 0, s>>>(
+          lno, eptr, lut, lut_stride, tau, d_ew, slice_meta, slice_e, slice_g0, slice_ng,
+          ws.d_gpairs, qx, alpha, out);
+      break;
+    default:
+      throw std::runtime_error("launch_lnord_prefill_tile64: K must be 4, 6, or 8");
+  }
+}
+#endif
+
 inline void launch_lnord_prefill_w13(
     int k_w13, const Q4MoeLnordWeights& W,
     int32_t* slice_meta, const int32_t* slice_e, const int32_t* slice_g0, const int32_t* slice_ng,
@@ -5699,6 +6017,20 @@ void dispatch_lnord_prefill(
           ws.d_qx_act, ws.d_alpha_act, ws.d_pair_out);
       k_q4_moe_lnord_combine_rot_out<false><<<T, 128, 0, s>>>(ws.d_pair_out, W.sg_out_w2, out_opt);
     }
+    return;
+  }
+#endif
+#if !Q4_IS_HIP && !Q4_NO_PTX && !Q4_FORCE_SM70 && !defined(YSKN_HIP_RDNA4)
+  if (lno_prefill_use_tile64(W.experts_in_host)) {
+    // ceil(cnt/64) <= ceil(cnt/32): the existing three max_slices arrays remain sufficient.
+    k_lno_group_scan_tile64<<<1, 256, 0, s>>>(ws.d_cnt, ws.d_gcount, ws.d_gexp, ws.d_goff, ws.d_wpos,
+                                            slice_meta, slice_e, slice_g0, slice_ng);
+    k_lno_group_scatter<<<(n_pairs + 255) / 256, 256, 0, s>>>(d_eid, n_pairs, ws.d_wpos, ws.d_gpairs);
+    launch_lnord_prefill_tile64<false>(k_w13, W, nullptr, slice_meta, slice_e, slice_g0, slice_ng, ws, s);
+    k_q4_moe_lnord_swiglu_rot<false><<<(n_pairs + 3) / 4, 128, 0, s>>>(
+        ws.d_gu_rot, W.sg_out_g, W.sg_out_u, W.sg_in_w2, ws.d_qx_act, ws.d_alpha_act, n_pairs);
+    launch_lnord_prefill_tile64<true>(k_w2, W, d_ew, slice_meta, slice_e, slice_g0, slice_ng, ws, s);
+    k_q4_moe_lnord_combine_rot_out<false><<<T, 128, 0, s>>>(ws.d_pair_out, W.sg_out_w2, out_opt);
     return;
   }
 #endif
