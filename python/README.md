@@ -432,6 +432,33 @@ The logits were bit for bit the same with and without it, with the same cases as
 layers; `--loop 1` and `--loop 2`; with and without the CUDA graph; cancel, save and restore, `truncate`), 0 violations with
 `YSKN_Q4_EXPERT_CACHE_CHECK=1`. Not tested: other cards, Windows.
 
+#### Experimental: fewer expert-weight reads during prefill (`YSKN_Q4_PF_TILE64`)
+
+Qwen4-35B-A3B prefill (passes of more than 32 tokens) groups the (token, expert) pairs for each expert into slices of up to
+32 pairs, decoding its weights once per slice. `YSKN_Q4_PF_TILE64=host` uses slices of up to 64 pairs only on layers whose
+experts are in host RAM (`--host-expert-layers` / `YSKN_Q4_HOST_EXPERT_LAYERS`), where it measured faster.
+`1` uses them on every layer; unset, `0` or any other value keeps the usual path. The variable is read once; set it before
+starting the process. CUDA only, on cards of compute capability 8.0 or newer with a build that includes the sm80 kernels;
+otherwise the usual path stays in use. HIP is unchanged. Each pair keeps the same arithmetic and order.
+
+Measured on one RTX 3060 12 GB (PCIe 4.0 x8, desktop on the same card, Linux), `--vram-budget-mib 10752`, 15 layers in host RAM,
+512 cache slots, `YSKN_Q4_EXPERT_CACHE_PREFILL=1`, one prompt read per run, three interleaved triplets. Speeds are approximate;
+changes are against the usual 32-pair slices:
+
+| `YSKN_Q4_PF_TILE64` | reading 4,096 tokens | change | reading 16,384 tokens | change |
+|---|---|---|---|---|
+| unset (32 pairs) | 1,060 tok/s | — | 1,056 tok/s | — |
+| `host` | 1,184 tok/s | +11.6 to +11.7 % | 1,185 tok/s | +12.2 to +12.4 % |
+| `1` | 1,150 tok/s | +8.3 to +8.5 % | 1,153 tok/s | +9.2 to +9.3 % |
+
+On one RTX 3090 24 GB with everything in VRAM, `1` made prompt reading 5.0 to 6.5 % slower; `host` changes nothing there,
+because no layer's experts are in host RAM.
+
+The logits' SHA-256 matched with the variable unset, `host`, `1` and an invalid value (`yes`) in 14 cases: prompt lengths from
+33 to 16,384 tokens, including slice boundaries, and a continuation after generation at a nonzero position. These checks ran
+on the RTX 3090 with everything in VRAM and on the RTX 3060 with 15 layers in host RAM (with and without the expert cache)
+and with 8 layers in host RAM. Not tested: Windows, HIP (unchanged), other cards, sm_89 / sm_120.
+
 ## The server
 
 ```bat
