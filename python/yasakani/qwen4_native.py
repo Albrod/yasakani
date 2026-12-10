@@ -1629,6 +1629,29 @@ class Qwen4Engine:
             return int(self._last_pred), k
         return self.prefill(ids[k:]), k
 
+    def keep_after_disconnect(self) -> bool:
+        """After a request whose client went away: True when the conversation held now can stay in the engine for the next
+        request (which then continues it, rolls it back or saves it like any other), False when the caller must reset.
+
+        It stays only when it is text, the native position equals the tokens read (``_fed_ids``) and the native cancel flag
+        can be cleared: ``yskn_q4_truncate`` to the current position clears it without changing the state.  Every native
+        call that changes the state either completes (and ``_fed_ids`` follows it) or resets it (``_reset_after_error``), so
+        between calls the two agree; a cut during a prefill has already reset the engine.  ``_had_cancel`` stays set: the
+        next request does not take the exact-match shortcut with a prediction of the cut request."""
+        with self._lock:
+            if not getattr(self, "_handle", None) or self._fed_mm_sig is not None or not self._fed_ids:
+                return False
+            if "yskn_q4_position" not in self._f or "yskn_q4_truncate" not in self._f:
+                return False
+            n = len(self._fed_ids)
+            if int(self._f["yskn_q4_position"](self._handle)) != n:
+                return False
+            if int(self._f["yskn_q4_truncate"](self._handle, int(n))) != STATUS_OK:
+                return False
+            self._cancelled = False
+            self._had_cancel = True
+            return True
+
     def truncate(self, pos: int) -> bool:
         """Roll engine KV/GDN state back to ``pos`` tokens when supported by ``yskn_q4_truncate``.
 
@@ -1676,7 +1699,14 @@ class Qwen4Engine:
             self._need_open()
             if self._fed_mm_sig is not None:
                 # Never alias a pure-text prompt onto a live multimodal state with non-zero MRoPE delta / injected embeds.
+                # With the conversation cache, a saved text conversation that is a prefix of the prompt (the one held before
+                # the image came, see read_prompt_multimodal) is restored instead: restore_state puts back a text state
+                # (rope delta 0, its own checkpoints and drafter position), and only the rest of the prompt is read.
                 self.reset()
+                if self.conv_cache is not None:
+                    got = self._read_prompt_cached(ids)
+                    if got is not None:
+                        return got
                 nxt = self.prefill(ids)
                 return nxt, 0
             fed = self._fed_ids
@@ -1762,6 +1792,11 @@ class Qwen4Engine:
                 ):
                     nxt = self.prefill(ids[lcp:])
                     return nxt, lcp
+            cache = self.conv_cache
+            if cache is not None and self._fed_mm_sig is None and self._fed_ids:
+                # The text conversation held now is about to be dropped for a prompt with images: save it (as read_prompt does
+                # for a conversation that loses the engine), so that the next text turn of it continues from here.
+                cache.save(self, self._fed_ids, self._last_pred)
             self.reset()
             nxt = self.prefill_multimodal(
                 ids,

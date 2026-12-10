@@ -1290,6 +1290,20 @@ def make_handler(state: ApiState):
                         except Exception:
                             pass
 
+            def _client_gone_single_engine() -> None:
+                """One request at a time, cut by its client once it ran: an engine that can tell its state is whole after the cut
+                (``keep_after_disconnect``) keeps the conversation, so that the next request continues it or rolls it back instead
+                of reading it all again; any other engine (or a doubt) is reset as before."""
+                if eng is None and ran[0]:
+                    _keep = getattr(getattr(runner, "engine", None), "keep_after_disconnect", None)
+                    if callable(_keep):
+                        try:
+                            if _keep():
+                                return
+                        except Exception:
+                            pass
+                    _reset_single_engine()
+
             try:
                 if responder.stream:
                     if eng is None and not getattr(responder, "defer_message_start", False):
@@ -1363,7 +1377,7 @@ def make_handler(state: ApiState):
                 generated(u)
                 if disconnected.is_set():
                     self.close_connection = True
-                    _reset_single_engine()
+                    _client_gone_single_engine()
                     return False
                 if prepared is not None:
                     state.prefix_cache.record(prepared[0])  # updates host-RAM prefix overlap metrics for /metrics
@@ -1371,8 +1385,8 @@ def make_handler(state: ApiState):
                 responder.finish(u)
                 return True
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                self.close_connection = True                   # the client went away: reset single-request engine state cleanly
-                _reset_single_engine()
+                self.close_connection = True                   # the client went away: keep the conversation if whole, else reset
+                _client_gone_single_engine()
                 return False
             except Exception as ex:                              # noqa: BLE001
                 if not isinstance(ex, RequestError):
