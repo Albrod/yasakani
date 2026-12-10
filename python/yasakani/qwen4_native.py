@@ -857,6 +857,7 @@ class Qwen4Engine:
         self._lock = threading.RLock()
         self._cancelled = False
         self._had_cancel = False
+        self._doubtful = False                     # set by any failed native call until the next reset / restore
         self._handle: Any = None
         self._fed_ids: List[int] = []
         self._fed_mm_sig: Optional[Tuple[Any, ...]] = None
@@ -939,6 +940,10 @@ class Qwen4Engine:
 
     def _check(self, rc: int, op: str) -> None:
         if rc != STATUS_OK:
+            # A failed native call leaves a state that keep_after_disconnect will not keep.  The exception: step_draft refused
+            # because the cancel flag was already set (qwen4_capi.cpp checks it before the round and changes nothing).
+            if not (rc == STATUS_ERR_CANCELLED and op == "yskn_q4_step_draft"):
+                self._doubtful = True
             detail = self.lib.last_error()
             msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
             raise Qwen4Error(msg)
@@ -954,6 +959,7 @@ class Qwen4Engine:
                 rc = int(self._f["yskn_q4_reset"](h))
                 if rc == STATUS_OK:
                     self._had_cancel = False
+                    self._doubtful = False
             except Exception:
                 pass
 
@@ -1339,6 +1345,7 @@ class Qwen4Engine:
         self._last_pred = None
         self._cancelled = False
         self._had_cancel = False
+        self._doubtful = False
 
     def reset(self) -> None:
         with self._lock:
@@ -1611,6 +1618,7 @@ class Qwen4Engine:
             self._fed_mm_sig = None
             self._last_pred = None if last_pred is None else int(last_pred)
             self._had_cancel = False
+            self._doubtful = False
 
     def _read_prompt_cached(self, ids: List[int]) -> Optional[Tuple[int, int]]:
         """Case 4 of :meth:`read_prompt` with the conversation cache: save the conversation held now, then continue a saved
@@ -1633,13 +1641,16 @@ class Qwen4Engine:
         """After a request whose client went away: True when the conversation held now can stay in the engine for the next
         request (which then continues it, rolls it back or saves it like any other), False when the caller must reset.
 
-        It stays only when it is text, the native position equals the tokens read (``_fed_ids``) and the native cancel flag
-        can be cleared: ``yskn_q4_truncate`` to the current position clears it without changing the state.  Every native
-        call that changes the state either completes (and ``_fed_ids`` follows it) or resets it (``_reset_after_error``), so
-        between calls the two agree; a cut during a prefill has already reset the engine.  ``_had_cancel`` stays set: the
-        next request does not take the exact-match shortcut with a prediction of the cut request."""
+        It stays only when it is text, no native call failed since the last reset or restore (``_doubtful``), the native
+        position equals the tokens read (``_fed_ids``) and ``yskn_q4_truncate`` to the current position succeeds: that call
+        clears the native cancel flag without changing the state, and the position is read again after it.  Every native call
+        that changes the state either completes (and ``_fed_ids`` follows it) or fails (``_doubtful``, and usually
+        ``_reset_after_error``); a cut during a prefill has already reset the engine.  The prediction of the cut request is
+        dropped (``_last_pred``) and ``_had_cancel`` stays set, so the next request reads its prompt instead of taking the
+        exact-match shortcut, and a cache save of this conversation does not carry that prediction.  The caller must make sure
+        nothing can cancel the engine for the cut request any more (the server stops its watchdog first)."""
         with self._lock:
-            if not getattr(self, "_handle", None) or self._fed_mm_sig is not None or not self._fed_ids:
+            if not getattr(self, "_handle", None) or self._fed_mm_sig is not None or not self._fed_ids or self._doubtful:
                 return False
             if "yskn_q4_position" not in self._f or "yskn_q4_truncate" not in self._f:
                 return False
@@ -1648,8 +1659,11 @@ class Qwen4Engine:
                 return False
             if int(self._f["yskn_q4_truncate"](self._handle, int(n))) != STATUS_OK:
                 return False
+            if int(self._f["yskn_q4_position"](self._handle)) != n:
+                return False
             self._cancelled = False
             self._had_cancel = True
+            self._last_pred = None
             return True
 
     def truncate(self, pos: int) -> bool:
@@ -1793,10 +1807,14 @@ class Qwen4Engine:
                     nxt = self.prefill(ids[lcp:])
                     return nxt, lcp
             cache = self.conv_cache
-            if cache is not None and self._fed_mm_sig is None and self._fed_ids:
+            if cache is not None and self._fed_mm_sig is None and self._fed_ids and not self._doubtful:
                 # The text conversation held now is about to be dropped for a prompt with images: save it (as read_prompt does
-                # for a conversation that loses the engine), so that the next text turn of it continues from here.
-                cache.save(self, self._fed_ids, self._last_pred)
+                # for a conversation that loses the engine), so that the next text turn of it continues from here.  A failed
+                # save only costs that turn a full read.
+                try:
+                    cache.save(self, self._fed_ids, None if self._had_cancel else self._last_pred)
+                except Exception:                  # noqa: BLE001
+                    pass
             self.reset()
             nxt = self.prefill_multimodal(
                 ids,

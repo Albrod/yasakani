@@ -15,6 +15,7 @@ from __future__ import annotations
 import sys
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -97,6 +98,64 @@ class TestKeepAfterDisconnect(unittest.TestCase):
         with _engine(m2) as eng:
             eng.read_prompt(TEXT)
             self.assertFalse(eng.keep_after_disconnect())     # a library that cannot clear the cancel flag in place
+
+    def test_a_failed_native_call_since_the_last_reset_is_reset(self):
+        """Same length, different content: a native call that failed part way (here a refused step that the Python mirror
+        did not follow) leaves a state that the position check alone cannot tell apart; the engine is not kept."""
+        m = StateMockDll()
+        with _engine(m) as eng:
+            eng.read_prompt(TEXT)
+            eng.step(7)
+            try:
+                eng._check(qnat.STATUS_ERR_CUDA, "yskn_q4_step")
+            except qnat.Qwen4Error:
+                pass
+            self.assertEqual(eng.position(), len(TEXT) + 1)  # the counts still agree
+            self.assertFalse(eng.keep_after_disconnect())
+            eng.reset()                                       # a reset clears the doubt
+            eng.read_prompt(TEXT)
+            self.assertTrue(eng.keep_after_disconnect())
+
+    def test_a_step_draft_refused_by_the_cancel_flag_is_not_a_doubt(self):
+        m = StateMockDll()
+        with _engine(m) as eng:
+            nxt, _ = eng.read_prompt(TEXT)
+            eng.cancel()
+            with self.assertRaises(qnat.Qwen4Error):
+                eng.step_draft(nxt, max_draft=4, stop_ids=qtok.EOS_IDS)
+            self.assertTrue(eng.keep_after_disconnect())
+
+    def test_the_cut_prediction_is_not_saved_with_the_conversation(self):
+        m = StateMockDll(support_vision=True)
+        eng = _engine(m)
+        cache = Qwen4ConvCache(1 << 20, min_tokens=4, grain=GRAIN)
+        eng.attach_conv_cache(cache)
+        with eng:
+            eng.read_prompt(TEXT)
+            eng.step(7)
+            eng.cancel()
+            self.assertTrue(eng.keep_after_disconnect())
+            self.assertIsNone(eng._last_pred)
+            eng.read_prompt_multimodal(TEXT + [7] + IMG, _emb(), image_grids_thw=[(1, 2, 2)])
+            self.assertEqual(cache.stats["saves"], 1)
+            self.assertIsNone(cache._saved[-1].last_pred)
+            nxt, cached = eng.read_prompt(TEXT + [7])        # the same text exactly: read, not the cut prediction
+            self.assertEqual(nxt, _alone(TEXT + [7]))
+
+    def test_a_failing_cache_save_before_an_image_still_reads_the_image(self):
+        m = StateMockDll(support_vision=True)
+        eng = _engine(m)
+        cache = Qwen4ConvCache(1 << 20, min_tokens=4, grain=GRAIN)
+        eng.attach_conv_cache(cache)
+
+        def boom(*a, **k):
+            raise RuntimeError("save failed")
+        cache.save = boom
+        with eng:
+            eng.read_prompt(TEXT)
+            _, cached = eng.read_prompt_multimodal(TEXT + IMG, _emb(), image_grids_thw=[(1, 2, 2)])
+            self.assertEqual(cached, 0)
+            self.assertIsNotNone(eng._fed_mm_sig)
 
 
 # ---- 2. engine level: image turns and the conversation cache ----------------------------------------------------------
@@ -221,6 +280,36 @@ class TestServerKeepsAWholeConversationAfterACut(unittest.TestCase):
         engine = _KeepEngine(keep=True, raise_=True)
         self._cut(engine)
         self.assertGreaterEqual(engine.reset_calls, 1)
+
+    def test_a_cancel_still_running_in_the_watchdog_resets(self):
+        """A late cancel must not reach the engine after the check: if the cancel the watchdog started has not returned, the
+        engine is reset instead of kept."""
+        engine = _KeepEngine(keep=True)
+        release = threading.Event()
+        orig_cancel = engine.cancel
+
+        def slow_cancel():
+            orig_cancel()
+            release.wait(timeout=6.0)                     # still inside engine.cancel() when the request ends
+        engine.cancel = slow_cancel
+        try:
+            with mock.patch.object(threading.Event, "wait", _short_wait(engine.cancel_event)):
+                self._cut(engine)
+        finally:
+            release.set()
+        self.assertEqual(engine.keep_calls, 0)
+        self.assertGreaterEqual(engine.reset_calls, 1)
+
+
+def _short_wait(keep_event):
+    """threading.Event.wait with a 0.2 s cap for the server's wait on the cancel, the full timeout for the test's own events."""
+    real = threading.Event.wait
+
+    def w(self, timeout=None):
+        if self is not keep_event and timeout == 2.0:
+            return real(self, 0.2)
+        return real(self, timeout)
+    return w
 
 
 if __name__ == "__main__":
