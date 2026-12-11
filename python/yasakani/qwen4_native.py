@@ -1752,6 +1752,8 @@ class Qwen4Engine:
                     got = self._read_prompt_cached(ids)
                     if got is not None:
                         return got
+                    # A failed restore may have reset the live context.
+                    target_pos = min(target_pos, len(self._fed_ids))
                     cache_saved_current = True
                 elif fed and (len(fed) - target_pos) >= cache.min_tokens:
                     # Save the outgoing conversation BEFORE `yskn_q4_truncate` overwrites its suffix!
