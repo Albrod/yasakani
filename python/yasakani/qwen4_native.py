@@ -858,6 +858,7 @@ class Qwen4Engine:
         self._cancelled = False
         self._had_cancel = False
         self._doubtful = False                     # set by any failed native call until the next reset / restore
+        self._reset_error: Optional[str] = None
         self._handle: Any = None
         self._fed_ids: List[int] = []
         self._fed_mm_sig: Optional[Tuple[Any, ...]] = None
@@ -934,11 +935,13 @@ class Qwen4Engine:
             self.close()
             raise
 
-    def _need_open(self) -> None:
+    def _need_open(self, *, for_reset: bool = False) -> None:
         if not self._handle:
             raise Qwen4Error("Qwen4Engine is closed")
+        if self._reset_error is not None and not for_reset:
+            raise Qwen4Error(f"{self._reset_error}. Reset or reopen the Qwen4 engine before reuse.")
 
-    def _check(self, rc: int, op: str) -> None:
+    def _check(self, rc: int, op: str, *, recover: bool = False) -> None:
         if rc != STATUS_OK:
             # A failed native call leaves a state that keep_after_disconnect will not keep.  The exception: step_draft refused
             # because the cancel flag was already set (qwen4_capi.cpp checks it before the round and changes nothing).
@@ -946,22 +949,18 @@ class Qwen4Engine:
                 self._doubtful = True
             detail = self.lib.last_error()
             msg = f"{op} failed (code {rc})" + (f": {detail}" if detail else "")
-            raise Qwen4Error(msg)
+            error = Qwen4Error(msg)
+            if recover:
+                self._reset_after_error(error)
+            raise error
 
-    def _reset_after_error(self) -> None:
-        """Reset both native C++ state and Python mirror after a failed/cancelled multi-chunk operation."""
-        self._fed_ids.clear()
-        self._fed_mm_sig = None
-        self._last_pred = None
-        h = self._handle
-        if h:
-            try:
-                rc = int(self._f["yskn_q4_reset"](h))
-                if rc == STATUS_OK:
-                    self._had_cancel = False
-                    self._doubtful = False
-            except Exception:
-                pass
+    def _reset_after_error(self, error: Exception) -> None:
+        """Recover from a potentially partial native update while retaining its diagnostic."""
+        try:
+            self._reset_locked()
+        except Exception as reset_error:
+            self._reset_error = f"{error}. Reset recovery failed: {reset_error}"
+            raise Qwen4Error(self._reset_error) from reset_error
 
     @property
     def kv_bytes_per_tok(self) -> int:
@@ -1318,8 +1317,8 @@ class Qwen4Engine:
                     )
                 )
                 self._check(rc, "yskn_q4_prefill_multimodal")
-            except Exception:
-                self._reset_after_error()
+            except Exception as error:
+                self._reset_after_error(error)
                 raise
             self._fed_ids.extend(int(x) for x in id_arr.tolist())
             self._fed_mm_sig = ("mm_direct", len(self._fed_ids), tuple(img_list), tuple(vid_list))
@@ -1339,17 +1338,22 @@ class Qwen4Engine:
             return len(self._fed_ids)
 
     def _reset_locked(self) -> None:
-        self._check(int(self._f["yskn_q4_reset"](self._handle)), "yskn_q4_reset")
         self._fed_ids.clear()
         self._fed_mm_sig = None
         self._last_pred = None
+        try:
+            self._check(int(self._f["yskn_q4_reset"](self._handle)), "yskn_q4_reset")
+        except Exception as error:
+            self._reset_error = str(error)
+            raise
+        self._reset_error = None
         self._cancelled = False
         self._had_cancel = False
         self._doubtful = False
 
     def reset(self) -> None:
         with self._lock:
-            self._need_open()
+            self._need_open(for_reset=True)
             self._reset_locked()
 
     def cancel(self) -> None:
@@ -1489,8 +1493,8 @@ class Qwen4Engine:
             try:
                 rc = int(self._f["yskn_q4_prefill"](self._handle, _i32_ptr(arr), int(arr.size), C.byref(nxt)))
                 self._check(rc, "yskn_q4_prefill")
-            except Exception:
-                self._reset_after_error()
+            except Exception as error:
+                self._reset_after_error(error)
                 raise
             self._fed_ids.extend(int(x) for x in arr.tolist())
             self._last_pred = int(nxt.value)
@@ -1506,7 +1510,7 @@ class Qwen4Engine:
                 raise Qwen4Error(f"context full at max_ctx={self.max_ctx}")
             nxt = C.c_int32(0)
             rc = int(self._f["yskn_q4_step"](self._handle, int(tok_id), 1 if ug else 0, C.byref(nxt)))
-            self._check(rc, "yskn_q4_step")
+            self._check(rc, "yskn_q4_step", recover=True)
             self._fed_ids.append(int(tok_id))
             self._last_pred = int(nxt.value)
             return self._last_pred
@@ -1543,7 +1547,8 @@ class Qwen4Engine:
                     C.byref(info),
                 )
             )
-            self._check(rc, "yskn_q4_step_draft")
+            # The ABI's cancellation result comes from the check before speculative decode.
+            self._check(rc, "yskn_q4_step_draft", recover=rc != STATUS_ERR_CANCELLED)
             n_tok = int(info.n_tokens)
             emitted = [int(out_arr[i]) for i in range(max(0, min(n_tok, max_out)))]
             # Engine committed frontier_tok plus any accepted drafts preceding the final emitted token.
@@ -1606,14 +1611,11 @@ class Qwen4Engine:
     def restore_state(self, buf: Qwen4HostBuffer, n: int, tokens: Sequence[int], last_pred: Optional[int]) -> None:
         """Put back a conversation saved by :meth:`save_state` (``n`` bytes of ``buf``; ``tokens``: its tokens), as if it had
         never left.  A blob the engine refuses (another load, damaged, other settings) leaves the conversation held now as it
-        was; a failure part way leaves the engine empty.  Both raise :class:`Qwen4Error`."""
+        was. After a partial restore failure the wrapper attempts a reset. Both failures raise :class:`Qwen4Error`."""
         with self._lock:
             self._need_open()
             rc = int(self._f["yskn_q4_state_restore"](self._handle, buf.ptr, C.c_uint64(int(n))))
-            if rc != STATUS_OK:
-                if rc != STATUS_ERR_FORMAT and rc != STATUS_ERR_INVALID_ARG:
-                    self._reset_after_error()
-                self._check(rc, "yskn_q4_state_restore")
+            self._check(rc, "yskn_q4_state_restore", recover=rc not in (STATUS_ERR_FORMAT, STATUS_ERR_INVALID_ARG))
             self._fed_ids = [int(t) for t in tokens]
             self._fed_mm_sig = None
             self._last_pred = None if last_pred is None else int(last_pred)
@@ -1626,6 +1628,8 @@ class Qwen4Engine:
         cache = self.conv_cache
         held = self._fed_ids if self._fed_mm_sig is None else None
         cand = cache.switch(self, held, self._last_pred, ids)
+        # A cache miss after a failed restore is usable only if the engine recovered.
+        self._need_open()
         if cand is None:
             return None
         k = len(cand.tokens)
@@ -1669,9 +1673,9 @@ class Qwen4Engine:
     def truncate(self, pos: int) -> bool:
         """Roll engine KV/GDN state back to ``pos`` tokens when supported by ``yskn_q4_truncate``.
 
-        Returns True when the prefix up to ``pos`` was preserved in place, or False (leaving live
-        ``_fed_ids`` intact instead of wiping the session cache!) when ``yskn_q4_truncate`` is
-        unavailable or unsupported.
+        Returns True when the prefix up to ``pos`` was preserved. An unavailable export or checkpoint
+        leaves the live prefix intact and returns False. Other native failures raise
+        :class:`Qwen4Error` after a reset attempt.
         """
         target = max(0, int(pos))
         with self._lock:
@@ -1681,15 +1685,15 @@ class Qwen4Engine:
             if target == 0:
                 self.reset()
                 return True
-            if "yskn_q4_truncate" in self._f:
-                rc = int(self._f["yskn_q4_truncate"](self._handle, target))
-                if rc == STATUS_OK:
-                    del self._fed_ids[target:]
-                    self._last_pred = None
-                    if hasattr(self, "_last_logits"):
-                        setattr(self, "_last_logits", None)
-                    return True
-            return False
+            if "yskn_q4_truncate" not in self._f:
+                return False
+            rc = int(self._f["yskn_q4_truncate"](self._handle, target))
+            if rc == STATUS_ERR_UNSUPPORTED:
+                return False
+            self._check(rc, "yskn_q4_truncate", recover=True)
+            del self._fed_ids[target:]
+            self._last_pred = None
+            return True
 
     def get_logits(self, *, copy: bool = True) -> np.ndarray:
         """Retrieve FP32 logits ``[vocab_size]`` for the most recent prefill/step."""
@@ -1755,13 +1759,9 @@ class Qwen4Engine:
                     cache_saved_current = True
 
             # Case 3: Shorter common prefix — try optional native snapshot rollback (`yskn_q4_truncate`)
-            if target_pos > 0 and "yskn_q4_truncate" in self._f:
-                rc = int(self._f["yskn_q4_truncate"](self._handle, int(target_pos)))
-                if rc == STATUS_OK:
-                    self._fed_ids = self._fed_ids[:target_pos]
-                    self._last_pred = None
-                    nxt = self.prefill(ids[target_pos:])
-                    return nxt, target_pos
+            if target_pos > 0 and self.truncate(target_pos):
+                nxt = self.prefill(ids[target_pos:])
+                return nxt, target_pos
 
             # Case 4: Full reset + fresh prefill (with the conversation cache: save the conversation held now and continue a
             # saved one when there is one for this prompt)
@@ -1895,8 +1895,8 @@ class Qwen4Engine:
                         )
                     )
                     self._check(rc, "yskn_q4_verify_nll")
-                except Exception:
-                    self._reset_after_error()
+                except Exception as error:
+                    self._reset_after_error(error)
                     raise
                 self._fed_ids.extend(int(x) for x in arr[:-1].tolist())
                 self._last_pred = int(argmax_arr[-1])
@@ -1947,8 +1947,9 @@ class Qwen4Engine:
                             margin_arr[i] = np.float32(float(top2.max() - top2.min()))
                         else:
                             margin_arr[i] = np.float32(0.0)
-            except Exception:
-                self._reset_after_error()
+            except Exception as error:
+                if self._fed_ids:
+                    self._reset_after_error(error)
                 raise
             return {
                 "nll": nll_arr,
@@ -2005,8 +2006,8 @@ class Qwen4Engine:
                         )
                     )
                     self._check(rc, "yskn_q4_verify_batch_logits")
-                except Exception:
-                    self._reset_after_error()
+                except Exception as error:
+                    self._reset_after_error(error)
                     raise
                 self._fed_ids.extend(int(x) for x in arr.tolist())
                 self._last_pred = int(argmax_arr[-1])
@@ -2040,8 +2041,9 @@ class Qwen4Engine:
                             top1_arr[k] = np.float32(best_val)
                     else:
                         argmax_arr[k] = int(self.step(int(arr[k]), use_graph=False))
-            except Exception:
-                self._reset_after_error()
+            except Exception as error:
+                if self._fed_ids:
+                    self._reset_after_error(error)
                 raise
             return {
                 "logits": logits_arr,
@@ -2080,14 +2082,10 @@ class Qwen4Engine:
                     )
                 )
                 self._check(rc, "yskn_q4_selfcheck")
-            except Exception:
-                self._reset_after_error()
+            except Exception as error:
+                self._reset_after_error(error)
                 raise
-            # selfcheck mutates/resets engine state; clear our mirror to stay safe.
-            self._fed_ids.clear()
-            self._fed_mm_sig = None
-            self._last_pred = None
-            self._had_cancel = False
+            self._reset_locked()
             chks = [
                 {
                     "layer": int(chk_arr[i].layer),
