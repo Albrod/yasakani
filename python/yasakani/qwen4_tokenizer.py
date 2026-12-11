@@ -292,6 +292,21 @@ def make_committed_turn_key(
     return (norm_text, tuple(canon_calls))
 
 
+COMMITTED_TURNS_ENV = "YASAKANI_Q4_COMMITTED_TURNS"
+
+
+def committed_turns_enabled() -> bool:
+    """Whether historical assistant turns are rendered from the committed-token side-table (opt-in, off by default).
+
+    The table is a 16-entry LRU keyed by the turn's content and tool calls, not by its place in the live state.  Once an
+    agent session passes 16 assistant turns, an evicted turn falls back to the template; and two turns with the same key
+    (the same tool call with other generated tokens) share one entry.  Either way a turn that is already in the live state,
+    thousands of tokens back, is rendered with other tokens, and the next request reads the whole prompt again.  Off, every
+    turn uses the template (as in 0.7.2) and a difference in the last generated turn is left to the exact native rollback.
+    ``YASAKANI_Q4_COMMITTED_TURNS=1`` turns the table back on."""
+    return (os.environ.get(COMMITTED_TURNS_ENV) or "").strip().lower() in ("1", "on", "true", "yes")
+
+
 class Qwen4CommittedTurnCache:
     """Thread-safe 16-entry LRU side-table of recently generated Qwen4 assistant turns.
 
@@ -506,7 +521,9 @@ class Qwen4ChatEncoder:
             (idx for idx in range(len(msgs) - 1, -1, -1) if msgs[idx].get("role") == "user"),
             -1,
         )
-        turn_cache: Optional[Qwen4CommittedTurnCache] = getattr(self.tok, "committed_turn_cache", None)
+        turn_cache: Optional[Qwen4CommittedTurnCache] = (
+            getattr(self.tok, "committed_turn_cache", None) if committed_turns_enabled() else None
+        )
         asst_seen = 0
 
         for i, m in enumerate(msgs):

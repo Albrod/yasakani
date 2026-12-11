@@ -389,6 +389,10 @@ class PartAOpenCodeCacheHitTests(unittest.TestCase):
         self.assertIn("<think>\nLine1\n</think>\nHello!", rendered3)
 
     def test_a1_opencode_16_entry_lru_committed_turn_side_table_100_percent_lcp(self) -> None:
+        # The side-table is opt-in (YASAKANI_Q4_COMMITTED_TURNS=1): with it off, turn 2 is left to the native rollback.
+        env = mock.patch.dict(os.environ, {"YASAKANI_Q4_COMMITTED_TURNS": "1"})
+        env.start()
+        self.addCleanup(env.stop)
         tok = _build_synthetic_qwen4_tokenizer(Path(self._td.name))
         fmt = qtok.Qwen4ChatFormatter(tok)
         tools = [
